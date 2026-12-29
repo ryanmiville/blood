@@ -487,5 +487,88 @@ test "an identical replacement file invalidates the original writer" {
         std.sys.Fs.write_atomic("/data", bytes)?
         assert (try put_table(mut db, "t", .Some(sample_table(1)))) is .Err(.Io)
         assert Database.open("/data")?.tables.is_empty()
+        db.refresh()?
+        put_table(mut db, "t", .Some(sample_table(2)))?
+        assert Database.open("/data")?.tables.contains("t")
+    }
+}
+
+priv layer ShortSnapshotReads: std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if len > std.sys.COPY_CHUNK { fail std.sys.io(.Invalid, "unbounded snapshot read") }
+        std.sys.Fs.read_at(fd, at, std.num.min(len, 997u64), mut into)?
+    }
+
+    ..
+}
+
+test "unchanged snapshots refresh and commit through bounded short reads" {
+    provide { std.sys.MemFs } {
+        let writer = Database.open("/store")?
+        let _ = writer.query("CREATE TABLE t AS SELECT range AS id FROM range(20000)")?
+        let reader = Database.open("/store")?
+        assert reader.snapshot.len() > 2 * std.sys.COPY_CHUNK
+        provide { ShortSnapshotReads } {
+            reader.refresh()?
+            put_table(mut reader, "cities", .Some(sample_table(1)))?
+        }
+        assert reader.tables.contains("cities")
+        reader.refresh()?
+        assert reader.tables.get("cities")?.data is .Stored
+        assert get_table(reader, "t")?.rows == 20000
+    }
+}
+
+test "refresh sees commits and checkpoints without disturbing an active transaction" {
+    provide { std.sys.MemFs } {
+        let memory = Database.memory()
+        assert (try memory.refresh()) is .Err(.Unsupported)
+        let writer = Database.open("/store")?
+        put_table(mut writer, "cities", .Some(sample_table(1)))?
+        let reader = Database.open("/store")?
+        reader.options = Options { scratch: "/", sort_rows: 1, join_rows: 2, group_rows: 3 }
+        reader.begin()?
+        put_table(mut writer, "cities", .Some(sample_table(2)))?
+        assert (try reader.refresh()) is .Err(.Invalid)
+        assert get_table(reader, "cities")?.columns[0].values[0] is .Int(1)
+        put_table(mut reader, "cities", .Some(sample_table(3)))?
+        assert (try reader.commit()) is .Err(.Io)
+        assert (try reader.refresh()) is .Err(.Invalid)
+        assert get_table(reader, "cities")?.columns[0].values[0] is .Int(3)
+        reader.rollback()?
+        reader.refresh()?
+        assert get_table(reader, "cities")?.columns[0].values[0] is .Int(2)
+        put_table(mut writer, "cities", .None)?
+        writer.checkpoint()?
+        reader.refresh()?
+        assert reader.tables.is_empty()
+        assert reader.options.scratch == "/" && reader.options.sort_rows == 1
+        assert reader.options.join_rows == 2 && reader.options.group_rows == 3
+        put_table(mut reader, "cities", .Some(sample_table(4)))?
+        assert get_table(Database.open("/store")?, "cities")?.columns[0].values[0] is .Int(4)
+    }
+}
+
+test "same-length damage with an intact trailer cannot bypass refresh or commit validation" {
+    provide { std.sys.MemFs } {
+        let writer = Database.open("/store")?
+        put_table(mut writer, "cities", .Some(sample_table(1)))?
+        let reader = Database.open("/store")?
+        let damaged = reader.snapshot.clone()
+        let at = damaged.len() / 2
+        damaged[at] ^= 1
+        {
+            let fd = std.sys.Fs.open("/store", .ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert std.sys.Fs.write_at(fd, at, damaged[at..at + 1])? == 1
+        }
+        assert (try reader.refresh()) is .Err(.Invalid)
+        assert (try put_table(mut reader, "cities", .None)) is .Err(.Invalid)
+        assert std.sys.Fs.read("/store")? == damaged
+        assert get_table(reader, "cities")?.columns[0].values[0] is .Int(1)
+        std.sys.Fs.remove("/store")?
+        assert (try reader.refresh()) is .Err(.Io)
+        assert !std.sys.Fs.exists("/store")?
+        assert get_table(reader, "cities")?.columns[0].values[0] is .Int(1)
     }
 }

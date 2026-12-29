@@ -1,6 +1,6 @@
 namespace bduck
 
-/// A snapshot held in memory. Separate handles see changes by reopening the file.
+/// A snapshot held in memory. Separate handles see changes on refresh or reopen.
 /// A transaction makes a private copy on the first write. Dropping the handle
 /// discards any uncommitted changes.
 pub struct Database {
@@ -52,18 +52,24 @@ pub fn Database.open(path: str) -> Database needs { std.sys.Fs } fails { Error }
     if std.text.eq_ignore_ascii_case(std.path.extension(path) ?? "", "duckdb") {
         return Database.open_duckdb(path)?
     }
-    match try read_catalog(path) {
-        .Ok((bytes, identity)) => return decode_catalog(path, bytes.into_vec(), identity)?,
-        .Err(e) => if !(e.kind is .NotFound) { fail .Io("$e") },
-    }
     let db = Database.memory()
+    let missing = false
+    load_catalog(mut db, path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => { missing = true },
+        std.sys.IoError { kind, .. } => fail .Io("Cannot open '$path': $kind"),
+        _ => ?,
+    }
+    if !missing { return move db }
     let (bytes, checksum) = encode_record(db, .Checkpoint, std.crypto.sha256(CATALOG_MAGIC))?
     publish_file(path, bytes, .CreateCatalog) catch {
         e => {
             if !(e.kind is .Exists) { fail .Io("$e") }
             // Another opener won the creation race. Read its snapshot.
-            let (current, identity) = read_catalog(path) catch { error => fail .Io("$error") }
-            return decode_catalog(path, current.into_vec(), identity)?
+            load_catalog(mut db, path) catch {
+                std.sys.IoError { kind, .. } => fail .Io("Cannot open '$path': $kind"),
+                _ => ?,
+            }
+            return move db
         },
     }
     sync_parent(path) catch {
@@ -80,7 +86,31 @@ priv fn sync_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if dir.is_empty() { "." } else { dir }))?
 }
 
-priv fn read_catalog(path: str) -> (std.bytes.Bytes, Option<std.sys.FileId>)
+// Compare the entire file with an already verified, committed image under
+// the descriptor lock. Length, identity and a matching trailer alone cannot
+// rule out in-place damage. Reuse the same bounded buffer for short reads.
+priv fn same_snapshot(fd: std.os.Fd, stat: std.sys.Stat, db: Database)
+    -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(file) = db.file else { return false }
+    let n = db.snapshot.len()
+    if n < DIGEST_SIZE || stat.len != n || file.identity.is_none() || stat.file_id() != file.identity { return false }
+    // A commit on this handle can change the backing file while stored
+    // columns still reference the older bytes.
+    if !std.bytes.eq(db.snapshot[n - DIGEST_SIZE..n], file.checksum) { return false }
+    let buffer = std.bytes.Bytes.with_capacity(std.num.min(n, std.sys.COPY_CHUNK))
+    let at: u64 = 0
+    while at < n {
+        let want = std.num.min(n - at, std.sys.COPY_CHUNK)
+        let got = std.sys.Fs.read_at(fd, at, want, mut buffer)?
+        if got == 0 || got > want || got != buffer.len() { return false }
+        if !std.bytes.eq(buffer, db.snapshot[at..at + got]) { return false }
+        at += got
+        buffer.clear()
+    }
+    std.sys.Fs.read_at(fd, n, 1, mut buffer)? == 0 && buffer.is_empty()
+}
+
+priv fn read_catalog(path: str, db: Database) -> Option<(std.bytes.Bytes, Option<std.sys.FileId>)>
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move fd)
@@ -89,7 +119,30 @@ priv fn read_catalog(path: str) -> (std.bytes.Bytes, Option<std.sys.FileId>)
     // Readers need no sentinel. The descriptor pins a coherent snapshot
     // across a checkpoint rename and the lock excludes in-place tail repair.
     std.sys.Fs.lock(fd, .Shared)?
-    (std.sys.Fs.read_regular_bounded_fd(fd, MAX_CATALOG_BYTES)?, stat.file_id())
+    if same_snapshot(fd, stat, db)? { return .None }
+    .Some((std.sys.Fs.read_regular_bounded_fd(fd, MAX_CATALOG_BYTES)?, stat.file_id()))
+}
+
+priv fn load_catalog(mut db: Database, path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if read_catalog(path, db)? is .Some((bytes, identity)) {
+        let next = decode_catalog(path, bytes.into_vec(), identity)?
+        next.options = db.options.clone()
+        db = move next
+    }
+}
+
+/// Refresh a native file snapshot outside a transaction. Unchanged files
+/// reuse the verified column layouts. Missing or invalid files leave the
+/// original snapshot and execution options intact.
+pub fn Database.refresh(mut db: Database) needs { std.sys.Fs } fails { Error } {
+    require_writable(db)?
+    if db.in_transaction() { fail .Invalid("Cannot refresh inside a transaction") }
+    let .Some(file) = db.file else { fail .Unsupported("Refresh requires a persistent database") }
+    let path = file.path.clone()
+    load_catalog(mut db, path) catch {
+        std.sys.IoError { kind, .. } => fail .Io("Cannot refresh '$path': $kind"),
+        _ => ?,
+    }
 }
 
 @derive(Copy)

@@ -1,5 +1,36 @@
 namespace bduck
 
+priv fn inspect_decimal_words(precision: u8, lo: u64, hi: u64, valid: bool) -> Batch fails { Error, arrow.Error } {
+    let ty = arrow.DataType.Decimal128 { precision, scale: 2 }
+    let bytes = std.bytes.Bytes.new()
+    let mask = arrow.NullBuilder.new()
+    bytes.push_u64_le(1)
+    bytes.push_u64_le(0)
+    mask.append_valid()
+    bytes.push_u64_le(lo)
+    bytes.push_u64_le(hi)
+    if valid { mask.append_valid() } else { mask.append_null() }
+    let values = arrow.PrimitiveArray.from_parts(ty.clone(), arrow.Buffer.from_bytes(move bytes), mask.finish(), 0, 2)?
+    let schema = arrow.Schema.new([arrow.Field.new("amount", move ty, true)])
+    let record = arrow.RecordBatch.new(schema.clone(), [.Primitive(move values)])?
+    let data = arrow.write_file(schema, [move record])?
+    let (layout, _) = inspect_arrow(data)?
+    load_stored(data, layout, [])?
+}
+
+test "native column bounds check every valid decimal including negative and wide mantissas" {
+    let negative = inspect_decimal_words(4, (-9999i64).to_u64(), std.u64.MAX, true)?
+    assert negative.columns[0].values[1].format() == "-99.99"
+    let too_large: Option<Batch> = try inspect_decimal_words(4, (-10000i64).to_u64(), std.u64.MAX, true)
+    assert too_large.is_none()
+    let widest = inspect_decimal_words(38, std.u64.MAX, std.u32.MAX.to_u64(), true)?
+    assert widest.columns[0].values[1].format() == "792281625142643375935439503.35"
+    let too_wide: Option<Batch> = try inspect_decimal_words(38, 0, 4294967296, true)
+    assert too_wide.is_none()
+    let nullable = inspect_decimal_words(4, 0, 4294967296, false)?
+    assert nullable.columns[0].values[1] is .Null
+}
+
 test "Native inspection matches the decoded table charge and retains the decimal schema" {
     let input = Batch {
         rows: 2,

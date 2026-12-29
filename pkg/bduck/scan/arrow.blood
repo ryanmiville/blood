@@ -19,10 +19,12 @@ priv fn validate_batch(batch: Batch) -> u64 fails { Error } {
     let remaining = check_batch_size(batch.rows, batch.columns.len())?
     for column in batch.columns {
         if column.name.is_empty() { fail .Invalid("empty column name") }
+        let bound: Option<decimal.Decimal> = .None
         if column.ty is .Decimal(scale) {
             if scale > decimal.Decimal.MAX_SCALE { fail .Invalid("Decimal scale $scale exceeds ${decimal.Decimal.MAX_SCALE}") }
-            if column.precision is .Some(p) && (p < 1 || p > 38 || p < scale) {
-                fail .Invalid("Invalid DECIMAL($p,$scale)")
+            if column.precision is .Some(p) {
+                if p > 38 { fail .Invalid("Invalid DECIMAL($p,$scale)") }
+                bound = decimal_limit(p, scale)?
             }
         } else if column.precision.is_some() {
             fail .Invalid("Unexpected precision for ${column.name}")
@@ -32,7 +34,7 @@ priv fn validate_batch(batch: Batch) -> u64 fails { Error } {
             if !(value is .Null) && type_of(value) != column.ty {
                 fail .Invalid("wrong value type for ${column.name}")
             }
-            if value is .Decimal(d) && column.precision is .Some(p) { check_decimal_precision(d, p)? }
+            if value is .Decimal(d) { check_decimal_magnitude(d, bound)? }
             if value is .Text(s) {
                 if s.len() > remaining { fail .Limit("batch exceeds the materialization limit") }
                 remaining -= s.len()
@@ -79,12 +81,16 @@ priv fn negate_decimal_words(lo: u64, hi: u64) -> (u64, u64) {
     (low, high)
 }
 
-priv fn read_decimal_words(lo: u64, hi: i64, scale: u8, precision: u8) -> decimal.Decimal fails { Error } {
+priv fn decimal_from_words(lo: u64, hi: i64, scale: u8) -> decimal.Decimal fails { Error } {
     let (low, high) = if hi < 0 { negate_decimal_words(lo, hi.to_u64()) } else { (lo, hi.to_u64()) }
-    let d = decimal.Decimal.from_u128_scale(low, high, hi < 0, scale) catch {
+    decimal.Decimal.from_u128_scale(low, high, hi < 0, scale) catch {
         std.Overflow => fail .Invalid("Decimal mantissa exceeds 96 bits"),
         decimal.InvalidScale { .. } => fail .Unsupported("Decimal scale $scale"),
     }
+}
+
+priv fn read_decimal_words(lo: u64, hi: i64, scale: u8, precision: u8) -> decimal.Decimal fails { Error } {
+    let d = decimal_from_words(lo, hi, scale)?
     check_decimal_precision(d, precision)?
     d
 }

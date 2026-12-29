@@ -36,15 +36,25 @@ priv fn numeric_type(op: str, ty: Type) -> Type fails { Error } {
     fail .Bind("Operator '$op' requires numeric arguments")
 }
 
-/// The mantissa of 1 rescaled to p has exactly the first forbidden magnitude, 10^p.
-priv fn check_decimal_precision(x: decimal.Decimal, precision: u8) fails { Error } {
-    if precision == 0 || x.scale() > precision { fail .Invalid("Invalid DECIMAL precision or scale") }
-    if precision > decimal.Decimal.MAX_SCALE { return }
+// Rescaling one to precision p gives the exclusive mantissa bound 10^p.
+// At 29 digits and above, every representable 96-bit mantissa already fits.
+priv fn decimal_limit(precision: u8, scale: u8) -> Option<decimal.Decimal> fails { Error } {
+    if precision == 0 || scale > precision { fail .Invalid("Invalid DECIMAL precision or scale") }
+    if precision > decimal.Decimal.MAX_SCALE { return .None }
     let limit = decimal.Decimal.ONE.rescale_exact(precision) ?? fail .Invalid("Invalid DECIMAL precision")
+    .Some(limit)
+}
+
+priv fn check_decimal_magnitude(x: decimal.Decimal, bound: Option<decimal.Decimal>) fails { Error } {
+    let .Some(limit) = bound else { return }
     if x.mantissa_hi() > limit.mantissa_hi() ||
         (x.mantissa_hi() == limit.mantissa_hi() && x.mantissa_lo() >= limit.mantissa_lo()) {
-        fail .Invalid("Value exceeds DECIMAL($precision,${x.scale()})")
+        fail .Invalid("Value exceeds DECIMAL(${limit.scale()},${x.scale()})")
     }
+}
+
+priv fn check_decimal_precision(x: decimal.Decimal, precision: u8) fails { Error } {
+    check_decimal_magnitude(x, decimal_limit(precision, x.scale())?)?
 }
 
 priv fn cast_fixed_decimal(value: Value, scale: u8, precision: u8) -> Value fails { Error } {

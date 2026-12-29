@@ -32,6 +32,9 @@ priv fn decode_catalog(path: str, move bytes: Vec<u8>, identity: Option<std.sys.
         let table = Table { data: .Stored { at, len, layout: move layout }, used }
         db.tables.insert(journal.entries.keys_view()[i].clone(), move table)
     }
+    // Keep only the verified prefix. A torn suffix must never qualify as
+    // an unchanged journal on the next commit or refresh.
+    bytes.truncate(journal.end)
     db.snapshot = move bytes
     db
 }
@@ -180,26 +183,32 @@ priv fn persist(db: Database, file: Backing, kind: RecordKind) -> Backing
     std.sys.Fs.lock(fd, .Exclusive)?
     let stat = std.sys.Fs.stat_fd(fd)?
     if !(stat.kind is .File) || stat.nlink != 1 { fail .Io("Expected a regular database with one link") }
-    let current = std.sys.Fs.read_regular_bounded_fd(fd, MAX_CATALOG_BYTES)?
-    let journal = recover(current)?
-    if file.identity.is_none() || stat.file_id() != file.identity || !std.bytes.eq(journal.checksum, file.checksum) {
-        fail .Io("Database changed since opening '${file.path}'. Reopen before writing")
+    let end = stat.len
+    let size = stat.len
+    if !same_snapshot(fd, stat, db)? {
+        let current = std.sys.Fs.read_regular_bounded_fd(fd, MAX_CATALOG_BYTES)?
+        let journal = recover(current)?
+        if file.identity.is_none() || stat.file_id() != file.identity || !std.bytes.eq(journal.checksum, file.checksum) {
+            fail .Io("Database changed since opening '${file.path}'. Refresh or reopen before writing")
+        }
+        end = journal.end
+        size = current.len()
     }
     if kind is .Commit {
-        let (record, checksum) = encode_record(db, .Commit, journal.checksum)?
-        if journal.end + record.len() <= MAX_CATALOG_BYTES {
+        let (record, checksum) = encode_record(db, .Commit, file.checksum)?
+        if end + record.len() <= MAX_CATALOG_BYTES {
             // A previous opener may have seen a new directory entry before
             // its directory sync completed. Confirm the name before appending.
             sync_parent(file.path)?
-            if current.len() != journal.end {
-                std.sys.Fs.truncate(fd, journal.end)?
+            if size != end {
+                std.sys.Fs.truncate(fd, end)?
                 std.sys.Fs.sync(fd, .Stable)?
             }
-            append_transaction(fd, journal.end, record)?
+            append_transaction(fd, end, record)?
             return Backing { path: file.path.clone(), checksum, identity: file.identity }
         }
     }
-    let (snapshot, checksum) = encode_record(db, .Checkpoint, journal.checksum)?
+    let (snapshot, checksum) = encode_record(db, .Checkpoint, file.checksum)?
     let staged = stage_file(file.path, snapshot)?
     staged.commit_durable_staged(.Stable) catch {
         e => {

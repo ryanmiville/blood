@@ -1,10 +1,10 @@
 namespace bduck
 
-priv fn decimal_at(values: arrow.PrimitiveView, row: u64, scale: u8, precision: u8) -> decimal.Decimal fails { Error } {
+priv fn decimal_at(values: arrow.PrimitiveView, row: u64, scale: u8) -> decimal.Decimal fails { Error } {
     let bytes = values.raw_values()
     let lo = std.bytes.load_u64_le(bytes, row * 16)
     let hi = std.bytes.load_i64_le(bytes, row * 16 + 8)
-    read_decimal_words(lo, hi, scale, precision)?
+    decimal_from_words(lo, hi, scale)?
 }
 
 /// Inspect one native table without allocating its SQL values. Retain the
@@ -17,23 +17,24 @@ priv fn inspect_arrow(bytes: [u8]) -> (arrow.BatchLayout, u64) fails { Error } {
     let remaining = check_batch_size(layout.num_rows(), layout.num_columns())?
     for i in 0..layout.num_columns() {
         match layout.schema().fields[i].data_type {
-            .Null | .Boolean | .Int64 | .Float64 => (),
-            .Utf8 => {
-                let text = layout.binary_view(bytes, i) catch { e => fail arrow_error(e) }
-                let len = arrow.total_bytes_len_view(text)
-                if len > remaining { fail .Limit("batch exceeds the materialization limit") }
-                remaining -= len
-            },
+            .Null | .Boolean | .Int64 | .Float64 | .Utf8 => (),
             .Decimal128 { precision, scale } => {
                 let values = layout.primitive_view(bytes, i) catch { e => fail arrow_error(e) }
+                let bound = decimal_limit(precision, scale.to_u8())?
                 for row in 0..values.len() {
-                    if values.is_valid(row) { let _ = decimal_at(values, row, scale.to_u8(), precision)? }
+                    if !values.is_valid(row) { continue }
+                    let d = decimal_at(values, row, scale.to_u8())?
+                    check_decimal_magnitude(d, bound)?
                 }
             },
             _ => fail .Invalid("Unexpected Arrow encoding in bduck table"),
         }
     }
-    (move layout, MAX_MATERIALIZED_BYTES - remaining)
+    // The IPC decoder has already checked offsets, UTF-8 and validity.
+    // Only UTF-8 fields can contribute variable-width data to this schema.
+    let len = layout.binary_payload_bytes() ?? fail .Invalid("Missing Arrow payload size")
+    if len > remaining { fail .Limit("batch exceeds the materialization limit") }
+    (move layout, MAX_MATERIALIZED_BYTES - remaining + len)
 }
 
 // Only native tables reach this path. The journal owns the bytes for as
@@ -69,7 +70,9 @@ priv fn load_stored(bytes: [u8], layout: arrow.BatchLayout, names: [str]) -> Bat
                     if ty == .Int { values.push(.Int(data.i64_at(row))) }
                     else if ty == .Real { values.push(.Real(data.f64_at(row))) }
                     else if ty is .Decimal(scale) {
-                        values.push(.Decimal(decimal_at(data, row, scale, precision ?? fail .Invalid("Missing decimal precision"))?))
+                        // inspect_arrow checked the precision of every valid slot
+                        // before this immutable snapshot became visible.
+                        values.push(.Decimal(decimal_at(data, row, scale)?))
                     }
                 }
             },
