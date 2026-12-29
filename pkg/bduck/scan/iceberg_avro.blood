@@ -1,0 +1,302 @@
+namespace bduck
+
+// Avro object container files as used by Iceberg v2 manifest lists and
+// manifests. https://avro.apache.org/docs/1.12.0/specification/#object-container-files
+// Compile the writer schema in field order. Field IDs identify projections,
+// and the end offset of each subtree lets us skip unselected union branches.
+@derive(Copy, Eq)
+priv enum AvroKind { Null, Boolean, Integer, Long, Text, Bytes, Record, Array, Union }
+
+@derive(Copy, Eq)
+priv enum ManifestField {
+    List, Entry, DataFile, Partition, Status, Spec, Content, Path, Size, Rows, Format, Key, Skip,
+}
+
+@derive(Copy)
+priv struct AvroNode {
+    priv kind: AvroKind,
+    priv field: ManifestField,
+    priv end: u64 = 0,
+}
+
+priv fn manifest_field(parent: ManifestField, id: u64) -> ManifestField {
+    match parent {
+        .List => match id {
+            500 => .Path, 501 => .Size, 502 => .Spec, 517 => .Content, 519 => .Key,
+            _ => .Skip,
+        },
+        .Entry => match id { 0 => .Status, 2 => .DataFile, _ => .Skip },
+        .DataFile => match id {
+            134 => .Content, 100 => .Path, 101 => .Format, 102 => .Partition,
+            103 => .Rows, 104 => .Size, 131 => .Key,
+            _ => .Skip,
+        },
+        _ => .Skip,
+    }
+}
+
+priv fn avro_kind(schema: std.json.Cursor) -> AvroKind fails { Error, std.json.Bad } {
+    if schema.kind()? is .Array { return .Union }
+    let name = if schema.kind()? is .Str { schema.as_str()? } else { schema.field("type")?.as_str()? }
+    match name {
+        "null" => .Null, "boolean" => .Boolean, "int" => .Integer, "long" => .Long,
+        "string" => .Text, "bytes" => .Bytes, "record" => .Record, "array" => .Array,
+        _ => fail .Unsupported("Avro manifest type '$name'"),
+    }
+}
+
+priv fn avro_schema(schema: std.json.Cursor, field: ManifestField, depth: u64, mut nodes: Vec<AvroNode>)
+    fails { Error, std.json.Bad } {
+    if depth > 24 || nodes.len() >= 1024 { fail .Limit("Avro manifest schema too large") }
+    let kind = avro_kind(schema)?
+    let valid = match field {
+        .List | .Entry | .DataFile | .Partition => kind == .Record,
+        .Status | .Spec | .Content => kind == .Integer,
+        .Path | .Format => kind == .Text,
+        .Size | .Rows => kind == .Long,
+        .Key => kind is .Null | .Bytes | .Union,
+        .Skip => true,
+    }
+    if !valid { fail .Invalid("Wrong Avro type for Iceberg field") }
+    let index = nodes.len()
+    nodes.push(AvroNode { kind, field })
+    if kind == .Record {
+        let fields = schema.field("fields")?
+        let seen: Set<u64> = Set.new()
+        while fields.next_elem()? is .Some(child) {
+            if field == .Partition { fail .Unsupported("Partitioned Iceberg data") }
+            let id = child.field("field-id")?.as_u64()?
+            if !seen.insert(id) { fail .Invalid("Duplicate Iceberg manifest field ID $id") }
+            avro_schema(child.field("type")?, manifest_field(field, id), depth + 1, mut nodes)?
+        }
+        if (field == .List && (!seen.contains(500) || !seen.contains(501) || !seen.contains(502) || !seen.contains(517)))
+            || (field == .Entry && (!seen.contains(0) || !seen.contains(2)))
+            || (field == .DataFile && (!seen.contains(134) || !seen.contains(100) || !seen.contains(101)
+                || !seen.contains(102) || !seen.contains(103) || !seen.contains(104))) {
+            fail .Invalid("Missing required Iceberg manifest field")
+        }
+    } else if kind == .Array {
+        avro_schema(schema.field("items")?, .Skip, depth + 1, mut nodes)?
+    } else if kind == .Union {
+        let branches = schema
+        while branches.next_elem()? is .Some(branch) { avro_schema(branch, field, depth + 1, mut nodes)? }
+        if nodes.len() == index + 1 { fail .Invalid("Empty Avro union") }
+    }
+    let end = nodes.len()
+    nodes[index].end = end
+}
+
+@derive(Copy)
+priv struct AvroReader {
+    priv data: [u8],
+    priv at: u64 = 0,
+}
+
+priv fn AvroReader.take(mut r: AvroReader, count: u64) -> [u8] fails { Error } {
+    if count > r.data.len() - r.at { fail .Invalid("Truncated Avro manifest") }
+    let at = r.at
+    r.at += count
+    r.data[at..r.at]
+}
+
+priv fn AvroReader.long(mut r: AvroReader) -> i64 fails { Error } {
+    let .Ok { value, next } = bind.read_uleb128(r.data, r.at) else { fail .Invalid("Malformed Avro long") }
+    r.at = next
+    bind.unzigzag(value)
+}
+
+priv fn AvroReader.count(mut r: AvroReader) -> u64 fails { Error } {
+    let n = r.long()?
+    if n < 0 { fail .Invalid("Negative Avro length or index") }
+    n.to_u64()
+}
+
+priv fn AvroReader.bytes(mut r: AvroReader) -> [u8] fails { Error } {
+    let n = r.count()?
+    r.take(n)?
+}
+
+priv fn AvroReader.text(mut r: AvroReader) -> str fails { Error } {
+    std.text.from_utf8_slice(r.bytes()?) ?? fail .Invalid("Invalid Avro string")
+}
+
+priv fn AvroReader.header(mut r: AvroReader) -> Map<str, str> fails { Error } {
+    if !std.bytes.eq(r.take(4)?, "Obj\x01") { fail .Invalid("Expected an Avro object container") }
+    let headers: Map<str, str> = Map.new()
+    let seen = std.BTreeSet.new<str>()
+    loop {
+        let count = r.long()?
+        if count == 0 { break }
+        if count.unsigned_abs() > 128 - seen.len() { fail .Limit("Too many Avro header fields") }
+        let end: Option<u64> = .None
+        if count < 0 {
+            let size = r.count()?
+            if size > r.data.len() - r.at { fail .Invalid("Truncated Avro header block") }
+            end = .Some(r.at + size)
+        }
+        for _ in 0..count.unsigned_abs() {
+            let key = r.text()?
+            if !seen.insert(key.clone()) { fail .Invalid("Duplicate Avro header field") }
+            match key {
+                "avro.schema" | "avro.codec" | "format-version" | "schema" | "partition-spec"
+                | "partition-spec-id" | "content" | "snapshot-id" => headers.insert(key.clone(), r.text()?),
+                _ => { let _ = r.bytes()? },
+            }
+        }
+        if end is .Some(stop) && r.at != stop { fail .Invalid("Avro header block size mismatch") }
+    }
+    headers
+}
+
+priv fn avro_block(data: [u8], codec: str, limit: u64) -> Vec<u8> fails { Error } {
+    match codec {
+        "null" => {
+            if data.len() > limit { fail .Limit("Iceberg manifest block exceeds limit") }
+            data.to_vec()
+        },
+        "deflate" => std.compress.deflate.inflate_raw(data, limit) ?? fail .Invalid("Invalid Avro DEFLATE block"),
+        "zstandard" => std.compress.zstd.decompress(data, limit) ?? fail .Invalid("Invalid Avro Zstandard block"),
+        "snappy" => {
+            if data.len() < 4 { fail .Invalid("Truncated Avro Snappy block") }
+            let end = data.len() - 4
+            let bytes = snappy.decompress(data[0..end], limit) ?? fail .Invalid("Invalid Avro Snappy block")
+            if std.hash.crc32(bytes) != std.bytes.load_u32_be(data, end) { fail .Invalid("Avro Snappy CRC mismatch") }
+            bytes
+        },
+        _ => fail .Unsupported("Avro codec '$codec'"),
+    }
+}
+
+priv struct ManifestItem {
+    priv path: str = "",
+    priv size: u64 = 0,
+    priv rows: u64 = 0,
+    priv removed: bool = false,
+}
+
+priv fn AvroReader.value(mut r: AvroReader, nodes: [AvroNode], index: u64, spec: u64,
+    mut budget: IcebergBudget, mut row: ManifestItem) fails { Error } {
+    if budget.values == 0 { fail .Limit("Iceberg manifest value limit exceeded") }
+    budget.values -= 1
+    let node = nodes[index]
+    match node.kind {
+        .Null => (),
+        .Boolean => {
+            if r.take(1)?[0] > 1 { fail .Invalid("Invalid Avro boolean") }
+        },
+        .Long | .Integer => {
+            let n = r.long()?
+            if node.kind == .Integer && (n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64()) {
+                fail .Invalid("Avro integer out of range")
+            }
+            if node.field != .Skip && n < 0 { fail .Invalid("Negative Iceberg manifest field") }
+            match node.field {
+                .Status => {
+                    if n > 2 { fail .Invalid("Invalid Iceberg manifest status") }
+                    row.removed = n == 2
+                },
+                .Content if n != 0 => fail .Unsupported("Iceberg row deletes"),
+                .Spec => { if n.to_u64() != spec { fail .Unsupported("Iceberg partition evolution") } },
+                .Rows => row.rows = n.to_u64(),
+                .Size => row.size = n.to_u64(),
+                _ => (),
+            }
+        },
+        .Text => {
+            let text = r.text()?
+            if node.field == .Path {
+                if text.len() > 16384 { fail .Limit("Iceberg path too long") }
+                row.path = move text
+            } else if node.field == .Format && !std.text.eq_ignore_ascii_case(text, "parquet") {
+                fail .Unsupported("Expected an Iceberg Parquet file")
+            }
+        },
+        .Bytes => {
+            if node.field == .Key { fail .Unsupported("Encrypted Iceberg file") }
+            let _ = r.bytes()?
+        },
+        .Record => {
+            let child = index + 1
+            while child < node.end {
+                r.value(nodes, child, spec, mut budget, mut row)?
+                child = nodes[child].end
+            }
+        },
+        .Union => {
+            let branch = r.count()?
+            let child = index + 1
+            for _ in 0..branch {
+                if child >= node.end { fail .Invalid("Invalid Avro union index") }
+                child = nodes[child].end
+            }
+            if child >= node.end { fail .Invalid("Invalid Avro union index") }
+            r.value(nodes, child, spec, mut budget, mut row)?
+        },
+        .Array => {
+            loop {
+                let n = r.long()?
+                if n == 0 { break }
+                if n.unsigned_abs() > budget.values { fail .Limit("Iceberg manifest array exceeds limit") }
+                let stop: Option<u64> = .None
+                if n < 0 {
+                    let size = r.count()?
+                    if size > r.data.len() - r.at { fail .Invalid("Truncated Avro array block") }
+                    stop = .Some(r.at + size)
+                }
+                for _ in 0..n.unsigned_abs() { r.value(nodes, index + 1, spec, mut budget, mut row)? }
+                if stop is .Some(end) && end != r.at { fail .Invalid("Avro array block size mismatch") }
+            }
+        },
+    }
+}
+
+priv fn manifest_headers(headers: Map<str, str>, field: ManifestField, table: IcebergTable)
+    fails { Error, std.json.Bad } {
+    if (headers.lookup("format-version") ?? "") != "2" { fail .Unsupported("Expected Iceberg v2 manifests") }
+    if field == .List {
+        if headers.lookup("snapshot-id") is .Some(id) && table.current is .Some(snapshot) && id != "${snapshot.id}" {
+            fail .Invalid("Iceberg manifest list snapshot mismatch")
+        }
+        return
+    }
+    if (headers.lookup("content") ?? "") != "data" { fail .Unsupported("Expected an Iceberg data manifest") }
+    if (headers.lookup("partition-spec-id") ?? "") != "${table.spec}" {
+        fail .Unsupported("Iceberg partition evolution")
+    }
+    let partition = headers.lookup("partition-spec") ?? fail .Invalid("Missing Iceberg partition spec")
+    let fields = iceberg_json(partition)?
+    if fields.next_elem()?.is_some() { fail .Unsupported("Partitioned Iceberg manifest") }
+    let schema = headers.lookup("schema") ?? fail .Invalid("Missing Iceberg manifest schema")
+    check_manifest_schema(table.schema, iceberg_schema(iceberg_json(schema)?)?)?
+}
+
+priv fn manifest_items(bytes: [u8], field: ManifestField, table: IcebergTable,
+    mut budget: IcebergBudget) -> Vec<ManifestItem> fails { Error, std.json.Bad } {
+    let reader = AvroReader { data: bytes }
+    let headers = reader.header()?
+    manifest_headers(headers, field, table)?
+    let writer = headers.lookup("avro.schema") ?? fail .Invalid("Missing Avro writer schema")
+    let codec = headers.lookup("avro.codec") ?? "null"
+    let nodes: Vec<AvroNode> = []
+    avro_schema(iceberg_json(writer)?, field, 0, mut nodes)?
+    let sync = reader.take(16)?.to_vec()
+    let items: Vec<ManifestItem> = []
+    while reader.at < bytes.len() {
+        let count = reader.count()?
+        if count == 0 { fail .Invalid("Empty Avro data block") }
+        if count > budget.records { fail .Limit("Iceberg manifest record limit exceeded") }
+        budget.records -= count
+        let block = avro_block(reader.bytes()?, codec, budget.expanded)?
+        if !std.bytes.eq(sync, reader.take(16)?) { fail .Invalid("Avro sync marker mismatch") }
+        budget.expanded -= block.len()
+        let records = AvroReader { data: block }
+        for _ in 0..count {
+            let item = ManifestItem {}
+            records.value(nodes, 0, table.spec, mut budget, mut item)?
+            if item.path.is_empty() || item.size == 0 { fail .Invalid("Invalid Iceberg manifest reference") }
+            if !item.removed { items.push(move item) }
+        }
+        if records.at != block.len() { fail .Invalid("Trailing data in Avro manifest block") }
+    }
+    items
+}

@@ -1,0 +1,535 @@
+namespace bduck
+
+@derive(Copy, Eq)
+priv enum Reduction {
+    Count, CountIf, Sum, Avg, Min, Max, First, Last, AnyValue, ArgMin, ArgMax,
+    BoolAnd, BoolOr, StringAgg, Variance, VariancePop, Stddev, StddevPop, Quantile,
+}
+
+priv fn reduction(name: str) -> Option<Reduction> {
+    match name {
+        "count" | "count_star" => .Some(.Count),
+        "count_if" | "countif" => .Some(.CountIf),
+        "sum" => .Some(.Sum),
+        "avg" | "mean" => .Some(.Avg),
+        "min" => .Some(.Min),
+        "max" => .Some(.Max),
+        "first" | "arbitrary" => .Some(.First),
+        "last" => .Some(.Last),
+        "any_value" => .Some(.AnyValue),
+        "arg_min" | "argmin" | "min_by" => .Some(.ArgMin),
+        "arg_max" | "argmax" | "max_by" => .Some(.ArgMax),
+        "bool_and" => .Some(.BoolAnd),
+        "bool_or" => .Some(.BoolOr),
+        "string_agg" | "group_concat" | "listagg" => .Some(.StringAgg),
+        "var_samp" | "variance" => .Some(.Variance),
+        "var_pop" => .Some(.VariancePop),
+        "stddev_samp" | "stddev" => .Some(.Stddev),
+        "stddev_pop" => .Some(.StddevPop),
+        "median" | "quantile_cont" => .Some(.Quantile),
+        _ => .None,
+    }
+}
+
+priv fn is_aggregate(name: str) -> bool {
+    reduction(name).is_some()
+}
+
+priv fn aggregate_call(nodes: [Expr], id: u64) -> bool {
+    let expr: view Expr = nodes[id]
+    if expr.kind == .Column { return false }
+    if expr.kind == .Call && expr.window.is_none() && is_aggregate(expr.name) { return true }
+    for arg in expr.args {
+        if aggregate_call(nodes, arg) { return true }
+    }
+    if expr.window is .Some(win) {
+        for arg in win.partition {
+            if aggregate_call(nodes, arg) { return true }
+        }
+        for term in win.order {
+            if aggregate_call(nodes, term.id) { return true }
+        }
+        for offset in frame_offsets(win) {
+            if aggregate_call(nodes, offset) { return true }
+        }
+    }
+    false
+}
+
+priv fn references_column(nodes: [Expr], id: u64) -> bool {
+    if nodes[id].kind == .Column { return true }
+    for arg in nodes[id].args {
+        if references_column(nodes, arg) { return true }
+    }
+    false
+}
+
+priv struct Aggregate {
+    priv kind: Reduction,
+    priv ty: Type,
+    priv precision: Option<u8> = .None,
+    priv arg: Option<u64> = .None,
+    priv by: Option<u64> = .None,
+    priv filter: Option<u64> = .None,
+    priv distinct: bool = false,
+    priv separator: Value = .Text(","),
+    priv quantile: f64 = 0.5,
+}
+
+/// A single group or window frame. Finalization can be repeated between rows.
+priv struct Accumulator {
+    priv count: i64 = 0,
+    priv matched: i64 = 0,
+    priv value: Value = .Null,
+    priv best: Value = .Null,
+    priv total: f64 = 0.0,
+    priv mean: f64 = 0.0,
+    priv squares: f64 = 0.0,
+    priv text: str = "",
+    priv samples: Vec<f64> = [],
+    priv decimals: Vec<decimal.Decimal> = [],
+    priv seen: std.Set<str> = std.Set.new(),
+}
+
+priv fn plan_aggregate(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> Aggregate fails { Error } {
+    let expr: view Expr = nodes[id]
+    let .Some(kind) = reduction(expr.name) else { fail .Bind("Unknown aggregate '${expr.name}'") }
+    let n = call_arity(expr)
+    for arg in expr.args {
+        if aggregate_call(nodes, arg) || has_window(nodes, arg) {
+            fail .Bind("An aggregate cannot contain another aggregate or window")
+        }
+    }
+    let filter: Option<u64> = .None
+    if expr.filtered {
+        let _ = infer(nodes, expr.args[n], input, params)?
+        filter = .Some(expr.args[n])
+    }
+    if n == 0 || nodes[expr.args[0]].kind == .Star {
+        if kind != .Count || expr.distinct || n > 1 { fail .Bind("Expected an argument for '${expr.name}'") }
+        return Aggregate { kind, ty: .Int, filter }
+    }
+    let pair = kind is .ArgMin | .ArgMax || expr.name == "quantile_cont"
+    if expr.name == "count_star" || !(n == 1 && !pair || n == 2 && (pair || kind == .StringAgg)) {
+        fail .Bind("Invalid number of arguments for '${expr.name}'")
+    }
+    let arg = expr.args[0]
+    let source = infer(nodes, arg, input, params)?
+    let ty: Type = match kind {
+        .Count => .Int,
+        .StringAgg => .Text,
+        .BoolAnd | .BoolOr | .CountIf => {
+            if !(source is .Bool | .Null) { fail .Bind("Expected a boolean for '${expr.name}'") }
+            if kind == .CountIf { .Int } else { .Bool }
+        },
+        .Min | .Max | .First | .Last | .AnyValue | .ArgMin | .ArgMax => source,
+        .Sum => {
+            if source == .Bool { .Int } else { numeric_type(expr.name, source)? }
+        },
+        .Avg | .Variance | .VariancePop | .Stddev | .StddevPop | .Quantile => {
+            let _ = numeric_type(expr.name, source)?
+            if kind == .Quantile && source is .Decimal { source } else { .Real }
+        },
+    }
+    let agg = Aggregate { kind, ty, arg: .Some(arg), distinct: expr.distinct, filter }
+    if ty is .Decimal {
+        // DuckDB widens the SUM schema to DECIMAL(38, scale). The local
+        // 96-bit accumulator still reports overflow through arithmetic().
+        agg.precision = if kind == .Sum { .Some(38) } else { expr_precision(nodes, arg, input, params)? }
+    }
+    if n == 2 {
+        let second = expr.args[1]
+        let _ = infer(nodes, second, input, params)?
+        if kind is .ArgMin | .ArgMax {
+            agg.by = .Some(second)
+        } else {
+            if references_column(nodes, second) { fail .Bind("Expected a constant second argument for '${expr.name}'") }
+            let constant = eval(nodes, second, input, 0, params)?
+            if kind == .StringAgg {
+                agg.separator = cast(constant, .Text)?
+            } else {
+                let .Real(q) = cast(constant, .Real)? else { fail .Bind("Expected a quantile in [0, 1]") }
+                if !(q >= 0.0 && q <= 1.0) { fail .Bind("Expected a quantile in [0, 1]") }
+                agg.quantile = q
+            }
+        }
+    }
+    agg
+}
+
+priv fn aggregate_accepts(
+    filter: Option<u64>, nodes: [Expr], input: Batch, row: u64, params: [Value],
+) -> bool fails { Error } {
+    let .Some(id) = filter else { return true }
+    truth(eval(nodes, id, input, row, params)?)?
+}
+
+priv fn accumulate(
+    mut state: Accumulator, agg: Aggregate, nodes: [Expr], input: Batch, row: u64, params: [Value],
+) fails { Error } {
+    let .Some(arg) = agg.arg else {
+        if aggregate_accepts(agg.filter, nodes, input, row, params)? { state.count += 1 }
+        return
+    }
+    let value = eval(nodes, arg, input, row, params)?
+    let by: Value = if agg.by is .Some(index) { eval(nodes, index, input, row, params)? } else { .Null }
+    if !aggregate_accepts(agg.filter, nodes, input, row, params)? { return }
+    if value is .Null && !(agg.kind is .First | .Last) { return }
+    if agg.by.is_some() && by is .Null { return }
+    if agg.distinct {
+        let encoded = key(value)
+        if agg.by.is_some() { encoded.push(key(by)) }
+        if !state.seen.insert(move encoded) { return }
+    }
+    state.count += 1
+    match agg.kind {
+        .Count => {},
+        .CountIf => if value is .Bool(true) { state.matched += 1 },
+        .First | .AnyValue | .Last => {
+            if state.count == 1 || agg.kind == .Last { state.value = move value }
+        },
+        .Min | .Max | .ArgMin | .ArgMax => {
+            let order: Ordering = if state.count == 1 { .Equal }
+                else if agg.by.is_some() { compare(by, state.best)? }
+                else { compare(value, state.value)? }
+            let target: Ordering = if agg.kind is .Min | .ArgMin { .Less } else { .Greater }
+            if state.count == 1 || order == target {
+                state.value = move value
+                state.best = move by
+            }
+        },
+        .BoolAnd | .BoolOr => {
+            if state.count == 1 || truth(value)? == (agg.kind == .BoolOr) { state.value = move value }
+        },
+        .StringAgg => {
+            let .Text(separator) = agg.separator else { return }
+            if state.count > 1 { state.text.push(separator) }
+            state.text.push(value.format())
+        },
+        .Sum | .Avg => {
+            // Keep the exact scaled total through cancellation. AVG converts
+            // to DOUBLE only after the final non-null term.
+            if agg.kind == .Avg && !(value is .Decimal) {
+                state.total += scalar_real(value)?
+            } else {
+                let term = if value is .Decimal { move value } else { cast(value, agg.ty)? }
+                if state.count == 1 { state.value = move term }
+                else { state.value = arithmetic("+", state.value, term)? }
+            }
+        },
+        .Quantile => {
+            if agg.ty is .Decimal(scale) { state.decimals.push(cast_decimal(value, scale)?) }
+            else { state.samples.push(scalar_real(value)?) }
+        },
+        .Variance | .VariancePop | .Stddev | .StddevPop => {
+            // Welford's update avoids subtracting two large raw moments.
+            let x = scalar_real(value)?
+            let delta = x - state.mean
+            state.mean += delta / state.count.to_f64()
+            state.squares += delta * (x - state.mean)
+        },
+    }
+}
+
+/// Interpolate at the input scale, truncating the result toward zero.
+priv fn decimal_quantile(move samples: Vec<decimal.Decimal>, q: f64, scale: u8) -> Value fails { Error } {
+    samples.sort()
+    let probability = decimal.Decimal.from_f64(q) ?? fail .Invalid("Invalid quantile")
+    let rank = probability.checked_mul(decimal.Decimal.from_u64(samples.len() - 1)) ?? fail .Invalid("Quantile rank overflow")
+    let index = rank.to_u64_trunc() ?? fail .Invalid("Quantile rank overflow")
+    let low = samples[index]
+    let fraction = rank.fract()
+    if fraction.is_zero() || index + 1 == samples.len() { return .Decimal(low) }
+    let high = samples[index + 1]
+    let span = high.checked_sub(low) ?? fail .Invalid("DECIMAL quantile span overflow")
+    if span.scale() != scale { fail .Invalid("DECIMAL quantile span overflow") }
+    // The lower endpoint is integral in units of the last place. Use the
+    // ceiling of the offset only when the interpolated value is negative.
+    let offset = span.mul_rounded(fraction, scale, .Floor) ?? fail .Invalid("DECIMAL quantile overflow")
+    let result = low.checked_add(offset) ?? fail .Invalid("DECIMAL quantile overflow")
+    if result.is_negative() {
+        let upper = span.mul_rounded(fraction, scale, .Ceiling) ?? fail .Invalid("DECIMAL quantile overflow")
+        result = low.checked_add(upper) ?? fail .Invalid("DECIMAL quantile overflow")
+    }
+    .Decimal(result)
+}
+
+priv fn finish_aggregate(state: Accumulator, agg: Aggregate) -> Value fails { Error } {
+    if state.count == 0 && agg.kind != .Count { return .Null }
+    match agg.kind {
+        .Count => .Int(state.count),
+        .CountIf => .Int(state.matched),
+        .Avg => {
+            let total = if state.value is .Decimal(sum) { sum.to_f64() } else { state.total }
+            .Real(total / state.count.to_f64())
+        },
+        .StringAgg => if agg.separator is .Null { .Null } else { .Text(state.text.clone()) },
+        .Variance | .VariancePop | .Stddev | .StddevPop => {
+            let denominator = if agg.kind is .Variance | .Stddev { state.count - 1 } else { state.count }
+            if denominator == 0 { return .Null }
+            if state.count == 1 { return .Real(0.0) }
+            let variance = state.squares / denominator.to_f64()
+            if agg.kind is .Stddev | .StddevPop { .Real(variance.sqrt()) } else { .Real(variance) }
+        },
+        .Quantile => {
+            if agg.ty is .Decimal(scale) { return decimal_quantile(state.decimals.clone(), agg.quantile, scale)? }
+            let sorted = state.samples.clone()
+            sorted.sort_by { a, b => a.cmp(b) }
+            .Real(std.perf.stats.quantile_sorted(sorted, agg.quantile))
+        },
+        .Sum | .Min | .Max | .First | .Last | .ArgMin | .ArgMax | .AnyValue | .BoolAnd | .BoolOr => state.value.clone(),
+    }
+}
+
+priv fn same_row_bound(nodes: [Expr], a: RowBound, b: RowBound) -> bool {
+    if a is .Preceding(x) && b is .Preceding(y) { return same_expr(nodes, x, y) }
+    if a is .Following(x) && b is .Following(y) { return same_expr(nodes, x, y) }
+    a == b
+}
+
+/// Two expressions can refer to the same key through different column spellings.
+priv fn same_expr(nodes: [Expr], left: u64, right: u64) -> bool {
+    if left == right { return true }
+    let a: view Expr = nodes[left]
+    let b: view Expr = nodes[right]
+    if a.kind != b.kind || a.distinct != b.distinct || a.filtered != b.filtered { return false }
+    if a.precision != b.precision || a.scale != b.scale { return false }
+    if a.kind == .Column {
+        if !a.args.is_empty() && !b.args.is_empty() { return a.args[0] == b.args[0] }
+        return std.text.eq_ignore_ascii_case(a.name, b.name) && std.text.eq_ignore_ascii_case(a.qualifier, b.qualifier)
+    }
+    if a.name != b.name || a.qualifier != b.qualifier || a.args.len() != b.args.len() { return false }
+    if a.kind is .Literal | .Param {
+        return type_of(a.value) == type_of(b.value) && key(a.value) == key(b.value)
+    }
+    for i in 0..a.args.len() {
+        if !same_expr(nodes, a.args[i], b.args[i]) { return false }
+    }
+    if a.window is .Some(x) {
+        let .Some(y) = b.window else { return false }
+        if x.frame.is_some() != y.frame.is_some() { return false }
+        if x.frame is .Some(f) && y.frame is .Some(g) {
+            if f.unit != g.unit { return false }
+            if !same_row_bound(nodes, f.start, g.start) || !same_row_bound(nodes, f.end, g.end) { return false }
+        }
+        if x.partition.len() != y.partition.len() || x.order.len() != y.order.len() { return false }
+        for i in 0..x.partition.len() {
+            if !same_expr(nodes, x.partition[i], y.partition[i]) { return false }
+        }
+        for i in 0..x.order.len() {
+            if x.order[i].desc != y.order[i].desc || x.order[i].nulls_first != y.order[i].nulls_first { return false }
+            if !same_expr(nodes, x.order[i].id, y.order[i].id) { return false }
+        }
+        return true
+    }
+    b.window.is_none()
+}
+
+// SELECT aliases are visible in GROUP BY and HAVING when no input column shadows them.
+priv fn bind_group_clause(mut nodes: Vec<Expr>, id: u64, items: [Item], input: Batch) fails { Error } {
+    if nodes[id].kind == .Column {
+        if nodes[id].args.is_empty() && nodes[id].qualifier.is_empty() {
+            let name = nodes[id].name.clone()
+            for item in items {
+                if item.alias.is_empty() || !std.text.eq_ignore_ascii_case(item.alias, name) { continue }
+                for column in input.columns {
+                    if std.text.eq_ignore_ascii_case(name, column.name) {
+                        return bind_expr(mut nodes, id, input)?
+                    }
+                }
+                let alias = nodes[item.id].clone()
+                nodes[id] = move alias
+                return
+            }
+        }
+        return bind_expr(mut nodes, id, input)?
+    }
+    for i in 0..nodes[id].args.len() {
+        let child = nodes[id].args[i]
+        bind_group_clause(mut nodes, child, items, input)?
+    }
+}
+
+priv fn group_keys(mut nodes: Vec<Expr>, q: Query, input: Batch) -> Vec<u64> fails { Error } {
+    let keys: Vec<u64> = []
+    if q.group_all {
+        for item in q.items {
+            if !aggregate_call(nodes, item.id) && !has_window(nodes, item.id) && references_column(nodes, item.id) {
+                keys.push(item.id)
+            }
+        }
+        return keys
+    }
+    for index in q.groups {
+        let id = index
+        if nodes[id].kind == .Literal && nodes[id].value is .Int(position) {
+            if position < 1 || position.to_u64() > q.items.len() {
+                fail .Bind("GROUP BY position $position is outside the SELECT list")
+            }
+            id = q.items[position.to_u64() - 1].id
+        } else {
+            bind_group_clause(mut nodes, id, q.items, input)?
+        }
+        if aggregate_call(nodes, id) || has_window(nodes, id) {
+            fail .Bind("GROUP BY cannot contain an aggregate or window")
+        }
+        keys.push(id)
+    }
+    keys
+}
+
+priv struct GroupPlan {
+    priv keys: Vec<u64>,
+    priv items: Vec<Item>,
+    priv aggregates: Vec<Aggregate> = [],
+    priv calls: Vec<u64> = [],
+    priv slots: Map<u64, u64> = Map.new(),
+}
+
+// Collect the substitutions before applying any. An alias may share its
+// subtree with another expression or refer to an argument of an aggregate.
+priv fn group_slots(mut plan: GroupPlan, nodes: [Expr], id: u64) fails { Error } {
+    if plan.slots.contains(id) { return }
+    for i in 0..plan.keys.len() {
+        if same_expr(nodes, id, plan.keys[i]) {
+            plan.slots.insert(id, i)
+            return
+        }
+    }
+    let expr: view Expr = nodes[id]
+    if expr.kind == .Column {
+        fail .Bind("Column '${expr.name}' must appear in GROUP BY or be part of an aggregate")
+    }
+    if expr.kind == .Call && expr.window.is_none() && is_aggregate(expr.name) {
+        for i in 0..plan.calls.len() {
+            if same_expr(nodes, id, plan.calls[i]) {
+                plan.slots.insert(id, plan.keys.len() + i)
+                return
+            }
+        }
+        plan.slots.insert(id, plan.keys.len() + plan.calls.len())
+        plan.calls.push(id)
+        return
+    }
+    for arg in expr.args { group_slots(mut plan, nodes, arg)? }
+    if expr.window is .Some(win) {
+        for arg in win.partition { group_slots(mut plan, nodes, arg)? }
+        for term in win.order { group_slots(mut plan, nodes, term.id)? }
+        for offset in frame_offsets(win) { group_slots(mut plan, nodes, offset)? }
+    }
+}
+
+/// Each input row receives one dense group index, shared by every reduction.
+/// The implicit global group exists even when the input is empty.
+priv fn hash_groups(
+    nodes: [Expr], keys: [u64], input: Batch, params: [Value], selection: Option<[u64]>, mut grouped: Batch,
+) -> Vec<u64> fails { Error } {
+    if keys.len() == 0 {
+        grouped.rows = 1
+        return []
+    }
+    let index: Map<str, u64> = Map.new()
+    let count = if selection is .Some(rows) { rows.len() } else { input.rows }
+    let groups: Vec<u64> = Vec.with_capacity(count)
+    let values: Vec<Value> = Vec.with_capacity(keys.len())
+    for i in 0..count {
+        let row = if selection is .Some(rows) { rows[i] } else { i }
+        values.clear()
+        let encoded = ""
+        for id in keys {
+            let value = eval(nodes, id, input, row, params)?
+            if value is .Text(s) { append_text_key(mut encoded, s) }
+            else { encoded.push(key(value)) }
+            values.push(move value)
+        }
+        if index.lookup(encoded) is .Some(group) {
+            groups.push(group)
+        } else {
+            let _ = check_batch_size(grouped.rows + 1, keys.len())?
+            index.insert(move encoded, grouped.rows)
+            groups.push(grouped.rows)
+            grouped.rows += 1
+            for i in 0..keys.len() { grouped.columns[i].values.push(values[i].clone()) }
+        }
+    }
+    groups
+}
+
+priv fn plan_groups(mut nodes: Vec<Expr>, q: Query, input: Batch, params: [Value]) -> GroupPlan fails { Error } {
+    let items = q.items.clone()
+    for item in mut items {
+        if item.alias.is_empty() { item.alias = expr_name(nodes, item.id) }
+        bind_expr(mut nodes, item.id, input)?
+    }
+    let plan = GroupPlan { keys: group_keys(mut nodes, q, input)?, items: move items }
+    for item in q.items { group_slots(mut plan, nodes, item.id)? }
+    if q.having is .Some(id) {
+        bind_group_clause(mut nodes, id, q.items, input)?
+        if has_window(nodes, id) { fail .Bind("HAVING cannot contain a window") }
+        group_slots(mut plan, nodes, id)?
+    }
+
+    for id in plan.calls { plan.aggregates.push(plan_aggregate(nodes, id, input, params)?) }
+    plan
+}
+
+priv fn group_schema(nodes: [Expr], plan: GroupPlan, input: Batch, params: [Value]) -> Batch fails { Error } {
+    let grouped = Batch {}
+    for id in plan.keys {
+        grouped.columns.push(Column {
+            name: expr_name(nodes, id), ty: infer(nodes, id, input, params)?, precision: expr_precision(nodes, id, input, params)?,
+        })
+    }
+    for i in 0..plan.aggregates.len() {
+        let agg: view Aggregate = plan.aggregates[i]
+        grouped.columns.push(Column { name: expr_name(nodes, plan.calls[i]), ty: agg.ty, precision: agg.precision })
+    }
+    grouped
+}
+
+priv fn hash_aggregate(nodes: [Expr], plan: GroupPlan, q: Query, input: Batch, params: [Value], selection: Option<[u64]> = .None) -> Batch fails { Error } {
+    let grouped = group_schema(nodes, plan, input, params)?
+    let count = if selection is .Some(rows) { rows.len() } else { input.rows }
+    let groups = hash_groups(nodes, plan.keys, input, params, selection, mut grouped)?
+    if plan.keys.is_empty() && plan.calls.is_empty() && q.having.is_none() {
+        // GROUP BY ALL with only constants has no grouping operation.
+        grouped.rows = count
+    }
+    let _ = check_batch_size(grouped.rows, grouped.columns.len())?
+    if grouped.rows == 0 { return grouped }
+    decimal_totals(nodes, plan, input, params, groups, selection, mut grouped)?
+    for i in 0..plan.aggregates.len() {
+        if !grouped.columns[plan.keys.len() + i].values.is_empty() { continue }
+        let agg: view Aggregate = plan.aggregates[i]
+        if plan.keys.is_empty() && agg.kind == .Count && agg.arg.is_none() && agg.filter.is_none() {
+            if count > std.i64.MAX.to_u64() { fail .Limit("COUNT exceeds BIGINT") }
+            grouped.columns[i].values.push(.Int(count.to_i64()))
+            continue
+        }
+        let states = Vec.filled(grouped.rows, Accumulator {})
+        for pos in 0..count {
+            let group: u64 = if groups.is_empty() { 0 } else { groups[pos] }
+            let row = if selection is .Some(rows) { rows[pos] } else { pos }
+            accumulate(mut states[group], agg, nodes, input, row, params)?
+        }
+        let values: Vec<Value> = Vec.with_capacity(grouped.rows)
+        for state in states { values.push(finish_aggregate(state, agg)?) }
+        grouped.columns[plan.keys.len() + i].values = move values
+    }
+    grouped
+}
+
+priv fn project_groups(mut nodes: Vec<Expr>, plan: GroupPlan, q: Query, move grouped: Batch, params: [Value]) -> Batch fails { Error } {
+    plan.slots.for_each { id, slot =>
+        nodes[id] = Expr { kind: .Column, name: grouped.columns[slot].name.clone(), args: [slot] }
+    }
+    if q.having is .Some(id) { grouped = filter_batch(nodes, id, grouped, params)? }
+    windows(mut nodes, plan.items, mut grouped, params)?
+    project(nodes, plan.items, grouped, params)?
+}
+
+priv fn aggregate(mut nodes: Vec<Expr>, q: Query, input: Batch, params: [Value], selection: Option<[u64]> = .None) -> Batch fails { Error } {
+    let plan = plan_groups(mut nodes, q, input, params)?
+    let grouped = hash_aggregate(nodes, plan, q, input, params, selection)?
+    project_groups(mut nodes, plan, q, move grouped, params)?
+}

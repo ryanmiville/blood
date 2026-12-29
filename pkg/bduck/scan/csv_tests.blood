@@ -1,0 +1,50 @@
+namespace bduck
+
+test "CSV inference promotes numbers and keeps mixed fields verbatim" {
+    let batch = read_csv("id,price,active,code\r\n1,1,TRUE,001\r\n2,2.5,false,abc\r\n3,,,\r\n")?
+    assert batch.rows == 3
+    assert batch.columns[0].ty == .Int
+    assert batch.columns[1].ty == .Real
+    assert batch.columns[2].ty == .Bool
+    assert batch.columns[3].ty == .Text
+    assert batch.columns[1].values[0] is .Real(x) && x == 1.0
+    assert batch.columns[2].values[0] is .Bool(b) && b
+    assert batch.columns[2].values[2] is .Null
+    assert batch.columns[3].values[0] is .Text(s) && s == "001"
+}
+
+test "CSV distinguishes quoted empty fields from nulls and handles multiline quotes" {
+    let batch = read_csv("\"full,name\",note\n\"a\"\"b\",\"line\nbreak\"\n,\"\"\n")?
+    assert batch.columns[0].name == "full,name"
+    assert batch.columns[0].values[0] is .Text(s) && s == "a\"b"
+    assert batch.columns[1].values[0] is .Text(s) && s == "line\nbreak"
+    assert batch.columns[0].values[1] is .Null
+    assert batch.columns[1].values[1] is .Text(s) && s.is_empty()
+}
+
+test "CSV rejects malformed records before conversion" {
+    assert (try read_csv("x,y\n1\n")).is_err()
+    assert (try read_csv("x\n\"unterminated")).is_err()
+    assert (try read_csv("x,X\n1,2\n")).is_err()
+}
+
+test "CSV preserves single-column null records" {
+    let batch = read_csv(b"\xef\xbb\xbfn\n1\n\n2\n\n")?
+    assert batch.columns[0].name == "n"
+    assert batch.rows == 4
+    assert batch.columns[0].values[1] is .Null
+    assert batch.columns[0].values[3] is .Null
+}
+
+test "CSV projects only requested fields and checks the original record width" {
+    let data = "a,b,c\nx,001,4\n\ny,abc,5\n"
+    let batch = read_csv(data, false, ["C", "B", "c"])?
+    assert batch.rows == 2 && batch.columns.len() == 2
+    assert batch.columns[0].name == "b"
+    assert batch.columns[0].values[0] is .Text(s) && s == "001"
+    assert batch.columns[1].values[1] is .Int(i) && i == 5
+    let count = read_csv(data, true, ["none"])?
+    assert count.rows == 2 && count.columns.is_empty()
+    assert (try read_csv("a,b,c\n1,2\n", true, ["a"])).is_err()
+    assert (try read_csv("a,b,B\n1,2,3\n", false, ["a"])).is_err()
+}

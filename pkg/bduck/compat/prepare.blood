@@ -1,0 +1,170 @@
+namespace bduck.compat
+
+priv struct Parameter {
+    priv declared: Option<bduck.Type>,
+    priv binding: Option<Binding> = .None,
+}
+
+priv struct Binding {
+    priv code: i32,
+    priv value: bduck.Value,
+}
+
+priv struct Prepared {
+    priv connection: u64,
+    priv sql: str = "",
+    priv parameters: Vec<Parameter> = [],
+    priv error: Option<std.ffi.MutPtr<u8>> = .None,
+}
+
+priv fn prepare_sql(connection: u64, sql: Option<std.ffi.CStr>) -> Prepared fails { bduck.Error } {
+    let _ = catalog_id(connection)?
+    let text = sql_text(sql)?
+    let parameters = bduck.parameter_types(text)?.map { ty => Parameter { declared: ty } }
+    Prepared { connection, sql: move text, parameters: move parameters }
+}
+
+/// The returned handle owns its SQL and any diagnostic. Destroy even after a failed prepare.
+@export("duckdb_prepare")
+pub fn prepare(connection: u64, sql: Option<std.ffi.CStr>, mut statement: u64) -> i32 {
+    statement = 0
+    provide { Native } {
+        let prepared = prepare_sql(connection, sql) catch {
+            e => {
+                let .Some(message) = duplicate("$e") else { return ERROR }
+                Prepared { connection, error: .Some(message) }
+            }
+        }
+        let status = if prepared.error.is_some() { ERROR } else { SUCCESS }
+        match std.hot.try_box_new(move prepared) {
+            .Ok(id) => statement = id
+            .Err(owned) => {
+                if owned.error is .Some(message) { Native.release(message) }
+                return ERROR
+            }
+        }
+        status
+    }
+}
+
+@export("duckdb_destroy_prepare")
+pub fn destroy_prepare(mut statement: u64) {
+    let .Some(prepared) = std.hot.try_box_into_inner<Prepared>(statement) else { return }
+    statement = 0
+    if prepared.error is .Some(message) { provide { Native } { Native.release(message) } }
+}
+
+/// Borrowed until destroy_prepare.
+@export("duckdb_prepare_error")
+pub fn prepare_error(statement: u64) -> Option<std.ffi.MutPtr<u8>> {
+    std.hot.try_with_box<Prepared, Option<std.ffi.MutPtr<u8>>>(statement) { p => p.error } ?? .None
+}
+
+@export("duckdb_nparams")
+pub fn parameter_count(statement: u64) -> u64 {
+    std.hot.try_with_box<Prepared, u64>(statement) { p => p.parameters.len() } ?? 0
+}
+
+/// Indices start at one. The caller releases the returned copy with duckdb_free.
+@export("duckdb_parameter_name")
+pub fn parameter_name(statement: u64, index: u64) -> Option<std.ffi.MutPtr<u8>> {
+    if index == 0 || index > parameter_count(statement) { return .None }
+    provide { Native } { duplicate("$index") }
+}
+
+@export("duckdb_bind_parameter_index")
+pub fn bind_parameter_index(statement: u64, mut index: u64, name: Option<std.ffi.CStr>) -> i32 {
+    index = 0
+    let .Some(s) = name else { return ERROR }
+    let text = s.to_str() ?? ""
+    let n = std.num.parse_u64(text) ?? 0
+    if n == 0 || n > parameter_count(statement) || "$n" != text { return ERROR }
+    index = n
+    SUCCESS
+}
+
+/// Prefer an explicit cast in the query, then the bound type. Zero denotes an unknown type.
+@export("duckdb_param_type")
+pub fn parameter_type(statement: u64, index: u64) -> i32 {
+    if index == 0 { return 0 }
+    std.hot.try_with_box<Prepared, i32>(statement) { p =>
+        let .Some(param) = p.parameters.get_view(index - 1) else { return 0 }
+        if param.declared is .Some(ty) { return type_code(ty) }
+        if param.binding is .Some(b) { return b.code }
+        0
+    } ?? 0
+}
+
+priv fn bind(statement: u64, index: u64, code: i32, move value: bduck.Value) -> i32 {
+    let .Some(p) = std.hot.try_box_take<Prepared>(statement) else { return ERROR }
+    defer std.hot.box_put(statement, move p)
+    if index == 0 || index > p.parameters.len() { return ERROR }
+    p.parameters[index - 1].binding = .Some(Binding { code, value: move value })
+    SUCCESS
+}
+
+@export("duckdb_bind_null")
+pub fn bind_null(statement: u64, index: u64) -> i32 {
+    bind(statement, index, type_code(.Null), .Null)
+}
+
+@export("duckdb_bind_boolean")
+pub fn bind_boolean(statement: u64, index: u64, value: bool) -> i32 {
+    bind(statement, index, type_code(.Bool), .Bool(value))
+}
+
+@export("duckdb_bind_int32")
+pub fn bind_int32(statement: u64, index: u64, value: i32) -> i32 {
+    // The ABI distinguishes INTEGER (4) from BIGINT before execution.
+    bind(statement, index, 4, .Int(value.to_i64()))
+}
+
+@export("duckdb_bind_int64")
+pub fn bind_int64(statement: u64, index: u64, value: i64) -> i32 {
+    bind(statement, index, type_code(.Int), .Int(value))
+}
+
+@export("duckdb_bind_double")
+pub fn bind_double(statement: u64, index: u64, value: f64) -> i32 {
+    bind(statement, index, type_code(.Real), .Real(value))
+}
+
+@export("duckdb_bind_varchar")
+pub fn bind_varchar(statement: u64, index: u64, value: Option<std.ffi.CStr>) -> i32 {
+    let .Some(s) = value else { return ERROR }
+    let text = s.to_str() catch { std.Malformed => return ERROR }
+    bind(statement, index, type_code(.Text), .Text(move text))
+}
+
+@export("duckdb_bind_varchar_length")
+pub fn bind_varchar_length(statement: u64, index: u64, value: [u8]) -> i32 {
+    let text = std.text.from_utf8_slice(value) catch { std.Malformed => return ERROR }
+    bind(statement, index, type_code(.Text), .Text(move text))
+}
+
+@export("duckdb_clear_bindings")
+pub fn clear_bindings(statement: u64) -> i32 {
+    std.hot.try_with_box_mut<Prepared, i32>(statement) { mut p =>
+        if p.error.is_some() { return ERROR }
+        for param in mut p.parameters { param.binding = .None }
+        SUCCESS
+    } ?? ERROR
+}
+
+priv fn run_prepared(statement: u64) -> bduck.Batch needs { std.sys.Fs } fails { bduck.Error } {
+    let .Some(p) = std.hot.try_box_take<Prepared>(statement) else { fail .Invalid("Invalid prepared statement") }
+    defer std.hot.box_put(statement, move p)
+    if p.error.is_some() { fail .Invalid("Statement preparation failed") }
+    let values: Vec<bduck.Value> = Vec.with_capacity(p.parameters.len())
+    for param in p.parameters {
+        let .Some(b) = param.binding else { fail .Bind("Missing parameter ${values.len() + 1}") }
+        values.push(b.value.clone())
+    }
+    execute(p.connection, p.sql, .Some(values.view_of()))?
+}
+
+/// Retain bindings across executions. A disconnected connection cannot be reused.
+@export("duckdb_execute_prepared")
+pub fn execute_prepared(statement: u64, out: Option<std.ffi.MutPtr<QueryResult>>) -> i32 {
+    provide { std.sys.Fs.Empty, Native } { publish(try run_prepared(statement), out) }
+}

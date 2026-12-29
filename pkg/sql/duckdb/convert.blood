@@ -1,0 +1,64 @@
+namespace sql.duckdb
+
+priv fn map_error(e: bduck.Error) -> sql.Error {
+    match e {
+        .Syntax(_) => .Syntax { at: 0 }
+        .Bind(_) | .Unsupported(_) => .Usage
+        .Invalid(_) => .Decode
+        .Io(_) => .Connection
+        .Limit(_) => .Internal
+    }
+}
+
+priv fn bind(v: sql.Val) -> bduck.Value fails { sql.Error } {
+    match v {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int(i) => .Int(i)
+        .Real(f) => .Real(f)
+        .Text(s) => .Text(s.clone())
+        .Bytes(_) | .Ext => fail .Usage
+    }
+}
+
+priv fn into_val(move v: bduck.Value) -> sql.Val {
+    match move v {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int(i) => .Int(i)
+        .Real(f) => .Real(f)
+        .Decimal(x) => .Text(bduck.Value.Decimal(x).format())
+        .Text(s) => .Text(move s)
+    }
+}
+
+priv fn into_rows(move batch: bduck.Batch) -> sql.Rows fails { sql.Error } {
+    let columns: Vec<str> = Vec.with_capacity(batch.columns.len())
+    for col in mut batch.columns {
+        if col.values.len() != batch.rows { fail .Internal }
+        columns.push(std.mem.take(mut col.name))
+    }
+    let items: Vec<sql.Record> = Vec.with_capacity(batch.rows)
+    for row in 0..batch.rows {
+        let vals: Vec<sql.Val> = Vec.with_capacity(columns.len())
+        for col in mut batch.columns {
+            vals.push(into_val(std.mem.replace(mut col.values[row], .Null)))
+        }
+        items.push(sql.Record { vals })
+    }
+    sql.Rows { columns, items }
+}
+
+priv fn execute(mut db: bduck.Database, kind: sql.BatchKind, s: str, params: [sql.Val]) -> sql.BatchOut needs { std.sys.Fs } fails { sql.Error } {
+    if params.len() > sql.Dialect.Duckdb.caps().max_bind_params { fail .Usage }
+    let args: Vec<bduck.Value> = Vec.with_capacity(params.len())
+    for param in params { args.push(bind(param)?) }
+    let batch = db.query_params(s, args) catch { e => fail map_error(e) }
+    match kind {
+        .Exec => {
+            if batch.changed > std.i64.MAX.to_u64() { fail .Decode }
+            .Exec { changes: batch.changed.to_i64() }
+        }
+        .Query | .Returning => .Rows { rows: into_rows(move batch)? }
+    }
+}

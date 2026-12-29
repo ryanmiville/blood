@@ -1,0 +1,193 @@
+namespace bduck
+
+test "DuckDB export preserves mixed numeric types, decimal widths, UTF-8 and validity" {
+    let small = decimal.Decimal.parse_exact("-12.34")?
+    let medium = decimal.Decimal.parse_exact("-12345.67")?
+    let large = decimal.Decimal.parse_exact("12345678901234.0001")?
+    let batch = Batch { rows: 3, columns: [
+        Column { name: "i", ty: .Int, values: [.Int(std.i64.MIN), .Null, .Int(std.i64.MAX)] },
+        Column { name: "v", ty: .Text, values: [.Text("🩸"), .Null, .Text("")] },
+        Column { name: "b", ty: .Bool, values: [.Bool(false), .Null, .Bool(true)] },
+        Column { name: "x", ty: .Real, values: [.Real(-123.75), .Null, .Real(4.0)] },
+        Column { name: "d", ty: .Decimal(2), precision: .Some(4), values: [.Decimal(small), .Null, .Null] },
+        Column { name: "e", ty: .Decimal(2), precision: .Some(9), values: [.Decimal(medium), .Null, .Null] },
+        Column { name: "f", ty: .Decimal(4), precision: .Some(18), values: [.Decimal(large), .Null, .Null] },
+        Column { name: "empty", ty: .Null, values: [.Null, .Null, .Null] },
+    ] }
+    let bytes = encode_duckdb(batch, "Visits")?
+    let result = read_duckdb(bytes, "visits")?
+    assert result.rows == 3
+    assert result.columns[0].values[0] is .Int(n) && n == std.i64.MIN
+    assert result.columns[0].values[2] is .Int(n) && n == std.i64.MAX
+    assert result.columns[1].values[0] is .Text(s) && s == "🩸"
+    assert result.columns[1].values[2] is .Text(s) && s.is_empty()
+    assert result.columns[2].values[0] is .Bool(b) && !b
+    assert result.columns[2].values[2] is .Bool(b) && b
+    assert result.columns[3].values[0] is .Real(x) && x == -123.75
+    assert result.columns[4].values[0] is .Decimal(d) && d.exact_eq(small)
+    assert result.columns[5].values[0] is .Decimal(d) && d.exact_eq(medium)
+    assert result.columns[6].values[0] is .Decimal(d) && d.exact_eq(large)
+    assert result.columns[7].ty is .Text
+    for column in result.columns { assert column.values[1] is .Null }
+}
+
+test "DuckDB export supports empty tables" {
+    let batch = Batch { columns: [Column { name: "x", ty: .Int }] }
+    let bytes = encode_duckdb(batch, "empty")?
+    let result = read_duckdb(bytes, "empty")?
+    assert result.rows == 0
+    assert result.columns[0].ty is .Int
+}
+
+test "DuckDB export crosses data blocks and row groups" {
+    let batch = Batch { rows: 123000, columns: [Column { name: "i", ty: .Int }, Column { name: "s", ty: .Text }] }
+    for i in 0..batch.rows {
+        batch.columns[0].values.push(if i % 7 == 0 { .Null } else { .Int(i.to_i64()) })
+        batch.columns[1].values.push(.Text("row $i"))
+    }
+    let bytes = encode_duckdb(batch, "numbers")?
+    let result = read_duckdb(bytes, "numbers")?
+    assert result.rows == batch.rows
+    for i in 0..result.rows {
+        if i % 7 == 0 { assert result.columns[0].values[i] is .Null }
+        else { assert result.columns[0].values[i] is .Int(n) && n == i.to_i64() }
+        assert result.columns[1].values[i] is .Text(s) && s == "row $i"
+    }
+}
+
+test "DuckDB export follows long column and catalog metadata chains" {
+    let batch = Batch { rows: 2 }
+    for i in 0..128 {
+        let name = "field_${i}_${"x".repeat(40)}"
+        batch.columns.push(Column { name: move name, ty: .Int, values: [.Int(i.to_i64()), .Null] })
+    }
+    let bytes = encode_duckdb(batch, "wide")?
+    let result = read_duckdb(bytes, "wide")?
+    assert result.columns.len() == 128
+    for i in 0..128 {
+        assert result.columns[i].name == batch.columns[i].name
+        assert result.columns[i].values[0] is .Int(n) && n == i.to_i64()
+        assert result.columns[i].values[1] is .Null
+    }
+}
+
+test "DuckDB export validates names, data, physical precision and text lengths" {
+    let batch = Batch { rows: 1, columns: [Column { name: "label", ty: .Text, values: [.Text("x".repeat(4095))] }] }
+    let bytes = encode_duckdb(batch, "names")?
+    let result = read_duckdb(bytes, "names")?
+    assert result.columns[0].values[0] is .Text(s) && s.len() == 4095
+    assert (try encode_duckdb(batch, "")) is .Err(.Invalid(_))
+    assert (try encode_duckdb(batch, "bad\0name")) is .Err(.Invalid(_))
+    batch.columns[0].values[0] = .Text("x".repeat(4096))
+    assert (try encode_duckdb(batch, "too_long")) is .Err(.Unsupported(_))
+    batch.columns[0].values[0] = .Int(3)
+    assert (try encode_duckdb(batch, "type_mismatch")) is .Err(.Invalid(_))
+    batch.columns[0].values[0] = .Null
+    batch.columns[0].ty = .Decimal(2)
+    batch.columns[0].precision = .Some(19)
+    assert (try encode_duckdb(batch, "wide_decimal")) is .Err(.Unsupported(_))
+    batch.columns[0].precision = .Some(5)
+    batch.columns[0].name = "bad\0name"
+    assert (try encode_duckdb(batch, "invalid_name")) is .Err(.Invalid(_))
+}
+
+test "DuckDB export enforces the metadata budget" {
+    let batch = Batch {}
+    for i in 0..64 {
+        let name = "${"x".repeat(4090)}$i"
+        batch.columns.push(Column { name: move name, ty: .Int })
+    }
+    assert (try encode_duckdb(batch, "too_wide")) is .Err(.Limit(_))
+}
+
+test "database export writes one shared catalog and spans data blocks across tables" {
+    provide { std.sys.MemFs } {
+        let source = Database.memory()
+        let _ = source.query("""
+            CREATE TABLE z AS SELECT range AS j, 'item ' || range AS label FROM range(70000);
+            CREATE TABLE a AS SELECT range AS i, CASE WHEN range%7=0 THEN NULL ELSE range END AS n
+                              FROM range(33001);
+            CREATE TABLE b AS SELECT 10 AS k, 'hi' AS c UNION ALL SELECT 20, '🩸';
+            CREATE TABLE empty (id BIGINT)
+            """)?
+        let bytes = source.encode_duckdb()?
+        assert bytes.len() > 4 * DUCK_BLOCK
+        let columns = duckdb_file_columns(bytes)?
+        assert columns.rows == 7
+        assert columns.columns[1].values[0] is .Text("a")
+        assert columns.columns[1].values[2] is .Text("b")
+        assert columns.columns[1].values[4] is .Text("empty")
+        assert columns.columns[1].values[5] is .Text("z")
+        let numbers = read_duckdb(bytes, "a")?
+        assert numbers.rows == 33001
+        for i in 0..numbers.rows {
+            assert numbers.columns[0].values[i] is .Int(n) && n == i.to_i64()
+            if i % 7 == 0 { assert numbers.columns[1].values[i] is .Null }
+            else { assert numbers.columns[1].values[i] is .Int(n) && n == i.to_i64() }
+        }
+        let small = read_duckdb(bytes, "b")?
+        assert small.rows == 2
+        assert small.columns[1].values[1] is .Text("🩸")
+        assert read_duckdb(bytes, "empty")?.rows == 0
+        let labels = read_duckdb(bytes, "z")?
+        assert labels.rows == 70000
+        for i in 0..labels.rows {
+            assert labels.columns[0].values[i] is .Int(n) && n == i.to_i64()
+            assert labels.columns[1].values[i] is .Text(s) && s == "item $i"
+        }
+    }
+}
+
+test "database export includes transaction edits and preserves both stored and read-only sources" {
+    provide { std.sys.MemFs } {
+        let original = Database.open("/store")?
+        let _ = original.query("CREATE TABLE t AS SELECT 1 AS id; CREATE TABLE u AS SELECT 2 AS id")?
+        let stored = Database.open("/store")?
+        let saved = stored.encode_duckdb()?
+        assert saved == original.encode_duckdb()?
+        let _ = stored.query("BEGIN; UPDATE t SET id=3; CREATE TABLE v AS SELECT 4 AS id")?
+        let edited = stored.encode_duckdb()?
+        assert stored.in_transaction()
+        assert stored.tables.get("u")?.data is .Stored
+        assert read_duckdb(edited, "t")?.columns[0].values[0] is .Int(3)
+        assert read_duckdb(edited, "u")?.columns[0].values[0] is .Int(2)
+        assert read_duckdb(edited, "v")?.columns[0].values[0] is .Int(4)
+        stored.rollback()?
+        assert stored.encode_duckdb()? == saved
+        assert Database.open("/store")?.encode_duckdb()? == saved
+        publish_file("/result.duckdb", edited, .Create)?
+        let read_only = Database.open_duckdb("/result.duckdb")?
+        assert read_only.encode_duckdb()? == edited
+        assert read_only.is_read_only()
+        assert std.sys.Fs.read("/result.duckdb")? == edited
+    }
+}
+
+test "database export supports zero tables and shares the single-table byte encoding" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let bytes = db.encode_duckdb()?
+        assert duckdb_file_columns(bytes)?.rows == 0
+        let _ = db.query("CREATE TABLE t AS SELECT 42 AS answer")?
+        assert db.encode_duckdb()? == encode_duckdb(get_table(db, "t")?, "t")?
+        let _ = db.query("DROP TABLE t")?
+        assert db.encode_duckdb()? == bytes
+    }
+}
+
+test "database export enforces the shared metadata budget without mutating tables" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        for i in 0..61 {
+            let _ = db.query("CREATE TABLE small_${i} (id BIGINT)")?
+        }
+        let bytes = db.encode_duckdb()?
+        assert duckdb_file_columns(bytes)?.rows == 61
+        assert read_duckdb(bytes, "small_60")?.rows == 0
+        let _ = db.query("CREATE TABLE one_more (id BIGINT)")?
+        assert (try db.encode_duckdb()) is .Err(.Limit(_))
+        assert db.tables.len() == 62
+        let _ = db.query("DROP TABLE one_more")?
+        assert db.encode_duckdb()? == bytes
+    }
+}

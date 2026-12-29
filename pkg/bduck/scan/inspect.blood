@@ -1,0 +1,80 @@
+namespace bduck
+
+priv fn decimal_at(values: arrow.PrimitiveView, row: u64, scale: u8, precision: u8) -> decimal.Decimal fails { Error } {
+    let bytes = values.raw_values()
+    let lo = std.bytes.load_u64_le(bytes, row * 16)
+    let hi = std.bytes.load_i64_le(bytes, row * 16 + 8)
+    read_decimal_words(lo, hi, scale, precision)?
+}
+
+/// Inspect one native table without allocating its SQL values. Retain the
+/// validated spans into the immutable snapshot and charge the full decoded size.
+priv fn inspect_arrow(bytes: [u8]) -> (arrow.BatchLayout, u64) fails { Error } {
+    let reader = arrow.FileReader.new(bytes) catch { e => fail arrow_error(e) }
+    if reader.num_batches() != 1 { fail .Invalid("Expected one Arrow record batch per table") }
+    let layout = reader.read_batch_layout(bytes, 0) catch { e => fail arrow_error(e) }
+    let _ = check_table(arrow_columns(layout.schema(), 0)?)?
+    let remaining = check_batch_size(layout.num_rows(), layout.num_columns())?
+    for i in 0..layout.num_columns() {
+        match layout.schema().fields[i].data_type {
+            .Null | .Boolean | .Int64 | .Float64 => (),
+            .Utf8 => {
+                let text = layout.binary_view(bytes, i) catch { e => fail arrow_error(e) }
+                let len = arrow.total_bytes_len_view(text)
+                if len > remaining { fail .Limit("batch exceeds the materialization limit") }
+                remaining -= len
+            },
+            .Decimal128 { precision, scale } => {
+                let values = layout.primitive_view(bytes, i) catch { e => fail arrow_error(e) }
+                for row in 0..values.len() {
+                    if values.is_valid(row) { let _ = decimal_at(values, row, scale.to_u8(), precision)? }
+                }
+            },
+            _ => fail .Invalid("Unexpected Arrow encoding in bduck table"),
+        }
+    }
+    (move layout, MAX_MATERIALIZED_BYTES - remaining)
+}
+
+// Only native tables reach this path. The journal owns the bytes for as
+// long as the layout is visible, including across a concurrent checkpoint.
+priv fn load_stored(bytes: [u8], layout: arrow.BatchLayout, names: [str]) -> Batch fails { Error } {
+    let selected = projected_names(names)
+    let out = Batch { rows: layout.num_rows() }
+    for i in 0..layout.num_columns() {
+        let field: view arrow.Field = layout.schema().fields[i]
+        if !names.is_empty() && !selected.contains(std.text.ascii_lower_str(field.name)) { continue }
+        let (ty, precision) = arrow_type(field.data_type)?
+        let values: Vec<Value> = Vec.with_capacity(out.rows)
+        match ty {
+            .Null => for _ in 0..out.rows { values.push(.Null) },
+            .Bool => {
+                let bits = layout.bool_view(bytes, i) catch { e => fail arrow_error(e) }
+                for row in 0..out.rows {
+                    values.push(if bits.is_valid(row) { Value.Bool(bits.value(row)) } else { Value.Null })
+                }
+            },
+            .Text => {
+                let text = layout.binary_view(bytes, i) catch { e => fail arrow_error(e) }
+                for row in 0..out.rows {
+                    if !text.is_valid(row) { values.push(.Null); continue }
+                    let s = std.text.from_utf8_slice(text.bytes_at(row)) catch { e => fail .Invalid("Invalid stored UTF-8") }
+                    values.push(.Text(move s))
+                }
+            },
+            .Int | .Real | .Decimal => {
+                let data = layout.primitive_view(bytes, i) catch { e => fail arrow_error(e) }
+                for row in 0..out.rows {
+                    if !data.is_valid(row) { values.push(.Null); continue }
+                    if ty == .Int { values.push(.Int(data.i64_at(row))) }
+                    else if ty == .Real { values.push(.Real(data.f64_at(row))) }
+                    else if ty is .Decimal(scale) {
+                        values.push(.Decimal(decimal_at(data, row, scale, precision ?? fail .Invalid("Missing decimal precision"))?))
+                    }
+                }
+            },
+        }
+        out.columns.push(Column { name: field.name.clone(), ty, precision, values: move values })
+    }
+    out
+}

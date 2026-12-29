@@ -1,0 +1,306 @@
+namespace bduck
+
+priv struct ScanFilter {
+    priv name: str,
+    priv op: str,
+    priv value: Value,
+}
+
+priv struct ParquetPlan {
+    priv meta: parquet.FileMetaData,
+    priv schema: Batch,
+    priv indices: Vec<u64>,
+    priv preds: Vec<parquet.Predicate>,
+}
+
+priv fn parquet_type(leaf: parquet.LeafColumn) -> Type fails { Error } {
+    if leaf.is_non_lex_bytes { fail .Unsupported("Parquet logical type of column '${leaf.name}'") }
+    match leaf.phys_type {
+        .Boolean => .Bool
+        .Int32 | .Int64 => .Int
+        .Float | .Double => .Real
+        .ByteArray if leaf.is_utf8 => .Text
+        .ByteArray | .FixedLenByteArray | .Int96 => fail .Unsupported("Parquet column '${leaf.name}' of type ${leaf.phys_type}")
+    }
+}
+
+priv fn parquet_column(leaf: parquet.LeafColumn, schema: parquet.SchemaElement) -> Column fails { Error } {
+    if schema.temporal is .Some(annotation) {
+        if annotation is .Time { utc: true, .. } | .Timestamp { utc: true, .. } {
+            fail .Unsupported("UTC-adjusted Parquet column '${leaf.name}'")
+        }
+        return Column { name: leaf.name.clone(), ty: .Text }
+    }
+    if !schema.is_decimal { return Column { name: leaf.name.clone(), ty: parquet_type(leaf)? } }
+    let precision = schema.precision ?? fail .Invalid("Missing Parquet decimal precision")
+    let scale = schema.scale ?? fail .Invalid("Missing Parquet decimal scale")
+    if precision > 38 || scale > decimal.Decimal.MAX_SCALE.to_i32() {
+        fail .Unsupported("Parquet DECIMAL($precision,$scale)")
+    }
+    Column { name: leaf.name.clone(), ty: .Decimal(scale.to_u8()), precision: .Some(precision.to_u8()) }
+}
+
+// Apply statistics only when the executor compares values in their original type.
+priv fn parquet_predicate(filter: ScanFilter, leaf: parquet.LeafColumn, ty: Type) -> Option<parquet.Predicate> {
+    if ty != type_of(filter.value) { return .None }
+    let op: parquet.CmpOp = match filter.op {
+        "=" | "==" => .Eq
+        "!=" | "<>" => .Ne
+        "<" => .Lt
+        "<=" => .Le
+        ">" => .Gt
+        ">=" => .Ge
+        _ => return .None
+    }
+    let value: parquet.PredValue = match filter.value {
+        .Int(v) => .Int { v }
+        .Real(v) => {
+            // SQL sorts NaN above every number. Statistics omit NaNs from min/max.
+            if v.is_nan() || op == .Gt || op == .Ge { return .None }
+            .Float { v }
+        }
+        .Text(v) => {
+            // A temporal column is text in SQL but has numeric physical statistics.
+            if !leaf.is_utf8 { return .None }
+            .Bytes { v: std.bytes.of_str(v) }
+        }
+        .Null | .Bool | .Decimal => return .None
+    }
+    .Some(parquet.Predicate { col_index: leaf.col_index, op, value: move value })
+}
+
+priv fn append_values<T>(mut out: Column, input: [T], valid: Option<Vec<bool>>, rows: std.Range, convert: (T) -> Value fails E) fails E {
+    if valid is .Some(mask) {
+        for i in rows.cur..rows.end {
+            if mask[i] { out.values.push(convert(input[i])?) }
+            else { out.values.push(.Null) }
+        }
+    } else {
+        for i in rows.cur..rows.end { out.values.push(convert(input[i])?) }
+    }
+}
+
+priv fn parquet_decimal(bytes: [u8], scale: u8, precision: u8) -> Value fails { Error } {
+    if bytes.is_empty() { fail .Invalid("Empty Parquet decimal") }
+    // Sign-extend the big-endian two's-complement mantissa to 128 bits.
+    let sign: u8 = if bytes[0] >= 128 { 255 } else { 0 }
+    let start = if bytes.len() > 16 { bytes.len() - 16 } else { 0 }
+    for i in 0..start {
+        if bytes[i] != sign { fail .Invalid("Parquet decimal exceeds 128 bits") }
+    }
+    if (bytes[start] >= 128) != (sign == 255) { fail .Invalid("Parquet decimal exceeds 128 bits") }
+    let raw: [u8; 16] = [sign; 16]
+    for i in start..bytes.len() { raw[16 - (bytes.len() - i)] = bytes[i] }
+    let hi = std.bytes.load_u64_be(raw, 0).to_i64()
+    let lo = std.bytes.load_u64_be(raw, 8)
+    .Decimal(read_decimal_words(lo, hi, scale, precision)?)
+}
+
+priv fn append_parquet_decimal(mut out: Column, col: parquet.Column, rows: std.Range, scale: u8, precision: u8) fails { Error } {
+    match col.values {
+        .Int32(xs) => append_values(mut out, xs, col.valid, rows) { v =>
+            let hi: i64 = if v < 0 { -1 } else { 0 }
+            Value.Decimal(read_decimal_words(v.to_i64().to_u64(), hi, scale, precision)?)
+        }?
+        .Int64(xs) => append_values(mut out, xs, col.valid, rows) { v =>
+            let hi: i64 = if v < 0 { -1 } else { 0 }
+            Value.Decimal(read_decimal_words(v.to_u64(), hi, scale, precision)?)
+        }?
+        .Binary(xs) => append_values(mut out, xs, col.valid, rows) { v => parquet_decimal(v, scale, precision)? }?
+        _ => fail .Invalid("Invalid Parquet decimal storage")
+    }
+}
+
+priv fn parquet_temporal(annotation: parquet.Temporal, raw: i64) -> Value fails { Error } {
+    if annotation is .Time { utc: true, .. } | .Timestamp { utc: true, .. } {
+        fail .Unsupported("UTC-adjusted Parquet temporal value")
+    }
+    let unit: TemporalUnit = match annotation {
+        .Date => .Date,
+        .Time { unit, .. } => {
+            let per_day: i64 = match unit {
+                .Millis => 86_400_000,
+                .Micros => 86_400_000_000,
+                .Nanos => 86_400_000_000_000,
+            }
+            if raw < 0 || raw >= per_day { fail .Invalid("Parquet time outside a day") }
+            if unit == .Millis { return .Text(temporal_text(.Time, raw * 1000)?) }
+            if unit == .Micros { .Time } else { .TimeNs }
+        },
+        .Timestamp { unit, .. } => match unit {
+            .Millis => .TimestampMs,
+            .Micros => .Timestamp,
+            .Nanos => .TimestampNs,
+        },
+    }
+    .Text(temporal_text(unit, raw)?)
+}
+
+priv fn append_parquet(
+    mut out: Column, col: parquet.Column, rows: std.Range, temporal: Option<parquet.Temporal>,
+) fails { Error } {
+    if temporal is .Some(annotation) {
+        match col.values {
+            .Int32(xs) => append_values(mut out, xs, col.valid, rows) { v => parquet_temporal(annotation, v.to_i64())? }?
+            .Int64(xs) => append_values(mut out, xs, col.valid, rows) { v => parquet_temporal(annotation, v)? }?
+            _ => fail .Invalid("Invalid Parquet temporal storage")
+        }
+        return
+    }
+    if out.ty is .Decimal(scale) {
+        let precision = out.precision ?? fail .Invalid("Missing Parquet decimal precision")
+        append_parquet_decimal(mut out, col, rows, scale, precision)?
+        return
+    }
+    match col.values {
+        .Boolean(xs) => append_values(mut out, xs, col.valid, rows) { v => Value.Bool(v) }
+        .Int32(xs) => append_values(mut out, xs, col.valid, rows) { v => Value.Int(v.to_i64()) }
+        .Int64(xs) => append_values(mut out, xs, col.valid, rows) { v => Value.Int(v) }
+        .Uint32(xs) => append_values(mut out, xs, col.valid, rows) { v => Value.Int(v.to_i64()) }
+        .Uint64(xs) => append_values(mut out, xs, col.valid, rows) { v =>
+            if v > std.i64.MAX.to_u64() { fail Error.Invalid("Parquet integer exceeds signed 64-bit range") }
+            Value.Int(v.to_i64())
+        }?
+        .Float(xs) => append_values(mut out, xs, col.valid, rows) { v => Value.Real(v.to_f64()) }
+        .Double(xs) => append_values(mut out, xs, col.valid, rows) { v => Value.Real(v) }
+        .String(xs) => append_values(mut out, xs, col.valid, rows) { v => Value.Text(v.clone()) }
+        .Binary => fail .Unsupported("Parquet binary column")
+    }
+}
+
+priv fn plan_parquet(data: [u8], names: [str], filters: [ScanFilter]) -> ParquetPlan fails { Error } {
+    let meta = parquet.read_metadata_slice(data) catch { e => fail .Invalid("Parquet: $e") }
+    parquet_projection(move meta, names, filters)?
+}
+
+priv fn parquet_projection(move meta: parquet.FileMetaData, names: [str], filters: [ScanFilter]) -> ParquetPlan fails { Error } {
+    let selected = projected_names(names)
+    let schema = Batch {}
+    let indices: Vec<u64> = []
+    let preds: Vec<parquet.Predicate> = []
+    for leaf in meta.leaves {
+        if !names.is_empty() && !selected.contains(std.text.ascii_lower_str(leaf.name)) { continue }
+        let column = parquet_column(leaf, meta.schema[leaf.col_index + 1])?
+        let ty = column.ty
+        schema.columns.push(move column)
+        indices.push(leaf.col_index)
+        for filter in filters {
+            if !std.text.eq_ignore_ascii_case(filter.name, leaf.name) { continue }
+            if parquet_predicate(filter, leaf, ty) is .Some(pred) { preds.push(move pred) }
+        }
+    }
+    ParquetPlan { meta: move meta, schema: move schema, indices: move indices, preds: move preds }
+}
+
+/// Read selected row groups and leaf columns in the supplied order, including
+/// duplicates. Pass metadata from the same file. The callback returns exactly
+/// the requested byte range. The combined result must fit the batch limit.
+pub fn Batch.read_parquet_with(
+    size: u64, meta: parquet.FileMetaData, groups: [u64], columns: [u64],
+    read: (u64, u64) -> Vec<u8> fails E,
+) -> Batch fails { Error, parquet.Error, E } {
+    let schema = Batch {}
+    for index in columns {
+        if index >= meta.leaves.len() || index + 1 >= meta.schema.len() {
+            fail Error.Bind("Parquet column $index is out of range")
+        }
+        schema.columns.push(parquet_column(meta.leaves[index], meta.schema[index + 1])?)
+    }
+    collect_parquet(meta, groups, columns, move schema) { rg =>
+        parquet.read_row_group_with(size, meta, rg, columns, read)?
+    }?
+}
+
+priv fn ParquetPlan.matching_groups(plan: ParquetPlan) -> Vec<u64> fails { Error } {
+    let groups: Vec<u64> = []
+    for rg in 0..plan.meta.row_groups.len() {
+        let keep = parquet.row_group_can_match(plan.meta, rg, plan.preds) catch { e => fail .Invalid("Parquet: $e") }
+        if keep { groups.push(rg) }
+    }
+    groups
+}
+
+priv fn load_parquet(data: [u8], move plan: ParquetPlan) -> Batch fails { Error } {
+    let groups = plan.matching_groups()?
+    let schema = std.mem.replace(mut plan.schema, Batch {})
+    collect_parquet(plan.meta, groups, plan.indices, move schema) { rg =>
+        parquet.read_row_group_slice(data, plan.meta, rg, plan.indices) catch { e => fail Error.Invalid("Parquet: $e") }
+    }?
+}
+
+// Both streaming and materialized scans keep the same descriptor open for
+// footer inspection and all subsequent positioned column reads.
+priv fn local_parquet(fd: std.os.Fd, path: str, scan: Scan, source: Source)
+    -> (ParquetPlan, u64) needs { std.sys.Fs } fails { Error } {
+    let stat = std.sys.Fs.stat_fd(fd) catch { e => fail Error.Io("$e") }
+    if !(stat.kind is .File) { fail Error.Io("Expected a regular file at $path") }
+    let meta = parquet.read_metadata_with(stat.len) { at, len =>
+        std.sys.Fs.read_exact_at(fd, at, len)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Error.Io("$path: $kind"),
+        e => fail Error.Invalid("Parquet: $e"),
+    }
+    let file = if !scan.all && scan.names.is_empty() {
+        ParquetPlan { meta: move meta, schema: Batch {}, indices: [], preds: [] }
+    } else { parquet_projection(move meta, scan.names, scan.filters)? }
+    let qualifier = if source.alias.is_empty() { source.name.clone() } else { source.alias.clone() }
+    qualify(mut file.schema, qualifier, source.columns)?
+    (move file, stat.len)
+}
+
+priv fn read_local_group(file: ParquetPlan, fd: std.os.Fd, size: u64, rg: u64)
+    -> Vec<parquet.Column> needs { std.sys.Fs } fails { Error } {
+    if file.indices.is_empty() { return [] }
+    parquet.read_row_group_with(size, file.meta, rg, file.indices) { at, len =>
+        std.sys.Fs.read_exact_at(fd, at, len)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Error.Io("Reading Parquet row group $rg: $kind"),
+        e => fail Error.Invalid("Parquet: $e"),
+    }
+}
+
+priv fn scan_parquet_file(path: str, nodes: [Expr], q: Query, source: Source, params: [Value], options: Options)
+    -> Scanned needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { e => fail Error.Io("$e") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let scan = scan_plan(nodes, q, source, params)?
+    let (file, size) = local_parquet(fd, path, scan, source)?
+    if allow_vectors(q, options) {
+        let projected = vector_parquet(nodes, q, params, file) { rg => read_local_group(file, fd, size, rg)? }?
+        if move projected is .Some(result) { return .Projected(move result) }
+    }
+    let groups = file.matching_groups()?
+    let schema = std.mem.replace(mut file.schema, Batch {})
+    let batch = collect_parquet(file.meta, groups, file.indices, move schema) { rg => read_local_group(file, fd, size, rg)? }?
+    .Input(move batch)
+}
+
+priv fn collect_parquet(
+    meta: parquet.FileMetaData, groups: [u64], columns: [u64], move out: Batch,
+    read_group: (u64) -> Vec<parquet.Column> fails E,
+) -> Batch fails { Error, E } {
+    for rg in groups {
+        if rg >= meta.row_groups.len() { fail Error.Bind("Parquet row group $rg is out of range") }
+        let rows = meta.row_groups[rg].num_rows.to_u64()
+        out.rows = out.rows.checked_add(rows) catch { std.Overflow => fail Error.Limit("too many Parquet rows") }
+    }
+    let limit = check_batch_size(out.rows, out.columns.len())?
+    let text_bytes: u64 = 0
+    for rg in groups {
+        let rows = meta.row_groups[rg].num_rows.to_u64()
+        let cols = read_group(rg)?
+        for i in 0..cols.len() {
+            let start = out.columns[i].values.len()
+            let temporal = meta.schema[columns[i] + 1].temporal
+            append_parquet(mut out.columns[i], cols[i], std.iter.range(0, rows), temporal)?
+            if out.columns[i].ty == .Text {
+                for row in start..out.columns[i].values.len() {
+                    let .Text(s) = out.columns[i].values[row] else { continue }
+                    if s.len() > limit - text_bytes { fail Error.Limit("Parquet exceeds the materialization limit") }
+                    text_bytes += s.len()
+                }
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,71 @@
+namespace bduck
+
+test "intersection and difference count duplicate rows including NULLs" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let sources = """
+            WITH a(i,s) AS (VALUES (1,'a'),(1,'a'),(1,'a'),(1,'b'),(2,'x'),(2,'x'),(NULL,NULL),(NULL,NULL)),
+                 b(j,t) AS (VALUES (1,'a'),(1,'a'),(NULL,NULL),(4,'z'))
+            SELECT * FROM a
+            """
+        let cases: Vec<(str, Vec<str>)> = [
+            ("INTERSECT", ["1,a", "NULL,NULL"]),
+            ("INTERSECT ALL", ["1,a", "1,a", "NULL,NULL"]),
+            ("EXCEPT", ["1,b", "2,x"]),
+            ("EXCEPT ALL", ["1,a", "1,b", "2,x", "2,x", "NULL,NULL"]),
+        ]
+        for (op, expected) in cases {
+            let batch = db.query("$sources $op SELECT * FROM b ORDER BY i,s")?
+            let actual: Vec<str> = []
+            for row in 0..batch.rows {
+                actual.push("${batch.columns[0].values[row].format()},${batch.columns[1].values[row].format()}")
+            }
+            assert actual == expected
+        }
+    }
+}
+
+test "INTERSECT binds before UNION and EXCEPT unless parentheses change the order" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let combined = db.query("SELECT 1 UNION SELECT 2 INTERSECT SELECT 2 ORDER BY 1")?
+        assert combined.rows == 2
+        let grouped = db.query("(SELECT 1 UNION SELECT 2) INTERSECT DISTINCT SELECT 2")?
+        assert grouped.rows == 1
+        assert grouped.columns[0].values[0] is .Int(n) && n == 2
+        assert db.query("SELECT 1 EXCEPT SELECT 1 INTERSECT SELECT 2")?.rows == 1
+        assert db.query("SELECT 1 EXCEPT SELECT 1 UNION SELECT 1")?.rows == 1
+        assert db.query("SELECT 1 EXCEPT (SELECT 1 UNION SELECT 1)")?.rows == 0
+        let result = db.query("""
+            SELECT (SELECT 1) AS i UNION ALL SELECT (SELECT 2) INTERSECT ALL SELECT 2
+            EXCEPT ALL (SELECT 1 UNION ALL SELECT 2 LIMIT 0)
+            ORDER BY i DESC LIMIT 1
+            """)?
+        assert result.rows == 1
+        assert result.columns[0].values[0] is .Int(n) && n == 2
+    }
+}
+
+test "set operators promote column types before matching and retain left names" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let text = db.query("SELECT 1 AS i INTERSECT SELECT '1' AS j")?
+        assert text.columns[0].name == "i"
+        assert text.columns[0].ty == .Text
+        assert text.columns[0].values[0] is .Text(s) && s == "1"
+        let numeric = db.query("SELECT 1 AS i EXCEPT SELECT 2::DOUBLE")?
+        assert numeric.columns[0].ty == .Real
+        assert numeric.columns[0].values[0] is .Real(x) && x == 1.0
+        let scaled = db.query("SELECT 1::DECIMAL(4,2) INTERSECT SELECT 1::DECIMAL(4,1)")?
+        assert scaled.columns[0].ty == .Decimal(2)
+        assert scaled.columns[0].precision == .Some(5)
+        assert scaled.columns[0].values[0].format() == "1.00"
+        let wide = db.query("SELECT 1::DECIMAL(27,1) EXCEPT SELECT 2::DECIMAL(28,20)")?
+        assert wide.columns[0].ty == .Decimal(12)
+        assert wide.columns[0].precision == .Some(38)
+        assert db.query("SELECT true INTERSECT ALL SELECT 1")?.columns[0].ty == .Int
+        assert db.query("SELECT NULL EXCEPT ALL SELECT NULL")?.rows == 0
+        assert (try db.query("SELECT 1 EXCEPT SELECT 1, 2")) is .Err(.Bind(_))
+        assert (try db.query("SELECT 1 INTERSECT ALL SELECT 1, 2")) is .Err(.Bind(_))
+    }
+}

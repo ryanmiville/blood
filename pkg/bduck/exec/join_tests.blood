@@ -1,0 +1,223 @@
+namespace bduck
+
+priv fn join_input(qualifier: str, move ids: Vec<Value>, move scores: Vec<Value>) -> Batch {
+    assert ids.len() == scores.len()
+    Batch {
+        rows: ids.len(),
+        columns: [
+            Column { name: "id", qualifier: qualifier.clone(), ty: .Int, values: move ids },
+            Column { name: "score", qualifier: qualifier.clone(), ty: .Int, values: move scores },
+        ],
+    }
+}
+
+priv fn join_on(join: Join, left: Batch, right: Batch, sql: str) -> Batch needs { std.sys.Fs } fails { Error } {
+    let parser = Parser { tokens: tokenize(sql)? }
+    let id = parse_expr(mut parser)?
+    assert parser.at == parser.tokens.len()
+    join_batches(parser.nodes, Source { join, on: .Some(id) }, left, right, [])?
+}
+
+test "a smaller left build preserves duplicate keys and logical column order" {
+    provide { std.sys.MemFs } {
+        let a = join_input("a", [.Int(7), .Int(7)], [.Int(1), .Int(2)])
+        let b = join_input("b", [.Int(7), .Int(9), .Int(7)], [.Int(2), .Int(8), .Int(1)])
+        let pairs = join_on(.Inner, a, b, "b.id = a.id")?
+        assert pairs.rows == 4
+        assert pairs.columns[0].qualifier == "a"
+        assert pairs.columns[2].qualifier == "b"
+        let exact = join_on(.Inner, a, b, "a.id = b.id and b.score = a.score")?
+        assert exact.rows == 2
+        for i in 0..exact.rows {
+            assert compare(exact.columns[1].values[i], exact.columns[3].values[i])? is .Equal
+        }
+        let combined = join_batches([], Source { join: .Inner, using: ["score", "id"] }, a, b, [])?
+        assert combined.rows == 2
+        assert combined.columns.len() == 2
+        assert combined.columns[0].name == "id"
+        assert combined.columns[1].name == "score"
+    }
+}
+
+test "bound join keys and residual parameters use the combined schema" {
+    provide { std.sys.MemFs } {
+        let a = join_input("a", [.Int(1)], [.Int(2)])
+        let b = join_input("b", [.Int(1), .Int(1)], [.Int(3), .Int(6)])
+        let parser = Parser { tokens: tokenize("b.id = a.id and b.score > a.score + ?")? }
+        let id = parse_expr(mut parser)?
+        let schema = join_batches([], Source { join: .Cross }, a, b, [])?
+        bind_expr(mut parser.nodes, id, schema)?
+        let source = Source { join: .Left, on: .Some(id) }
+        let rows = join_batches(parser.nodes, source, a, b, [.Int(2)])?
+        assert rows.rows == 1
+        assert rows.columns[3].values[0] is .Int(6)
+        let rejected = join_batches(parser.nodes, source, a, b, [.Null])?
+        assert rejected.rows == 1
+        assert rejected.columns[3].values[0] is .Null
+        assert (try join_batches(parser.nodes, source, a, b, [])) is .Err(.Bind)
+    }
+}
+
+test "outer joins extend rows only after all residual matches fail" {
+    provide { std.sys.MemFs } {
+        let a = join_input("a", [.Int(1), .Int(1), .Null], [.Int(2), .Int(5), .Int(7)])
+        let b = join_input("b", [.Int(1), .Int(1), .Null], [.Int(3), .Int(1), .Int(8)])
+        let condition = "b.id = a.id and a.score < b.score"
+        let full = join_on(.Full, a, b, condition)?
+        assert full.rows == 5
+        assert full.columns[1].values[0] is .Int(2)
+        assert full.columns[3].values[0] is .Int(3)
+        assert full.columns[3].values[1] is .Null
+        assert full.columns[1].values[3] is .Null
+        assert join_on(.Left, a, b, condition)?.rows == 3
+        assert join_on(.Right, a, b, condition)?.rows == 3
+        assert join_on(.Inner, a, b, "a.id is not distinct from b.id")?.rows == 5
+    }
+}
+
+test "semi and anti joins preserve left multiplicity and discard right columns" {
+    provide { std.sys.MemFs } {
+        let a = join_input("a", [.Int(1), .Int(1), .Null], [.Int(2), .Int(5), .Int(7)])
+        let b = join_input("b", [.Int(1), .Int(1)], [.Int(3), .Int(4)])
+        let semi = join_batches([], Source { join: .Semi, using: ["id"] }, a, b, [])?
+        assert semi.rows == 2
+        assert semi.columns.len() == 2
+        let anti = join_on(.Anti, a, b, "a.id = b.id and b.score > a.score")?
+        assert anti.columns.len() == 2
+        assert anti.rows == 2
+        assert anti.columns[1].values[0] is .Int(5)
+        assert anti.columns[0].values[1] is .Null
+    }
+}
+
+test "full using joins coalesce unmatched keys and promote mixed numeric types" {
+    provide { std.sys.MemFs } {
+        let a = join_input("a", [.Int(1), .Int(2)], [.Int(5), .Int(8)])
+        let b = Batch { rows: 2, columns: [
+            Column { qualifier: "b", name: "ID", ty: .Real, values: [.Real(1.0), .Real(3.5)] },
+        ] }
+        let full = join_batches([], Source { join: .Full, using: ["id"] }, a, b, [])?
+        assert full.rows == 3
+        assert full.columns.len() == 2
+        assert full.columns[0].ty is .Real
+        assert full.columns[0].values[0] is .Real(x) && x == 1.0
+        assert full.columns[0].values[1] is .Real(y) && y == 2.0
+        assert full.columns[0].values[2] is .Real(z) && z == 3.5
+        assert full.columns[1].values[2] is .Null
+        let inner = join_batches([], Source { join: .Inner, using: ["id", "ID"] }, a, b, [])?
+        assert inner.columns.len() == 2
+        assert inner.columns[0].ty is .Int
+        let right = join_batches([], Source { join: .Right, using: ["id"] }, a, b, [])?
+        assert right.columns[0].ty is .Real
+        assert right.columns[0].qualifier == "b"
+        assert right.columns[0].values[1] is .Real(r) && r == 3.5
+        assert (try join_batches([], Source { join: .Inner, using: ["score"] }, a, b, [])) is .Err(.Bind)
+    }
+}
+
+test "cross and non-equality joins consider every pair including disjunctions" {
+    provide { std.sys.MemFs } {
+        let a = join_input("a", [.Int(1), .Int(2)], [.Int(2), .Int(4)])
+        let b = join_input("b", [.Int(1), .Int(3)], [.Int(1), .Int(3)])
+        assert join_batches([], Source { join: .Cross }, a, b, [])?.rows == 4
+        assert join_on(.Inner, a, b, "a.score < b.score")?.rows == 1
+        assert join_on(.Inner, a, b, "a.id = b.id or a.score < b.score")?.rows == 2
+        assert join_on(.Inner, a, b, "a.id = a.score")?.rows == 0
+    }
+}
+
+test "empty input still binds conditions and null extends the preserved side" {
+    provide { std.sys.MemFs } {
+        let a = join_input("a", [], [])
+        let b = join_input("b", [.Int(1)], [.Int(3)])
+        assert (try join_on(.Left, a, b, "a.unknown = b.id")) is .Err(.Bind)
+        assert (try join_on(.Left, a, b, "id = b.id")) is .Err(.Bind)
+        assert (try join_on(.Inner, a, b, "a.id = b.id and missing > 0")) is .Err(.Bind)
+        let right = join_on(.Right, a, b, "a.id = b.id")?
+        assert right.rows == 1
+        assert right.columns[0].values[0] is .Null
+        assert right.columns[2].values[0] is .Int(1)
+    }
+}
+
+test "cross joins reject excess slots and duplicated text before allocating the result" {
+    provide { std.sys.MemFs } {
+        let limit = check_batch_size(0, 0)?
+        let source = Source { join: .Cross }
+        let many = Batch { rows: limit / std.mem.size_of<Value>() }
+        assert (try join_batches([], source, Batch { rows: 2 }, many, [])) is .Err(.Limit)
+        let text = Batch { rows: 1, columns: [
+            Column { name: "x", ty: .Text, values: [.Text("one extra byte is enough")] },
+        ] }
+        assert (try join_batches([], source, text, many, [])) is .Err(.Limit)
+    }
+}
+
+test "join materialization charges a repeated string before copying it" {
+    let input = Batch { rows: 1, columns: [
+        Column { name: "x", ty: .Text, values: [.Text("abc")] },
+    ] }
+    let out = empty_like(input)
+    let charged = check_batch_size(1, 1)? - 2
+    assert (try append_pair(mut out, mut charged, input, Batch {}, .Some(0), .None)) is .Err(.Limit)
+    assert out.columns[0].values.is_empty()
+}
+
+test "disjunctions hash shared column pairs and keep the whole branch predicate" {
+    provide { std.sys.MemFs } {
+        let a = join_input("a", [.Int(1), .Int(2), .Int(3), .Null], [.Int(1), .Int(10), .Int(2), .Int(1)])
+        let b = join_input("b", [.Int(1), .Int(2), .Int(3), .Null], [.Int(1), .Int(11), .Int(6), .Int(1)])
+        let sql = """
+            (a.id = b.id AND a.score = b.score)
+            OR (b.ID = A.id AND b.score > 10)
+            OR (a.score = 42 AND a.id = b.id)
+        """
+        let parser = Parser { tokens: tokenize(sql)? }
+        let id = parse_expr(mut parser)?
+        let schema = empty_like(a)
+        let rhs = empty_like(b)
+        schema.columns.append_move(move rhs.columns)
+        bind_expr(mut parser.nodes, id, schema)?
+        let source = Source { join: .Inner, on: .Some(id) }
+        let condition = join_condition(parser.nodes, source, a, b, schema, [])?
+        assert condition.keys == [JoinKey { left: 0, right: 0, ty: .Int }]
+        assert condition.residual == [id]
+        let rows = join_batches(parser.nodes, source, a, b, [])?
+        assert rows.rows == 2
+        assert rows.columns[0].values[0] is .Int(1)
+        assert rows.columns[0].values[1] is .Int(2)
+        assert join_on(.Full, a, b, sql)?.rows == 6
+    }
+}
+
+test "a key absent from any branch cannot eliminate a pair" {
+    provide { std.sys.MemFs } {
+        let a = join_input("a", [.Int(1), .Null], [.Int(2), .Int(3)])
+        let b = join_input("b", [.Int(2), .Null], [.Int(9), .Int(4)])
+        let different = "(a.id = b.id AND a.score > 0) OR (b.id = a.score AND b.score > 1)"
+        let rows = join_on(.Inner, a, b, different)?
+        assert rows.rows == 1
+        assert rows.columns[0].values[0] is .Int(1)
+        assert rows.columns[2].values[0] is .Int(2)
+        let nested = "(a.id = b.id OR a.score = b.id) AND b.score > 8 OR a.id = b.id"
+        assert join_on(.Inner, a, b, nested)?.rows == 1
+        let nullable = "a.id = b.id OR (a.id IS NOT DISTINCT FROM b.id AND b.score = 4)"
+        let nulls = join_on(.Inner, a, b, nullable)?
+        assert nulls.rows == 1
+        assert nulls.columns[0].values[0] is .Null
+        assert nulls.columns[2].values[0] is .Null
+    }
+}
+
+test "disjunction guards can skip a fallible key conversion" {
+    provide { std.sys.MemFs } {
+        let a = join_input("a", [.Int(1)], [.Int(7)])
+        let b = Batch { rows: 1, columns: [
+            Column { qualifier: "b", name: "id", ty: .Text, values: [.Text("invalid")] },
+        ] }
+        let guarded = "(a.score > 10 AND a.id = b.id) OR (a.score < 0 AND b.id = a.id)"
+        assert join_on(.Inner, a, b, guarded)?.rows == 0
+        let required = "(a.score > 5 AND a.id = b.id) OR (a.score < 0 AND b.id = a.id)"
+        assert (try join_on(.Inner, a, b, required)) is .Err(.Invalid)
+    }
+}

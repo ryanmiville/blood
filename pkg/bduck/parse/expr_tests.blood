@@ -1,0 +1,207 @@
+namespace bduck
+
+priv fn parsed_expr(sql: str) -> Parser fails { Error } {
+    let p = Parser { tokens: tokenize(sql)? }
+    let id = parse_expr(mut p)?
+    if p.at != p.tokens.len() { fail .Syntax("unexpected trailing tokens") }
+    assert id + 1 == p.nodes.len()
+    assert p.depth == 0
+    p
+}
+
+test "SQL quoting preserves Unicode and separates keywords from data" {
+    let p = parsed_expr("""
+        /* ignore '?', /* nested */ and symbols */ "FROM"."M""ünchen" -- do not bind ?
+        || 'can''t /* chop */ 漢字'
+        """)?
+    assert p.nodes.len() == 3
+    assert p.nodes[0].kind == .Column
+    assert p.nodes[0].qualifier == "FROM"
+    assert p.nodes[0].name == "M\"ünchen"
+    assert p.nodes[1].value is .Text(s) && s == "can't /* chop */ 漢字"
+    assert p.nodes[2].name == "||"
+    assert p.params == 0
+}
+
+test "comparison terms bind before NOT and AND binds before OR" {
+    let p = parsed_expr("NOT X + 2 * .5e+1 BETWEEN 4 AND 9 AND Y IS NULL OR Z != 5")?
+    let root = p.nodes[p.nodes.len() - 1]
+    assert root.name == "or"
+    assert p.nodes[root.args[1]].name == "<>"
+    let left = p.nodes[root.args[0]]
+    assert left.name == "and"
+    assert p.nodes[left.args[1]].name == "is null"
+    let negation = p.nodes[left.args[0]]
+    assert negation.name == "not"
+    let pred = p.nodes[negation.args[0]]
+    assert pred.name == "between"
+    assert pred.args.len() == 3
+    let sum = p.nodes[pred.args[0]]
+    assert sum.name == "+"
+    assert p.nodes[sum.args[0]].name == "x"
+    let product = p.nodes[sum.args[1]]
+    assert product.name == "*"
+    assert p.nodes[product.args[1]].value is .Real(x) && x == 5.0
+}
+
+test "SUBSTRING accepts FROM and optional FOR without consuming the outer clause" {
+    let p = parsed_expr("substring(c_phone FROM 1 FOR 2) IN ('13', '31')")?
+    let predicate = p.nodes[p.nodes.len() - 1]
+    assert predicate.name == "in"
+    let call = p.nodes[predicate.args[0]]
+    assert call.name == "substring"
+    assert call.args.len() == 3
+    assert p.nodes[call.args[0]].name == "c_phone"
+    assert p.nodes[call.args[1]].value is .Int(1)
+    assert p.nodes[call.args[2]].value is .Int(2)
+
+    let tail = parsed_expr("SUBSTRING(upper('aéb') FROM 1 + 1)")?
+    let root = tail.nodes[tail.nodes.len() - 1]
+    assert root.args.len() == 2
+    assert tail.nodes[root.args[1]].name == "+"
+
+    let comma = parsed_expr("substring('abc', 1, 2)")?
+    assert comma.nodes[comma.nodes.len() - 1].args.len() == 3
+}
+
+test "simple CASE retains one operand and each parameter binds by slot" {
+    let p = parsed_expr(r"CASE $2 WHEN 1 THEN ? WHEN 2 THEN $2 ELSE ?1 END")?
+    let root = p.nodes[p.nodes.len() - 1]
+    assert root.kind == .Case
+    assert root.name == "simple"
+    assert root.args.len() == 6
+    assert p.params == 3
+    assert p.nodes[root.args[0]].value is .Int(a) && a == 2
+    assert p.nodes[root.args[2]].value is .Int(b) && b == 3
+    assert p.nodes[root.args[4]].value is .Int(c) && c == 2
+    assert p.nodes[root.args[5]].value is .Int(d) && d == 1
+}
+
+test "searched CASE has an implicit null and distinguishes cast modes" {
+    let p = parsed_expr("Case when x NOT IN (1,2) then TRY_CAST('4' as BigInt)::double precision end")?
+    let root = p.nodes[p.nodes.len() - 1]
+    assert root.kind == .Case
+    assert root.name == ""
+    assert root.args.len() == 3
+    let predicate = p.nodes[root.args[0]]
+    assert predicate.name == "not"
+    assert p.nodes[predicate.args[0]].name == "in"
+    let outer = p.nodes[root.args[1]]
+    assert outer.kind == .Cast
+    assert outer.name == "double"
+    let inner = p.nodes[outer.args[0]]
+    assert inner.name == "bigint"
+    assert inner.qualifier == "try"
+    assert p.nodes[root.args[2]].value is .Null
+}
+
+test "windows record partitions and null order per key" {
+    let p = parsed_expr("sum(distinct cost) over (partition by shop, day order by price desc nulls first, id asc)")?
+    let root = p.nodes[p.nodes.len() - 1]
+    assert root.kind == .Call
+    assert root.distinct
+    let .Some(w) = root.window else { fail Error.Syntax("missing window") }
+    assert w.partition.len() == 2
+    assert w.order.len() == 2
+    assert w.order[0].desc
+    assert w.order[0].nulls_first
+    assert !w.order[1].desc
+    assert !w.order[1].nulls_first
+}
+
+test "literals preserve the full signed integer range" {
+    let p = parsed_expr("-9223372036854775808 < 9223372036854775807")?
+    assert p.nodes[0].value is .Int(lo) && lo == std.i64.MIN
+    assert p.nodes[1].value is .Int(hi) && hi == std.i64.MAX
+}
+
+test "malformed expressions fail without reading past the end" {
+    let cases: Vec<str> = [
+        "", "/*", "'unterminated", "\"bad", "1.0e+", "1 +", "x not", "y is", "cast(x as)",
+        "x in ()", "case when x then 3", "sum(distinct)", "x between 1 or 2", "1::",
+        "row_number() over (order by x nulls)", r"$0", r"$1.2", "9223372036854775808",
+        "substring('abc' from)", "substring('abc' from 1 for)", "substring('abc' from 1, 2)",
+        "substring('abc', 1 for 2)", "lower('abc' from 1)",
+    ]
+    for sql in cases {
+        let result = try parsed_expr(sql)
+        assert result.is_err()
+    }
+}
+
+test "syntactic and left-associative nesting limits bound evaluation depth" {
+    let parens = ""
+    let chain = "1"
+    for _ in 0..MAX_EXPR_DEPTH {
+        parens.push("(")
+        chain.push("+1")
+    }
+    parens.push("1")
+    for _ in 0..MAX_EXPR_DEPTH { parens.push(")") }
+    let a = try parsed_expr(parens)
+    let b = try parsed_expr(chain)
+    assert a is .Err(.Limit(_))
+    assert b is .Err(.Limit(_))
+}
+
+test "statement arity only counts actual parameter tokens" {
+    let p = parsed_expr(r"coalesce('?', $3, ?, ?1, $3) /* ? */")?
+    assert parameter_count(p.tokens)? == 4
+    assert p.params == 4
+    let bad = tokenize(r"select $0")?
+    let result = try parameter_count(bad)
+    assert result.is_err()
+}
+
+test "IS TRUE predicates retain truth conversion independently of null-safe equality" {
+    let p = parsed_expr("3 IS TRUE AND NULL IS NOT FALSE OR 3 IS NOT DISTINCT FROM true")?
+    let root = p.nodes[p.nodes.len() - 1]
+    let conjunction = p.nodes[root.args[0]]
+    assert p.nodes[conjunction.args[0]].name == "is true"
+    assert p.nodes[conjunction.args[1]].name == "is not false"
+    assert p.nodes[root.args[1]].name == "is not distinct from"
+}
+
+test "concatenation binds below arithmetic and comparisons reject chains" {
+    let p = parsed_expr("1 || 2 + 3 = '15' IS TRUE")?
+    let root = p.nodes[p.nodes.len() - 1]
+    assert root.name == "is true"
+    let cmp = p.nodes[root.args[0]]
+    assert cmp.name == "="
+    let concat = p.nodes[cmp.args[0]]
+    assert concat.name == "||"
+    assert p.nodes[concat.args[1]].name == "+"
+    let chained = try parsed_expr("1 < 2 < 3")
+    assert chained is .Err(.Syntax(_))
+}
+
+test "ESCAPE binds inside NOT ILIKE before boolean predicates" {
+    let p = parsed_expr("a NOT ILIKE b || '%' ESCAPE '!' || '' IS TRUE AND c")?
+    let root = p.nodes[p.nodes.len() - 1]
+    assert root.name == "and"
+    let predicate = p.nodes[root.args[0]]
+    assert predicate.name == "is true"
+    let negation = p.nodes[predicate.args[0]]
+    assert negation.name == "not"
+    let call = p.nodes[negation.args[0]]
+    assert call.name == "ilike_escape"
+    assert call.args.len() == 3
+    assert p.nodes[call.args[1]].name == "||"
+    assert p.nodes[call.args[2]].name == "||"
+    assert (try parsed_expr("a like b escape")) is .Err(.Syntax)
+}
+
+test "parameter metadata checks contiguous slots and explicit casts without execution" {
+    let types = parameter_types(r"SELECT $2::DOUBLE, CAST($1 AS DECIMAL(6,2)), '?', ? /* ? */")?
+    assert types.len() == 3
+    assert types[0] is .Some(.Decimal(2))
+    assert types[1] is .Some(.Real)
+    assert types[2].is_none()
+    let ambiguous = parameter_types(r"SELECT $1::BIGINT, $1::VARCHAR, $1::BIGINT")?
+    assert ambiguous[0].is_none()
+    assert (try parameter_types("SELECT ?2")) is .Err(.Bind)
+    assert (try parameter_types("SELECT (?")) is .Err(.Syntax)
+    assert (try parameter_types("SELECT 1; SELECT 2")) is .Err(.Syntax)
+    assert (try parameter_types("BEGIN")) is .Err(.Unsupported)
+    assert parameter_types("INSERT INTO missing_table VALUES (?, ?)")?.len() == 2
+}

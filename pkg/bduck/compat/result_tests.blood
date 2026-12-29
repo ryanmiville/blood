@@ -1,0 +1,134 @@
+namespace bduck.compat
+
+test "in-memory connections reject other paths and roll back on disconnect" {
+    let database: u64 = 0
+    let connection: u64 = 0
+    assert open(.Some(c"disk.db"), mut database) == ERROR
+    assert database == 0
+    assert open(.None, mut database) == SUCCESS
+    assert connect(database, mut connection) == SUCCESS
+    let second: u64 = 0
+    assert connect(database, mut second) == ERROR
+    assert second == 0
+    assert query(connection, .Some(c"CREATE TABLE s(k BIGINT); BEGIN; INSERT INTO s VALUES (7)"), .None) == SUCCESS
+    disconnect(mut connection)
+    assert connection == 0
+    assert connect(database, mut connection) == SUCCESS
+    close(mut database)
+    assert database == 0
+    provide { std.sys.Fs.Empty } {
+        let rows = script(connection, .Some(c"SELECT * FROM s"))?
+        assert rows.rows == 0
+    }
+    disconnect(mut connection)
+}
+
+test "materialized values and errors belong to the result after close" {
+    assert std.mem.size_of<QueryResult>() == 48
+    let database: u64 = 0
+    let connection: u64 = 0
+    assert open(.Some(c":memory:"), mut database) == SUCCESS
+    assert connect(database, mut connection) == SUCCESS
+    let rows = QueryResult {}
+    let error = QueryResult {}
+    provide { std.sys.Fs.Empty, Native } {
+        let sql = c"SELECT 42 AS total, TRUE AS flag, NULL AS missing, 10.25::DECIMAL(10,2) AS price"
+        let result = try script(connection, .Some(sql))
+        assert retain(move result, mut rows) == SUCCESS
+        let failed = try script(connection, .Some(c"SELECT * FROM absent"))
+        assert retain(move failed, mut error) == ERROR
+    }
+    disconnect(mut connection)
+    close(mut database)
+    assert result_error(error).is_some()
+    destroy_result(mut error)
+    assert result_error(error).is_none()
+    assert column_count(rows) == 4
+    assert column_name(rows, 0).is_some()
+    assert column_name(rows, 4).is_none()
+    assert row_count(rows) == 1
+    assert rows_changed(rows) == 0
+    assert column_type(rows, 0) == 5
+    assert column_type(rows, 3) == 19
+    assert value_int64(rows, 0, 0) == 42
+    assert value_int32(rows, 0, 0) == 42
+    assert value_boolean(rows, 1, 0)
+    assert value_is_null(rows, 2, 0)
+    assert value_varchar(rows, 2, 0).is_none()
+    assert value_double(rows, 3, 0) == 10.25
+    let text = value_varchar(rows, 0, 0)
+    assert text.is_some()
+    destroy_result(mut rows)
+    assert column_count(rows) == 0
+    free(text)
+    free(.None)
+}
+
+test "signed and unsigned accessors reject overflow without wrapping" {
+    let database: u64 = 0
+    let connection: u64 = 0
+    assert open(.None, mut database) == SUCCESS
+    defer close(mut database)
+    assert connect(database, mut connection) == SUCCESS
+    defer disconnect(mut connection)
+    let rows = QueryResult {}
+    provide { std.sys.Fs.Empty, Native } {
+        let sql = c"SELECT -129, -128, 127, 128, 255, 256, -32769, -32768, 32767, 32768, 65535, 65536, 4294967295, 4294967296"
+        assert retain(try script(connection, .Some(sql)), mut rows) == SUCCESS
+    }
+    defer destroy_result(mut rows)
+    assert value_int8(rows, 0, 0) == 0
+    assert value_int8(rows, 1, 0) == std.i8.MIN
+    assert value_int8(rows, 2, 0) == std.i8.MAX
+    assert value_int8(rows, 3, 0) == 0
+    assert value_uint8(rows, 4, 0) == std.u8.MAX
+    assert value_uint8(rows, 5, 0) == 0
+    assert value_int16(rows, 6, 0) == 0
+    assert value_int16(rows, 7, 0) == std.i16.MIN
+    assert value_int16(rows, 8, 0) == std.i16.MAX
+    assert value_int16(rows, 9, 0) == 0
+    assert value_uint16(rows, 10, 0) == std.u16.MAX
+    assert value_uint16(rows, 11, 0) == 0
+    assert value_uint32(rows, 12, 0) == std.u32.MAX
+    assert value_uint32(rows, 13, 0) == 0
+    assert value_uint64(rows, 13, 0) == 4294967296
+    assert value_uint64(rows, 1, 0) == 0
+    assert result_error(rows).is_none()
+}
+
+test "numeric getters preserve unsigned precision and distinguish absent cells from NULL" {
+    let database: u64 = 0
+    let connection: u64 = 0
+    assert open(.None, mut database) == SUCCESS
+    defer close(mut database)
+    assert connect(database, mut connection) == SUCCESS
+    defer disconnect(mut connection)
+    let rows = QueryResult {}
+    provide { std.sys.Fs.Empty, Native } {
+        let sql = c"SELECT '18446744073709551615', '18446744073709551616', '9223372036854775808'::DOUBLE, 2.5::DOUBLE, 2.5::DECIMAL(3,1), 1e40::DOUBLE, NULL, 'not numeric', 'NaN'::DOUBLE, 'Infinity'::DOUBLE, '0xffffffffffffffff'"
+        assert retain(try script(connection, .Some(sql)), mut rows) == SUCCESS
+    }
+    defer destroy_result(mut rows)
+    assert value_uint64(rows, 0, 0) == std.u64.MAX
+    assert value_uint64(rows, 1, 0) == 0
+    assert value_uint64(rows, 2, 0) == 9223372036854775808
+    assert value_uint8(rows, 3, 0) == 2
+    assert value_uint8(rows, 4, 0) == 3
+    assert value_float(rows, 3, 0) == 2.5f32
+    assert value_float(rows, 5, 0) == 0.0f32
+    assert value_is_null(rows, 6, 0)
+    assert value_uint64(rows, 6, 0) == 0
+    assert !value_is_null(rows, 7, 0)
+    assert value_float(rows, 7, 0) == 0.0f32
+    assert value_int16(rows, 7, 0) == 0
+    assert value_float(rows, 8, 0).is_nan()
+    assert value_float(rows, 9, 0) == std.f32.INFINITY
+    assert value_uint64(rows, 8, 0) == 0
+    assert value_uint64(rows, 9, 0) == 0
+    assert value_uint64(rows, 10, 0) == std.u64.MAX
+    assert !value_is_null(rows, 0, 1)
+    assert !value_is_null(rows, std.u64.MAX, 0)
+    assert value_int8(rows, 0, 1) == 0
+    assert value_uint32(rows, std.u64.MAX, 0) == 0
+    assert result_error(rows).is_none()
+}

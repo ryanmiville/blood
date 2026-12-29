@@ -1,0 +1,261 @@
+namespace bduck
+
+/// The caller has consumed the opening parenthesis.
+priv fn parse_names(mut p: Parser) -> Vec<str> fails { Error } {
+    let names: Vec<str> = []
+    loop {
+        names.push(identifier(mut p)?)
+        if !eat(mut p, ",") { break }
+    }
+    expect(mut p, ")")?
+    names
+}
+
+priv fn starts_clause(p: Parser) -> bool {
+    match peek(p) {
+        "select" | "from" | "where" | "group" | "having" | "order" | "limit" | "offset" |
+        "union" | "intersect" | "except" | "join" | "inner" | "left" | "right" | "full" |
+        "cross" | "semi" | "anti" | "outer" | "on" | "using" | "natural" | "asof" |
+        "qualify" | "window" | "as" | "by" | "returning" | "fetch" | "with" => true,
+        _ => false,
+    }
+}
+
+priv fn parse_alias(mut p: Parser) -> str fails { Error } {
+    let explicit = eat(mut p, "as")
+    if starts_clause(p) {
+        if explicit { fail .Syntax("expected an alias after AS") }
+        return ""
+    }
+    if explicit || (p.at < p.tokens.len() && p.tokens[p.at].kind is .Word | .Quoted) {
+        return identifier(mut p)?
+    }
+    ""
+}
+
+/// VALUES has already been consumed.
+priv fn parse_rows(mut p: Parser) -> Vec<Vec<u64>> fails { Error } {
+    let rows: Vec<Vec<u64>> = []
+    loop {
+        expect(mut p, "(")?
+        let row = parse_expr_list(mut p)?
+        expect(mut p, ")")?
+        if !rows.is_empty() && rows[0].len() != row.len() {
+            fail .Syntax("VALUES rows must have equal lengths")
+        }
+        rows.push(move row)
+        if !eat(mut p, ",") { break }
+    }
+    rows
+}
+
+priv fn parse_source(mut p: Parser, join: Join) -> Source fails { Error } {
+    let source = Source { join }
+    if eat(mut p, "(") {
+        source.query = .Some(parse_query(mut p)?)
+        expect(mut p, ")")?
+    } else if peek(p) == "<string>" {
+        let path = p.tokens[p.at].text.clone()
+        source.name = match file_format(path)? {
+            .Parquet => "read_parquet",
+            .Csv => "read_csv",
+            .Arrow => "read_arrow",
+            .Duckdb => fail .Bind("Use read_duckdb(path, table_name) to select a checkpoint table"),
+        }
+        p.at += 1
+        source.function = true
+        source.args.push(append_expr(mut p, Expr { kind: .Literal, value: .Text(move path) })?)
+    } else if eat(mut p, "values") {
+        source.values = parse_rows(mut p)?
+    } else {
+        if starts_clause(p) { fail .Syntax("expected a source after FROM or JOIN") }
+        source.name = identifier(mut p)?
+        if eat(mut p, "(") {
+            source.function = true
+            if !eat(mut p, ")") {
+                source.args = parse_expr_list(mut p)?
+                expect(mut p, ")")?
+            }
+        }
+    }
+    source.alias = parse_alias(mut p)?
+    if !source.alias.is_empty() && eat(mut p, "(") {
+        source.columns = parse_names(mut p)?
+    }
+    if join != .Cross {
+        if eat(mut p, "on") {
+            source.on = .Some(parse_expr(mut p)?)
+        } else {
+            expect(mut p, "using")?
+            expect(mut p, "(")?
+            source.using = parse_names(mut p)?
+        }
+    }
+    source
+}
+
+priv fn parse_join(mut p: Parser) -> Option<Join> fails { Error } {
+    if eat(mut p, ",") { return .Some(.Cross) }
+    if eat(mut p, "join") { return .Some(.Inner) }
+    let join: Join = match peek(p) {
+        "inner" => .Inner,
+        "cross" => .Cross,
+        "semi" => .Semi,
+        "anti" => .Anti,
+        "left" => .Left,
+        "right" => .Right,
+        "full" => .Full,
+        _ => return .None,
+    }
+    p.at += 1
+    if join == .Left || join == .Right || join == .Full { let _ = eat(mut p, "outer") }
+    expect(mut p, "join")?
+    .Some(join)
+}
+
+priv fn parse_sources(mut p: Parser) -> Vec<Source> fails { Error } {
+    let sources: Vec<Source> = []
+    sources.push(parse_source(mut p, .Cross)?)
+    loop {
+        let .Some(join) = parse_join(mut p)? else { break }
+        sources.push(parse_source(mut p, join)?)
+    }
+    sources
+}
+
+priv fn parse_items(mut p: Parser) -> Vec<Item> fails { Error } {
+    let items: Vec<Item> = []
+    loop {
+        let id = parse_expr(mut p)?
+        let alias = parse_alias(mut p)?
+        items.push(Item { id, alias: move alias })
+        if !eat(mut p, ",") { break }
+    }
+    items
+}
+
+priv fn parse_projection(mut p: Parser, mut q: Query) fails { Error } {
+    q.distinct = eat(mut p, "distinct")
+    if !q.distinct { let _ = eat(mut p, "all") }
+    q.items = parse_items(mut p)?
+}
+
+priv fn select_all(mut p: Parser, move source: Source) -> Query fails { Error } {
+    let id = append_expr(mut p, Expr { kind: .Star })?
+    Query { items: [Item { id }], sources: [move source] }
+}
+
+priv fn parse_term(mut p: Parser) -> Query fails { Error } {
+    if eat(mut p, "(") {
+        let id = parse_query(mut p)?
+        expect(mut p, ")")?
+        return select_all(mut p, Source { query: .Some(id) })?
+    }
+    if eat(mut p, "values") {
+        let rows = parse_rows(mut p)?
+        return select_all(mut p, Source { values: move rows })?
+    }
+    let q = Query {}
+    if eat(mut p, "from") {
+        q.sources = parse_sources(mut p)?
+        if eat(mut p, "select") {
+            parse_projection(mut p, mut q)?
+        } else {
+            q.items.push(Item { id: append_expr(mut p, Expr { kind: .Star })? })
+        }
+    } else {
+        expect(mut p, "select")?
+        parse_projection(mut p, mut q)?
+        if eat(mut p, "from") { q.sources = parse_sources(mut p)? }
+    }
+    if eat(mut p, "where") { q.filter = .Some(parse_expr(mut p)?) }
+    if eat(mut p, "group") {
+        expect(mut p, "by")?
+        q.group_all = eat(mut p, "all")
+        if !q.group_all { q.groups = parse_expr_list(mut p)? }
+    }
+    if eat(mut p, "having") { q.having = .Some(parse_expr(mut p)?) }
+    q
+}
+
+priv fn parse_count(mut p: Parser) -> u64 fails { Error } {
+    if p.at >= p.tokens.len() || !(p.tokens[p.at].kind is .Number) {
+        fail .Syntax("expected a nonnegative integer")
+    }
+    let n = std.num.parse_u64(p.tokens[p.at].text) ?? fail .Invalid("invalid count")
+    p.at += 1
+    n
+}
+
+priv fn parse_ctes(mut p: Parser) -> Vec<Cte> fails { Error } {
+    let ctes: Vec<Cte> = []
+    if !eat(mut p, "with") { return ctes }
+    if eat(mut p, "recursive") { fail .Unsupported("recursive CTEs") }
+    loop {
+        let name = identifier(mut p)?
+        for cte in ctes {
+            if std.text.eq_ignore_ascii_case(cte.name, name) { fail .Bind("duplicate CTE '$name'") }
+        }
+        let columns: Vec<str> = if eat(mut p, "(") { parse_names(mut p)? } else { [] }
+        expect(mut p, "as")?
+        expect(mut p, "(")?
+        let query = parse_query(mut p)?
+        expect(mut p, ")")?
+        ctes.push(Cte { name: move name, query, columns: move columns })
+        if !eat(mut p, ",") { break }
+    }
+    ctes
+}
+
+priv fn append_query(mut p: Parser, move q: Query) -> u64 {
+    let id = p.queries.len()
+    p.queries.push(move q)
+    id
+}
+
+// INTERSECT binds more tightly than UNION and EXCEPT. Equal-precedence
+// operators fold left, keeping the final ORDER BY and LIMIT on the root.
+priv fn parse_compound(mut p: Parser, minimum: u64) -> Query fails { Error } {
+    let level = p.subqueries.len() - 1
+    let q = parse_term(mut p)?
+    loop {
+        let kind: SetKind = match peek(p) {
+            "union" => .Union,
+            "except" => .Except,
+            "intersect" => .Intersect,
+            _ => break,
+        }
+        let priority: u64 = if kind == .Intersect { 2 } else { 1 }
+        if priority < minimum { break }
+        p.at += 1
+        if q.compound.is_some() {
+            q.subqueries = std.mem.take(mut p.subqueries[level])
+            let left = append_query(mut p, move q)
+            q = select_all(mut p, Source { query: .Some(left) })?
+        }
+        let all = eat(mut p, "all")
+        if !all { let _ = eat(mut p, "distinct") }
+        p.subqueries.push([])
+        let right = parse_compound(mut p, priority + 1)?
+        right.subqueries = p.subqueries.pop() ?? fail .Invalid("Missing set operation scope")
+        q.compound = .Some(SetOperation { kind, all, right: append_query(mut p, move right) })
+    }
+    q
+}
+
+priv fn parse_query(mut p: Parser) -> u64 fails { Error } {
+    enter_parse(mut p)?
+    defer p.depth -= 1
+    p.subqueries.push([])
+    let ctes = parse_ctes(mut p)?
+    let q = parse_compound(mut p, 1)?
+    q.ctes = move ctes
+    if eat(mut p, "order") {
+        expect(mut p, "by")?
+        q.order = parse_sort(mut p)?
+    }
+    if eat(mut p, "limit") && !eat(mut p, "all") { q.limit = .Some(parse_count(mut p)?) }
+    if eat(mut p, "offset") { q.offset = parse_count(mut p)? }
+    q.subqueries = p.subqueries.pop() ?? fail .Invalid("Missing SELECT scope")
+    append_query(mut p, move q)
+}

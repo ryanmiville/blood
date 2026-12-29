@@ -1,0 +1,455 @@
+namespace bduck
+
+priv fn find_column(input: Batch, qualifier: str, name: str) -> Option<u64> fails { Error } {
+    let found: Option<u64> = .None
+    for i in 0..input.columns.len() {
+        let col: view Column = input.columns[i]
+        if !std.text.eq_ignore_ascii_case(name, col.name) { continue }
+        if !qualifier.is_empty() && !std.text.eq_ignore_ascii_case(qualifier, col.qualifier) { continue }
+        if found is .Some { fail .Bind("Ambiguous column '$name'") }
+        found = .Some(i)
+    }
+    found
+}
+
+priv fn column_index(input: Batch, qualifier: str, name: str) -> u64 fails { Error } {
+    if find_column(input, qualifier, name)? is .Some(i) { return i }
+    if qualifier.is_empty() { fail .Bind("Unknown column '$name'") }
+    fail .Bind("Unknown column '$qualifier.$name'")
+}
+
+priv fn resolve_column(input: Batch, expr: Expr) -> u64 fails { Error } {
+    if expr.args.is_empty() { return column_index(input, expr.qualifier, expr.name)? }
+    let i = expr.args[0]
+    if i >= input.columns.len() { fail .Bind("Column index $i is out of range") }
+    i
+}
+
+priv fn parameter_index(expr: Expr, params: [Value]) -> u64 fails { Error } {
+    let .Int(number) = expr.value else { fail .Bind("Invalid parameter number") }
+    if number < 1 || number.to_u64() > params.len() { fail .Bind("Missing parameter $number") }
+    number.to_u64() - 1
+}
+
+priv fn numeric_type(op: str, ty: Type) -> Type fails { Error } {
+    if ty is .Int | .Real | .Decimal | .Null { return ty }
+    fail .Bind("Operator '$op' requires numeric arguments")
+}
+
+/// The mantissa of 1 rescaled to p has exactly the first forbidden magnitude, 10^p.
+priv fn check_decimal_precision(x: decimal.Decimal, precision: u8) fails { Error } {
+    if precision == 0 || x.scale() > precision { fail .Invalid("Invalid DECIMAL precision or scale") }
+    if precision > decimal.Decimal.MAX_SCALE { return }
+    let limit = decimal.Decimal.ONE.rescale_exact(precision) ?? fail .Invalid("Invalid DECIMAL precision")
+    if x.mantissa_hi() > limit.mantissa_hi() ||
+        (x.mantissa_hi() == limit.mantissa_hi() && x.mantissa_lo() >= limit.mantissa_lo()) {
+        fail .Invalid("Value exceeds DECIMAL($precision,${x.scale()})")
+    }
+}
+
+priv fn cast_fixed_decimal(value: Value, scale: u8, precision: u8) -> Value fails { Error } {
+    let result = cast(value, .Decimal(scale))?
+    if result is .Decimal(x) { check_decimal_precision(x, precision)? }
+    result
+}
+
+priv fn check_scalar_call(expr: Expr) fails { Error } {
+    if expr.window is .Some || expr.distinct { fail .Bind("Unexpected window or DISTINCT on '${expr.name}'") }
+    if expr.name == "in" && (expr.args.is_empty() || (expr.args.len() == 1 && expr.members.is_none())) {
+        fail .Bind("IN requires at least one candidate")
+    }
+    if expr.name == "between" && expr.args.len() != 3 { fail .Bind("BETWEEN requires two bounds") }
+    if (expr.name == "like_escape" || expr.name == "ilike_escape") && expr.args.len() != 3 {
+        fail .Bind("LIKE ESCAPE requires a string, pattern and escape character")
+    }
+}
+
+priv fn binary_type(op: str, left: Type, right: Type) -> Type fails { Error } {
+    match op {
+        "+" | "-" | "*" | "/" | "//" | "%" => {
+            let ty = common_type(numeric_type(op, left)?, numeric_type(op, right)?)
+            if op == "/" || (op == "//" && ty is .Decimal) { return .Real }
+            if op == "*" && left is .Decimal(a) && right is .Decimal(b) {
+                let scale = a.to_u64() + b.to_u64()
+                if scale > decimal.Decimal.MAX_SCALE.to_u64() { fail .Unsupported("DECIMAL product scale above 28") }
+                return .Decimal(scale.to_u8())
+            }
+            ty
+        },
+        "||" => .Text,
+        "like" | "ilike" => {
+            if !(left is .Null | .Text) || !(right is .Null | .Text) { fail .Bind("LIKE requires text arguments") }
+            .Bool
+        },
+        "=" | "<>" | "<" | "<=" | ">" | ">=" | "and" | "or" |
+        "is distinct from" | "is not distinct from" => .Bool,
+        _ => fail .Unsupported("Unknown binary operator '$op'"),
+    }
+}
+
+/// Resolve every branch against the schema even when the input has no rows.
+priv fn infer(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> Type fails { Error } {
+    let expr: view Expr = nodes[id]
+    match expr.kind {
+        .Literal => type_of(expr.value),
+        .Column => input.columns[resolve_column(input, expr)?].ty,
+        .Param => type_of(params[parameter_index(expr, params)?]),
+        .Star => fail .Bind("Unexpected '*' in expression"),
+        .Unary => {
+            let ty = infer(nodes, expr.args[0], input, params)?
+            match expr.name {
+                "+" | "-" => numeric_type(expr.name, ty)?,
+                "not" | "is null" | "is not null" | "is true" | "is not true" | "is false" | "is not false" => .Bool,
+                _ => fail .Unsupported("Unknown unary operator '${expr.name}'"),
+            }
+        },
+        .Binary => {
+            let left = infer(nodes, expr.args[0], input, params)?
+            let right = infer(nodes, expr.args[1], input, params)?
+            binary_type(expr.name, left, right)?
+        },
+        .Cast => {
+            let _ = infer(nodes, expr.args[0], input, params)?
+            if expr.name == "date" { return .Text }
+            if expr.scale is .Some(scale) { return .Decimal(scale) }
+            parse_type(expr.name)?
+        },
+        .Case => {
+            let ty: Type = .Null
+            let last = expr.args.len() - 1
+            for i in 0..expr.args.len() {
+                let arg = infer(nodes, expr.args[i], input, params)?
+                if i == last || (last - i) % 2 == 1 { ty = common_type(ty, arg) }
+            }
+            ty
+        },
+        .Call => {
+            check_scalar_call(expr)?
+            let args: Vec<Type> = []
+            for arg in expr.args { args.push(infer(nodes, arg, input, params)?) }
+            if expr.probe is .Some(probe) { return probe.view().ty }
+            if expr.name == "in" || expr.name == "between" { return .Bool }
+            if expr.name == "like_escape" || expr.name == "ilike_escape" {
+                if !(args[2] is .Null | .Text) { fail .Bind("LIKE ESCAPE requires a text escape character") }
+                return binary_type("like", args[0], args[1])?
+            }
+            scalar_call_type(nodes, expr, args, input, params)?
+        },
+    }
+}
+
+priv fn unary_value(op: str, value: Value) -> Value fails { Error } {
+    if op == "is null" { return .Bool(value is .Null) }
+    if op == "is not null" { return .Bool(!(value is .Null)) }
+    if op == "is true" || op == "is not true" || op == "is false" || op == "is not false" {
+        let accepted = !(value is .Null) && truth(value)? == (op == "is true" || op == "is not true")
+        return .Bool(accepted != (op == "is not true" || op == "is not false"))
+    }
+    if value is .Null { return .Null }
+    if op == "not" { return .Bool(!truth(value)?) }
+    if op == "+" && value is .Int | .Real | .Decimal { return value.clone() }
+    if op == "-" {
+        if value is .Real(x) { return .Real(-x) }
+        if value is .Decimal(x) { return .Decimal(x.neg()) }
+        if value is .Int(x) {
+            let n = x.checked_neg() catch { std.Overflow => fail .Invalid("Integer overflow in negation") }
+            return .Int(n)
+        }
+    }
+    fail .Bind("Invalid operand for '$op'")
+}
+
+priv fn integer_operation(op: str, a: i64, b: i64) -> Value fails { Error } {
+    if op == "%" && b == -1 { return .Int(0) }
+    let n: i64 = try {
+        match op {
+            "+" => a.checked_add(b)?,
+            "-" => a.checked_sub(b)?,
+            "*" => a.checked_mul(b)?,
+            "//" => a.checked_div(b)?,
+            "%" => a.checked_rem(b)?,
+            _ => fail .Unsupported("Unknown integer operator '$op'"),
+        }
+    } catch {
+        std.Overflow => fail .Invalid("Integer overflow in '$op'"),
+        std.DivByZero => fail .Invalid("Division by zero in '$op'"),
+        _ => ?,
+    }
+    .Int(n)
+}
+
+priv fn decimal_operand(value: Value) -> decimal.Decimal fails { Error } {
+    if value is .Decimal(x) { return x }
+    if value is .Int(n) { return decimal.Decimal.from_i64(n) }
+    fail .Bind("Expected an integer or DECIMAL")
+}
+
+priv fn decimal_operation(op: str, x: decimal.Decimal, y: decimal.Decimal, scale: u8) -> decimal.Decimal fails { Error } {
+    let result = match op {
+        "+" => x.checked_add(y) ?? fail .Invalid("DECIMAL addition overflow"),
+        "-" => x.checked_sub(y) ?? fail .Invalid("DECIMAL subtraction overflow"),
+        "*" => x.mul_rounded(y, scale, .HalfAwayFromZero) ?? fail .Invalid("DECIMAL multiplication overflow"),
+        "%" => x.checked_rem(y) ?? fail .Invalid("Division by zero in '%'"),
+        _ => fail .Unsupported("Unknown DECIMAL operator '$op'"),
+    }
+    // The decimal library may reduce scale when an intermediate overflows.
+    // SQL addition and subtraction must retain every fractional digit.
+    if result.scale() != scale { fail .Invalid("DECIMAL overflow in '$op'") }
+    result
+}
+
+priv fn arithmetic(op: str, a: Value, b: Value) -> Value fails { Error } {
+    if op != "/" && a is .Int(x) && b is .Int(y) { return integer_operation(op, x, y)? }
+    if a is .Decimal || b is .Decimal {
+        if binary_type(op, type_of(a), type_of(b))? is .Decimal(scale) {
+            return .Decimal(decimal_operation(op, decimal_operand(a)?, decimal_operand(b)?, scale)?)
+        }
+    }
+    let x = scalar_real(a)?
+    let y = scalar_real(b)?
+    if op == "//" && y == 0.0 { fail .Invalid("Division by zero in '$op'") }
+    match op {
+        "+" => .Real(x + y),
+        "-" => .Real(x - y),
+        "*" => .Real(x * y),
+        "/" | "//" => .Real(x / y),
+        "%" => .Real(x % y),
+        _ => fail .Unsupported("Unknown numeric operator '$op'"),
+    }
+}
+
+/// Match one Unicode scalar at a time. Only the latest '%' can need extending.
+priv fn like(text: str, pattern: str, escape: Option<u8>) -> bool fails { Error } {
+    let at: u64 = 0
+    let p: u64 = 0
+    let after_percent: Option<u64> = .None
+    let restart: u64 = 0
+    loop {
+        if p < pattern.len() {
+            let escaped = escape is .Some(byte) && pattern.byte(p) == byte
+            if escaped {
+                p += 1
+                if p == pattern.len() { fail .Syntax("LIKE pattern ends with an escape character") }
+            } else if pattern.byte(p) == '%' {
+                p += 1
+                after_percent = .Some(p)
+                restart = at
+                continue
+            }
+            if at < text.len() {
+                let next = std.text.decode_char(text, at)
+                let token = std.text.decode_char(pattern, p)
+                if (!escaped && pattern.byte(p) == '_') || token.c == next.c {
+                    at += next.len
+                    p += token.len
+                    continue
+                }
+            }
+        } else if at == text.len() { return true }
+        let .Some(saved) = after_percent else { return false }
+        if restart == text.len() { return false }
+        restart += std.text.decode_char(text, restart).len
+        at = restart
+        p = saved
+    }
+}
+
+priv fn like_value(op: str, a: Value, b: Value, escape: str) -> Value fails { Error } {
+    if a is .Null || b is .Null { return .Null }
+    let .Text(text) = a else { fail .Bind("LIKE requires a text operand") }
+    let .Text(pattern) = b else { fail .Bind("LIKE requires a text pattern") }
+    if escape.len() > 1 { fail .Syntax("LIKE ESCAPE must be empty or one byte") }
+    let folded = op == "ilike" || op == "ilike_escape"
+    let marker: Option<u8> = .None
+    if !escape.is_empty() {
+        let byte = escape.byte(0)
+        marker = .Some(if folded { std.text.ascii_lower(byte) } else { byte })
+    }
+    if folded { return .Bool(like(std.text.lower(text), std.text.lower(pattern), marker)?) }
+    .Bool(like(text, pattern, marker)?)
+}
+
+priv fn binary_value(op: str, a: Value, b: Value) -> Value fails { Error } {
+    if op == "and" || op == "or" {
+        let decisive = op == "or"
+        if !(a is .Null) && truth(a)? == decisive { return .Bool(decisive) }
+        if !(b is .Null) && truth(b)? == decisive { return .Bool(decisive) }
+        if a is .Null || b is .Null { return .Null }
+        return .Bool(!decisive)
+    }
+    if op == "is distinct from" || op == "is not distinct from" {
+        return .Bool((compare(a, b)? is .Equal) == (op == "is not distinct from"))
+    }
+    if a is .Null || b is .Null { return .Null }
+    match op {
+        "+" | "-" | "*" | "/" | "//" | "%" => arithmetic(op, a, b)?,
+        "=" => .Bool(compare(a, b)? is .Equal),
+        "<>" => .Bool(!(compare(a, b)? is .Equal)),
+        "<" => .Bool(compare(a, b)? is .Less),
+        ">" => .Bool(compare(a, b)? is .Greater),
+        "<=" => .Bool(!(compare(a, b)? is .Greater)),
+        ">=" => .Bool(!(compare(a, b)? is .Less)),
+        "||" => {
+            let text = a.format()
+            text.push(b.format())
+            .Text(move text)
+        },
+        "like" | "ilike" => like_value(op, a, b, "")?,
+        _ => fail .Unsupported("Unknown binary operator '$op'"),
+    }
+}
+
+/// The parser bounds tree height. In a bound column the argument is a physical
+/// slot, so repeated binding must stop before traversing its argument list.
+priv fn bind_expr(mut nodes: Vec<Expr>, id: u64, input: Batch) fails { Error } {
+    if nodes[id].kind == .Column {
+        if nodes[id].args.is_empty() {
+            let slot = resolve_column(input, nodes[id])?
+            nodes[id].args.push(slot)
+        }
+        return
+    }
+    for i in 0..nodes[id].args.len() {
+        let child = nodes[id].args[i]
+        bind_expr(mut nodes, child, input)?
+    }
+    // Keep the cast node for its output name, type and precision. Only
+    // reuse successful, non-null conversions of literal operands. A failed
+    // cast still raises only if evaluation reaches this branch.
+    if nodes[id].kind == .Cast && nodes[nodes[id].args[0]].kind == .Literal {
+        let value = eval(nodes, id, input, 0, []) ?? Value.Null
+        nodes[id].value = move value
+    }
+    if nodes[id].window.clone() is .Some(window) {
+        for part in window.partition { bind_expr(mut nodes, part, input)? }
+        for sort in window.order { bind_expr(mut nodes, sort.id, input)? }
+        for offset in frame_offsets(window) { bind_expr(mut nodes, offset, input)? }
+    }
+}
+
+priv fn case_value(nodes: [Expr], expr: Expr, input: Batch, row: u64, params: [Value]) -> Value fails { Error } {
+    let simple = expr.name == "simple"
+    let subject: Value = if simple { eval(nodes, expr.args[0], input, row, params)? } else { .Null }
+    let i: u64 = if simple { 1 } else { 0 }
+    while i + 1 < expr.args.len() {
+        let condition = eval(nodes, expr.args[i], input, row, params)?
+        let selected = if simple {
+            !(subject is .Null) && !(condition is .Null) && compare(subject, condition)? is .Equal
+        } else { truth(condition)? }
+        if selected { return eval(nodes, expr.args[i + 1], input, row, params)? }
+        i += 2
+    }
+    eval(nodes, expr.args[i], input, row, params)?
+}
+
+priv fn membership(nodes: [Expr], expr: Expr, input: Batch, row: u64, params: [Value]) -> Value fails { Error } {
+    let value = eval(nodes, expr.args[0], input, row, params)?
+    if expr.members is .Some(members) { return matches_member(members.view(), value)? }
+    if value is .Null { return .Null }
+    let unknown = false
+    for i in 1..expr.args.len() {
+        let candidate = eval(nodes, expr.args[i], input, row, params)?
+        if candidate is .Null { unknown = true }
+        else if compare(value, candidate)? is .Equal { return .Bool(true) }
+    }
+    if unknown { .Null } else { .Bool(false) }
+}
+
+priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value]) -> Value fails { Error } {
+    let expr: view Expr = nodes[id]
+    if expr.probe is .Some(probe) { return probe_value(probe.view(), nodes, expr.args, input, row, params)? }
+    check_scalar_call(expr)?
+    match expr.name {
+        "like_escape" | "ilike_escape" => {
+            let value = eval(nodes, expr.args[0], input, row, params)?
+            let pattern = eval(nodes, expr.args[1], input, row, params)?
+            let escape = eval(nodes, expr.args[2], input, row, params)?
+            if escape is .Null { return .Null }
+            let .Text(marker) = escape else { fail .Bind("LIKE ESCAPE requires a text escape character") }
+            like_value(expr.name, value, pattern, marker)?
+        },
+        "in" => membership(nodes, expr, input, row, params)?,
+        "between" => {
+            let value = eval(nodes, expr.args[0], input, row, params)?
+            let lo = eval(nodes, expr.args[1], input, row, params)?
+            let hi = eval(nodes, expr.args[2], input, row, params)?
+            binary_value("and", binary_value(">=", value, lo)?, binary_value("<=", value, hi)?)?
+        },
+        "if" => {
+            let ty = infer(nodes, id, input, params)?
+            let condition = eval(nodes, expr.args[0], input, row, params)?
+            let branch: u64 = if truth(condition)? { 1 } else { 2 }
+            cast(eval(nodes, expr.args[branch], input, row, params)?, ty)?
+        },
+        "coalesce" | "ifnull" => {
+            let ty = infer(nodes, id, input, params)?
+            for arg in expr.args {
+                let value = eval(nodes, arg, input, row, params)?
+                if !(value is .Null) { return cast(value, ty)? }
+            }
+            .Null
+        },
+        _ => {
+            let args: Vec<Value> = []
+            for arg in expr.args { args.push(eval(nodes, arg, input, row, params)?) }
+            let result = scalar(expr.name, args)?
+            // A typed NULL still contributes to the result type of an extremum.
+            if expr.name == "greatest" || expr.name == "least" {
+                return cast(result, infer(nodes, id, input, params)?)?
+            }
+            if (expr.name == "date_part" || expr.name == "datepart") && nodes[expr.args[0]].kind != .Literal {
+                return cast(result, .Real)?
+            }
+            result
+        },
+    }
+}
+
+priv fn eval(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value]) -> Value fails { Error } {
+    let expr: view Expr = nodes[id]
+    match expr.kind {
+        .Literal => expr.value.clone(),
+        .Column => {
+            let index = resolve_column(input, expr)?
+            let .Some(value) = input.columns[index].values.get_cloned(row) else { fail .Invalid("Missing row $row in column $index") }
+            value
+        },
+        .Param => params[parameter_index(expr, params)?].clone(),
+        .Star => fail .Bind("Unexpected '*' in expression"),
+        .Unary => unary_value(expr.name, eval(nodes, expr.args[0], input, row, params)?)?,
+        .Binary => {
+            let left = eval(nodes, expr.args[0], input, row, params)?
+            if !(left is .Null) {
+                if expr.name == "and" && !truth(left)? { return .Bool(false) }
+                if expr.name == "or" && truth(left)? { return .Bool(true) }
+            }
+            let right = eval(nodes, expr.args[1], input, row, params)?
+            binary_value(expr.name, left, right)?
+        },
+        .Cast => {
+            if !(expr.value is .Null) { return expr.value.clone() }
+            let value = eval(nodes, expr.args[0], input, row, params)?
+            if expr.name == "date" {
+                if value is .Null { return .Null }
+                let date = calendar_date(value) catch {
+                    e => {
+                        if expr.qualifier == "try" { return .Null }
+                        fail e
+                    },
+                }
+                return .Text(format_calendar_date(date))
+            }
+            if expr.scale is .Some(scale) && expr.precision is .Some(precision) {
+                if expr.qualifier == "try" { return cast_fixed_decimal(value, scale, precision) ?? .Null }
+                return cast_fixed_decimal(value, scale, precision)?
+            }
+            let ty = parse_type(expr.name)?
+            if expr.qualifier == "try" { cast(value, ty) ?? .Null } else { cast(value, ty)? }
+        },
+        .Case => {
+            let ty = infer(nodes, id, input, params)?
+            cast(case_value(nodes, expr, input, row, params)?, ty)?
+        },
+        .Call => eval_call(nodes, id, input, row, params)?,
+    }
+}

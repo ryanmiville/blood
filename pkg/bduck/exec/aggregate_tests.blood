@@ -1,0 +1,289 @@
+namespace bduck
+
+priv fn aggregate_input() -> Batch {
+    Batch { rows: 6, columns: [
+        Column { name: "g", ty: .Text, values: [.Text("a"), .Null, .Text("a"), .Null, .Text("b"), .Text("a")] },
+        Column { name: "x", ty: .Int, values: [.Int(2), .Int(2), .Int(2), .Int(4), .Null, .Int(5)] },
+    ] }
+}
+
+priv fn grouped_query(sql: str, input: Batch) -> Batch fails { Error } {
+    let p = Parser { tokens: tokenize(sql)? }
+    let id = parse_query(mut p)?
+    assert p.at == p.tokens.len()
+    aggregate(mut p.nodes, p.queries[id], input, [])?
+}
+
+test "hash grouping keeps null keys and scopes DISTINCT to each group" {
+    let out = grouped_query("""
+        SELECT g, count(*), count(x), count(DISTINCT x), sum(DISTINCT x), avg(x)
+        GROUP BY ALL
+        """, aggregate_input())?
+    assert out.rows == 3
+    assert out.columns[0].values[0] is .Text(a) && a == "a"
+    assert out.columns[0].values[1] is .Null
+    assert out.columns[1].values[2] is .Int(n) && n == 1
+    assert out.columns[2].values[2] is .Int(n) && n == 0
+    assert out.columns[3].values[0] is .Int(n) && n == 2
+    assert out.columns[3].values[1] is .Int(n) && n == 2
+    assert out.columns[4].values[0] is .Int(n) && n == 7
+    assert out.columns[4].values[1] is .Int(n) && n == 6
+    assert out.columns[4].values[2] is .Null
+    assert out.columns[5].values[0] is .Real(x) && x == 3.0
+}
+
+test "HAVING resolves scalar expressions over aggregates and select aliases" {
+    let out = grouped_query("""
+        SELECT coalesce(g, 'unknown') AS k, sum(x) + max(x) AS score
+        GROUP BY k HAVING score >= 10 AND count(*) < 3
+        """, aggregate_input())?
+    assert out.rows == 1
+    assert out.columns[0].name == "k"
+    assert out.columns[0].values[0] is .Text(k) && k == "unknown"
+    assert out.columns[1].name == "score"
+    assert out.columns[1].values[0] is .Int(n) && n == 10
+}
+
+test "composite grouping preserves field boundaries and matches nulls" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT a, b, count(*) AS n FROM
+                (VALUES ('a', 'bc'), ('ab', 'c'), ('a', 'bc'), (NULL, 'abc'), (NULL, 'abc')) AS t(a, b)
+            GROUP BY t.a, b ORDER BY a NULLS FIRST
+            """)?
+        assert out.rows == 3
+        assert out.columns[0].values[0] is .Null
+        assert out.columns[2].values[0] is .Int(n) && n == 2
+        assert out.columns[2].values[1] is .Int(n) && n == 2
+        assert out.columns[2].values[2] is .Int(n) && n == 1
+    }
+}
+
+test "grouped expressions can be used in scalars and windows" {
+    let input = aggregate_input()
+    let out = grouped_query("SELECT x % 2 + 1, count(*) GROUP BY x % 2", input)?
+    assert out.rows == 3
+    assert out.columns[0].values[0] is .Int(n) && n == 1
+    assert out.columns[1].values[0] is .Int(n) && n == 4
+    let ranked = grouped_query("SELECT g, sum(sum(x)) OVER (), rank() OVER (ORDER BY sum(x) DESC) GROUP BY 1", input)?
+    assert ranked.rows == 3
+    assert ranked.columns[1].values[0] is .Int(n) && n == 15
+    assert ranked.columns[2].values[0] is .Int(n) && n == 1
+    assert ranked.columns[2].values[1] is .Int(n) && n == 2
+}
+
+test "empty inputs produce a global group and no keyed groups" {
+    let input = empty_like(aggregate_input())
+    let out = grouped_query("SELECT count(*), sum(x), first(x), string_agg(g), avg(x)", input)?
+    assert out.rows == 1
+    assert out.columns[0].values[0] is .Int(n) && n == 0
+    assert out.columns[1].ty == .Int
+    for i in 1..out.columns.len() { assert out.columns[i].values[0] is .Null }
+    assert grouped_query("SELECT g, sum(x) GROUP BY g", input)?.rows == 0
+    assert grouped_query("SELECT count(*) HAVING count(*) > 0", input)?.rows == 0
+    assert grouped_query("SELECT 1 GROUP BY ALL", input)?.rows == 0
+    assert grouped_query("SELECT 1 GROUP BY ALL", aggregate_input())?.rows == 6
+}
+
+test "order sensitive aggregates retain nulls for first and last and skip nulls for any_value" {
+    let input = Batch { rows: 3, columns: [
+        Column { name: "x", ty: .Int, values: [.Null, .Int(3), .Null] }
+    ] }
+    let out = grouped_query("SELECT first(x), last(x), any_value(x), count_if(NULL), count_if(x > 4)", input)?
+    assert out.columns[0].values[0] is .Null
+    assert out.columns[1].values[0] is .Null
+    assert out.columns[2].values[0] is .Int(n) && n == 3
+    assert out.columns[3].values[0] is .Null
+    assert out.columns[4].values[0] is .Int(n) && n == 0
+}
+
+test "statistical and string reductions use the non-null observations" {
+    let out = grouped_query("""
+        SELECT string_agg(DISTINCT g, '/'), arg_max(g, x), count_if(x > 2), bool_and(x > 1),
+               first(g), last(g), median(x), quantile_cont(x, 0.75), var_pop(x)
+        """, aggregate_input())?
+    assert out.columns[0].values[0] is .Text(s) && s == "a/b"
+    assert out.columns[1].values[0] is .Text(s) && s == "a"
+    assert out.columns[2].values[0] is .Int(n) && n == 2
+    assert out.columns[3].values[0] is .Bool(true)
+    assert out.columns[4].values[0] is .Text(s) && s == "a"
+    assert out.columns[5].values[0] is .Text(s) && s == "a"
+    assert out.columns[6].values[0] is .Real(n) && n == 2.0
+    assert out.columns[7].values[0] is .Real(n) && n == 4.0
+    assert out.columns[8].values[0] is .Real(n) && n == 1.6
+}
+
+test "parameterized aggregation binds keys and filters on aggregate aliases" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let out = db.query_params("""
+            SELECT region || ? AS label, sum(units * ?) AS qty, count(DISTINCT product) AS products
+            FROM (VALUES ('a', 'x', 3), ('a', 'x', 1), ('a', 'y', 1), ('b', 'z', 2), ('c', 'z', 5))
+                AS t(region, product, units)
+            WHERE units > 1 GROUP BY 1 HAVING qty > ? ORDER BY qty DESC
+            """, [.Text("!"), .Int(2), .Int(4)])?
+        assert out.rows == 2
+        assert out.columns[0].values[0] is .Text(s) && s == "c!"
+        assert out.columns[1].values[0] is .Int(n) && n == 10
+        assert out.columns[0].values[1] is .Text(s) && s == "a!"
+        assert out.columns[1].values[1] is .Int(n) && n == 6
+        assert out.columns[2].values[1] is .Int(n) && n == 1
+    }
+}
+
+test "invalid aggregate shapes and ungrouped columns fail before reading rows" {
+    let input = empty_like(aggregate_input())
+    for sql in [
+        "select g, sum(x)", "select x group by x % 2", "select sum(x) group by 1",
+        "select x group by 2", "select sum(count(x))", "select count(distinct *)",
+        "select string_agg(g, g)", "select sum(g)", "select sum(x) having g = 'a'",
+        "select quantile_cont(x, 1.2)", "select sum(*)", "select sum(x, g)",
+    ] {
+        assert (try grouped_query(sql, input)) is .Err(.Bind)
+    }
+}
+
+test "sum reports a checked integer overflow" {
+    let input = Batch { rows: 2, columns: [
+        Column { name: "x", ty: .Int, values: [.Int(std.i64.MAX), .Int(1)] }
+    ] }
+    assert (try grouped_query("SELECT sum(x)", input)) is .Err(.Invalid)
+}
+
+test "decimal sum and average retain every cent through cancellation" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT sum(x), avg(x), sum(DISTINCT x), count(DISTINCT x), min(x), max(x)
+            FROM (VALUES (9007199254740992.10), (1.00), (-9007199254740992.10), (NULL), (1.00)) t(x)
+            """)?
+        assert out.columns[0].ty == .Decimal(2)
+        assert out.columns[0].values[0].format() == "2.00"
+        assert out.columns[1].ty == .Real
+        assert out.columns[1].values[0] is .Real(n) && n == 0.5
+        assert out.columns[2].values[0].format() == "1.00"
+        assert out.columns[3].values[0] is .Int(n) && n == 3
+        assert out.columns[4].values[0].format() == "-9007199254740992.10"
+        assert out.columns[5].values[0].format() == "9007199254740992.10"
+        let daily = db.query("SELECT avg(x) FROM (VALUES (0.15), (0.00), (0.00)) t(x)")?
+        assert daily.columns[0].values[0] is .Real(n) && n == 0.15 / 3.0
+    }
+}
+
+test "decimal quantiles preserve scale and truncate interpolated values toward zero" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT median(x), quantile_cont(x, 0.25), quantile_cont(x, 0.75),
+                   quantile_cont(x, 0), quantile_cont(x, 1)
+            FROM (VALUES (-0.02), (0.01), (NULL)) t(x)
+            """)?
+        for column in out.columns { assert column.ty == .Decimal(2) }
+        assert out.columns[0].values[0].format() == "0.00"
+        assert out.columns[1].values[0].format() == "-0.01"
+        assert out.columns[2].values[0].format() == "0.00"
+        assert out.columns[3].values[0].format() == "-0.02"
+        assert out.columns[4].values[0].format() == "0.01"
+    }
+}
+
+test "aggregate identity includes decimal cast precision and scale" {
+    let input = aggregate_input()
+    let out = grouped_query("select sum(x::decimal(8,1)), sum(x::decimal(8,2))", input)?
+    assert out.columns[0].values[0].format() == "15.0"
+    assert out.columns[1].values[0].format() == "15.00"
+    assert (try grouped_query("select sum(x::decimal(8,1)), sum(x::decimal(1,1))", input)) is .Err(.Invalid)
+}
+
+test "decimal grouping keeps declared widths and widens only the sum" {
+    let out = grouped_query("""
+        SELECT x::decimal(9,2), min(x::decimal(10,1)), median(x::decimal(12,2)),
+               sum(x::decimal(8,2)), sum(sum(x::decimal(8,2))) OVER ()
+        GROUP BY 1
+        """, aggregate_input())?
+    assert out.columns[0].precision == .Some(9)
+    assert out.columns[1].precision == .Some(10)
+    assert out.columns[2].precision == .Some(12)
+    assert out.columns[3].precision == .Some(38)
+    assert out.columns[4].precision == .Some(38)
+    let record = out.to_arrow()?
+    assert record.schema().fields[0].data_type == arrow.DataType.Decimal128 { precision: 9, scale: 2 }
+    assert record.schema().fields[4].data_type == arrow.DataType.Decimal128 { precision: 38, scale: 2 }
+}
+
+test "decimal accumulation refuses overflow and type mismatches" {
+    let input = Batch { rows: 2, columns: [
+        Column { name: "x", ty: .Decimal(0), values: [.Decimal(decimal.Decimal.MAX), .Decimal(decimal.Decimal.ONE)] }
+    ] }
+    assert (try grouped_query("select sum(x)", input)) is .Err(.Invalid)
+    assert (try grouped_query("select avg(x)", input)) is .Err(.Invalid)
+    assert (try grouped_query("select bool_and(x)", input)) is .Err(.Bind)
+    assert (try grouped_query("select count_if(x)", input)) is .Err(.Bind)
+    assert (try grouped_query("select avg('abc')", input)) is .Err(.Bind)
+    let out = grouped_query("select avg(x), sum(x), median(x)", empty_like(input))?
+    for column in out.columns { assert column.values[0] is .Null }
+}
+
+test "decimal products retain their full scale across groups and running windows" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT sum(price * (1-discount)), sum(price * (1-discount) * (1+tax)), avg(discount)
+            FROM (VALUES (17.34,0.12,0.01),(10.42,0.03,0.02)) t(price,discount,tax)
+            """)?
+        assert out.columns[0].values[0].format() == "25.3666"
+        assert out.columns[1].values[0].format() == "25.721340"
+        assert out.columns[2].values[0] is .Real(n) && n == 0.075
+        let running = db.query("""
+            SELECT sum(x) OVER (ORDER BY i), median(x) OVER (ORDER BY i), avg(x) OVER (ORDER BY i)
+            FROM (VALUES (1,1.01),(2,1.02),(3,0.97)) t(i,x) ORDER BY i
+            """)?
+        assert running.columns[0].values[2].format() == "3.00"
+        assert running.columns[1].values[1].format() == "1.01"
+        assert running.columns[1].values[2].format() == "1.01"
+        assert running.columns[2].values[2] is .Real(n) && n == 1.0
+    }
+}
+
+test "selected rows feed decimal terms and ordinary aggregates in the same order" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let sql = """
+            SELECT g, sum(x * (1 - r)), avg(x * (1 - r)), sum(x * (1 - r) * 2.0),
+                   sum(DISTINCT x), count(*), last(i),
+                   sum((CASE WHEN i > 0 THEN x ELSE 'bad'::decimal(9,2) END) + 1)
+            FROM (VALUES ('a',1,2.00,0.25), ('a',0,4.00,0.00), ('b',3,NULL,0.50),
+                         ('a',4,2.00,0.75), ('c',0,NULL,NULL), ('a',6,NULL,0.25)) t(g,i,x,r)
+            WHERE i > 0 GROUP BY g
+            """
+        let out = db.query(sql)?
+        assert out.rows == 2
+        assert out.columns[0].values[0].format() == "a"
+        assert out.columns[1].values[0].format() == "2.0000"
+        assert out.columns[2].values[0] is .Real(n) && n == 1.0
+        assert out.columns[3].values[0].format() == "4.00000"
+        assert out.columns[4].values[0].format() == "2.00"
+        assert out.columns[5].values[0] is .Int(n) && n == 3
+        assert out.columns[6].values[0] is .Int(n) && n == 6
+        assert out.columns[7].values[0].format() == "6.00"
+        for i in [1u64, 2, 3, 4, 7] { assert out.columns[i].values[1] is .Null }
+        compare_group_paths(sql, 1)?
+    }
+}
+
+test "empty selection skips decimal expressions and preserves the global COUNT" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let result = db.query("""
+            SELECT count(*), sum('bad'::decimal(9,2)), avg(x)
+            FROM (VALUES (2.00), (3.00)) t(x) WHERE x < 0
+            """)?
+        assert result.rows == 1
+        assert result.columns[0].values[0] is .Int(n) && n == 0
+        assert result.columns[1].values[0] is .Null
+        assert result.columns[2].values[0] is .Null
+        assert db.query("SELECT x, sum(x) FROM (VALUES (1.0)) t(x) WHERE false GROUP BY x")?.rows == 0
+        assert db.query("SELECT 1 FROM (VALUES (1.0)) t(x) WHERE false GROUP BY ALL")?.rows == 0
+    }
+}

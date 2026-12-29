@@ -1,0 +1,280 @@
+namespace bduck
+
+// Table metadata supplies decoded relative paths. Check every component, including
+// intermediate directories, before opening the final file without following links.
+priv fn local_path(root: str, relative: str) -> str needs { std.sys.Fs } fails { Error } {
+    if relative.contains("\\") || relative.contains(":") || relative.contains("\x00") {
+        fail .Invalid("Unsafe local table path '$relative'")
+    }
+    let parts = relative.split("/")
+    let path = root.clone()
+    for i in 0..parts.len() {
+        let part = parts[i].clone()
+        if part.is_empty() || part == "." || part == ".." { fail .Invalid("Unsafe local table path '$relative'") }
+        path = std.path.join(path, part)
+        if i + 1 < parts.len() {
+            let stat = std.sys.Fs.stat(path) catch { e => fail .Io("$e") }
+            if stat.kind != .Dir { fail .Invalid("Expected a directory at '$path'") }
+        }
+    }
+    path
+}
+
+priv struct DeltaSnapshot {
+    priv schema: Batch = Batch {},
+    priv required: Vec<bool> = [],
+    priv physical: Vec<parquet.PhysicalType> = [],
+    priv files: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+    priv protocol: bool = false,
+}
+
+priv fn delta_field(object: std.json.Value, key: str) -> std.json.Value fails { Error } {
+    let value = object.get(key) ?? fail .Invalid("Missing Delta field '$key'")
+    value
+}
+
+priv fn delta_string(object: std.json.Value, key: str) -> str fails { Error } {
+    delta_field(object, key)?.as_str() ?? fail .Invalid("Expected a string for Delta field '$key'")
+}
+
+priv fn delta_object(object: std.json.Value) fails { Error } {
+    let .Object { keys, .. } = object else { fail .Invalid("Expected a Delta JSON object") }
+    let seen = std.BTreeSet.new<str>()
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        if !seen.insert(key.clone()) { fail .Invalid("Duplicate Delta field '$key'") }
+    }
+}
+
+priv fn local_decimal(ty: str) -> (Type, Option<u8>) fails { Error } {
+    let spec = ty.strip_prefix("decimal(") ?? fail .Unsupported("Table type '$ty'")
+    let args = (spec.strip_suffix(")") ?? fail .Invalid("Invalid decimal")).split(",")
+    if args.len() != 2 { fail .Invalid("Invalid decimal") }
+    let precision = std.num.parse_u8(args[0].trim()) ?? fail .Invalid("Invalid precision")
+    let scale = std.num.parse_u8(args[1].trim()) ?? fail .Invalid("Invalid scale")
+    if precision < 1 || scale > precision { fail .Invalid("Invalid table type '$ty'") }
+    if precision > 38 || scale > decimal.Decimal.MAX_SCALE { fail .Unsupported("Table type '$ty'") }
+    (.Decimal(scale), .Some(precision))
+}
+
+priv fn delta_schema(text: str, mut snapshot: DeltaSnapshot) fails { Error } {
+    let schema = std.json.Value.parse(text) catch { e => fail .Invalid("Delta schema: $e") }
+    delta_object(schema)?
+    if delta_string(schema, "type")? != "struct" { fail .Unsupported("Expected a Delta struct schema") }
+    let .List { items } = delta_field(schema, "fields")? else { fail .Invalid("Missing Delta schema fields") }
+    if items.len() == 0 { fail .Invalid("Empty Delta schema") }
+    let names = std.BTreeSet.new<str>()
+    for i in 0..items.len() {
+        let field: view std.json.Value = items[i]
+        delta_object(field)?
+        let name = delta_string(field, "name")?
+        if name.is_empty() || !names.insert(std.text.ascii_lower_str(name)) {
+            fail .Invalid("Empty or duplicate Delta column '$name'")
+        }
+        let nullable = delta_field(field, "nullable")?.as_bool() ?? fail .Invalid("Missing Delta nullability")
+        let metadata = delta_field(field, "metadata")?
+        delta_object(metadata)?
+        if metadata.get_view("delta.columnMapping.id").is_some() || metadata.get_view("delta.columnMapping.physicalName").is_some() {
+            fail .Unsupported("Delta column mapping")
+        }
+        let kind = delta_string(field, "type")?
+        let (ty, physical): (Type, parquet.PhysicalType) = match kind {
+            "boolean" => (.Bool, .Boolean)
+            "byte" | "short" | "integer" => (.Int, .Int32)
+            "long" => (.Int, .Int64)
+            "float" => (.Real, .Float)
+            "double" => (.Real, .Double)
+            "string" => (.Text, .ByteArray)
+            _ => {
+                let (decimal_type, precision) = local_decimal(kind)?
+                snapshot.schema.columns.push(Column { name: move name, ty: decimal_type, precision })
+                snapshot.required.push(!nullable)
+                snapshot.physical.push(.FixedLenByteArray)
+                continue
+            }
+        }
+        snapshot.schema.columns.push(Column { name: move name, ty })
+        snapshot.required.push(!nullable)
+        snapshot.physical.push(physical)
+    }
+}
+
+priv fn delta_metadata(object: std.json.Value, mut snapshot: DeltaSnapshot) fails { Error } {
+    if !snapshot.schema.columns.is_empty() { fail .Unsupported("Delta metadata evolution") }
+    if delta_string(object, "id")?.is_empty() { fail .Invalid("Missing Delta table ID") }
+    let format = delta_field(object, "format")?
+    delta_object(format)?
+    if delta_string(format, "provider")? != "parquet" { fail .Unsupported("Delta storage other than Parquet") }
+    let options = delta_field(format, "options")?
+    delta_object(options)?
+    if options.len() != 0 { fail .Unsupported("Delta format options") }
+    let partitions = delta_field(object, "partitionColumns")?
+    if !partitions.is_array() || partitions.len() != 0 { fail .Unsupported("Partitioned Delta table") }
+    let config = delta_field(object, "configuration")?
+    delta_object(config)?
+    let .Object { keys, values } = config else { fail .Invalid("Delta configuration") }
+    for i in 0..keys.len() {
+        let key = std.text.ascii_lower_str(keys[i])
+        let value = values[i].as_str() ?? fail .Invalid("Invalid Delta configuration")
+        if key == "delta.columnmapping.mode" && value != "none" { fail .Unsupported("Delta column mapping") }
+        if key == "delta.enabledeletionvectors" && value != "false" { fail .Unsupported("Delta deletion vectors") }
+        if key == "delta.enabletypewidening" && value != "false" { fail .Unsupported("Delta type widening") }
+    }
+    delta_schema(delta_string(object, "schemaString")?, mut snapshot)?
+}
+
+priv fn delta_protocol(object: std.json.Value, mut snapshot: DeltaSnapshot) fails { Error } {
+    if snapshot.protocol { fail .Unsupported("Delta protocol evolution") }
+    let reader = delta_field(object, "minReaderVersion")?.as_u64() ?? fail .Invalid("Delta reader version")
+    let writer = delta_field(object, "minWriterVersion")?.as_u64() ?? fail .Invalid("Delta writer version")
+    if reader != 1 || writer < 1 || writer > 6 || object.get_view("readerFeatures").is_some()
+        || object.get_view("writerFeatures").is_some() {
+        fail .Unsupported("Delta protocol reader $reader writer $writer")
+    }
+    snapshot.protocol = true
+}
+
+priv fn append_local_parquet(
+    mut out: Batch, root: str, relative: str, ids: [u64], size: Option<u64> = .None,
+    physical: [parquet.PhysicalType] = [],
+) needs { std.sys.Fs } fails { Error } {
+    let path = local_path(root, relative)?
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CATALOG_BYTES) catch { e => fail .Io("$e") }
+    if size is .Some(expected) && data.len() != expected { fail .Invalid("Size mismatch for '$path'") }
+    let plan = plan_parquet(data, [], [])?
+    let width = out.columns.len()
+    if plan.schema.columns.len() != width || (!ids.is_empty() && ids.len() != width)
+        || (!physical.is_empty() && physical.len() != width) {
+        fail .Invalid("Parquet column count mismatch for '$path'")
+    }
+    for i in 0..width {
+        let expected: view Column = out.columns[i]
+        let actual: view Column = plan.schema.columns[i]
+        let leaf: view parquet.LeafColumn = plan.meta.leaves[i]
+        // DECIMAL may use any of the four physical representations validated by Parquet.
+        if expected.name != actual.name || expected.ty != actual.ty || expected.precision != actual.precision
+            || leaf.is_unsigned || (!physical.is_empty() && !(expected.ty is .Decimal) && leaf.phys_type != physical[i]) {
+            fail .Invalid("Parquet column mismatch for '${expected.name}' in '$path'")
+        }
+        if !ids.is_empty() {
+            let id = plan.meta.schema[i + 1].field_id ?? fail .Invalid("Missing Parquet field ID in '$path'")
+            if id < 0 || id.to_u64() != ids[i] { fail .Invalid("Parquet field ID mismatch for '$path'") }
+        }
+    }
+    let expected_rows = plan.meta.num_rows.to_u64()
+    let batch = load_parquet(data, move plan)?
+    if batch.rows != expected_rows { fail .Invalid("Parquet row count mismatch for '$path'") }
+    let rows = out.rows.checked_add(batch.rows) ?? fail .Limit("Too many rows in local table")
+    let _ = check_batch_size(rows, width)?
+    let used = validate_batch(out)?
+    let added = validate_batch(batch)?
+    if added > MAX_MATERIALIZED_BYTES - used { fail .Limit("Local table exceeds the materialization limit") }
+    for i in 0..width {
+        let values = std.mem.take(mut batch.columns[i].values)
+        out.columns[i].values.append_move(move values)
+    }
+    out.rows = rows
+}
+
+priv fn delta_path(action: std.json.Value) -> str fails { Error } {
+    if action.get_view("deletionVector") is .Some(dv) && !dv.is_null() {
+        fail .Unsupported("Delta deletion vectors")
+    }
+    if action.get_view("partitionValues") is .Some(parts) && (!parts.is_object() || parts.len() != 0) {
+        fail .Unsupported("Partitioned Delta data")
+    }
+    let raw = delta_string(action, "path")?
+    if raw.contains("?") || raw.contains("#") { fail .Unsupported("Delta path with query or fragment") }
+    let path = ""
+    std.url.decode_segment(raw, mut path) catch { e => fail .Invalid("Invalid Delta path '$raw'") }
+    move path
+}
+
+priv fn delta_commit(bytes: [u8], mut snapshot: DeltaSnapshot) fails { Error } {
+    if bytes.is_empty() { fail .Invalid("Empty Delta commit") }
+    let touched = std.BTreeSet.new<str>()
+    let start: u64 = 0
+    while start < bytes.len() {
+        let end = std.bytes.find_byte(bytes, start, bytes.len(), '\n')
+        let line = std.json.Value.parse_bytes(bytes[start..end]) catch { e => fail .Invalid("Delta action: $e") }
+        start = if end == bytes.len() { end } else { end + 1 }
+        let .Object { keys, values } = move line else { fail .Invalid("Invalid Delta action") }
+        if keys.len() != 1 { fail .Invalid("Expected one action per Delta log line") }
+        let action: view std.json.Value = values[0]
+        delta_object(action)?
+        match keys[0] {
+            "protocol" => delta_protocol(action, mut snapshot)?
+            "metaData" => delta_metadata(action, mut snapshot)?
+            "commitInfo" | "txn" => {}
+            "add" | "remove" => {
+                let path = delta_path(action)?
+                if !touched.insert(path.clone()) { fail .Invalid("Conflicting Delta actions for '$path'") }
+                if delta_field(action, "dataChange")?.as_bool().is_none() { fail .Invalid("Invalid Delta dataChange flag") }
+                if keys[0] == "add" {
+                    let size = delta_field(action, "size")?.as_u64() ?? fail .Invalid("Missing Delta file size")
+                    let partitions = delta_field(action, "partitionValues")?
+                    if !partitions.is_object() { fail .Invalid("Invalid Delta partition values") }
+                    if delta_field(action, "modificationTime")?.as_i64().is_none() { fail .Invalid("Invalid Delta file time") }
+                    snapshot.files.insert(move path, size)
+                } else {
+                    if snapshot.files.remove(path).is_none() { fail .Invalid("Delta removed unknown file '$path'") }
+                }
+            }
+            _ => fail .Unsupported("Delta action '${keys[0]}'")
+        }
+    }
+    if !snapshot.protocol || snapshot.schema.columns.is_empty() { fail .Invalid("Missing initial Delta protocol or metadata") }
+}
+
+priv fn delta_versions(log: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let entries = std.sys.Fs.list(log) catch { e => fail .Io("$e") }
+    let versions: Vec<str> = []
+    for entry in entries {
+        let name = entry.name
+        if name == "_last_checkpoint" || name.contains(".checkpoint.") || name == "_sidecars" {
+            fail .Unsupported("Delta checkpoints")
+        }
+        if name == "_staged_commits" || name == "_commits" { fail .Unsupported("Delta staged commits") }
+        if !name.ends_with(".json") { continue }
+        if name.len() != 25 || entry.kind != .File { fail .Unsupported("Unexpected Delta log file '$name'") }
+        for i in 0..20 {
+            if !std.text.is_ascii_digit(name.byte(i)) { fail .Invalid("Invalid Delta log version '$name'") }
+        }
+        versions.push(name.clone())
+    }
+    if versions.is_empty() { fail .Invalid("Missing Delta transaction log") }
+    versions.sort()
+    for i in 0..versions.len() {
+        let version = std.num.parse_u64(versions[i][0..20]) ?? fail .Invalid("Invalid Delta log version")
+        if version != i { fail .Invalid("Missing Delta log version $i") }
+    }
+    versions
+}
+
+/// Replay a contiguous log from version zero, then open only the live data files.
+priv fn read_delta(path: str) -> Batch needs { std.sys.Fs } fails { Error } {
+    let log = local_path(path, "_delta_log")?
+    let stat = std.sys.Fs.stat(log) catch { e => fail .Io("$e") }
+    if stat.kind != .Dir { fail .Invalid("Delta log must be a directory") }
+    let snapshot = DeltaSnapshot {}
+    let versions = delta_versions(log)?
+    let budget = MAX_CATALOG_BYTES
+    for version in versions {
+        let file = std.path.join(log, version)
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, budget) catch { e => fail .Io("$e") }
+        budget -= bytes.len()
+        delta_commit(bytes, mut snapshot)?
+    }
+    let out = std.mem.replace(mut snapshot.schema, Batch {})
+    for relative in snapshot.files.keys_cloned() {
+        let size = snapshot.files.get_cloned(relative) ?? fail .Invalid("Missing Delta file size")
+        append_local_parquet(mut out, path, relative, [], .Some(size), snapshot.physical)?
+    }
+    for i in 0..out.columns.len() {
+        if !snapshot.required[i] { continue }
+        for value in out.columns[i].values {
+            if value is .Null { fail .Invalid("Null in required Delta column '${out.columns[i].name}'") }
+        }
+    }
+    move out
+}

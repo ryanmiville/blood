@@ -14,6 +14,7 @@ Build any app from the repository root with `blood build <entry> -o <name>` (see
 | [`bdev`](bdev/) | Repository developer utility (self-hosting verification and checks) |
 | [`bdiff`](bdiff/) | Diff and unified-patch tool (normal, unified, context, side-by-side, `--apply`) |
 | [`bdu`](bdu/) | Interactive and scriptable disk usage analyzer |
+| [`bduck`](bduck/) | Runs SQL scripts on in-memory or file-backed `bduck` databases and prints the last result as tab-separated text or CSV |
 | [`bfd`](bfd/) | File finder with `fd`-compatible CLI |
 | [`bfzf`](bfzf/) | Non-interactive stdin-to-stdout fuzzy filter |
 | [`bgrep`](bgrep/) | Recursive line-oriented searcher with `ripgrep`-compatible output |

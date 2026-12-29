@@ -1,0 +1,54 @@
+namespace bduck_trust
+
+test "shared checkpoint is a TPC-H option and defaults to separate databases" {
+    let opts = cli.parse<Options>(["--group", "tpch", "--shared-checkpoint"])?
+    validate(opts)?
+    assert opts.shared_checkpoint
+    assert !cli.parse<Options>(["--group", "tpch"])?.shared_checkpoint
+    assert (try validate(cli.parse<Options>(["--shared-checkpoint"])?)).is_err()
+}
+
+test "TPC-H only interpolates supported scale factors" {
+    assert scale_factor(.None)? == "0.001"
+    assert scale_factor(.Some("0.01"))? == "0.01"
+    assert scale_factor(.Some("0.1"))? == "0.1"
+    assert (try scale_factor(.Some("1"))).is_err()
+    assert (try scale_factor(.Some("0.01); DROP TABLE lineitem; --"))).is_err()
+    assert (try validate(cli.parse<Options>(["--scale", "0.01"])?)).is_err()
+}
+
+test "TPC-H registration casts decimal text directly and preserves column order" {
+    let schema = ""
+    for table in TABLES {
+        schema.push("$table\tid\tBIGINT\n")
+    }
+    schema.push("lineitem\tl_extendedprice\tDECIMAL(15,2)\nlineitem\tl_shipdate\tDATE\n")
+    let sql = registration("/tmp/o'neil", schema)?
+    assert sql.contains("CREATE TABLE lineitem AS SELECT CAST(id AS BIGINT) AS id, CAST(l_extendedprice AS DECIMAL(15,2)) AS l_extendedprice, CAST(l_shipdate AS DATE) AS l_shipdate FROM read_csv('/tmp/o''neil/lineitem.csv', all_varchar = true);")
+}
+
+test "TPC-H schema rejects unsafe names, unexpected types and missing tables" {
+    assert (try projection("x); DROP TABLE orders; --", "BIGINT")).is_err()
+    assert (try projection("l_price", "DECIMAL(15,2)); DROP TABLE lineitem; --")).is_err()
+    assert (try registration("/tmp", "lineitem\tl_orderkey\tBIGINT\n")).is_err()
+}
+
+test "TPC-H queries preserve whitespace and newlines through the CLI transport" {
+    let sql = "SELECT\n    'a\tb';\n"
+    let encoded = std.enc.hex_str(std.bytes.of_str(sql))
+    let output = ""
+    for i in 1..=22 { output.push("$i\t$encoded\n") }
+    let queries = tpch_queries(output)?
+    assert queries.len() == 22
+    assert queries[0].sql == sql
+    assert queries[21].name == "tpch/22"
+}
+
+test "TPC-H requires all 22 numbered queries with valid UTF-8" {
+    let output = ""
+    for i in 1..=21 { output.push("$i\t41\n") }
+    assert (try tpch_queries(output)).is_err()
+    assert (try tpch_queries("${output}21\t41\n")).is_err()
+    assert (try tpch_queries("${output}22\tzz\n")).is_err()
+    assert (try tpch_queries("${output}22\tff\n")).is_err()
+}

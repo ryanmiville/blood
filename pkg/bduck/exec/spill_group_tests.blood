@@ -1,0 +1,101 @@
+namespace bduck
+
+priv fn compare_group_paths(sql: str, limit: u64) needs { std.sys.Fs } fails { Error } {
+    let db = Database.memory()
+    let reference = db.query(sql)?
+    db.options = Options { group_rows: limit, scratch: "/" }
+    let result = db.query(sql)?
+    assert result.rows == reference.rows
+    assert result.columns.len() == reference.columns.len()
+    for i in 0..result.columns.len() {
+        let actual: view Column = result.columns[i]
+        let expected: view Column = reference.columns[i]
+        assert actual.name == expected.name
+        assert actual.ty == expected.ty
+        assert actual.precision == expected.precision
+        for row in 0..result.rows {
+            assert compare(actual.values[row], expected.values[row])? == .Equal
+        }
+    }
+}
+
+test "spilled groups retain encounter order and distinct inputs across uneven runs" {
+    provide { std.sys.MemFs } {
+        for limit in 1..=4 {
+            compare_group_paths("""
+                SELECT g, k, string_agg(DISTINCT label, '|') AS labels, first(label), last(label),
+                       sum(DISTINCT x), count(DISTINCT x), min(x), median(x), count(*)
+                FROM (VALUES ('z', 1, 'z', 7.00), ('a', 2, 'k', 4.00), (NULL, 1, NULL, NULL),
+                             ('z', 1, 'a', 3.00), ('z', 2, 'x', 5.00), ('z', 1, 'z', 7.00),
+                             ('a', 2, 'a', 4.00), (NULL, 1, 'b', 0.00), ('z', 1, NULL, 9.00))
+                     t(g, k, label, x)
+                GROUP BY ALL HAVING count(*) > 1
+                """, limit)?
+            assert std.sys.Fs.list("/")?.is_empty()
+        }
+    }
+}
+
+test "a single hot group and global DISTINCT keep only first occurrences" {
+    provide { std.sys.MemFs } {
+        compare_group_paths("""
+            SELECT CASE WHEN i = 260 THEN 1 ELSE 2 END AS k, count(DISTINCT i % 13),
+                   sum(DISTINCT i % 17), arg_max(DISTINCT i % 5, i % 7), first(i), last(i)
+            FROM range(261) t(i) GROUP BY 1
+            """, 3)?
+        compare_group_paths("SELECT count(DISTINCT i % 13), sum(i), string_agg(DISTINCT i % 7) FROM range(103) t(i)", 2)?
+        compare_group_paths("SELECT (5000 - i) % 1051 AS k, count(*), sum(i) FROM range(2081) t(i) GROUP BY k", 127)?
+        assert std.sys.Fs.list("/")?.is_empty()
+    }
+}
+
+test "group spill activates after filtering and preserves empty global groups" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        db.options = Options { group_rows: 2 }
+        assert db.query("SELECT i FROM range(20) t(i) WHERE i < 2 GROUP BY i")?.rows == 2
+        assert db.query("SELECT sum(i) FROM range(20) t(i)")?.rows == 1
+        assert db.query("SELECT count(DISTINCT i) FROM range(0) t(i)")?.columns[0].values[0] is .Int(0)
+        assert db.query("SELECT i FROM range(0) t(i) GROUP BY i")?.rows == 0
+        assert (try db.query("SELECT i FROM range(3) t(i) GROUP BY i")) is .Err(.Limit)
+        assert (try db.query("SELECT count(DISTINCT i) FROM range(3) t(i)")) is .Err(.Limit)
+        db.options.scratch = "/missing"
+        assert (try db.query("SELECT i FROM range(3) t(i) GROUP BY i")) is .Err(.Io)
+    }
+}
+
+test "group spill leaves no scratch file after sorting or reduction failures" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        db.options = Options { group_rows: 1, scratch: "/" }
+        let path = std.os.temp_name("/", "bduck", 0, 0)
+        std.sys.write_text(path, "keep")?
+        let bad_key = try db.query("SELECT count(*) FROM range(5) t(i) GROUP BY 1 % i")
+        assert bad_key is .Err(.Invalid)
+        let bad_sum = try db.query("SELECT i % 2, sum(9223372036854775807) FROM range(5) t(i) GROUP BY 1")
+        assert bad_sum is .Err(.Invalid)
+        assert std.sys.Fs.list("/")?.len() == 1
+        assert std.sys.Fs.read_text(path)? == "keep"
+    }
+}
+
+test "group budgets apply to Parquet and survive ordering and windows" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("COPY (SELECT i % 3 AS k, i FROM range(13) t(i)) TO '/a.parquet'")?
+        db.options = Options { group_rows: 2 }
+        let sql = "SELECT k, sum(i) FROM read_parquet('/a.parquet') GROUP BY k"
+        assert (try db.query(sql)) is .Err(.Limit)
+        db.options.scratch = "/"
+        db.options.sort_rows = 1
+        let out = db.query("""
+            SELECT k, sum(i) AS total, rank() OVER (ORDER BY sum(i) DESC) AS r
+            FROM read_parquet('/a.parquet') GROUP BY k ORDER BY total
+            """)?
+        assert out.rows == 3
+        assert out.columns[0].values[0] is .Int(k) && k == 1
+        assert out.columns[1].values[2] is .Int(n) && n == 30
+        assert out.columns[2].values[0] is .Int(rank) && rank == 3
+        assert std.sys.Fs.list("/")?.len() == 1
+    }
+}

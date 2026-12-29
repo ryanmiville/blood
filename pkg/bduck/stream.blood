@@ -1,0 +1,154 @@
+namespace bduck
+
+/// Execute one query and lend each Arrow batch (at most 2048 rows) to consume.
+/// Return false to stop. The row count includes the last delivered batch.
+/// Empty results deliver one zero-row batch carrying the schema. Failures can
+/// follow earlier batches and stop delivery immediately.
+///
+/// Unordered projections and filters over a single sequence or Parquet scan
+/// stream directly. Parquet retains the footer and one projected row group.
+/// Other plans materialize their result before splitting it into batches.
+pub fn Database.query_batches(
+    db: Database, sql: str, params: [Value], consume: (arrow.RecordBatch) -> bool fails E,
+) -> u64 needs { std.sys.Fs } fails { Error, E } {
+    let p = bound_parser(sql, params)?
+    let id = parse_query(mut p)?
+    end_statement(p)?
+    let q: view Query = p.queries[id]
+    if stream_projection(p.nodes, q) {
+        match q.sources[0].name {
+            "range" | "generate_series" => return stream_sequence(mut p.nodes, q, params, consume)?,
+            "read_parquet" | "parquet_scan" => return stream_parquet(mut p.nodes, q, params, consume)?,
+            _ => (),
+        }
+    }
+    let result = run_query(db, mut p, id, params)?
+    let sent: u64 = 0
+    loop {
+        let n = std.num.min(VECTOR_ROWS, result.rows - sent)
+        let batch = if n == result.rows { result.to_arrow()? } else { slice_batch(result, sent, n).to_arrow()? }
+        sent += n
+        if !consume(batch)? || sent == result.rows { return sent }
+    }
+}
+
+priv fn stream_projection(nodes: [Expr], q: Query) -> bool {
+    if q.sources.len() != 1 || !q.sources[0].function || q.distinct || q.compound.is_some() ||
+        !q.order.is_empty() || !q.ctes.is_empty() || !q.subqueries.is_empty() || needs_grouping(nodes, q) {
+        return false
+    }
+    for item in q.items {
+        if has_window(nodes, item.id) { return false }
+    }
+    true
+}
+
+priv fn slice_batch(input: Batch, at: u64, count: u64) -> Batch {
+    let out = empty_like(input)
+    out.rows = count
+    for i in 0..input.columns.len() {
+        out.columns[i].values = input.columns[i].values.slice(at, at + count)
+    }
+    out
+}
+
+priv struct Projection {
+    priv items: Vec<Item>,
+    priv filter: Option<u64>,
+    priv schema: Batch,
+    priv skip: u64,
+    priv limit: u64,
+    priv sent: u64 = 0,
+}
+
+priv fn bind_projection(mut nodes: Vec<Expr>, q: Query, input: Batch, params: [Value]) -> Projection fails { Error } {
+    if q.filter is .Some(id) {
+        bind_expr(mut nodes, id, input)?
+        let _ = infer(nodes, id, input, params)?
+    }
+    let items = expand_stars(mut nodes, q.items, input)?
+    for item in items { bind_expr(mut nodes, item.id, input)? }
+    let schema = project(nodes, items, input, params)?
+    Projection { items: move items, filter: q.filter, schema: move schema, skip: q.offset, limit: q.limit ?? std.u64.MAX }
+}
+
+priv fn Projection.emit(
+    mut plan: Projection, nodes: [Expr], move input: Batch, params: [Value], consume: (arrow.RecordBatch) -> bool fails E,
+) -> bool fails { Error, E } {
+    if plan.filter is .Some(id) { input = filter_batch(nodes, id, input, params)? }
+    let start = std.num.min(plan.skip, input.rows)
+    plan.skip -= start
+    let count = std.num.min(input.rows - start, plan.limit - plan.sent)
+    if count == 0 { return true }
+    if count != input.rows { input = slice_batch(input, start, count) }
+    let out = project(nodes, plan.items, input, params)?
+    plan.sent += count
+    consume(out.to_arrow()?)? && plan.sent < plan.limit
+}
+
+priv fn Projection.finish(move plan: Projection, consume: (arrow.RecordBatch) -> bool fails E) -> u64 fails { Error, E } {
+    if plan.sent == 0 { let _ = consume(plan.schema.to_arrow()?)? }
+    plan.sent
+}
+
+priv fn stream_sequence(
+    mut nodes: Vec<Expr>, q: Query, params: [Value], consume: (arrow.RecordBatch) -> bool fails E,
+) -> u64 fails { Error, E } {
+    let seq = sequence(nodes, q.sources[0], params)?
+    let left = seq.count
+    seq.count = 0
+    let plan = bind_projection(mut nodes, q, sequence_batch(seq)?, params)?
+    // Without a filter OFFSET is a direct seek, even across the signed boundary.
+    if plan.filter.is_none() {
+        let skip = std.num.min(left, plan.skip)
+        seq.start = seq.start.wrapping_add(seq.step.wrapping_mul(skip.to_i64()))
+        left = std.num.min(left - skip, plan.limit)
+        plan.skip = 0
+    }
+    while left > 0 && plan.sent < plan.limit {
+        seq.count = std.num.min(left, VECTOR_ROWS)
+        let batch = sequence_batch(seq)?
+        if !plan.emit(nodes, move batch, params, consume)? { break }
+        left -= seq.count
+        seq.start = seq.start.wrapping_add(seq.step.wrapping_mul(seq.count.to_i64()))
+    }
+    plan.finish(consume)?
+}
+
+priv fn stream_parquet(
+    mut nodes: Vec<Expr>, q: Query, params: [Value], consume: (arrow.RecordBatch) -> bool fails E,
+) -> u64 needs { std.sys.Fs } fails { Error, E } {
+    let source: view Source = q.sources[0]
+    let path = scan_path(nodes, source, params)?
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { e => fail Error.Io("$e") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let scan = scan_plan(nodes, q, source, params)?
+    let (file, size) = local_parquet(fd, path, scan, source)?
+    let plan = bind_projection(mut nodes, q, file.schema, params)?
+    for rg in 0..file.meta.row_groups.len() {
+        if plan.sent == plan.limit { break }
+        let keep = parquet.row_group_can_match(file.meta, rg, file.preds) catch { e => fail Error.Invalid("Parquet: $e") }
+        if !keep { continue }
+        let rows = file.meta.row_groups[rg].num_rows.to_u64()
+        let at: u64 = 0
+        if plan.filter.is_none() {
+            at = std.num.min(rows, plan.skip)
+            plan.skip -= at
+            if at == rows { continue }
+        }
+        let cols = read_local_group(file, fd, size, rg)?
+        while at < rows {
+            let n = std.num.min(rows - at, VECTOR_ROWS)
+            if plan.filter.is_none() { n = std.num.min(n, plan.limit - plan.sent) }
+            let input = empty_like(file.schema)
+            input.rows = n
+            for i in 0..cols.len() {
+                let temporal = file.meta.schema[file.indices[i] + 1].temporal
+                append_parquet(mut input.columns[i], cols[i], std.iter.range(at, at + n), temporal)?
+            }
+            if !plan.emit(nodes, move input, params, consume)? { return plan.sent }
+            at += n
+        }
+    }
+    plan.finish(consume)?
+}

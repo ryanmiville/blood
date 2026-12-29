@@ -1,0 +1,233 @@
+namespace bduck
+
+priv fn mutate(mut db: Database, mut p: Parser, params: [Value]) -> Batch
+    needs { std.sys.Fs } fails { Error } {
+    require_writable(db)?
+    if eat(mut p, "create") { return create_table(mut db, mut p, params)? }
+    if eat(mut p, "drop") {
+        expect(mut p, "table")?
+        let optional = eat(mut p, "if")
+        if optional { expect(mut p, "exists")? }
+        let name = std.text.ascii_lower_str(identifier(mut p)?)
+        end_statement(p)?
+        if db.tables.contains(name) {
+            put_table(mut db, name, .None)?
+        } else if !optional {
+            fail .Bind("Unknown table '$name'")
+        }
+        return Batch {}
+    }
+    let command = identifier(mut p)?
+    match command {
+        "insert" => expect(mut p, "into")?,
+        "delete" => expect(mut p, "from")?,
+        "truncate" => { let _ = eat(mut p, "table") },
+        "update" => (),
+        _ => fail .Unsupported("Unsupported statement '$command'"),
+    }
+    let name = std.text.ascii_lower_str(identifier(mut p)?)
+    let table = get_table(db, name)?
+    let alias = if command != "truncate" && eat(mut p, "as") { identifier(mut p)? } else { name.clone() }
+    qualify(mut table, alias, [])?
+    // Stage the whole change, including RETURNING, before publishing the table.
+    let result = if command == "insert" {
+        insert_rows(db, mut p, mut table, params)?
+    } else if command == "truncate" {
+        end_statement(p)?
+        let count = table.rows
+        table = empty_like(table)
+        Batch { changed: count }
+    } else {
+        change_rows(mut p, mut table, command, params)?
+    }
+    if result.changed != 0 {
+        qualify(mut table, "", [])?
+        put_table(mut db, name, .Some(move table))?
+    }
+    result
+}
+
+priv fn create_table(mut db: Database, mut p: Parser, params: [Value]) -> Batch
+    needs { std.sys.Fs } fails { Error } {
+    let replace = eat(mut p, "or")
+    if replace { expect(mut p, "replace")? }
+    expect(mut p, "table")?
+    let optional = eat(mut p, "if")
+    if optional {
+        if replace { fail .Syntax("OR REPLACE conflicts with IF NOT EXISTS") }
+        expect(mut p, "not")?
+        expect(mut p, "exists")?
+    }
+    let name = std.text.ascii_lower_str(identifier(mut p)?)
+    let table = Batch {}
+    let aliases: Vec<str> = []
+    if eat(mut p, "(") {
+        // CTAS names are bare. In a schema declaration the first name
+        // is followed by its type.
+        if p.at + 1 < p.tokens.len() && p.tokens[p.at + 1].kind == .Symbol {
+            aliases = parse_names(mut p)?
+        } else {
+            table.columns = parse_table_columns(mut p)?
+        }
+    }
+    let query: Option<u64> = if table.columns.is_empty() {
+        expect(mut p, "as")?
+        .Some(parse_query(mut p)?)
+    } else { .None }
+    end_statement(p)?
+    if db.tables.contains(name) {
+        if optional { return Batch {} }
+        if !replace { fail .Bind("Table '$name' already exists") }
+    }
+    if query is .Some(id) {
+        table = run_query(db, mut p, id, params)?
+        qualify(mut table, "", aliases)?
+        for column in mut table.columns {
+            // Untyped NULL acquires a concrete type at the table boundary.
+            if column.ty is .Null { column.ty = .Int }
+        }
+    }
+    let count = table.rows
+    put_table(mut db, name, .Some(move table))?
+    Batch { changed: count }
+}
+
+priv fn parse_table_columns(mut p: Parser) -> Vec<Column> fails { Error } {
+    let columns: Vec<Column> = []
+    loop {
+        let name = identifier(mut p)?
+        let spelling = identifier(mut p)?
+        let ty = parse_type(spelling)?
+        let precision: Option<u8> = .None
+        if ty is .Decimal {
+            let (width, scale) = parse_decimal_type(mut p)?
+            precision = .Some(width)
+            ty = .Decimal(scale)
+        }
+        if spelling == "double" { let _ = eat(mut p, "precision") }
+        if ty is .Text && eat(mut p, "(") {
+            let _ = parse_count(mut p)?
+            expect(mut p, ")")?
+        }
+        let _ = eat(mut p, "null")
+        match peek(p) {
+            "primary" | "unique" | "not" | "check" | "references" | "constraint" =>
+                fail .Unsupported("Constraints on column '$name' are not supported"),
+            "default" | "generated" =>
+                fail .Unsupported("Default and generated expressions on '$name' are not supported"),
+            _ => (),
+        }
+        columns.push(Column { name: move name, ty, precision })
+        if !eat(mut p, ",") { break }
+    }
+    expect(mut p, ")")?
+    columns
+}
+
+priv fn parse_returning(mut p: Parser, table: Batch) -> Vec<Item> fails { Error } {
+    let items: Vec<Item> = if eat(mut p, "returning") { parse_items(mut p)? } else { [] }
+    end_statement(p)?
+    expand_stars(mut p.nodes, items, table)?
+}
+
+priv fn insert_rows(db: Database, mut p: Parser, mut table: Batch, params: [Value]) -> Batch
+    needs { std.sys.Fs } fails { Error } {
+    let names: Vec<str> = if eat(mut p, "(") { parse_names(mut p)? } else { [] }
+    let by_name = eat(mut p, "by") && !eat(mut p, "position")
+    if by_name {
+        expect(mut p, "name")?
+        if !names.is_empty() { fail .Syntax("BY NAME conflicts with an explicit column list") }
+    }
+    let query: Option<u64> = if eat(mut p, "default") {
+        expect(mut p, "values")?
+        .None
+    } else {
+        .Some(parse_query(mut p)?)
+    }
+    let items = parse_returning(mut p, table)?
+    let source = if query is .Some(id) { run_query(db, mut p, id, params)? } else { Batch { rows: 1 } }
+    let _ = check_batch_size(table.rows + source.rows, table.columns.len())?
+    if by_name {
+        for column in source.columns { names.push(column.name.clone()) }
+    }
+    let slots: Vec<Option<u64>> = Vec.filled(table.columns.len(), .None)
+    if !names.is_empty() {
+        for i in 0..names.len() {
+            let target = column_index(table, "", names[i])?
+            if slots[target].is_some() { fail .Bind("Duplicate insert column '${names[i]}'") }
+            slots[target] = .Some(i)
+        }
+    } else {
+        for i in 0..slots.len() { slots[i] = .Some(i) }
+    }
+    let width = if names.is_empty() { table.columns.len() } else { names.len() }
+    if query.is_some() && width != source.columns.len() {
+        fail .Bind("Expected $width columns but got ${source.columns.len()}")
+    }
+    for i in 0..slots.len() {
+        let ty = table.columns[i].ty
+        for row in 0..source.rows {
+            let value: Value = if query.is_some() && slots[i] is .Some(j) {
+                cast(source.columns[j].values[row], ty)?
+            } else { .Null }
+            table.columns[i].values.push(move value)
+        }
+    }
+    let start = table.rows
+    table.rows += source.rows
+    if items.is_empty() { return Batch { changed: source.rows } }
+    let rows: Vec<u64> = []
+    for row in start..table.rows { rows.push(row) }
+    let result = project(p.nodes, items, take_rows(table, rows), params)?
+    result.changed = source.rows
+    result
+}
+
+priv fn change_rows(mut p: Parser, mut table: Batch, command: str, params: [Value]) -> Batch fails { Error } {
+    let assignments: Vec<Option<u64>> = Vec.filled(table.columns.len(), .None)
+    if command == "update" {
+        expect(mut p, "set")?
+        loop {
+            let name = identifier(mut p)?
+            let target = column_index(table, "", name)?
+            if assignments[target].is_some() { fail .Bind("Duplicate assignment to '$name'") }
+            expect(mut p, "=")?
+            let id = parse_expr(mut p)?
+            let _ = infer(p.nodes, id, table, params)?
+            assignments[target] = .Some(id)
+            if !eat(mut p, ",") { break }
+        }
+    }
+    let filter: Option<u64> = if eat(mut p, "where") { .Some(parse_expr(mut p)?) } else { .None }
+    let items = parse_returning(mut p, table)?
+    let rows: Vec<u64> = []
+    if filter is .Some(id) {
+        rows = select_rows(p.nodes, id, table, params)?
+    } else {
+        for row in 0..table.rows { rows.push(row) }
+    }
+    let result = Batch {}
+    if command == "delete" {
+        if !items.is_empty() { result = project(p.nodes, items, take_rows(table, rows), params)? }
+        let kept: Vec<u64> = []
+        let next: u64 = 0
+        for row in 0..table.rows {
+            if next < rows.len() && row == rows[next] { next += 1 } else { kept.push(row) }
+        }
+        table = take_rows(table, kept)
+    } else {
+        // Every right-hand side reads the same original row, even for a swap.
+        let original = take_rows(table, rows)
+        for i in 0..assignments.len() {
+            let .Some(id) = assignments[i] else { continue }
+            let ty = table.columns[i].ty
+            for j in 0..rows.len() {
+                let value = eval(p.nodes, id, original, j, params)?
+                table.columns[i].values[rows[j]] = cast(value, ty)?
+            }
+        }
+        if !items.is_empty() { result = project(p.nodes, items, take_rows(table, rows), params)? }
+    }
+    result.changed = rows.len()
+    result
+}

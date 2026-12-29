@@ -1,0 +1,98 @@
+namespace bduck
+
+priv fn csv_text(data: [u8], field: csv.FieldSpan) -> str fails { Error } {
+    if field.quoting == .Escaped {
+        let bytes = std.bytes.Bytes.new()
+        csv.unescape_into(data, csv.Options {}, field.start, field.end, mut bytes)
+        return bytes.to_str() catch { e => fail .Invalid("CSV field is not UTF-8") }
+    }
+    std.text.from_utf8_slice(field.slice(data)) catch { e => fail .Invalid("CSV field is not UTF-8") }
+}
+
+priv fn csv_type(bytes: [u8]) -> Type {
+    if std.bytes.eq_ignore_ascii_case(bytes, 0, bytes.len(), "true")
+        || std.bytes.eq_ignore_ascii_case(bytes, 0, bytes.len(), "false") { return .Bool }
+    let integer: Option<i64> = try std.num.parse_i64_bytes(bytes)
+    if integer.is_some() { return .Int }
+    if (try std.num.parse_f64_bytes(bytes)).is_ok() { return .Real }
+    .Text
+}
+
+priv fn csv_value(data: [u8], field: csv.FieldSpan, ty: Type) -> Value fails { Error } {
+    let bytes = field.slice(data)
+    if bytes.is_empty() && field.quoting == .Plain { return .Null }
+    match ty {
+        .Null => .Null
+        .Bool => .Bool(std.bytes.eq_ignore_ascii_case(bytes, 0, bytes.len(), "true"))
+        .Int => .Int(std.num.parse_i64_bytes(bytes) catch { e => fail .Invalid("invalid CSV integer") })
+        .Real => .Real(std.num.parse_f64_bytes(bytes) catch { e => fail .Invalid("invalid CSV number") })
+        .Decimal => cast(.Text(csv_text(data, field)?), ty)?
+        .Text => .Text(csv_text(data, field)?)
+    }
+}
+
+priv fn read_csv(data: [u8], all_varchar: bool = false, projection: [str] = []) -> Batch fails { Error } {
+    let options = csv.Options { strict_quotes: true }
+    let cursor = csv.Cursor.new(csv.bom_len(data), 1)
+    let fields: Vec<csv.FieldSpan> = []
+    let header = cursor.next_row(data, options, mut fields) catch { e => fail .Invalid("CSV header: $e") }
+    let .Some(first) = header else { fail .Invalid("empty CSV") }
+    if fields.is_empty() { fail .Invalid("empty CSV header") }
+    let out = Batch {}
+    let names = std.BTreeSet.new<str>()
+    let selected = projected_names(projection)
+    let width = fields.len()
+    let indices: Vec<u64> = []
+    for i in 0..width {
+        let name = csv_text(data, fields[i])?
+        if name.is_empty() { name = "column$i" }
+        if !names.insert(std.text.ascii_lower_str(name)) { fail .Invalid("duplicate CSV column: $name") }
+        if !projection.is_empty() && !selected.contains(std.text.ascii_lower_str(name)) { continue }
+        indices.push(i)
+        out.columns.push(Column { name: move name, ty: if all_varchar { .Text } else { .Null } })
+    }
+
+    // Infer from all records before converting so mixed columns retain their original spelling.
+    while (cursor.next_row(data, options, mut fields) catch { e => fail .Invalid("CSV: $e") }) is .Some {
+        if fields.is_empty() {
+            if width == 1 { out.rows += 1 }
+            continue
+        }
+        if fields.len() != width {
+            fail .Invalid("CSV row ${out.rows + 2} has ${fields.len()} fields, expected $width")
+        }
+        out.rows += 1
+        if all_varchar { continue }
+        for i in 0..indices.len() {
+            let current = out.columns[i].ty
+            if current == .Text { continue }
+            let field = fields[indices[i]]
+            let bytes = field.slice(data)
+            if bytes.is_empty() && field.quoting == .Plain { continue }
+            let inferred = csv_type(bytes)
+            if current != .Null && current != inferred && (current == .Bool || inferred == .Bool) {
+                out.columns[i].ty = .Text
+            } else {
+                out.columns[i].ty = common_type(current, inferred)
+            }
+        }
+    }
+    let remaining = check_batch_size(out.rows, out.columns.len())?
+    for column in mut out.columns { column.values = Vec.with_capacity(out.rows) }
+    cursor = csv.Cursor.new(first.next, first.line)
+    while (cursor.next_row(data, options, mut fields) catch { e => fail .Invalid("CSV: $e") }) is .Some {
+        if fields.is_empty() {
+            if width == 1 && !indices.is_empty() { out.columns[0].values.push(.Null) }
+            continue
+        }
+        for i in 0..indices.len() {
+            let value = csv_value(data, fields[indices[i]], out.columns[i].ty)?
+            if value is .Text(s) {
+                if s.len() > remaining { fail .Limit("CSV exceeds the materialization limit") }
+                remaining -= s.len()
+            }
+            out.columns[i].values.push(move value)
+        }
+    }
+    out
+}

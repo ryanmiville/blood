@@ -1,0 +1,240 @@
+namespace bduck
+
+// BDUCK v2 is a checkpoint followed by transaction records. Each header is
+// the previous SHA-256 digest, a little-endian u32 payload size and a CRC32C
+// of both. A matching SHA-256 trailer over header and payload commits it.
+// The payload is a packed count and (table name, IPC file) pairs. An empty
+// IPC file in a transaction drops the named table.
+priv const CATALOG_MAGIC: [u8; 5] = ['B', 'D', 'U', 'C', 'K']
+priv const CATALOG_VERSION: u8 = 2
+priv const MAX_CATALOG_BYTES: u64 = arrow.DEFAULT_MAX_DECOMPRESSED_BYTES
+priv const RECORD_HEADER: u64 = 40
+priv const DIGEST_SIZE: u64 = 32
+
+@derive(Copy)
+priv enum RecordKind { Checkpoint, Commit }
+
+priv struct Journal {
+    priv checksum: [u8; 32],
+    priv end: u64,
+    priv entries: Map<str, (u64, u64)> = Map.new(),
+}
+
+priv fn decode_catalog(path: str, move bytes: Vec<u8>, identity: Option<std.sys.FileId> = .None)
+    -> Database fails { Error } {
+    let journal = recover(bytes)?
+    let db = Database { file: .Some(Backing { path: path.clone(), checksum: journal.checksum, identity }) }
+    let remaining = MAX_MATERIALIZED_BYTES
+    for i in 0..journal.entries.len() {
+        let (at, len) = journal.entries.values_view()[i]
+        let (layout, used) = inspect_arrow(bytes[at..at + len])?
+        charge_catalog(mut remaining, used)?
+        let table = Table { data: .Stored { at, len, layout: move layout }, used }
+        db.tables.insert(journal.entries.keys_view()[i].clone(), move table)
+    }
+    db.snapshot = move bytes
+    db
+}
+
+priv fn recover(bytes: [u8]) -> Journal fails { Error } {
+    let reader = bind.reader_with_limit(bytes, MAX_CATALOG_BYTES) catch {
+        bind.TooLarge => fail .Limit("Catalog exceeds $MAX_CATALOG_BYTES bytes"),
+    }
+    bind.expect_header(bytes, mut reader, CATALOG_MAGIC, CATALOG_VERSION) catch {
+        e => {
+            if e.at == CATALOG_MAGIC.len() && e.at < bytes.len() { fail .Unsupported("Unknown bduck catalog version") }
+            fail .Invalid("Expected a bduck catalog")
+        },
+    }
+    let start = reader.at
+    let journal = Journal { end: start, checksum: std.crypto.sha256(CATALOG_MAGIC) }
+    while journal.end < bytes.len() {
+        let at = journal.end
+        let tail = bytes[at..bytes.len()]
+        if at != start {
+            let prefix = std.num.min(tail.len(), DIGEST_SIZE)
+            if !std.bytes.eq(tail[0..prefix], journal.checksum[0..prefix]) {
+                fail .Invalid("Broken transaction chain at byte $at")
+            }
+        }
+        if tail.len() < RECORD_HEADER { break }
+        let crc = std.bytes.load_u32_le(tail, 36)
+        if std.hash.crc32c(tail[0..36]) != crc { fail .Invalid("Invalid record header at byte $at") }
+        let size = std.bytes.load_u32_le(tail, 32).to_u64()
+        let end = at + RECORD_HEADER + size
+        if size == 0 || end + DIGEST_SIZE > MAX_CATALOG_BYTES { fail .Invalid("Invalid record size at byte $at") }
+        if end > bytes.len() { break }
+        let digest = std.crypto.sha256(bytes[at..end])
+        let available = std.num.min(bytes.len() - end, DIGEST_SIZE)
+        if !std.bytes.eq(digest[0..available], bytes[end..end + available]) {
+            fail .Invalid("Invalid record checksum at byte $at")
+        }
+        if available < DIGEST_SIZE { break }
+        reader.at = at + RECORD_HEADER
+        let kind: RecordKind = if at == start { .Checkpoint } else { .Commit }
+        apply_record(bytes[0..end], mut reader, mut journal, kind) catch {
+            std.Malformed { at: offset } => fail .Invalid("Invalid catalog at byte $offset"),
+            _ => ?,
+        }
+        journal.checksum = digest
+        journal.end = end + DIGEST_SIZE
+    }
+    if journal.end == start { fail .Invalid("Missing or incomplete checkpoint") }
+    journal
+}
+
+priv fn apply_record(bytes: [u8], mut reader: bind.Reader, mut journal: Journal, kind: RecordKind)
+    fails { std.Malformed, Error } {
+    let count: u64 = bind.Pack.unpack(bytes, mut reader)?
+    let seen: Set<str> = Set.new()
+    for _ in 0..count {
+        let name: str = bind.Pack.unpack(bytes, mut reader)?
+        check_table_name(name)?
+        if !seen.insert(name.clone()) { fail .Invalid("Duplicate table '$name'") }
+        let (at, len) = bind.unpack_u8_span(bytes, mut reader)?
+        if len == 0 {
+            if kind is .Checkpoint { fail .Invalid("Invalid drop in checkpoint") }
+            let _ = journal.entries.remove(name)
+        } else {
+            journal.entries.insert(move name, (at, len))
+        }
+    }
+    bind.finished(bytes, reader)?
+}
+
+priv fn encode_record(db: Database, kind: RecordKind, previous: [u8; 32])
+    -> (Vec<u8>, [u8; 32]) fails { Error } {
+    let bytes: Vec<u8> = []
+    if kind is .Checkpoint {
+        bytes.push_bytes(CATALOG_MAGIC)
+        bytes.push(CATALOG_VERSION)
+    }
+    let start = bytes.len()
+    bytes.push_bytes(previous)
+    bytes.items.push_le(0, 8)
+    let names = if kind is .Checkpoint { db.tables.keys_view() } else { db.changed.items_view() }
+    bind.Pack.pack(names.len(), mut bytes.items)
+    let remaining = MAX_MATERIALIZED_BYTES
+    for table in db.tables.values_view() { charge_catalog(mut remaining, table.used)? }
+    for name in names {
+        bind.Pack.pack(name, mut bytes.items)
+        if db.tables.get_view(name) is .Some(table) {
+            match table.data {
+                .Duckdb => fail .Unsupported("Cannot append to a DuckDB checkpoint"),
+                .Stored { at, len, .. } => append_ipc(mut bytes, db.snapshot[at..at + len])?,
+                .Loaded(batch) => {
+                    let ipc = encode_arrow(batch)?
+                    let _ = inspect_arrow(ipc)?
+                    append_ipc(mut bytes, ipc)?
+                },
+            }
+        } else {
+            bind.pack_u8_vec([], mut bytes.items)
+        }
+    }
+    if bytes.len() + DIGEST_SIZE > MAX_CATALOG_BYTES { fail .Limit("Catalog exceeds $MAX_CATALOG_BYTES bytes") }
+    let size = bytes.len() - start - RECORD_HEADER
+    std.bytes.store_u32_le(mut bytes.items, start + 32, size.to_u32())
+    let crc = std.hash.crc32c(bytes[start..start + 36])
+    std.bytes.store_u32_le(mut bytes.items, start + 36, crc)
+    let digest = std.crypto.sha256(bytes[start..bytes.len()])
+    bytes.push_bytes(digest)
+    (move bytes, digest)
+}
+
+priv fn append_ipc(mut bytes: Vec<u8>, ipc: [u8]) fails { Error } {
+    if bytes.len() + ipc.len() + bind.varint_len(ipc.len()) + DIGEST_SIZE > MAX_CATALOG_BYTES {
+        fail .Limit("Catalog exceeds $MAX_CATALOG_BYTES bytes")
+    }
+    bind.Pack.pack(ipc.len(), mut bytes.items)
+    bytes.push_bytes(ipc)
+}
+
+// This failure crosses the publication boundary. A caller must never restore
+// the previous table or retry the same transaction as though nothing happened.
+priv struct Uncertain {
+    priv cause: std.sys.IoError,
+}
+
+priv fn save_catalog(mut db: Database, kind: RecordKind) needs { std.sys.Fs } fails { Error } {
+    let .Some(file) = db.file else { return }
+    let next = persist(db, file, kind) catch {
+        Uncertain { cause } => {
+            db.uncertain = true
+            db.transaction = .Idle
+            db.changed.clear()
+            fail .Io("Commit outcome uncertain for '${file.path}'. Reopen and verify before retrying: $cause")
+        },
+        std.sys.IoError { kind: failure, .. } => fail .Io("Cannot write '${file.path}': $failure"),
+        _ => ?,
+    }
+    db.file = .Some(move next)
+}
+
+priv fn persist(db: Database, file: Backing, kind: RecordKind) -> Backing
+    needs { std.sys.Fs } fails { Error, std.sys.IoError, Uncertain } {
+    let lock = std.sys.Fs.lock_path(file.path)?
+    defer lock.release()
+    let fd = std.sys.Fs.open(file.path, .ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .Exclusive)?
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) || stat.nlink != 1 { fail .Io("Expected a regular database with one link") }
+    let current = std.sys.Fs.read_regular_bounded_fd(fd, MAX_CATALOG_BYTES)?
+    let journal = recover(current)?
+    if file.identity.is_none() || stat.file_id() != file.identity || !std.bytes.eq(journal.checksum, file.checksum) {
+        fail .Io("Database changed since opening '${file.path}'. Reopen before writing")
+    }
+    if kind is .Commit {
+        let (record, checksum) = encode_record(db, .Commit, journal.checksum)?
+        if journal.end + record.len() <= MAX_CATALOG_BYTES {
+            // A previous opener may have seen a new directory entry before
+            // its directory sync completed. Confirm the name before appending.
+            sync_parent(file.path)?
+            if current.len() != journal.end {
+                std.sys.Fs.truncate(fd, journal.end)?
+                std.sys.Fs.sync(fd, .Stable)?
+            }
+            append_transaction(fd, journal.end, record)?
+            return Backing { path: file.path.clone(), checksum, identity: file.identity }
+        }
+    }
+    let (snapshot, checksum) = encode_record(db, .Checkpoint, journal.checksum)?
+    let staged = stage_file(file.path, snapshot)?
+    staged.commit_durable_staged(.Stable) catch {
+        e => {
+            if e.is_published() { fail Uncertain { cause: e.into_io_error() } }
+            fail e.into_io_error()
+        },
+    }
+    let next = std.sys.Fs.stat(file.path) catch { e => fail Uncertain { cause: move e } }
+    Backing { path: file.path.clone(), checksum, identity: next.file_id() }
+}
+
+priv fn write_record_part(fd: std.os.Fd, at: u64, bytes: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.write_at(fd, at, bytes)? != bytes.len() { fail std.sys.io_of(std.os.EIO, "") }
+}
+
+priv fn append_transaction(fd: std.os.Fd, at: u64, record: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError, Uncertain } {
+    let body = record.len() - DIGEST_SIZE
+    // The matching digest is the only commit marker. Until it is complete,
+    // cleanup may fail without exposing an uncommitted transaction on reopen.
+    {
+        errdefer { std.sys.Fs.truncate(fd, at) ?? () }
+        write_record_part(fd, at, record[0..body])?
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+    write_record_part(fd, at + body, record[body..record.len()]) catch {
+        e => {
+            // A provider can fail after writing the final byte. If the
+            // length is unknown, conservatively require a fresh open too.
+            let end = at + record.len()
+            if (std.sys.Fs.size(fd) ?? end) >= end { fail Uncertain { cause: move e } }
+            std.sys.Fs.truncate(fd, at) ?? ()
+            fail e
+        },
+    }
+    std.sys.Fs.sync(fd, .Stable) catch { e => fail Uncertain { cause: move e } }
+}

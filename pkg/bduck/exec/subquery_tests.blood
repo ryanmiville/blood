@@ -1,0 +1,101 @@
+namespace bduck
+
+test "scalar subqueries see outer CTEs, parameters and a nested aggregate" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query_params("""
+            WITH t(x) AS (VALUES (1), (2), (3))
+            SELECT x, (SELECT max(x) FROM t) + ? AS maximum
+            FROM t WHERE x > (SELECT min(x) FROM t) ORDER BY x
+            """, [.Int(4)])?
+        assert b.rows == 2
+        assert b.columns[0].values[0] is .Int(i) && i == 2
+        assert b.columns[1].values[1] is .Int(n) && n == 7
+        let nested = db.query("SELECT (SELECT (SELECT 8)) + 1")?
+        assert nested.columns[0].values[0] is .Int(n) && n == 9
+    }
+}
+
+test "empty scalar subqueries preserve the result type and EXISTS tests rows" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            SELECT (SELECT 'x' WHERE false), EXISTS (SELECT NULL, NULL),
+                   NOT EXISTS (SELECT 1 WHERE false), EXISTS (VALUES (1), (2))
+            """)?
+        assert b.columns[0].ty == .Text
+        assert b.columns[0].values[0] is .Null
+        for i in 1..4 { assert b.columns[i].values[0] is .Bool(v) && v }
+    }
+}
+
+test "IN subqueries preserve unknown misses and empty-set semantics" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            WITH t(x) AS (VALUES (NULL), (2), (2))
+            SELECT 2 IN (FROM t), 1 IN (SELECT x FROM t), 3 NOT IN (FROM t),
+                   NULL IN (FROM t), NULL IN (SELECT x FROM t WHERE false),
+                   NULL NOT IN (SELECT x FROM t WHERE false), '2' IN (SELECT x FROM t)
+            """)?
+        assert b.columns[0].values[0] is .Bool(v) && v
+        for i in 1..4 { assert b.columns[i].values[0] is .Null }
+        assert b.columns[4].values[0] is .Bool(v) && !v
+        assert b.columns[5].values[0] is .Bool(v) && v
+        assert b.columns[6].values[0] is .Bool(v) && v
+    }
+}
+
+test "a UNION scopes each subquery to its own branch" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            SELECT (SELECT 1) AS x UNION ALL SELECT (SELECT 2) UNION ALL SELECT (SELECT 3)
+            ORDER BY (SELECT 7)
+            """)?
+        assert b.rows == 3
+        for i in 0..3 { assert b.columns[0].values[i] is .Int(v) && v == i.to_i64() + 1 }
+    }
+}
+
+test "invalid subquery shapes, unbound outer references and forged calls fail" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let cases: Vec<str> = [
+            "SELECT (SELECT 1,2)", "SELECT (VALUES (1), (2))", "SELECT 2 IN (SELECT 1,2)",
+            "SELECT (SELECT t.x) FROM (VALUES (1)) t(x)", "SELECT \"scalar_subquery\"()",
+            "SELECT \"exists\"()", "SELECT \"in\"(1)", "SELECT EXISTS (1)",
+        ]
+        for sql in cases {
+            let result = try db.query(sql)
+            assert result.is_err()
+        }
+        let deep = "SELECT (".repeat(MAX_EXPR_DEPTH)
+        deep.push("SELECT 1")
+        deep.push(")".repeat(MAX_EXPR_DEPTH))
+        let result = try db.query(deep)
+        assert result is .Err(.Limit(_))
+    }
+}
+
+test "EXPLAIN lists expression subqueries without reading their data" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("EXPLAIN SELECT 1 IN (SELECT a FROM 'missing.csv'), EXISTS (SELECT 2)")?
+        let .Text(plan) = b.columns[1].values[0] else { fail Error.Invalid("Expected plan") }
+        assert plan.contains("1 IN (QUERY #0)")
+        assert plan.contains("EXISTS (QUERY #1)")
+        assert plan.contains("SCAN read_csv('missing.csv')")
+    }
+}
+
+test "EXISTS binds unused expressions without running their conversions" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("SELECT EXISTS (SELECT CAST('bad' AS INT)), EXISTS (SELECT 1 LIMIT 0)")?
+        assert b.columns[0].values[0] is .Bool(x) && x
+        assert b.columns[1].values[0] is .Bool(x) && !x
+        let bad = try db.query("SELECT EXISTS (SELECT absent)")
+        assert bad is .Err(.Bind(_))
+    }
+}

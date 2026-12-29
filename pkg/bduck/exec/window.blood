@@ -1,0 +1,321 @@
+namespace bduck
+
+/// Compare pre-evaluated sort keys. Explicit null placement is independent of direction.
+priv fn compare_order(order: [Sort], a: [Value], b: [Value]) -> Ordering fails { Error } {
+    for i in 0..order.len() {
+        let left_null = a[i] is .Null
+        let right_null = b[i] is .Null
+        if left_null && right_null { continue }
+        if left_null || right_null {
+            return if left_null == order[i].nulls_first { .Less } else { .Greater }
+        }
+        let result = compare(a[i], b[i])?
+        if result != .Equal { return if order[i].desc { result.reverse() } else { result } }
+    }
+    .Equal
+}
+
+priv struct WindowRow {
+    priv source: u64,
+    priv partition: str,
+    priv keys: Vec<Value>,
+}
+
+/// Stable sorting retains input order within ties. Source indexes scatter results back.
+priv fn window_rows(spec: Window, nodes: [Expr], input: Batch, params: [Value]) -> Vec<WindowRow> fails { Error } {
+    for id in spec.partition { let _ = infer(nodes, id, input, params)? }
+    for sort in spec.order { let _ = infer(nodes, sort.id, input, params)? }
+    for offset in frame_offsets(spec) {
+        let ty = infer(nodes, offset, input, params)?
+        if spec.frame is .Some(frame) && frame.unit == .Range {
+            if spec.order.len() != 1 { fail .Bind("RANGE offsets require one ORDER BY expression") }
+            let _ = numeric_type("RANGE", infer(nodes, spec.order[0].id, input, params)?)?
+            let _ = numeric_type("RANGE", ty)?
+        }
+    }
+    let rows: Vec<WindowRow> = Vec.with_capacity(input.rows)
+    for source in 0..input.rows {
+        let partition = ""
+        for id in spec.partition { partition.push(key(eval(nodes, id, input, source, params)?)) }
+        let keys: Vec<Value> = Vec.with_capacity(spec.order.len())
+        for sort in spec.order { keys.push(eval(nodes, sort.id, input, source, params)?) }
+        rows.push(WindowRow { source, partition: move partition, keys: move keys })
+    }
+    if !spec.partition.is_empty() || !spec.order.is_empty() {
+        rows.sort_by({ (a: WindowRow, b: WindowRow) -> Ordering =>
+            if a.partition != b.partition { a.partition.cmp(b.partition) }
+            else { compare_order(spec.order, a.keys, b.keys)? }
+        })?
+    }
+    rows
+}
+
+priv fn window_type(expr: Expr, nodes: [Expr], input: Batch, params: [Value]) -> Type fails { Error } {
+    let n = expr.args.len()
+    let name = expr.name.clone()
+    if expr.distinct { fail .Bind("DISTINCT requires an aggregate window function") }
+    let valid = match name {
+        "row_number" | "rank" | "dense_rank" | "percent_rank" | "cume_dist" => n == 0,
+        "ntile" | "first_value" | "last_value" => n == 1,
+        "nth_value" => n == 2,
+        "lag" | "lead" => n >= 1 && n <= 3,
+        _ => fail .Unsupported("Unknown window function '$name'"),
+    }
+    if !valid { fail .Bind("Wrong number of arguments to '$name'") }
+    if n == 0 {
+        return if name == "percent_rank" || name == "cume_dist" { .Real } else { .Int }
+    }
+    let ty = infer(nodes, expr.args[0], input, params)?
+    if name == "ntile" { return .Int }
+    if n >= 2 { let _ = infer(nodes, expr.args[1], input, params)? }
+    if n == 3 { return common_type(ty, infer(nodes, expr.args[2], input, params)?) }
+    ty
+}
+
+priv fn window_offset(expr: Expr, nodes: [Expr], input: Batch, row: u64, params: [Value]) -> Option<i64> fails { Error } {
+    if expr.args.len() < 2 { return .Some(1) }
+    let offset = eval(nodes, expr.args[1], input, row, params)?
+    let .Int(n) = cast(offset, .Int)? else { return .None }
+    .Some(n)
+}
+
+/// The first tiles each receive one extra row when the partition divides unevenly.
+priv fn window_tile(position: u64, size: u64, buckets: Value) -> Value fails { Error } {
+    let .Int(n) = cast(buckets, .Int)? else { return .Null }
+    if n <= 0 { fail .Invalid("NTILE requires a positive bucket count") }
+    let count = std.num.min(size, n.to_u64())
+    let width = size / count
+    let remainder = size % count
+    let large = remainder * (width + 1)
+    let tile = if position < large { position / (width + 1) }
+        else { remainder + (position - large) / width }
+    .Int((tile + 1).to_i64())
+}
+
+@derive(Copy, Eq)
+priv struct FrameSpan {
+    priv start: u64,
+    priv end: u64,
+}
+
+/// The end is exclusive. Shifting the current row's right edge for the end
+/// bound lets both bounds clip to the partition without signed arithmetic.
+priv fn frame_point(
+    bound: RowBound, base: u64, size: u64, nodes: [Expr], input: Batch, row: u64, params: [Value],
+) -> u64 fails { Error } {
+    let id = match bound {
+        .UnboundedPreceding => return 0,
+        .UnboundedFollowing => return size,
+        .Current => return base,
+        .Preceding(id) | .Following(id) => id,
+    }
+    let value = eval(nodes, id, input, row, params)?
+    let .Int(n) = cast(value, .Int)? else { fail .Invalid("Window offset cannot be NULL") }
+    if n < 0 { fail .Invalid("Window offset cannot be negative") }
+    if bound is .Preceding { return base.saturating_sub(n.to_u64()) }
+    std.num.min(size, base.saturating_add(n.to_u64()))
+}
+
+// Numeric RANGE offsets move in the direction of the ordering. Search for
+// the lower or upper edge so every row tied with the endpoint is included.
+priv fn range_point(
+    bound: RowBound, upper: bool, spec: Window, position: u64, peers: Peers,
+    rows: [WindowRow], nodes: [Expr], input: Batch, params: [Value],
+) -> u64 fails { Error } {
+    let edge = if upper { peers.end } else { peers.start }
+    let id = match bound {
+        .UnboundedPreceding => return 0,
+        .UnboundedFollowing => return rows.len(),
+        .Current => return edge,
+        .Preceding(id) | .Following(id) => id,
+    }
+    let offset = eval(nodes, id, input, rows[position].source, params)?
+    if offset is .Null || compare(offset, .Int(0))? == .Less { fail .Invalid("Expected a nonnegative RANGE offset") }
+    let current: view Value = rows[position].keys[0]
+    if current is .Null { return edge }
+    let op = if (bound is .Preceding) != spec.order[0].desc { "-" } else { "+" }
+    let target: Vec<Value> = [arithmetic(op, current, offset)?]
+    let lo: u64 = 0
+    let hi = rows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let order = compare_order(spec.order, rows[mid].keys, target)?
+        if order == .Less || (upper && order == .Equal) { lo = mid + 1 }
+        else { hi = mid }
+    }
+    lo
+}
+
+priv fn frame_span(
+    spec: Window, position: u64, peers: Peers, rows: [WindowRow], nodes: [Expr], input: Batch, params: [Value],
+) -> FrameSpan fails { Error } {
+    let .Some(frame) = spec.frame else { return FrameSpan { start: 0, end: peers.end } }
+    let row = rows[position].source
+    let (start, end) = match frame.unit {
+        .Range => (
+            range_point(frame.start, false, spec, position, peers, rows, nodes, input, params)?,
+            range_point(frame.end, true, spec, position, peers, rows, nodes, input, params)?,
+        ),
+        .Groups => {
+            let size = peers.boundaries.len() - 1
+            let start = frame_point(frame.start, peers.dense_rank - 1, size, nodes, input, row, params)?
+            let end = frame_point(frame.end, peers.dense_rank, size, nodes, input, row, params)?
+            (peers.boundaries[start], peers.boundaries[end])
+        },
+        .Rows => (
+            frame_point(frame.start, position, rows.len(), nodes, input, row, params)?,
+            frame_point(frame.end, position + 1, rows.len(), nodes, input, row, params)?,
+        ),
+    }
+    FrameSpan { start, end: std.num.max(start, end) }
+}
+
+priv fn window_target(expr: Expr, position: u64, size: u64, span: FrameSpan, offset: i64) -> Option<u64> {
+    if expr.name == "first_value" || expr.name == "last_value" {
+        if span.start == span.end { return .None }
+        return .Some(if expr.name == "first_value" { span.start } else { span.end - 1 })
+    }
+    if expr.name == "nth_value" {
+        if offset < 1 || offset.to_u64() > span.end - span.start { return .None }
+        return .Some(span.start + offset.to_u64() - 1)
+    }
+    let distance = offset.unsigned_abs()
+    if (expr.name == "lag") != (offset < 0) {
+        if distance > position { return .None }
+        return .Some(position - distance)
+    }
+    if distance >= size - position { return .None }
+    .Some(position + distance)
+}
+
+@derive(Copy)
+priv struct Peers {
+    priv start: u64,
+    priv end: u64,
+    priv dense_rank: u64,
+    priv boundaries: [u64],
+}
+
+priv fn window_value(
+    expr: Expr, spec: Window, peers: Peers, position: u64, rows: [WindowRow],
+    nodes: [Expr], input: Batch, params: [Value],
+) -> Value fails { Error } {
+    let size = rows.len()
+    let row = rows[position].source
+    match expr.name {
+        "row_number" => .Int((position + 1).to_i64()),
+        "rank" => .Int((peers.start + 1).to_i64()),
+        "dense_rank" => .Int(peers.dense_rank.to_i64()),
+        "percent_rank" => .Real(if size == 1 { 0.0 } else { peers.start.to_f64() / (size - 1).to_f64() }),
+        "cume_dist" => .Real(peers.end.to_f64() / size.to_f64()),
+        "ntile" => window_tile(position, size, eval(nodes, expr.args[0], input, row, params)?)?,
+        _ => {
+            let .Some(offset) = window_offset(expr, nodes, input, row, params)? else { return .Null }
+            let span = if expr.name == "lead" || expr.name == "lag" {
+                FrameSpan { start: 0, end: size }
+            } else { frame_span(spec, position, peers, rows, nodes, input, params)? }
+            if window_target(expr, position, size, span, offset) is .Some(target) {
+                return eval(nodes, expr.args[0], input, rows[target].source, params)?
+            }
+            if expr.args.len() == 3 { return eval(nodes, expr.args[2], input, row, params)? }
+            .Null
+        },
+    }
+}
+
+/// The default RANGE frame ends after the current peer group. With no ORDER BY
+/// the entire partition is one peer group.
+priv fn window_partition(
+    expr: Expr, spec: Window, aggregate: Option<Aggregate>, rows: [WindowRow],
+    nodes: [Expr], input: Batch, params: [Value], mut output: Column,
+) fails { Error } {
+    let state = Accumulator {}
+    let previous: Option<FrameSpan> = .None
+    let value: Value = .Null
+    let start: u64 = 0
+    let dense_rank: u64 = 0
+    // Only GROUPS needs random access to other peer groups. The final
+    // sentinel represents the exclusive end of the last group.
+    let boundaries: Vec<u64> = []
+    if spec.frame is .Some(frame) && frame.unit == .Groups {
+        boundaries.push(0)
+        for i in 1..rows.len() {
+            if compare_order(spec.order, rows[i - 1].keys, rows[i].keys)? != .Equal { boundaries.push(i) }
+        }
+        boundaries.push(rows.len())
+    }
+    while start < rows.len() {
+        let end = start + 1
+        dense_rank += 1
+        if !boundaries.is_empty() { end = boundaries[dense_rank] }
+        else {
+            while end < rows.len() && compare_order(spec.order, rows[start].keys, rows[end].keys)? == .Equal { end += 1 }
+        }
+        let peers = Peers { start, end, dense_rank, boundaries: boundaries.view_of() }
+        for i in start..end {
+            if aggregate is .Some(agg) {
+                let span = frame_span(spec, i, peers, rows, nodes, input, params)?
+                // Running frames reuse the accumulated prefix. A moving start
+                // or shrinking end requires a fresh state for this frame.
+                if previous != .Some(span) {
+                    let next = span.start
+                    if previous is .Some(old) {
+                        if old.start == span.start && old.end <= span.end { next = old.end }
+                        else { state = Accumulator {} }
+                    }
+                    for j in next..span.end { accumulate(mut state, agg, nodes, input, rows[j].source, params)? }
+                    value = finish_aggregate(state, agg)?
+                    previous = .Some(span)
+                }
+                output.values[rows[i].source] = value.clone()
+            } else {
+                let result = window_value(expr, spec, peers, i, rows, nodes, input, params)?
+                output.values[rows[i].source] = cast(result, output.ty)?
+            }
+        }
+        start = end
+    }
+}
+
+priv fn window_column(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> Column fails { Error } {
+    let expr: view Expr = nodes[id]
+    let .Some(spec) = expr.window else { fail .Bind("Expected a window specification") }
+    let aggregate: Option<Aggregate> = if is_aggregate(expr.name) {
+        .Some(plan_aggregate(nodes, id, input, params)?)
+    } else { .None }
+    let ty = if aggregate is .Some(agg) { agg.ty } else { window_type(expr, nodes, input, params)? }
+    let precision: Option<u8> = if aggregate is .Some(agg) { agg.precision } else { .None }
+    let output = Column { name: "", ty, precision, values: Vec.filled(input.rows, Value.Null) }
+    let rows = window_rows(spec, nodes, input, params)?
+    let start: u64 = 0
+    while start < rows.len() {
+        let end = start + 1
+        while end < rows.len() && rows[end].partition == rows[start].partition { end += 1 }
+        window_partition(expr, spec, aggregate, rows[start..end], nodes, input, params, mut output)?
+        start = end
+    }
+    output
+}
+
+/// Collect only expressions reachable from this projection. The arena also holds
+/// expressions from other SELECTs, whose column bindings belong to their own inputs.
+priv fn collect_windows(nodes: [Expr], id: u64, mut ids: Vec<u64>) {
+    if nodes[id].window is .Some {
+        if !ids.contains(id) { ids.push(id) }
+        return
+    }
+    if nodes[id].kind == .Column { return }
+    for arg in nodes[id].args { collect_windows(nodes, arg, mut ids) }
+}
+
+priv fn windows(mut nodes: Vec<Expr>, items: [Item], mut input: Batch, params: [Value]) fails { Error } {
+    let ids: Vec<u64> = []
+    for item in items { collect_windows(nodes, item.id, mut ids) }
+    for id in ids {
+        bind_expr(mut nodes, id, input)?
+        let index = input.columns.len()
+        let column = window_column(nodes, id, input, params)?
+        input.columns.push(move column)
+        nodes[id] = Expr { kind: .Column, name: nodes[id].name.clone(), args: [index] }
+    }
+}

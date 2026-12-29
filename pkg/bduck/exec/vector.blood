@@ -1,0 +1,540 @@
+namespace bduck
+
+priv const VECTOR_ROWS: u64 = 2048
+
+// Plan non-null BIGINT columns and broadcast operands once, then dispatch
+// each operation once per vector.
+@derive(Copy)
+priv enum IntOperand { Input(u64), Scalar(i64) }
+
+@derive(Copy)
+priv enum IntOp { Negate, Add(IntOperand), Subtract(IntOperand), Multiply(IntOperand), Remainder(i64) }
+
+priv struct IntProgram {
+    priv first: IntOperand = .Input(0),
+    priv ops: Vec<IntOp> = [],
+}
+
+priv fn int_operand(nodes: [Expr], id: u64, params: [Value]) -> Option<IntOperand> fails { Error } {
+    let expr: view Expr = nodes[id]
+    if expr.kind == .Column { return .Some(.Input(expr.args[0])) }
+    if expr.kind == .Literal && expr.value is .Int(n) { return .Some(.Scalar(n)) }
+    if expr.kind == .Param && params[parameter_index(expr, params)?] is .Int(n) { return .Some(.Scalar(n)) }
+    if expr.kind == .Unary && expr.name == "-" && nodes[expr.args[0]].kind == .Literal
+        && nodes[expr.args[0]].value is .Int(n) && n != std.i64.MIN {
+        return .Some(.Scalar(-n))
+    }
+    .None
+}
+
+priv fn int_program(nodes: [Expr], id: u64, params: [Value]) -> Option<IntProgram> fails { Error } {
+    let expr: view Expr = nodes[id]
+    if int_operand(nodes, id, params)? is .Some(first) { return .Some(IntProgram { first }) }
+    if !(expr.kind is .Binary | .Unary) { return .None }
+    let .Some(program) = int_program(nodes, expr.args[0], params)? else { return .None }
+    if expr.kind == .Unary {
+        if expr.name == "-" { program.ops.push(.Negate) }
+        else if expr.name != "+" { return .None }
+        return .Some(move program)
+    }
+    let .Some(rhs) = int_operand(nodes, expr.args[1], params)? else { return .None }
+    match expr.name {
+        "+" => program.ops.push(.Add(rhs)),
+        "-" => program.ops.push(.Subtract(rhs)),
+        "*" => program.ops.push(.Multiply(rhs)),
+        "%" => {
+            let .Scalar(n) = rhs else { return .None }
+            program.ops.push(.Remainder(n))
+        },
+        _ => return .None,
+    }
+    .Some(move program)
+}
+
+priv fn IntOperand.at(arg: IntOperand, input: [Vec<i64>], i: u64) -> i64 {
+    match arg { .Input(slot) => input[slot][i], .Scalar(n) => n }
+}
+
+priv fn evaluate_vector(
+    program: IntProgram, input: [Vec<i64>], n: u64, mut scratch: Vec<i64>,
+) -> [i64] from { input, scratch } fails { Error } {
+    if program.first is .Input(slot) && program.ops.is_empty() { return input[slot].view_of()[0..n] }
+    for i in 0..n { scratch[i] = program.first.at(input, i) }
+    for op in program.ops {
+        match op {
+            .Negate => {
+                for i in 0..n {
+                    scratch[i] = scratch[i].checked_neg() ?? fail .Invalid("Integer overflow in negation")
+                }
+            },
+            .Add(rhs) => {
+                for i in 0..n {
+                    scratch[i] = scratch[i].checked_add(rhs.at(input, i)) ?? fail .Invalid("Integer overflow in '+'")
+                }
+            },
+            .Subtract(rhs) => {
+                for i in 0..n {
+                    scratch[i] = scratch[i].checked_sub(rhs.at(input, i)) ?? fail .Invalid("Integer overflow in '-'")
+                }
+            },
+            .Multiply(rhs) => {
+                for i in 0..n {
+                    scratch[i] = scratch[i].checked_mul(rhs.at(input, i)) ?? fail .Invalid("Integer overflow in '*'")
+                }
+            },
+            .Remainder(divisor) => {
+                if divisor == 0 { fail .Invalid("Division by zero in '%'") }
+                if divisor == -1 {
+                    for i in 0..n { scratch[i] = 0 }
+                } else {
+                    for i in 0..n { scratch[i] = scratch[i] % divisor }
+                }
+            },
+        }
+    }
+    scratch.view_of()[0..n]
+}
+
+priv struct IntPredicate {
+    priv left: IntProgram,
+    priv right: IntProgram,
+    priv order: Ordering,
+    priv invert: bool,
+}
+
+priv fn plan_predicates(
+    nodes: [Expr], id: u64, params: [Value], mut predicates: Vec<IntPredicate>,
+) -> bool fails { Error } {
+    let expr: view Expr = nodes[id]
+    if expr.kind != .Binary { return false }
+    if expr.name == "and" {
+        for child in expr.args {
+            if !plan_predicates(nodes, child, params, mut predicates)? { return false }
+        }
+        return true
+    }
+    let order: Ordering = match expr.name {
+        "=" | "<>" => .Equal,
+        "<" | ">=" => .Less,
+        ">" | "<=" => .Greater,
+        _ => return false,
+    }
+    let invert = expr.name == "<>" || expr.name == ">=" || expr.name == "<="
+    let .Some(left) = int_program(nodes, expr.args[0], params)? else { return false }
+    let .Some(right) = int_program(nodes, expr.args[1], params)? else { return false }
+    predicates.push(IntPredicate { left: move left, right: move right, order, invert })
+    true
+}
+
+priv struct IntBatch {
+    priv input: Vec<Vec<i64>>,
+    priv left: Vec<i64> = Vec.filled(VECTOR_ROWS, 0),
+    priv right: Vec<i64> = Vec.filled(VECTOR_ROWS, 0),
+    priv groups: Vec<u64> = Vec.filled(VECTOR_ROWS, 0),
+}
+
+// Apply each conjunct to surviving rows only. Compacting after comparison
+// preserves order and avoids evaluating later operands on excluded rows.
+priv fn compact_vector(mut batch: IntBatch, rows: u64, predicates: [IntPredicate]) -> u64 fails { Error } {
+    let n = rows
+    for predicate in predicates {
+        if n == 0 { break }
+        let left = evaluate_vector(predicate.left, batch.input, n, mut batch.left)?
+        let right = evaluate_vector(predicate.right, batch.input, n, mut batch.right)?
+        let kept: u64 = 0
+        for i in 0..n {
+            if (left[i].cmp(right[i]) == predicate.order) != predicate.invert {
+                batch.groups[kept] = i
+                kept += 1
+            }
+        }
+        for column in mut batch.input {
+            for i in 0..kept { column[i] = column[batch.groups[i]] }
+        }
+        n = kept
+    }
+    n
+}
+
+@derive(Copy)
+priv struct IntState {
+    priv value: i64 = 0,
+    priv total: f64 = 0.0,
+}
+
+priv struct IntOutput {
+    priv program: IntProgram = IntProgram {},
+    priv aggregate: Option<Aggregate> = .None,
+    priv states: Vec<IntState> = [],
+}
+
+priv struct IntPlan {
+    priv predicates: Vec<IntPredicate> = [],
+    priv key: Option<IntProgram> = .None,
+    priv outputs: Vec<IntOutput> = [],
+    priv grouped: bool = false,
+    priv max_rows: Option<u64> = .None,
+    priv result: Batch = Batch {},
+}
+
+priv fn plan_vectors(nodes: [Expr], q: Query, schema: Batch, params: [Value]) -> Option<IntPlan> fails { Error } {
+    if q.having.is_some() || q.groups.len() > 1 { return .None }
+    // The general executor binds outer columns and skips unused EXISTS projections.
+    if q.receiver is .Some(receiver) && (q.filter.is_some() || receiver.kind == .Exists) { return .None }
+    // A physical INT64 can carry a scaled DECIMAL mantissa.
+    for column in schema.columns {
+        if column.ty != .Int { return .None }
+    }
+    let plan = IntPlan { grouped: needs_grouping(nodes, q) }
+    // The caller still applies OFFSET and LIMIT. Only an unordered projection
+    // can stop after this prefix without changing later query operations.
+    if !plan.grouped && !q.distinct && q.compound.is_none() && q.order.is_empty() && q.limit is .Some(limit) {
+        plan.max_rows = .Some(if limit == 0 { 0 } else { q.offset.saturating_add(limit) })
+    }
+    let bound = nodes.to_vec()
+    if q.filter is .Some(id) {
+        bind_expr(mut bound, id, schema)?
+        if !plan_predicates(bound, id, params, mut plan.predicates)? { return .None }
+    }
+    let items = expand_stars(mut bound, q.items, schema)?
+    for item in items {
+        bind_expr(mut bound, item.id, schema)?
+    }
+    let keys = group_keys(mut bound, q, schema)?
+    if keys.len() > 1 { return .None }
+    if !keys.is_empty() {
+        plan.key = int_program(bound, keys[0], params)?
+        if plan.key.is_none() { return .None }
+    }
+    for item in items {
+        let id = item.id
+        let expr: view Expr = bound[id]
+        let output = IntOutput {}
+        let ty: Type = .Int
+        if !plan.grouped {
+            let .Some(program) = int_program(bound, id, params)? else { return .None }
+            output.program = move program
+        } else if expr.kind == .Call && expr.window.is_none() && !expr.distinct && !expr.filtered && is_aggregate(expr.name) {
+            let agg = plan_aggregate(bound, id, schema, params)?
+            if !(agg.kind is .Count | .Sum | .Avg | .Min | .Max) { return .None }
+            if agg.arg is .Some(arg) {
+                let .Some(program) = int_program(bound, arg, params)? else { return .None }
+                output.program = move program
+            }
+            ty = agg.ty
+            output.aggregate = .Some(move agg)
+        } else if keys.is_empty() || !same_expr(bound, id, keys[0]) {
+            return .None
+        }
+        plan.outputs.push(move output)
+        plan.result.columns.push(Column { name: item.alias.clone(), ty })
+    }
+    .Some(move plan)
+}
+
+// Group numbers remain dense and stable between vectors. The global group
+// has a zero count even when no input vector reaches the reducer.
+priv struct IntGroups {
+    priv index: Map<i64, u64> = Map.new(),
+    priv counts: Vec<i64> = [],
+}
+
+priv fn IntGroups.intern(mut groups: IntGroups, key: i64) -> u64 {
+    if groups.index.lookup(key) is .Some(id) { return id }
+    let id = groups.counts.len()
+    groups.index.insert(key, id)
+    groups.counts.push(0)
+    id
+}
+
+priv fn index_vector(mut groups: IntGroups, keys: [i64], mut ids: Vec<u64>) {
+    for i in 0..keys.len() {
+        let id = groups.intern(keys[i])
+        groups.counts[id] += 1
+        ids[i] = id
+    }
+}
+
+priv fn reduce_vector(
+    kind: Reduction, input: [i64], ids: [u64], groups: u64, mut states: Vec<IntState>,
+) fails { Error } {
+    if kind == .Count { return }
+    let initial: i64 = if kind == .Min { std.i64.MAX } else if kind == .Max { std.i64.MIN } else { 0 }
+    if states.len() < groups {
+        states.reserve(groups - states.len())
+        while states.len() < groups { states.push(IntState { value: initial }) }
+    }
+    if kind == .Sum {
+        for i in 0..input.len() {
+            let id = ids[i]
+            states[id].value = states[id].value.checked_add(input[i]) ?? fail .Invalid("Integer overflow in '+'")
+        }
+    } else if kind == .Avg {
+        for i in 0..input.len() { states[ids[i]].total += input[i].to_f64() }
+    } else if kind == .Min {
+        for i in 0..input.len() {
+            let id = ids[i]
+            states[id].value = std.num.min(states[id].value, input[i])
+        }
+    } else if kind == .Max {
+        for i in 0..input.len() {
+            let id = ids[i]
+            states[id].value = std.num.max(states[id].value, input[i])
+        }
+    }
+}
+
+priv fn consume_vector(mut plan: IntPlan, mut groups: IntGroups, mut batch: IntBatch, n: u64) fails { Error } {
+    if plan.key is .Some(program) {
+        let keys = evaluate_vector(program, batch.input, n, mut batch.left)?
+        index_vector(mut groups, keys, mut batch.groups)
+        plan.result.rows = groups.counts.len()
+    } else if plan.grouped {
+        for i in 0..n { batch.groups[i] = 0 }
+        groups.counts[0] += n.to_i64()
+    } else {
+        plan.result.rows += n
+    }
+    let _ = check_batch_size(plan.result.rows, plan.outputs.len())?
+    for i in 0..plan.outputs.len() {
+        if plan.outputs[i].aggregate is .Some(agg) {
+            let values = evaluate_vector(plan.outputs[i].program, batch.input, n, mut batch.left)?
+            reduce_vector(agg.kind, values, batch.groups, plan.result.rows, mut plan.outputs[i].states)?
+        } else if !plan.grouped {
+            let values = evaluate_vector(plan.outputs[i].program, batch.input, n, mut batch.left)?
+            for x in values { plan.result.columns[i].values.push(.Int(x)) }
+        }
+    }
+}
+
+priv fn finish_vectors(mut plan: IntPlan, groups: IntGroups) fails { Error } {
+    for i in 0..plan.outputs.len() {
+        let output: view IntOutput = plan.outputs[i]
+        if output.aggregate is .Some(agg) {
+            for id in 0..groups.counts.len() {
+                let state = Accumulator { count: groups.counts[id] }
+                if state.count > 0 && agg.kind != .Count {
+                    state.value = .Int(output.states[id].value)
+                    state.total = output.states[id].total
+                }
+                plan.result.columns[i].values.push(finish_aggregate(state, agg)?)
+            }
+        } else {
+            for key in groups.index.keys_view() { plan.result.columns[i].values.push(.Int(key)) }
+        }
+    }
+}
+
+priv fn initial_groups(mut plan: IntPlan) -> IntGroups {
+    let groups = IntGroups {}
+    if plan.grouped && plan.key.is_none() {
+        groups.counts.push(0)
+        plan.result.rows = 1
+    }
+    groups
+}
+
+priv fn run_vector(mut plan: IntPlan, mut groups: IntGroups, mut batch: IntBatch, rows: u64) fails { Error } {
+    let n = compact_vector(mut batch, rows, plan.predicates)?
+    if plan.max_rows is .Some(limit) { n = std.num.min(n, limit - plan.result.rows) }
+    if n > 0 { consume_vector(mut plan, mut groups, mut batch, n)? }
+}
+
+priv fn IntPlan.full(plan: IntPlan) -> bool {
+    plan.max_rows is .Some(limit) && plan.result.rows == limit
+}
+
+priv struct IntPartition {
+    priv plan: IntPlan,
+    priv groups: IntGroups,
+}
+
+priv fn scan_partition(move plan: IntPlan, start: i64, step: i64, count: u64) -> IntPartition fails { Error } {
+    let groups = initial_groups(mut plan)
+    let batch = IntBatch { input: [Vec.filled(VECTOR_ROWS, 0)] }
+    let remaining = count
+    let value = start
+    while remaining > 0 && !plan.full() {
+        let rows = std.num.min(remaining, VECTOR_ROWS)
+        // The discarded successor of the last valid value may cross i64's bounds.
+        for i in 0..rows {
+            batch.input[0][i] = value
+            value = value.wrapping_add(step)
+        }
+        remaining -= rows
+        run_vector(mut plan, mut groups, mut batch, rows)?
+    }
+    IntPartition { plan: move plan, groups: move groups }
+}
+
+// A partition boundary can change the rounding of AVG, or hide an
+// intermediate overflow for a SUM that includes terms of both signs.
+priv fn partition_count(plan: IntPlan, seq: Sequence, threads: u64) -> u64 needs { std.tasks.Tasks } {
+    if threads < 2 || !plan.grouped || seq.count <= VECTOR_ROWS { return 1 }
+    let last = seq.start.wrapping_add(seq.step.wrapping_mul((seq.count - 1).to_i64()))
+    for output in plan.outputs {
+        if output.aggregate is .Some(agg) {
+            if agg.kind == .Avg { return 1 }
+            if agg.kind == .Sum {
+                if !output.program.ops.is_empty() { return 1 }
+                if output.program.first is .Input && std.num.min(seq.start, last) < 0 && std.num.max(seq.start, last) > 0 {
+                    return 1
+                }
+            }
+        }
+    }
+    let width = std.tasks.Tasks.width()
+    let vectors = (seq.count + VECTOR_ROWS - 1) / VECTOR_ROWS
+    std.num.min(threads, std.num.min(width, vectors))
+}
+
+priv fn merge_partition(mut plan: IntPlan, mut groups: IntGroups, part: IntPartition) fails { Error } {
+    let n = part.groups.counts.len()
+    if n == 0 || part.groups.counts[0] == 0 { return }
+    let ids: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let id = if plan.key.is_some() { groups.intern(part.groups.index.keys_view()[i]) } else { 0u64 }
+        groups.counts[id] += part.groups.counts[i]
+        ids.push(id)
+    }
+    plan.result.rows = groups.counts.len()
+    let _ = check_batch_size(plan.result.rows, plan.outputs.len())?
+    let values: Vec<i64> = Vec.with_capacity(n)
+    for i in 0..plan.outputs.len() {
+        let .Some(agg) = plan.outputs[i].aggregate else { continue }
+        if agg.kind == .Count { continue }
+        values.clear()
+        for state in part.plan.outputs[i].states { values.push(state.value) }
+        reduce_vector(agg.kind, values, ids, plan.result.rows, mut plan.outputs[i].states)?
+    }
+}
+
+priv fn scan_partitions(move plan: IntPlan, seq: Sequence, workers: u64) -> IntPartition needs { std.tasks.Tasks } fails { Error } {
+    let size = seq.count / workers
+    let extra = seq.count % workers
+    // Workers own disjoint contiguous ranges. Merging in source order
+    // preserves the first appearance of each group.
+    let results = std.tasks.run_workers<std.Result<IntPartition, Error>>(workers) { worker =>
+        let offset = size * worker + std.num.min(worker, extra)
+        let start = seq.start.wrapping_add(seq.step.wrapping_mul(offset.to_i64()))
+        let count = if worker < extra { size + 1 } else { size }
+        try scan_partition(plan.clone(), start, seq.step, count)
+    }
+    let groups = initial_groups(mut plan)
+    for result in move results {
+        match move result {
+            .Err(e) => fail move e,
+            .Ok(part) => merge_partition(mut plan, mut groups, part)?,
+        }
+    }
+    IntPartition { plan: move plan, groups: move groups }
+}
+
+/// Keep one typed vector and expression scratch per worker plus group state
+/// and output. Unsupported plans return before generating the first value.
+priv fn plan_sequence(nodes: [Expr], q: Query, params: [Value]) -> Option<(IntPlan, Sequence)> fails { Error } {
+    if q.sources.len() != 1 { return .None }
+    let source: view Source = q.sources[0]
+    if !source.function || !(source.name == "range" || source.name == "generate_series") { return .None }
+    let seq = sequence(nodes, source, params)?
+    let schema = Batch { columns: [Column { name: seq.name.clone(), qualifier: seq.qualifier.clone(), ty: .Int }] }
+    let .Some(plan) = plan_vectors(nodes, q, schema, params)? else { return .None }
+    .Some((move plan, move seq))
+}
+
+priv fn finish_partition(move out: IntPartition) -> Batch fails { Error } {
+    if out.plan.grouped { finish_vectors(mut out.plan, out.groups)? }
+    move out.plan.result
+}
+
+priv fn vector_query(nodes: [Expr], q: Query, params: [Value]) -> Option<Batch> fails { Error } {
+    let .Some((plan, seq)) = plan_sequence(nodes, q, params)? else { return .None }
+    .Some(finish_partition(scan_partition(move plan, seq.start, seq.step, seq.count)?)?)
+}
+
+/// Execute one integer SELECT over range or generate_series, without a database.
+/// Supports projections, comparisons joined by AND, a single group key and
+/// COUNT, SUM, MIN, MAX or AVG. Other plans fail with Unsupported.
+/// At most `threads` workers reduce disjoint partitions. Projections, AVG and
+/// sums whose sign can vary run serially to preserve arithmetic semantics.
+pub fn query_parallel(sql: str, params: [Value], threads: u64) -> Batch needs { std.tasks.Tasks } fails { Error } {
+    if threads == 0 { fail .Invalid("Expected at least one worker") }
+    let p = Parser { tokens: tokenize(sql)? }
+    let expected = parameter_count(p.tokens)?
+    if expected != params.len() { fail .Bind("Expected $expected parameters, received ${params.len()}") }
+    if peek(p) != "select" && peek(p) != "from" { fail .Unsupported("Expected one SELECT over range or generate_series") }
+    let id = parse_query(mut p)?
+    end_statement(p)?
+    while eat(mut p, ";") {}
+    if p.at != p.tokens.len() { fail .Syntax("Expected one statement") }
+    let q = p.queries[id].clone()
+    if q.compound.is_some() || !q.subqueries.is_empty() || !q.ctes.is_empty() {
+        fail .Unsupported("Expected a single sequence without nested queries")
+    }
+    let hidden = add_sort_keys(p.nodes, mut q)?
+    let .Some((plan, seq)) = plan_sequence(p.nodes, q, params)? else {
+        fail .Unsupported("Expected an integer projection or reduction over range or generate_series")
+    }
+    let workers = partition_count(plan, seq, threads)
+    let out = if workers > 1 { scan_partitions(move plan, seq, workers)? }
+        else { scan_partition(move plan, seq.start, seq.step, seq.count)? }
+    let result = finish_partition(move out)?
+    if q.distinct { result = distinct_rows(result, hidden) }
+    if q.order.is_empty() && q.limit.is_none() && q.offset == 0 { return move result }
+    resolve_order(mut p.nodes, mut q)
+    let sorted = provide { std.sys.Fs.Empty } { order_batch(p.nodes, q, result, params, Options {})? }
+    let width = sorted.columns.len() - hidden
+    sorted.columns.truncate(width)
+    sorted
+}
+
+/// Project and decode one row group at a time. Optional fields can use the
+/// same kernels until a validity mask shows that a nullable plan is needed.
+priv fn vector_parquet(
+    nodes: [Expr], q: Query, params: [Value], scan: ParquetPlan, read_group: (u64) -> Vec<parquet.Column> fails E,
+) -> Option<Batch> fails { Error, E } {
+    if q.sources.len() != 1 || scan.indices.is_empty() { return .None }
+    if !q.order.is_empty() || !q.groups.is_empty() || q.group_all {
+        for item in q.items {
+            if nodes[item.id].kind == .Star { return .None }
+        }
+    }
+    for index in scan.indices {
+        let leaf: view parquet.LeafColumn = scan.meta.leaves[index]
+        if leaf.phys_type != .Int64 || leaf.is_unsigned { return .None }
+    }
+    let .Some(plan) = plan_vectors(nodes, q, scan.schema, params)? else { return .None }
+    let groups = initial_groups(mut plan)
+    // A wide schema need not allocate a full vector per column for a tiny
+    // file. Bound scratch independently of the row group's decoded storage.
+    let lanes = std.num.min(VECTOR_ROWS, arrow.DEFAULT_MAX_DECOMPRESSED_BYTES / std.mem.size_of<i64>() / scan.indices.len())
+    if lanes == 0 { return .None }
+    let batch = IntBatch { input: [] }
+    for rg in 0..scan.meta.row_groups.len() {
+        if plan.full() { break }
+        let keep = parquet.row_group_can_match(scan.meta, rg, scan.preds) catch { e => fail .Invalid("Parquet: $e") }
+        if !keep { continue }
+        let columns = read_group(rg)?
+        let values: Vec<Vec<i64>> = []
+        for column in move columns {
+            if column.valid is .Some(mask) && mask.contains(false) { return .None }
+            let .Int64(xs) = move column.values else { return .None }
+            values.push(move xs)
+        }
+        let rows = scan.meta.row_groups[rg].num_rows.to_u64()
+        let at: u64 = 0
+        while at < rows && !plan.full() {
+            let n = std.num.min(rows - at, lanes)
+            if batch.input.is_empty() || batch.input[0].len() < n {
+                batch.input = Vec.filled(scan.indices.len(), Vec.filled(n, 0i64))
+            }
+            for i in 0..values.len() {
+                batch.input[i].items.copy_from_slice(0, values[i], at, n)
+            }
+            run_vector(mut plan, mut groups, mut batch, n)?
+            at += n
+        }
+    }
+    if plan.grouped { finish_vectors(mut plan, groups)? }
+    .Some(move plan.result)
+}

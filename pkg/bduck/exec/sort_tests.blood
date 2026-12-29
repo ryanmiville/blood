@@ -1,0 +1,115 @@
+namespace bduck
+
+test "DISTINCT compares visible values and orders by the first occurrence's hidden keys" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let ordered = db.query("SELECT DISTINCT i FROM (VALUES (1,9),(2,8),(1,7)) t(i,x) ORDER BY x")?
+        assert ordered.columns.len() == 1
+        assert ordered.rows == 2
+        assert ordered.columns[0].values[0] is .Int(2)
+        assert ordered.columns[0].values[1] is .Int(1)
+        let buckets = db.query("SELECT DISTINCT i%2 AS b FROM range(6)t(i) ORDER BY i DESC")?
+        assert buckets.columns.len() == 1
+        assert buckets.rows == 2
+        assert buckets.columns[0].values[0] is .Int(1)
+        assert buckets.columns[0].values[1] is .Int(0)
+        db.options.sort_rows = 1
+        db.options.scratch = "/"
+        let nullable = db.query("SELECT DISTINCT i FROM (VALUES (NULL,3),(1,2),(NULL,1),(2,NULL)) t(i,x) ORDER BY x DESC")?
+        assert nullable.rows == 3
+        assert nullable.columns[0].values[0] is .Null
+        assert nullable.columns[0].values[1] is .Int(1)
+        assert nullable.columns[0].values[2] is .Int(2)
+    }
+}
+
+priv fn sort_ids(tail: str, options: Options) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let input = Batch { rows: 7, columns: [
+        Column { name: "id", ty: .Int, values: [.Int(0), .Int(1), .Int(2), .Int(3), .Int(4), .Int(5), .Int(6)] },
+        Column { name: "score", ty: .Int, values: [.Int(1), .Int(2), .Null, .Int(3), .Int(1), .Int(2), .Null] },
+    ] }
+    let p = Parser { tokens: tokenize("SELECT * $tail")? }
+    let id = parse_query(mut p)?
+    assert p.at == p.tokens.len()
+    let batch = order_batch(p.nodes, p.queries[id], input, [], options)?
+    let ids: Vec<i64> = []
+    for value in batch.columns[0].values {
+        let .Int(n) = value else { fail .Invalid("Expected row id") }
+        ids.push(n)
+    }
+    ids
+}
+
+test "Top N keeps stable peers after OFFSET and only spills when its heap exceeds the budget" {
+    provide { std.sys.MemFs } {
+        let q = "ORDER BY Score DESC NULLS FIRST LIMIT 3 OFFSET 1"
+        assert sort_ids(q, Options { sort_rows: 4 })? == [6, 3, 1]
+        assert (try sort_ids(q, Options { sort_rows: 3 })) is .Err(.Limit)
+        assert sort_ids(q, Options { sort_rows: 2, scratch: "/" })? == [6, 3, 1]
+        assert sort_ids("ORDER BY 2, 1 DESC LIMIT 1", Options { sort_rows: 1 })? == [4]
+        assert sort_ids("ORDER BY 2 DESC", Options { scratch: "/missing" })? == [3, 1, 5, 0, 4, 2, 6]
+    }
+}
+
+test "OFFSET without sorting retains input order and invalid positions bind even at LIMIT zero" {
+    provide { std.sys.MemFs } {
+        let options = Options { sort_rows: 1 }
+        assert sort_ids("LIMIT 3 OFFSET 2", options)? == [2, 3, 4]
+        assert sort_ids("OFFSET 9223372036854775807", options)?.is_empty()
+        assert sort_ids("ORDER BY 1 LIMIT 0", options)?.is_empty()
+        assert (try sort_ids("ORDER BY 0", options)) is .Err(.Bind)
+        assert (try sort_ids("ORDER BY -1", options)) is .Err(.Bind)
+        assert sort_ids("ORDER BY -id LIMIT 1", options)? == [6]
+        assert (try sort_ids("ORDER BY 3 LIMIT 0", options)) is .Err(.Bind)
+        assert (try sort_ids("ORDER BY missing LIMIT 0", options)) is .Err(.Bind)
+    }
+}
+
+test "exclusive scratch creation preserves a conflicting file and cleanup runs on key failure" {
+    provide { std.sys.MemFs } {
+        let options = Options { sort_rows: 2, scratch: "/" }
+        let path = std.os.temp_name("/", "bduck", 0, 0)
+        std.sys.write_text(path, "keep")?
+        assert sort_ids("ORDER BY score * 2, 1 DESC", options)? == [4, 0, 5, 1, 3, 6, 2]
+        assert std.sys.Fs.list("/")?.len() == 1
+        assert (try sort_ids("ORDER BY id + 9223372036854775805", options)) is .Err(.Invalid)
+        assert std.sys.Fs.list("/")?.len() == 1
+        assert std.sys.Fs.read_text(path)? == "keep"
+        assert (try sort_ids("ORDER BY 1", Options { sort_rows: 1, scratch: "/missing" })) is .Err(.Io)
+    }
+}
+
+test "external sorting merges uneven runs and crosses scratch block boundaries on disk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bduck-sort")?
+        defer dir.close_quiet()
+        let values: Vec<Value> = []
+        for i in 0..2051 { values.push(.Int(i.to_i64())) }
+        let input = Batch { rows: 2051, columns: [Column { name: "id", ty: .Int, values: move values }] }
+        let nodes: Vec<Expr> = [Expr { kind: .Column, args: [0] }]
+        let q = Query { order: [Sort { id: 0, desc: true }], offset: 2 }
+        let result = order_batch(nodes, q, input, [], Options { sort_rows: 300, scratch: dir.path() })?
+        assert result.rows == 2049
+        for i in 0..result.rows {
+            assert result.columns[0].values[i] is .Int(n) && n == 2048 - i.to_i64()
+        }
+        assert std.sys.Fs.list(dir.path())?.is_empty()
+    }
+}
+
+test "the database orders projected aliases and parameters identically across heap and spill plans" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let sql = "SELECT i AS id, i % 3 AS bucket FROM range(8) t(i) ORDER BY bucket * ? DESC, 1 LIMIT 5 OFFSET 1"
+        let expected: Vec<i64> = [5, 1, 4, 7, 0]
+        for budget in 1..=6 {
+            db.options = Options { sort_rows: budget, scratch: "/" }
+            let result = db.query_params(sql, [.Int(2)])?
+            assert result.rows == expected.len()
+            for i in 0..result.rows {
+                assert result.columns[0].values[i] is .Int(n) && n == expected[i]
+            }
+        }
+        assert std.sys.Fs.list("/")?.is_empty()
+    }
+}

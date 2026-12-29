@@ -1,0 +1,107 @@
+namespace bduck
+
+test "a row-only scan preserves counts, aliases, joins, and empty inputs" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("counts.bduck")?
+        let _ = db.query("CREATE TABLE counts AS SELECT * FROM (VALUES (1,NULL),(2,5)) t(id, x)")?
+        for round in 0..2 {
+            if round == 1 { db = Database.open("counts.bduck")? }
+            assert db.query("SELECT count(*) FROM counts")?.columns[0].values[0] is .Int(2)
+            assert db.query("SELECT count(*) FROM counts a, counts b")?.columns[0].values[0] is .Int(4)
+            assert db.query("SELECT count(*) FROM counts WHERE false")?.columns[0].values[0] is .Int(0)
+            assert db.query("SELECT count(*) FROM counts WHERE x IS NOT NULL")?.columns[0].values[0] is .Int(1)
+            assert db.query("SELECT count(x),count(*) FROM counts")?.columns[0].values[0] is .Int(1)
+            assert db.query("SELECT 1 FROM counts a(k,v)")?.rows == 2
+            assert db.query("SELECT * FROM counts")?.columns.len() == 2
+            assert (try db.query("SELECT 1 FROM missing")).is_err()
+        }
+    }
+}
+
+test "script delimiters ignore quotes and comments and CTE scope ends with each statement" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let result = db.query("""
+            ;; CREATE TABLE t AS SELECT ';?' AS s; -- ? ;
+            WITH t AS (SELECT (SELECT 'different') AS s) SELECT * FROM t;
+            SELECT s AS "a;b" FROM t;;
+            """)?
+        assert result.columns[0].name == "a;b"
+        assert result.columns[0].values[0] is .Text(s) && s == ";?"
+        let shadow = db.query("WITH t(a) AS (SELECT 45) SELECT (SELECT a FROM t) AS v")?
+        assert shadow.columns[0].values[0] is .Int(n) && n == 45
+        assert (try db.query("SELECT a FROM t")).is_err()
+    }
+}
+
+test "bound calls check arity, script boundaries and transaction ownership before mutation" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE counter(n BIGINT); BEGIN")?
+        assert (try db.query_params("INSERT INTO counter VALUES (?); COMMIT", [.Int(1)])).is_err()
+        assert (try db.query_params("INSERT INTO counter VALUES (?)", [])).is_err()
+        assert (try db.query_params("INSERT INTO counter VALUES (2)", [.Int(3)])).is_err()
+        assert (try db.query_params("END", [])).is_err()
+        assert db.in_transaction()
+        assert db.query("FROM counter")?.rows == 0
+        assert db.query_params("INSERT INTO counter VALUES (?1), (?1);", [.Int(4)])?.changed == 2
+        let _ = db.query("ROLLBACK")?
+        assert db.query("FROM counter")?.rows == 0
+    }
+}
+
+test "sort keys outside the select list cannot appear as positions or escape into the output" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let top = db.query("SELECT i*i AS sq FROM range(10) t(i) ORDER BY i DESC LIMIT 4 OFFSET 1")?
+        assert top.rows == 4 && top.columns.len() == 1
+        assert top.columns[0].values[0] is .Int(n) && n == 64
+        assert top.columns[0].values[3] is .Int(n) && n == 25
+        let result = db.query("SELECT i+1 AS v FROM (VALUES (2),(NULL),(4)) t(i) ORDER BY i NULLS FIRST")?
+        assert result.columns[0].values[0] is .Null
+        assert result.columns[0].values[1] is .Int(n) && n == 3
+        assert (try db.query("SELECT i*i FROM range(10) t(i) ORDER BY i, 2")).is_err()
+        assert (try db.query("SELECT i FROM range(4) t(i) ORDER BY -1")).is_err()
+    }
+}
+
+test "sequence endpoints near the signed integer limits terminate exactly" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let top = db.query("FROM generate_series(9223372036854775806,9223372036854775807)")?
+        assert top.rows == 2 && top.columns[0].values[1] is .Int(n) && n == std.i64.MAX
+        let down = db.query("FROM range(20,10,-3)")?
+        assert down.rows == 4 && down.columns[0].values[3] is .Int(n) && n == 11
+        assert db.query("FROM range(20,10)")?.rows == 0
+        assert (try db.query("FROM range(1,2,0)")).is_err()
+    }
+}
+
+test "a decimal declaration survives a reopen and limits later writes" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("prices.bduck")?
+        let _ = db.query("CREATE TABLE prices(v DECIMAL(5,2)); INSERT INTO prices VALUES (123.456)")?
+        let reopened = Database.open("prices.bduck")?
+        assert (try reopened.query("INSERT INTO prices VALUES (1000)")).is_err()
+        let result = reopened.query("SELECT v, v::DECIMAL(7,4), -v FROM prices")?
+        assert result.rows == 1 && result.columns[0].precision == .Some(5u8)
+        assert result.columns[1].name == "CAST(v AS DECIMAL(7,4))"
+        assert result.columns[1].values[0].format() == "123.4600"
+        assert result.columns[2].precision == .Some(5u8)
+    }
+}
+
+test "importing CSV as text preserves leading zeros and permits explicit date validation" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("days.csv", b"code,d\n0007,2000-02-29\n0009,1900-02-29\n")?
+        let db = Database.memory()
+        let result = db.query_params("""
+            SELECT code, extract(year FROM try_cast(d AS DATE)) AS y
+            FROM read_csv(?, all_varchar=true) ORDER BY code
+            """, [.Text("days.csv")])?
+        assert result.columns[0].values[0] is .Text(s) && s == "0007"
+        assert result.columns[1].values[0] is .Int(n) && n == 2000
+        assert result.columns[1].values[1] is .Null
+        assert (try db.query("SELECT DATE '1900-02-29'")).is_err()
+    }
+}

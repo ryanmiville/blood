@@ -160,7 +160,7 @@ On macOS, `ui` needs Xcode Command Line Tools 16.3 or newer. On Linux, it needs 
 
 ### SQL
 
-`sql` maps query results to structs. This example uses `bsqlite`, a SQLite implementation written in Blood. There is also a PostgreSQL client. To use it in a project, [add the packages](docs/guide/packages.md) `sql` and `sql.sqlite`.
+`sql` maps query results to structs. This example uses `bsqlite`, a SQLite implementation written in Blood. To run it in a project, [add the packages](docs/guide/packages.md) `sql` and `sql.sqlite`.
 
 ```rust
 @derive(sql.Row)
@@ -179,6 +179,8 @@ test "find orders over 100" {
     }
 }
 ```
+
+For PostgreSQL, use [`sql.pg`](pkg/sql/pg/). For analytical queries, [`sql.duckdb`](pkg/sql/duckdb/) uses [`bduck`](pkg/bduck/), an early columnar engine that supports a subset of DuckDB SQL. It reads CSV, Parquet and Arrow data and stores databases in its own format.
 
 ### HTTP and JSON
 
@@ -210,7 +212,7 @@ test "get a user" {
 | Area | Packages |
 |---|---|
 | Apps and terminals | [`ui`](pkg/ui/), [`tui`](pkg/tui/), [`terminal`](pkg/terminal/), [`vt`](pkg/vt/), [`motion`](pkg/motion/) |
-| Databases | [`sql`](pkg/sql/), [`bsqlite`](pkg/bsqlite/), [`pg`](pkg/pg/), [`redis`](pkg/redis/), [`kv`](pkg/kv/) |
+| Databases | [`sql`](pkg/sql/), [`bduck`](pkg/bduck/), [`bsqlite`](pkg/bsqlite/), [`pg`](pkg/pg/), [`redis`](pkg/redis/), [`kv`](pkg/kv/) |
 | Networking and monitoring | [`http`](pkg/http/), [`grpc`](pkg/grpc/), [`jsonrpc`](pkg/jsonrpc/), [`otel`](pkg/otel/), [`metrics`](pkg/metrics/) |
 | Data formats | [`toml`](pkg/toml/), [`yaml`](pkg/yaml/), [`csv`](pkg/csv/), [`cbor`](pkg/cbor/), [`msgpack`](pkg/msgpack/), [`proto`](pkg/proto/), [`md`](pkg/md/) |
 | Compression and archives | [`std.compress`](std/compress/) (deflate, gzip, zstd), [`lz4`](pkg/lz4/), [`xz`](pkg/xz/), [`snappy`](pkg/snappy/), [`zip`](pkg/zip/), [`tar`](pkg/tar/) |

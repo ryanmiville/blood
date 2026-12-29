@@ -1,0 +1,132 @@
+namespace bduck
+
+test "string offsets count Unicode code points and lengths may be negative" {
+    let text = Value.Text("a🍎éz")
+    assert scalar("length", [text.clone()])? is .Int(4)
+    assert scalar("strlen", [text.clone()])? is .Int(8)
+    assert scalar("substr", [text.clone(), .Int(-3), .Int(2)])?.format() == "🍎é"
+    assert scalar("substring", [text.clone(), .Int(4), .Int(-2)])?.format() == "🍎é"
+    assert scalar("right", [text.clone(), .Int(-1)])?.format() == "🍎éz"
+    assert scalar("strpos", [text.clone(), .Text("é")])? is .Int(3)
+    assert scalar("reverse", [text.clone()])?.format() == "zé🍎a"
+    assert scalar("substr", [text.clone(), .Int(std.i64.MAX), .Int(2)])?.format() == ""
+}
+
+test "null handling distinguishes concatenation, selection and ordinary functions" {
+    assert scalar("concat_ws", [.Text("/"), .Text("a"), .Null, .Text(""), .Int(3)])?.format() == "a//3"
+    assert scalar("concat_ws", [.Null, .Text("a")])? is .Null
+    assert scalar("lower", [.Null])? is .Null
+    assert scalar("nullif", [.Int(4), .Real(4.0)])? is .Null
+    assert scalar("greatest", [.Null, .Int(2), .Real(1.0)])? is .Real(x) && x == 2.0
+    assert scalar("least", [.Null, .Null])? is .Null
+    assert scalar_type("coalesce", [.Null, .Int, .Real])? == .Real
+    assert scalar_type("if", [.Bool, .Null, .Text])? == .Text
+}
+
+test "text scalars preserve graphemes, honor Unicode space separators and split empty delimiters" {
+    assert scalar("reverse", [.Text("á🤷‍♀️b")])?.format() == "b🤷‍♀️á"
+    assert scalar("upper", [.Text("Straße")])?.format() == "STRAẞE"
+    assert scalar("trim", [.Text("  a　")])?.format() == "a"
+    assert scalar("trim", [.Text(" \ta\t ")])?.format() == "\ta\t"
+    assert scalar("trim", [.Text(" a "), .Text(" ")])?.format() == " a "
+    assert scalar("split_part", [.Text("a🍎é"), .Text(""), .Int(-2)])?.format() == "🍎"
+    assert scalar("split_part", [.Text("abc"), .Text(""), .Int(0)])?.format() == ""
+    assert scalar("split_part", [.Text("abc"), .Text(""), .Int(4)])?.format() == ""
+    assert scalar("unicode", [.Text("")])? is .Int(-1)
+    assert scalar("ascii", [.Text("")])? is .Int(0)
+    assert scalar("substring", [.Text("abc"), .Int(0), .Int(2)])?.format() == "a"
+    assert scalar("substring", [.Text("abc"), .Int(-5), .Int(4)])?.format() == "ab"
+}
+
+test "rounding preserves integers and handles ties and overflow" {
+    assert scalar("abs", [.Int(-4)])? is .Int(4)
+    assert scalar("round", [.Int(-25), .Int(-1)])? is .Int(-30)
+    assert scalar("round_even", [.Int(-25), .Int(-1)])? is .Int(-20)
+    assert scalar("round", [.Real(2.5)])? is .Real(x) && x == 3.0
+    assert scalar("sqrt", [.Int(9)])? is .Real(y) && y == 3.0
+    assert (try scalar("abs", [.Int(std.i64.MIN)])).is_err()
+    assert (try scalar("round", [.Int(std.i64.MAX), .Int(-19)])).is_err()
+    assert (try scalar("sqrt", [.Int(-1)])).is_err()
+    assert (try scalar_type("sqrt", [.Text])).is_err()
+}
+
+test "decimal scalars retain exact digits, scale and precision across negative ties" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE amounts(x DECIMAL(8,2))")?
+        let _ = db.query("INSERT INTO amounts VALUES (-2.45), (2.55), (NULL)")?
+        let b = db.query("""
+            SELECT abs(x), floor(x), ceil(x), trunc(x), round(x), round(x, 1),
+                   round(x, 5), round(x, -1), round_even(x, 1), roundbankers(x, 1)
+            FROM amounts
+            """)?
+        let expected: Vec<str> = ["2.45", "-3", "-2", "-2", "-2", "-2.5", "-2.45", "0", "-2.4", "-2.4"]
+        let scales: Vec<u8> = [2, 0, 0, 0, 0, 1, 2, 0, 1, 1]
+        for i in 0..expected.len() {
+            let column = b.columns[i]
+            assert column.ty == .Decimal(scales[i])
+            assert column.precision == .Some(8)
+            assert column.values[0].format() == expected[i]
+            assert column.values[2] is .Null
+        }
+        assert b.columns[5].values[1].format() == "2.6"
+        assert b.columns[8].values[1].format() == "2.6"
+        let large = db.query("SELECT abs(-9007199254740993.01), round(999::decimal(3), -2), round(99.99, 1)")?
+        assert large.columns[0].values[0].format() == "9007199254740993.01"
+        assert large.columns[1].values[0].format() == "1000"
+        assert large.columns[1].precision == .Some(4)
+        assert large.columns[2].values[0].format() == "100.0"
+    }
+}
+
+test "decimal rounding resolves constant places on empty input and checks overflow" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query_params("select round(1.235::decimal(8,3), ? + 1) where false", [.Int(1)])?
+        assert b.rows == 0
+        assert b.columns[0].ty == .Decimal(2)
+        assert b.columns[0].precision == .Some(8)
+        assert (try db.query("select round(2.55, n) from (values (1)) t(n)")) is .Err(.Bind)
+        assert (try db.query("select round(2.55, 1.5)")) is .Err(.Bind)
+        assert (try db.query("select round_even(2.55)")) is .Err(.Bind)
+        assert (try db.query("select round(2.55, 2147483648)")) is .Err(.Invalid)
+    }
+    assert (try scalar("round", [.Decimal(decimal.Decimal.MAX), .Int(-1)])) is .Err(.Invalid)
+    assert (try scalar("round", [.Decimal(decimal.Decimal.MIN), .Int(-29)])) is .Err(.Invalid)
+    assert scalar("round", [.Decimal(decimal.Decimal.MAX), .Int(std.i64.MIN)])?.format() == "0"
+    let half = decimal.Decimal.parse_exact("5000000000000000000000000000.0")?
+    assert scalar("round", [.Decimal(half), .Int(-28)])?.format() == "10000000000000000000000000000"
+    assert scalar("round_even", [.Decimal(half), .Int(-28)])?.format() == "0"
+}
+
+test "calendar functions respect leap days and ISO year boundaries" {
+    assert scalar("make_date", [.Int(2024), .Int(2), .Int(29)])?.format() == "2024-02-29"
+    assert scalar("last_day", [.Text("2024-02-01")])?.format() == "2024-02-29"
+    assert scalar("date_trunc", [.Text("quarter"), .Text("2024-06-15")])?.format() == "2024-04-01 00:00:00"
+    assert scalar("date_diff", [.Text("month"), .Text("2023-12-31"), .Text("2024-01-01")])? is .Int(1)
+    assert scalar("week", [.Text("2021-01-01")])? is .Int(53)
+    assert scalar("isoyear", [.Text("2021-01-01")])? is .Int(2020)
+    assert scalar("dayofweek", [.Text("1969-12-28")])? is .Int(0)
+    assert (try scalar("year", [.Text("2023-02-29")])).is_err()
+    assert scalar("date_part", [.Text("epoch"), .Text("1969-12-31")])? is .Real(s) && s == -86400.0
+    assert scalar("date_part", [.Text("julian"), .Text("2024-02-29")])? is .Real(j) && j == 2460370.0
+    assert scalar("date_part", [.Text("weekday"), .Text("2024-02-29")])? is .Int(4)
+    assert scalar("date_diff", [.Text("weeks"), .Text("2024-01-07"), .Text("2024-01-08")])? is .Int(0)
+    assert scalar("date_diff", [.Text("months"), .Text("2024-02-29"), .Text("2023-02-28")])? is .Int(-12)
+    assert scalar("yearweek", [.Text("2021-01-01")])? is .Int(202053)
+    assert scalar("day", [.Text(" 2024/2/29 ")])? is .Int(29)
+    assert scalar("month", [.Text("2024-02-29 00:00:00")])? is .Int(2)
+    assert (try scalar("month", [.Text("2024-02-29 25:90:01")])).is_err()
+    assert scalar("make_date", [.Int(0), .Int(2), .Int(29)])?.format() == "0001-02-29 (BC)"
+    assert scalar("year", [.Text("0002-01-01 (BC)")])? is .Int(-1)
+    assert scalar("yearweek", [.Text("0000-01-01")])? is .Int(-152)
+    assert scalar("make_date", [.Int(5881580), .Int(7), .Int(10)])?.format() == "5881580-07-10"
+    assert (try scalar("make_date", [.Int(5881580), .Int(7), .Int(11)])).is_err()
+    assert (try scalar("date_diff", [.Text("microseconds"), .Text("0001-01-01"), .Text("5881580-07-10")])).is_err()
+}
+
+test "invalid arity and excessive repeat sizes fail before indexing or allocation" {
+    assert (try scalar("substr", [.Text("abc")])).is_err()
+    assert (try scalar_type("pi", [.Int])).is_err()
+    assert (try scalar("repeat", [.Text("abc"), .Int(std.i64.MAX)])).is_err()
+}

@@ -1,0 +1,96 @@
+namespace bduck
+
+@derive(Copy, Eq)
+priv enum Quantifier { Scalar, Exists, In }
+
+@derive(Copy)
+priv struct Subquery {
+    priv node: u64,
+    priv query: u64,
+    priv kind: Quantifier,
+}
+
+priv struct Membership {
+    priv column: Column,
+    priv keys: Set<str> = Set.new(),
+    priv has_null: bool = false,
+}
+
+priv fn membership_index(move column: Column) -> Membership {
+    let result = Membership { column: move column }
+    for value in result.column.values {
+        if value is .Null { result.has_null = true }
+        else { let _ = result.keys.insert(key(value)) }
+    }
+    result
+}
+
+priv fn matches_member(members: Membership, value: Value) -> Value fails { Error } {
+    // Even NULL IN (an empty set) is FALSE. A NULL in a nonempty RHS
+    // makes a miss unknown, but cannot override an actual match.
+    if members.column.values.is_empty() { return .Bool(false) }
+    if value is .Null { return .Null }
+    if type_of(value) == members.column.ty {
+        if members.keys.contains(key(value)) { return .Bool(true) }
+    } else {
+        // Compare through SQL coercion when the two operands differ in type.
+        for candidate in members.column.values {
+            if !(candidate is .Null) && compare(value, candidate)? is .Equal { return .Bool(true) }
+        }
+    }
+    if members.has_null { .Null } else { .Bool(false) }
+}
+
+// An empty scalar subquery is a typed NULL. Keep a cast around the
+// constant so GROUP BY and ORDER BY cannot mistake it for an ordinal.
+priv fn scalar_result(mut p: Parser, column: Column) -> Expr fails { Error } {
+    if column.values.len() > 1 { fail .Invalid("Scalar subquery returned more than one row") }
+    let value = column.values.get_cloned(0) ?? .Null
+    let literal = Expr { kind: .Literal, value: move value }
+    let name: str = match column.ty {
+        .Null => return move literal
+        .Decimal(scale) => {
+            let arg = append_expr(mut p, move literal)?
+            return Expr { kind: .Cast, name: "decimal", scale: .Some(scale), precision: .Some(28), args: [arg], height: 2 }
+        }
+        .Bool => "boolean"
+        .Int => "bigint"
+        .Real => "double"
+        .Text => "varchar"
+    }
+    let arg = append_expr(mut p, move literal)?
+    Expr { kind: .Cast, name: move name, args: [arg], height: 2 }
+}
+
+priv fn lower_subqueries(db: Database, mut p: Parser, mut q: Query, params: [Value], mut scope: Vec<Relation>, depth: u64)
+    needs { std.sys.Fs } fails { Error } {
+    if q.subqueries.is_empty() { return }
+    // Derive the output labels before replacing a subquery with its value.
+    for item in mut q.items {
+        if item.alias.is_empty() && p.nodes[item.id].kind != .Star {
+            item.alias = expr_name(p.nodes, item.id)
+        }
+    }
+    for subquery in q.subqueries {
+        p.queries[subquery.query].receiver = .Some(subquery)
+        let result = execute_query(db, mut p, subquery.query, params, mut scope, depth + 1)?
+        let pending = std.mem.take(mut p.nodes[subquery.node].probe)
+        if move pending is .Some(probe) {
+            let indexed = index_probe(probe.take(), move result)?
+            p.nodes[subquery.node].probe = .Some(Box.new(move indexed))
+            continue
+        }
+        if subquery.kind == .Exists {
+            p.nodes[subquery.node] = Expr { kind: .Literal, value: .Bool(result.rows != 0) }
+            continue
+        }
+        if result.columns.len() != 1 { fail .Bind("Scalar and IN subqueries require exactly one column") }
+        if subquery.kind == .Scalar {
+            let scalar = scalar_result(mut p, result.columns[0])?
+            p.nodes[subquery.node] = move scalar
+        } else {
+            let column = result.columns.pop() ?? fail .Invalid("Missing subquery column")
+            p.nodes[subquery.node].members = .Some(Box.new(membership_index(move column)))
+        }
+    }
+}

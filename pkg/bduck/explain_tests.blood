@@ -1,0 +1,55 @@
+namespace bduck
+
+test "logical plans retain operator order, joins and source names without executing scans" {
+    let p = parsed_query("""
+        SELECT d.zone, sum(s.cost) AS total
+        FROM 'missing.parquet' s LEFT JOIN dept d ON s.dept = d.id
+        WHERE s.cost > 10 GROUP BY d.zone HAVING sum(s.cost) > 100
+        ORDER BY total DESC LIMIT 5 OFFSET 2
+        """)?
+    let batch = explain(p, 0)
+    assert batch.rows == 1
+    assert batch.columns[0].name == "explain_key"
+    assert batch.columns[0].values[0] is .Text(k) && k == "logical_plan"
+    let .Text(plan) = batch.columns[1].values[0] else { fail Error.Invalid("expected plan text") }
+    assert plan.contains("SCAN read_parquet('missing.parquet') AS s")
+    assert plan.contains("LEFT JOIN dept AS d ON (s.dept = d.id)")
+    assert plan.contains("FILTER (s.cost > 10)\n  AGGREGATE GROUP BY d.zone")
+    assert plan.contains("HAVING (sum(s.cost) > 100)\n  PROJECTION d.zone, sum(s.cost) AS total")
+    assert plan.contains("ORDER BY total DESC\n  LIMIT 5\n  OFFSET 2")
+}
+
+test "logical plans include CTEs, window keys and both UNION inputs" {
+    let p = parsed_query("""
+        WITH t AS (SELECT 2 AS a)
+        SELECT row_number() OVER (PARTITION BY a ORDER BY a DESC NULLS FIRST) FROM t
+        UNION ALL SELECT 3
+        """)?
+    let batch = explain(p, p.queries.len() - 1)
+    let .Text(plan) = batch.columns[1].values[0] else { fail Error.Invalid("expected plan text") }
+    assert plan.contains("CTE t = QUERY #0")
+    assert plan.contains("WINDOW\n  PROJECTION row_number() OVER (PARTITION BY a ORDER BY a DESC NULLS FIRST)")
+    assert plan.contains("UNION ALL QUERY #1")
+    assert plan.contains("PROJECTION 3")
+    assert plan.contains("PROJECTION 2 AS a")
+}
+
+test "natural expression labels drop column qualifiers only for plain columns" {
+    let p = parsed_query("select t.a, t.a + 1, count(*), 'it''s', TRY_CAST(t.v AS INT), ? from t")?
+    let items = p.queries[0].items
+    assert expr_name(p.nodes, items[0].id) == "a"
+    assert expr_name(p.nodes, items[1].id) == "(t.a + 1)"
+    assert expr_name(p.nodes, items[2].id) == "count(*)"
+    assert expr_name(p.nodes, items[3].id) == "'it''s'"
+    assert expr_name(p.nodes, items[4].id) == "TRY_CAST(t.v AS INT)"
+    assert expr_name(p.nodes, items[5].id) == "?"
+}
+
+test "plans expose every set operation and its right input" {
+    let p = parsed_query("SELECT 1 EXCEPT ALL SELECT 2 INTERSECT SELECT 3")?
+    let plan = explain(p, p.queries.len() - 1)
+    let .Text(text) = plan.columns[1].values[0] else { fail Error.Invalid("expected plan text") }
+    assert text.contains("EXCEPT ALL QUERY #1")
+    assert text.contains("INTERSECT QUERY #0")
+    assert text.contains("PROJECTION 3")
+}

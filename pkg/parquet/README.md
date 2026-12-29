@@ -7,8 +7,12 @@ TCompactProtocol metadata coding, row-group statistics pruning, and bounded allo
 
 ## Reading
 
-Callers supply the file bytes as a `[u8]` slice (for example, read or memory-mapped via
-`std.sys.Fs` in the calling application). Only the requested columns' chunks are decoded.
+Callers can supply a `[u8]` slice or read selected byte ranges on demand. For the latter,
+pass the file size and a callback to `parquet.read_metadata_with(size, read)` and
+`parquet.read_row_group_with(size, meta, rg_idx, columns, read)`. The callback receives
+a byte offset and length, and returns exactly that range as a `Vec<u8>`. A file-backed
+caller can use `{ at, len => std.sys.Fs.read_exact_at(fd, at, len)? }`. Each selected
+compressed chunk is read separately and limited to `MAX_PROJECTION_BYTES`.
 
 ```blood
 fn sum_price_for_region(file: [u8], region_id: i64) -> parquet.FilterSumResult fails { parquet.Error } {
@@ -30,6 +34,7 @@ fn sum_price_for_region(file: [u8], region_id: i64) -> parquet.FilterSumResult f
 Other reader entry points over `[u8]`:
 
 - `parquet.read_metadata_slice(file)` — validates header/trailer `PAR1` magic and parses the Thrift footer without reading data pages.
+- `parquet.read_row_group_slice(file, meta, rg_idx, columns)` — materializes one flat row group as `Vec<parquet.Column>` in the requested leaf-index order, preserving duplicates and null positions. Pass an empty projection to skip every chunk. The combined value slots, validity masks and decoded byte payloads are limited to `MAX_PROJECTION_BYTES` (1 GiB).
 - `parquet.sum_column_slice(file, meta, col_idx)` — exact 128-bit signed sum (`I128`), non-null count, and null count for `INT32` / `INT64` columns.
 - `parquet.stats_column_slice(file, meta, col_idx)` — exact count, nulls, and min/max across `INT32`, `INT64`, `DOUBLE`, and `BYTE_ARRAY` columns.
 - `parquet.row_group_can_match(meta, rg_idx, preds)` / `parquet.stats_can_match(st, num_rows, leaf, pred)` — conservative row-group pruning checks.
@@ -38,6 +43,11 @@ For unsigned integer columns, sums and comparisons use the full unsigned value.
 Integer predicate literals are signed 64-bit values. For non-null unsigned values,
 `has_uint` marks exact `min_uint` and `max_uint` bounds. The signed fields
 `min_int` and `max_int` are also available (`has_int`) when both bounds fit in `i64`.
+
+Projected vectors use the same `Column.Values` variants as the writer. Every optional
+column has a validity mask. STRING and JSON fields are checked for valid UTF-8 and returned as `String`.
+Other byte arrays use `Binary`. Dates, times, timestamps and decimals retain their
+physical integer or byte representation without rescaling.
 
 ## Writing
 
@@ -96,9 +106,9 @@ Writer capabilities and limits:
 | Pages | Flat Parquet V1 (`DataPage`) and V2 (`DataPageV2`) | Nested schemas, `REPEATED` columns, external `file_path` chunks |
 | Metadata | Thrift TCompactProtocol footer and page headers, `FileMetaData.column_orders` | Bloom filters, Parquet `ColumnIndex` / `OffsetIndex` |
 | Repetition | `REQUIRED` and `OPTIONAL` (definition-level null bitmaps) | Repetition levels (`REPEATED`) |
-| Physical types | `INT32`, `INT64`, `DOUBLE`, `BYTE_ARRAY` (sums over `INT32`/`INT64` into `I128`) | `BOOLEAN`, `FLOAT`, `INT96`, `FIXED_LEN_BYTE_ARRAY`, `DECIMAL` decoding |
-| Encodings | `PLAIN`, `PLAIN_DICTIONARY`, `RLE_DICTIONARY`, `RLE` and legacy `BIT_PACKED` def levels, `DELTA_BINARY_PACKED` (`INT32`/`INT64`) | `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT` |
+| Physical types | Projection over `BOOLEAN`, `INT32`, `INT64`, `FLOAT`, `DOUBLE`, `BYTE_ARRAY`, `FIXED_LEN_BYTE_ARRAY` (sums over `INT32`/`INT64` into `I128`) | `INT96`, logical `DECIMAL` rescaling |
+| Encodings | `PLAIN`, `PLAIN_DICTIONARY`, `RLE_DICTIONARY`, `RLE` booleans, `RLE` and legacy `BIT_PACKED` def levels, `DELTA_BINARY_PACKED` (`INT32`/`INT64`) | `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT` |
 | Compression | `UNCOMPRESSED`, `SNAPPY`, `ZSTD` (`std.compress.zstd`), `GZIP` (`std.compress.gzip`) | `LZ4`, `LZ4_RAW`, `BROTLI`, `LZO` |
 | Statistics pruning | Row-group min/max pruning (requires `TYPE_DEFINED_ORDER` and modern `min_value`/`max_value`; signed integers, finite `DOUBLE` excluding `!=`, and lexicographic `BYTE_ARRAY`; skips unsigned integers and `DECIMAL`/`INTERVAL`/`UUID`; NaN-safe; prunes empty/all-null row groups) plus exported `stats_can_match` helper | Automatic per-page statistics pruning, unsigned min/max pruning |
 | Integrity & security | Bounded Thrift nesting, footer/page/list/row-group size limits, expansion-ratio guard, duplicate-dictionary and signed-zero handling | Page CRC verification on read, modular encryption |
-| Query API | Metadata inspection, exact `sum`, exact `stats`, predicate `filter_sum` | General row or column-vector materialization API |
+| Query API | Metadata inspection, projected row-group vectors, exact `sum`, exact `stats`, predicate `filter_sum` | Row iterator |

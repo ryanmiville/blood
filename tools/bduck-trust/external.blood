@@ -1,0 +1,46 @@
+namespace bduck_trust
+
+// Keep the original line as the SQL argument. Its physical line number is the stable query ID.
+priv fn parse_workload(text: str) -> Vec<Query> fails { Error } {
+    let lines = text.lines()
+    let queries: Vec<Query> = []
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.trim().is_empty() || line.trim().starts_with("--") { continue }
+        if line.contains("\x00") { fail Error { message: "NUL byte on workload line ${i + 1}" } }
+        queries.push(Query { group: .All, name: "workload/${i + 1}", sql: line.clone() })
+    }
+    if queries.is_empty() { fail Error { message: "workload contains no SQL queries" } }
+    queries
+}
+
+priv fn import_parquet(path: str, table: str) -> str fails { Error } {
+    if table.is_empty() || !std.text.is_ascii_alpha(table.byte(0)) {
+        fail Error { message: "--table must start with an ASCII letter" }
+    }
+    for i in 0..table.len() {
+        let byte = table.byte(i)
+        if !std.text.is_ascii_alnum(byte) && byte != '_' {
+            fail Error { message: "--table accepts only ASCII letters, digits and underscores" }
+        }
+    }
+    let file = path.replace("'", "''")
+    "CREATE TABLE $table AS SELECT * FROM read_parquet('$file');"
+}
+
+priv fn external_workload(engines: Engines, file: str, options: Options)
+    -> Vec<Query> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Error } {
+    let text = std.sys.Fs.read_text(file) catch {
+        std.Malformed { at } => fail Error { message: "$file contains invalid UTF-8 at byte $at" },
+        _ => ?,
+    }
+    let queries = parse_workload(text)?
+    if options.parquet is .Some(path) {
+        let resolved = std.sys.Fs.resolve(path)?
+        if !(std.sys.Fs.stat(resolved)?.kind is .File) { fail Error { message: "$path is not a regular file" } }
+        let setup = import_parquet(resolved, options.table ?? "hits")?
+        let _ = execute(reference(engines.duckdb, setup, engines.oracle_db))?
+        let _ = execute(candidate(engines, setup))?
+    }
+    queries
+}

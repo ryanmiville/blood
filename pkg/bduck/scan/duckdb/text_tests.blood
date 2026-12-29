@@ -1,0 +1,141 @@
+namespace bduck
+
+// DuckDB v2.0.1 CLI, both indexed and implicit-index DICT_FSST segments.
+// ATTACH 'modes.duckdb' AS f (BLOCK_SIZE 16384);
+// USE f;
+// SET force_compression='dict_fsst';
+// CREATE TABLE mixed AS SELECT CASE WHEN i%15=0 THEN NULL WHEN i%15=1 THEN '' ELSE repeat('🦆é',64) || (i%60)::VARCHAR END s FROM range(114) r(i);
+// CREATE TABLE uniq AS SELECT repeat('🦆é',64) || i::VARCHAR s FROM range(62) r(i);
+// CHECKPOINT;
+priv fn fsst_checkpoint() -> Vec<u8> fails { std.Malformed, std.compress.gzip.Error } {
+    let data = ""
+    data.push("H4sIAAAAAAACA+3dT2gcZRjH8eed2WT+7CQTRcViDhVBCi1tNkmbRMoaMQXRHLzkpmDp7rYbSEtS/AMilkJz8CCCeFCqgkgloBeR")
+    data.push("IoKi5JBaYwseWqkXQbDQg9QcpKeuM+/OxGxI2j4LhiR8PyzZ2Zl5Z/Z9f+8ks8POm7kPfrtR/nNidmzi6eeuu3JPXunf27e3tP7y")
+    data.push("4crQcKk0WB3pu/N2GvPvP//IzKW5wuK+awcfXfxHAAAAAADA/+LZx77+8Ozt1180ay/uWL4kMJo9+82nQzQdAAAAAABbxq+vLl09")
+    data.push("f2L3U/nrxirC538AAAAAALa89+ZuVb+b/HY8e+lWxD0iTkVMRZy6yAlJngtTh+vHsysDR9Il6SNZOCV2MlmjJnadRqMqppaulpZz")
+    data.push("Tc3O7Ziqv1atNBoXpDn1Y7OYOVlNJnY0GkdFjuUXHtJZpzKmKmdMo1GTmeYadZlpa/+Fl4/Xp9Pd24lVe8/qnda4KjO1dGH6juJj")
+    data.push("YueYmshRWZTT7s/y8Mp2u/nxudn5uebPS3K697J89ZmT7nlSzK0HmxXJt/hmusXuli1ma2a1ThbYejQXl3Q7rKbVmbG7SkOryqjT")
+    data.push("ZVzpdMTpME5aN1vBTkm/ypHMsPNyBWMKdqZrJJnoSHqAsUWSnx15JMa+s5ydc0FO9aQL86+NVETyd7AiPj8L10ymrWq3Uk4bxFlu")
+    data.push("YlnVxCtr2Vrj3z/vuyxL35is5d7ZsdzG5eU2dlo2uWYbL1/YWq/XJQ34t+115bzXlVuug21R/13Ps83zhLLFbSco27Zes5MZ22Oa")
+    data.push("ncwkC4yT9gzjru5cTtudq9zSuZJ3cLKlc9293q1Wf9/p+3XWAwAAAAAAAAAAAAAAAAAAAAAAAAAAADbS2ccPTszOXXx3ZyhyIHlt")
+    data.push("OjtlKH0WR/XwtAV8bYFQWyDWFujRFihqC0TaAl3aAkG3ukSgLqEOO1CnHajjDtRpBOo4AnUenjoPT52Hp87DU+fhqfPw1Mefpz4A")
+    data.push("PXXmnjpzT525r/9lqM7DV+fhq/Pw1Xn46jx8dR6+Oo9QfQyG6mMwVGce6v8CqjMP1XmE6jxCdR6xOo9YnUesziNW5xHrT0nUx2Cs")
+    data.push("PgZjdeaxOvO4y9wnEj4waKS7eR7p5iPH5GPI5OPIyLn5m/0DpcGh4ZG+/ckZZs/CdO/C9J6fvrzzI8rOT0d3RmOHe5/5ZM/4H/KD")
+    data.push("e+iXsYkrZ6rXOgsvXH/jpV1vV+of7er59MbF838VF5bGr97zypz3AwAAAAAAAAAAAAAAAAAAAAAAANj8Hhr44q353f2V+yORJ8X+")
+    data.push("C++27v8PN9+AAcE2uJ2/e/MNetDGneAbcX96sD3uHW9jvIANuM++jbvNN+Ie+GB73J/ud2/Ge/nbGIFjI8YF0Y9WsinHBWljnBZ1")
+    data.push("5oF+QBt15kV15kV15kX9X3J15kV15kV15kV15kV15kV15pE680ideaTOPFJnHulP39SZR+rMI3XmkTrzSJ15lzrzLq/5eUE17kOp")
+    data.push("f6BvcP+BoeERGe214z703m3ch+zh8skMAAAAAAAAAAAAAAAAAAAAAAAAEPkXRDvQowDwAAA=")
+
+    std.compress.gzip.decompress(std.enc.base64_decode_vec(data, .Standard)?, 61440)?
+}
+
+test "DuckDB reads both symbol dictionary modes with split UTF-8 and repeated strings" {
+    let bytes = fsst_checkpoint()?
+    let mixed = read_duckdb(bytes, "mixed")?
+    assert mixed.rows == 114
+    let prefix = std.text.repeat("🦆é", 64)
+    for i in 0..mixed.rows {
+        let value: view Value = mixed.columns[0].values[i]
+        if i % 15 == 0 { assert value is .Null }
+        else if i % 15 == 1 { assert value is .Text(s) && s.is_empty() }
+        else { assert value is .Text(s) && s == "$prefix${i % 60}" }
+    }
+    let unique = read_duckdb(bytes, "uniq")?
+    assert unique.rows == 62
+    for i in 0..unique.rows {
+        assert unique.columns[0].values[i] is .Text(s) && s == "$prefix$i"
+    }
+}
+
+// DuckDB v2.0.1 CLI, standalone FSST segment only. The older file header
+// and the separate validity mask are outside this decoder.
+// ATTACH 'codes.duckdb' AS f (STORAGE_VERSION 'v1.0.0', BLOCK_SIZE 16384);
+// USE f;
+// SET force_compression='fsst';
+// CREATE TABLE legacy AS SELECT CASE WHEN i=0 THEN NULL WHEN i=1 THEN '' ELSE repeat('🦆é',64) || i::VARCHAR END s FROM range(20) r(i);
+// CHECKPOINT;
+// Extracted the 1000 bytes before the validity mask at block 1, offset 0.
+priv fn standalone_segment() -> Vec<u8> fails { std.Malformed, std.compress.gzip.Error } {
+    let data = ""
+    data.push("H4sIAAAAAAACA+tjZmB4AcRsDAwMGkDMIHC8UOb0Jp/Ln23OG/teZoABRh4GBi4RE0YGTgifeVnb4ZUf5i9rA2EQC8I7vJJh2eEP")
+    data.push("RsYmpmaMDEwkof+G/y3J0GNBhh5z0vVwk66Fi3QtnKRr4SBdCzsZQWZIhh4DkvWQngBIj36SI5/kqCc54kmOdpIjnR0Arv8QHugD")
+    data.push("AAA=")
+
+    std.compress.gzip.decompress(std.enc.base64_decode_vec(data, .Standard)?, 1000)?
+}
+
+priv fn string_segment(data: [u8], encoding: u64, count: u64, budget: u64) -> Vec<Value> fails { Error } {
+    let segment = Segment {
+        encoding, count, block: 0, offset: 0, size: data.len(),
+        stats: SegmentStats { has_null: true, has_value: true },
+    }
+    let remaining = budget
+    let out: Vec<Value> = []
+    text_values(data, segment, mut remaining, mut out)?
+    out
+}
+
+test "standalone FSST strings grow backwards and escaped bytes survive expansion" {
+    let bytes = standalone_segment()?
+    let values = string_segment(bytes, 7, 20, 6940)?
+    assert values.len() == 20
+    assert values[0] is .Text(s) && s.is_empty()
+    assert values[1] is .Text(s) && s.is_empty()
+    let prefix = std.text.repeat("🦆é", 64)
+    for i in 2..values.len() {
+        assert values[i] is .Text(s) && s == "$prefix$i"
+    }
+    assert (try string_segment(bytes, 7, 20, 6939)) is .Err(.Limit)
+}
+
+// One two-byte symbol ("é") followed by an escaped X. Both rows use index 1.
+priv fn tiny_dictionary() -> Vec<u8> {
+    [
+        3, 0, 0, 0, 2, 0, 0, 0, 1, 2, 2, 0, 19, 0, 0, 0,
+        0, 255, 88, 0, 0, 0, 0, 0,
+        1, 1, 0, 0, 10, 20, 52, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 195, 169, 0, 0, 0, 0, 0,
+        12, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0,
+    ]
+}
+
+test "DICT_FSST charges repeated output and rejects every truncated section" {
+    let bytes = tiny_dictionary()
+    let rows = string_segment(bytes, 15, 2, 6)?
+    assert rows[0] is .Text(s) && s == "éX"
+    assert rows[1] is .Text(s) && s == "éX"
+    assert (try string_segment(bytes, 15, 2, 5)) is .Err(.Limit)
+    for n in 0..bytes.len() {
+        assert (try string_segment(bytes[0..n], 15, 2, 6)) is .Err(.Invalid)
+    }
+    assert (try string_segment(bytes, 15, std.u64.MAX, 6)) is .Err(.Limit)
+}
+
+test "DICT_FSST rejects invalid symbol tables, lengths, references and UTF-8" {
+    let changes: Vec<(u64, u8)> = [
+        (3, 255), (4, 0), (8, 2), (9, 33), (10, 33), (12, 18), (12, 20),
+        (16, 1), (17, 0), (18, 255), (25, 255), (28, 0), (32, 1), (34, 255),
+        (41, 255), (48, 13), (48, 8), (56, 3),
+    ]
+    for change in changes {
+        let bytes = tiny_dictionary()
+        bytes[change.0] = change.1
+        assert (try string_segment(bytes, 15, 2, 128)) is .Err(.Invalid)
+    }
+    let dangling = tiny_dictionary()
+    dangling[17] = 0
+    dangling[18] = 255
+    assert (try string_segment(dangling, 15, 2, 128)) is .Err(.Invalid)
+}
+
+test "standalone FSST rejects invalid packed widths and strings crossing the symbol table" {
+    let bytes = standalone_segment()?
+    for n in 0..bytes.len() {
+        assert (try string_segment(bytes[0..n], 7, 20, 8192)) is .Err(.Invalid)
+    }
+    let changes: Vec<(u64, u8)> = [(0, 255), (6, 255), (8, 33), (12, 39), (12, 41), (16, 63), (41, 0), (49, 255)]
+    for change in changes {
+        let mutated = bytes.clone()
+        mutated[change.0] = change.1
+        assert (try string_segment(mutated, 7, 20, 8192)) is .Err(.Invalid)
+    }
+}

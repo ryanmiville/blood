@@ -1,0 +1,67 @@
+namespace bduck_trust
+
+@derive(Copy, Eq, cli.Value)
+priv enum Group { All, Range, Aggregate, Filter, Join, Order, Parquet, Tpch, Differential }
+
+priv struct Query {
+    priv group: Group,
+    priv name: str,
+    priv sql: str,
+}
+
+priv fn fixture(path: str) -> str {
+    let file = path.replace("'", "''")
+    "COPY (SELECT i, i % 17 AS bucket FROM range(1000000) t(i)) TO '$file' (FORMAT PARQUET, COMPRESSION UNCOMPRESSED);"
+}
+
+priv fn workloads(group: Group, path: str) -> Vec<Query> {
+    let file = path.replace("'", "''")
+    let cases: Vec<Query> = [
+        Query {
+            group: .Range, name: "range/rows",
+            sql: "SELECT i, i * i FROM range(12) t(i) ORDER BY i;",
+        },
+        Query {
+            group: .Range, name: "range/empty",
+            sql: "SELECT i FROM range(0) t(i);",
+        },
+        Query {
+            group: .Aggregate, name: "aggregate/empty",
+            sql: "SELECT count(*), sum(i), min(i), max(i) FROM range(0) t(i);",
+        },
+        Query {
+            group: .Aggregate, name: "aggregate/scalar",
+            sql: "SELECT count(*), sum(i), min(i), max(i) FROM range(1000000) t(i);",
+        },
+        Query {
+            group: .Aggregate, name: "aggregate/grouped",
+            sql: "SELECT i % 17, count(*), sum(i) FROM range(1000000) t(i) GROUP BY i % 17 ORDER BY 1;",
+        },
+        Query {
+            group: .Filter, name: "filter/compound",
+            sql: "SELECT count(*), sum(i) FROM range(1000000) t(i) WHERE i >= 100 AND i < 900000 AND i % 7 = 3;",
+        },
+        Query {
+            group: .Join, name: "join/equality",
+            sql: "SELECT count(*), sum(a.i) FROM range(200000) a(i) JOIN range(50000) b(j) ON a.i = b.j;",
+        },
+        Query {
+            group: .Join, name: "join/duplicates",
+            sql: "SELECT a.i, b.j FROM range(9) a(i) JOIN range(5) b(j) ON a.i % 3 = b.j % 3 ORDER BY 1, 2;",
+        },
+        Query {
+            group: .Order, name: "order/top",
+            sql: "SELECT i, i % 11 FROM range(100000) t(i) ORDER BY 2 DESC, 1 ASC LIMIT 20;",
+        },
+        Query {
+            group: .Parquet, name: "parquet/scan",
+            sql: "SELECT count(*), sum(i) FROM read_parquet('$file') WHERE bucket = 7;",
+        },
+        Query {
+            group: .Parquet, name: "parquet/grouped",
+            sql: "SELECT bucket, count(*), sum(i) FROM read_parquet('$file') GROUP BY bucket ORDER BY bucket;",
+        },
+    ]
+    if group is .All { return cases }
+    cases.filter { query => query.group == group }
+}

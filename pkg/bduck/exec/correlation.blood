@@ -1,0 +1,201 @@
+namespace bduck
+
+// Each condition compares one column of the inner SELECT with one argument
+// of the outer expression. Equality conditions are also hash keys.
+priv struct Correlation {
+    priv op: str,
+    priv inner_first: bool,
+}
+
+priv struct Probe {
+    priv kind: Quantifier,
+    priv conditions: Vec<Correlation> = [],
+    priv ty: Type = .Bool,
+    priv empty: Value = .Null,
+    priv table: Batch = Batch {},
+    priv index: JoinIndex = JoinIndex { next: [] },
+    priv integer_key: Option<u64> = .None,
+}
+
+priv fn is_key(op: str) -> bool { op == "=" || op == "is not distinct from" }
+
+// Move a scalar expression to the outer query only if every referenced
+// column is absent from this scope. Ambiguous local names remain errors.
+priv fn outer_operand(nodes: [Expr], id: u64, input: Batch) -> bool fails { Error } {
+    let expr: view Expr = nodes[id]
+    if expr.kind == .Column { return find_column(input, expr.qualifier, expr.name)?.is_none() }
+    if expr.kind == .Star || expr.window.is_some() || expr.probe.is_some() || expr.distinct
+        || (expr.kind == .Call && is_aggregate(expr.name)) { return false }
+    for child in expr.args {
+        if !outer_operand(nodes, child, input)? { return false }
+    }
+    true
+}
+
+priv fn correlated_term(nodes: [Expr], id: u64, input: Batch) -> Option<Correlation> fails { Error } {
+    let expr: view Expr = nodes[id]
+    if expr.kind != .Binary { return .None }
+    match expr.name {
+        "=" | "<>" | "<" | ">" | "<=" | ">=" | "is distinct from" | "is not distinct from" => (),
+        _ => return .None,
+    }
+    for side in 0..2 {
+        let inner: view Expr = nodes[expr.args[side]]
+        if inner.kind != .Column || find_column(input, inner.qualifier, inner.name)?.is_none() { continue }
+        let other = expr.args[1 - side]
+        if references_column(nodes, other) && outer_operand(nodes, other, input)? {
+            return .Some(Correlation { op: expr.name.clone(), inner_first: side == 0 })
+        }
+    }
+    .None
+}
+
+// Project the correlated columns alongside the inner result. Changing a
+// global aggregate to one group per key also requires its empty-input value.
+priv fn prepare_correlation(mut nodes: Vec<Expr>, mut q: Query, receiver: Subquery, input: Batch, params: [Value])
+    fails { Error } {
+    let .Some(filter) = q.filter else { return }
+    let terms: Vec<u64> = []
+    conjuncts(nodes, filter, mut terms)
+    let keep: Vec<u64> = []
+    let keys: Vec<u64> = []
+    let probe = Probe { kind: receiver.kind }
+    for term in terms {
+        let .Some(condition) = correlated_term(nodes, term, input)? else {
+            keep.push(term)
+            continue
+        }
+        let inner: u64 = if condition.inner_first { 0 } else { 1 }
+        keys.push(nodes[term].args[inner])
+        let outer = nodes[term].args[1 - inner]
+        nodes[receiver.node].args.push(outer)
+        probe.conditions.push(move condition)
+    }
+    if keys.is_empty() { return }
+    if q.limit.is_some() || q.offset != 0 || q.compound.is_some() || !q.order.is_empty()
+        || !q.groups.is_empty() || q.group_all || q.having.is_some() {
+        fail .Unsupported("Correlated subquery with grouping, ordering, limits or set operations")
+    }
+    let grouped = needs_grouping(nodes, q)
+    if grouped && receiver.kind != .Scalar {
+        fail .Unsupported("Correlated aggregates require a scalar subquery")
+    }
+    for item in q.items {
+        if has_window(nodes, item.id) { fail .Unsupported("Correlated window expression") }
+    }
+    q.items = expand_stars(mut nodes, q.items, input)?
+    if receiver.kind == .Exists {
+        for item in q.items { let _ = infer(nodes, item.id, input, params)? }
+        q.items.clear()
+    } else if q.items.len() != 1 {
+        fail .Bind("Scalar and IN subqueries require exactly one column")
+    }
+    if grouped {
+        for condition in probe.conditions {
+            if !is_key(condition.op) { fail .Unsupported("Correlated aggregates require equality keys") }
+        }
+        let scratch = nodes.clone()
+        let empty = aggregate(mut scratch, q, empty_like(input), params)?
+        probe.empty = empty.columns[0].values[0].clone()
+        q.groups = keys.clone()
+    }
+    q.filter = if keep.is_empty() { .None } else { .Some(conjunction(mut nodes, keep)) }
+    for id in keys { q.items.push(Item { id }) }
+    nodes[receiver.node].probe = .Some(Box.new(move probe))
+}
+
+priv fn index_probe(move probe: Probe, move result: Batch) -> Probe fails { Error } {
+    let base: u64 = if probe.kind == .Exists { 0 } else { 1 }
+    if result.columns.len() != base + probe.conditions.len() { fail .Invalid("Unexpected subquery shape") }
+    if probe.kind == .Scalar { probe.ty = result.columns[0].ty }
+    let keys: Vec<JoinKey> = []
+    for i in 0..probe.conditions.len() {
+        let op = probe.conditions[i].op
+        if is_key(op) {
+            keys.push(JoinKey {
+                left: i, right: base + i, ty: result.columns[base + i].ty,
+                null_safe: op == "is not distinct from",
+            })
+        }
+    }
+    if keys.len() == 1 && keys[0].ty == .Int { probe.integer_key = .Some(keys[0].left) }
+    probe.index = join_index(keys, result, .Right)?
+    probe.table = move result
+    probe
+}
+
+// Correlations normally reference outer columns. Borrow those values in
+// place. Computed operands are evaluated once per outer row.
+priv struct OuterRow {
+    priv nodes: [Expr],
+    priv args: [u64],
+    priv row: u64,
+    priv computed: Vec<Value> = [],
+}
+
+priv fn outer_value(outer: OuterRow, input: Batch, i: u64) -> view Value from { outer, input } fails { Error } {
+    if !outer.computed.is_empty() { return outer.computed[i] }
+    let column = resolve_column(input, outer.nodes[outer.args[i]])?
+    if outer.row >= input.columns[column].values.len() { fail .Invalid("Missing outer row") }
+    input.columns[column].values[outer.row]
+}
+
+priv fn row_matches(probe: Probe, base: u64, outer: OuterRow, input: Batch, row: u64, indexed: bool) -> bool fails { Error } {
+    for i in 0..probe.conditions.len() {
+        if indexed && probe.integer_key == .Some(i) { continue }
+        let term: view Correlation = probe.conditions[i]
+        let inner: view Value = probe.table.columns[base + i].values[row]
+        let arg = outer_value(outer, input, i)?
+        let match_value = if term.inner_first { binary_value(term.op, inner, arg)? }
+            else { binary_value(term.op, arg, inner)? }
+        if !truth(match_value)? { return false }
+    }
+    true
+}
+
+priv fn probe_value(probe: Probe, nodes: [Expr], args: [u64], input: Batch, row: u64, params: [Value]) -> Value fails { Error } {
+    let base: u64 = if probe.kind == .Exists { 0 } else { 1 }
+    let first: u64 = if probe.kind == .In { 1 } else { 0 }
+    let outer = OuterRow { nodes, args: args[first..args.len()], row }
+    for id in outer.args {
+        if nodes[id].kind == .Column { continue }
+        for arg in outer.args { outer.computed.push(eval(nodes, arg, input, row, params)?) }
+        break
+    }
+    let encoded = ""
+    let typed: Option<JoinValue> = .None
+    let indexed = true
+    for i in 0..probe.conditions.len() {
+        if is_key(probe.conditions[i].op) {
+            let value = outer_value(outer, input, i)?
+            // A mixed-type comparison may coerce either operand. Only probe
+            // raw keys when both types agree; otherwise use SQL comparison.
+            if !(value is .Null) && type_of(value) != probe.table.columns[base + i].ty { indexed = false }
+            if probe.integer_key == .Some(i) && value is .Int(n) { typed = .Some(.Integer(n)) }
+            else { encoded.push(key(value)) }
+        }
+    }
+    let next: Option<u64> = if indexed { probe.index.heads.lookup(typed ?? .Encoded(move encoded)) }
+        else if probe.table.rows > 0 { .Some(0) } else { .None }
+    let needle: Value = if probe.kind == .In { eval(nodes, args[0], input, row, params)? } else { .Null }
+    let found: Option<u64> = .None
+    let unknown = false
+    while next is .Some(candidate) {
+        if row_matches(probe, base, outer, input, candidate, indexed)? {
+            if probe.kind == .Exists { return .Bool(true) }
+            if probe.kind == .Scalar {
+                if found.is_some() { fail .Invalid("Scalar subquery returned more than one row") }
+                found = .Some(candidate)
+            } else {
+                let result = binary_value("=", needle, probe.table.columns[0].values[candidate])?
+                if result is .Null { unknown = true }
+                else if truth(result)? { return .Bool(true) }
+            }
+        }
+        next = if indexed { probe.index.next[candidate] }
+            else if candidate + 1 < probe.table.rows { .Some(candidate + 1) } else { .None }
+    }
+    if found is .Some(hit) { return probe.table.columns[0].values[hit].clone() }
+    if probe.kind == .Scalar { return probe.empty.clone() }
+    if unknown { .Null } else { .Bool(false) }
+}

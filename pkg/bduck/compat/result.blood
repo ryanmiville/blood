@@ -1,0 +1,249 @@
+namespace bduck.compat
+
+/// DuckDB's duckdb_result layout on 64-bit hosts. Only the owning API may
+/// populate or destroy a result. Read values through the scalar accessors.
+@repr(C)
+@derive(Copy)
+pub struct QueryResult {
+    priv columns: u64 = 0,
+    priv rows: u64 = 0,
+    priv changed: u64 = 0,
+    priv data: u64 = 0,
+    priv message: u64 = 0,
+    priv handle: u64 = 0,
+}
+
+priv struct Response {
+    priv batch: bduck.Batch = bduck.Batch {},
+    priv names: Vec<std.ffi.MutPtr<u8>> = [],
+    priv error: Option<std.ffi.MutPtr<u8>> = .None,
+}
+
+priv extern service Native {
+    fn duplicate(text: std.ffi.CStr) -> Option<std.ffi.MutPtr<u8>> = "strdup"
+    fn release(text: std.ffi.MutPtr<u8>) = "free"
+    fn publish(out: std.ffi.MutPtr<QueryResult>, value: QueryResult, size: std.ffi.CSize) -> std.ffi.MutPtr<QueryResult> = "memcpy"
+}
+
+priv fn duplicate(text: str) -> Option<std.ffi.MutPtr<u8>> needs { Native } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(text) catch { std.Malformed => return .None }
+        Native.duplicate(c)
+    }
+}
+
+priv fn release(response: Response) needs { Native } {
+    for name in response.names { Native.release(name) }
+    if response.error is .Some(message) { Native.release(message) }
+}
+
+priv fn retain(move outcome: Result<bduck.Batch, bduck.Error>, mut result: QueryResult) -> i32 needs { Native } {
+    result = QueryResult {}
+    let response = Response {}
+    let status = match move outcome {
+        .Ok(batch) => {
+            response.batch = move batch
+            for column in response.batch.columns {
+                let .Some(name) = duplicate(column.name) else {
+                    release(response)
+                    return ERROR
+                }
+                response.names.push(name)
+            }
+            SUCCESS
+        }
+        .Err(e) => {
+            let .Some(message) = duplicate("$e") else { return ERROR }
+            response.error = .Some(message)
+            ERROR
+        }
+    }
+    let header = QueryResult {
+        columns: response.batch.columns.len(),
+        rows: response.batch.rows,
+        changed: response.batch.changed,
+        message: if response.error is .Some(e) { e.raw() } else { 0 },
+    }
+    match std.hot.try_box_new(move response) {
+        .Ok(id) => header.handle = id
+        .Err(owned) => {
+            release(owned)
+            return ERROR
+        }
+    }
+    result = header
+    status
+}
+
+priv fn publish(move outcome: Result<bduck.Batch, bduck.Error>, out: Option<std.ffi.MutPtr<QueryResult>>)
+    -> i32 needs { Native } {
+    let .Some(dst) = out else { return if outcome.is_ok() { SUCCESS } else { ERROR } }
+    let result = QueryResult {}
+    let status = retain(move outcome, mut result)
+    let _ = Native.publish(dst, result, std.ffi.CSize.from_u64(std.mem.size_of<QueryResult>()))
+    status
+}
+
+priv fn script(connection: u64, sql: Option<std.ffi.CStr>) -> bduck.Batch needs { std.sys.Fs } fails { bduck.Error } {
+    execute(connection, sql_text(sql)?)?
+}
+
+/// A NULL out pointer executes and discards the result. Otherwise the caller
+/// supplies disjoint, writable duckdb_result storage, even for a failed query.
+@export("duckdb_query")
+pub fn query(connection: u64, sql: Option<std.ffi.CStr>, out: Option<std.ffi.MutPtr<QueryResult>>) -> i32 {
+    provide { std.sys.Fs.Empty, Native } {
+        publish(try script(connection, sql), out)
+    }
+}
+
+@export("duckdb_destroy_result")
+pub fn destroy_result(mut result: QueryResult) {
+    if std.hot.try_box_into_inner<Response>(result.handle) is .Some(response) {
+        result = QueryResult {}
+        provide { Native } { release(response) }
+    }
+}
+
+@export("duckdb_result_error")
+pub fn result_error(result: QueryResult) -> Option<std.ffi.MutPtr<u8>> {
+    std.hot.try_with_box<Response, Option<std.ffi.MutPtr<u8>>>(result.handle) { response => response.error } ?? .None
+}
+
+@export("duckdb_column_count")
+pub fn column_count(result: QueryResult) -> u64 { result.columns }
+
+@export("duckdb_row_count")
+pub fn row_count(result: QueryResult) -> u64 { result.rows }
+
+@export("duckdb_rows_changed")
+pub fn rows_changed(result: QueryResult) -> u64 { result.changed }
+
+@export("duckdb_column_name")
+pub fn column_name(result: QueryResult, col: u64) -> Option<std.ffi.MutPtr<u8>> {
+    std.hot.try_with_box<Response, Option<std.ffi.MutPtr<u8>>>(result.handle) { response =>
+        response.names.get_cloned(col)
+    } ?? .None
+}
+
+priv fn type_code(ty: bduck.Type) -> i32 {
+    match ty {
+        .Bool => 1
+        .Int => 5
+        .Real => 11
+        .Text => 17
+        .Decimal => 19
+        .Null => 36
+    }
+}
+
+@export("duckdb_column_type")
+pub fn column_type(result: QueryResult, col: u64) -> i32 {
+    std.hot.try_with_box<Response, i32>(result.handle) { response =>
+        let .Some(column) = response.batch.columns.get_view(col) else { return 0 }
+        type_code(column.ty)
+    } ?? 0
+}
+
+priv fn cell(result: QueryResult, col: u64, row: u64) -> bduck.Value {
+    std.hot.try_with_box<Response, bduck.Value>(result.handle) { response =>
+        let .Some(column) = response.batch.columns.get_view(col) else { return .Null }
+        column.values.get_cloned(row) ?? .Null
+    } ?? .Null
+}
+
+@export("duckdb_value_is_null")
+pub fn value_is_null(result: QueryResult, col: u64, row: u64) -> bool {
+    // DuckDB distinguishes an absent cell from a SQL NULL.
+    col < result.columns && row < result.rows && cell(result, col, row) is .Null
+}
+
+@export("duckdb_value_boolean")
+pub fn value_boolean(result: QueryResult, col: u64, row: u64) -> bool {
+    (bduck.cast(cell(result, col, row), .Bool) ?? .Null) is .Bool(b) && b
+}
+
+@export("duckdb_value_int8")
+pub fn value_int8(result: QueryResult, col: u64, row: u64) -> i8 {
+    let n = value_int64(result, col, row)
+    if n < std.i8.MIN.to_i64() || n > std.i8.MAX.to_i64() { return 0 }
+    n.to_i8()
+}
+
+@export("duckdb_value_int16")
+pub fn value_int16(result: QueryResult, col: u64, row: u64) -> i16 {
+    let n = value_int64(result, col, row)
+    if n < std.i16.MIN.to_i64() || n > std.i16.MAX.to_i64() { return 0 }
+    n.to_i16()
+}
+
+@export("duckdb_value_int32")
+pub fn value_int32(result: QueryResult, col: u64, row: u64) -> i32 {
+    let n = value_int64(result, col, row)
+    if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() { return 0 }
+    n.to_i32()
+}
+
+@export("duckdb_value_int64")
+pub fn value_int64(result: QueryResult, col: u64, row: u64) -> i64 {
+    if (bduck.cast(cell(result, col, row), .Int) ?? .Null) is .Int(n) { n } else { 0 }
+}
+
+@export("duckdb_value_uint8")
+pub fn value_uint8(result: QueryResult, col: u64, row: u64) -> u8 {
+    let n = value_uint64(result, col, row)
+    if n > std.u8.MAX.to_u64() { return 0 }
+    n.to_u8()
+}
+
+@export("duckdb_value_uint16")
+pub fn value_uint16(result: QueryResult, col: u64, row: u64) -> u16 {
+    let n = value_uint64(result, col, row)
+    if n > std.u16.MAX.to_u64() { return 0 }
+    n.to_u16()
+}
+
+@export("duckdb_value_uint32")
+pub fn value_uint32(result: QueryResult, col: u64, row: u64) -> u32 {
+    let n = value_uint64(result, col, row)
+    if n > std.u32.MAX.to_u64() { return 0 }
+    n.to_u32()
+}
+
+@export("duckdb_value_uint64")
+pub fn value_uint64(result: QueryResult, col: u64, row: u64) -> u64 {
+    cell(result, col, row).to_u64() ?? 0
+}
+
+@export("duckdb_value_float")
+pub fn value_float(result: QueryResult, col: u64, row: u64) -> f32 {
+    let value = cell(result, col, row)
+    if value is .Int(n) { return n.to_f32() }
+    if value is .Text(s) {
+        let parsed = try std.num.parse_f32(s.trim())
+        if parsed is .Ok(x) { return x }
+    }
+    let .Real(x) = bduck.cast(value, .Real) ?? .Null else { return 0.0 }
+    let y = x.to_f32()
+    if x.is_finite() && !y.is_finite() { return 0.0 }
+    y
+}
+
+@export("duckdb_value_double")
+pub fn value_double(result: QueryResult, col: u64, row: u64) -> f64 {
+    if (bduck.cast(cell(result, col, row), .Real) ?? .Null) is .Real(x) { x } else { 0.0 }
+}
+
+/// This copy belongs to the caller, even after the result is destroyed.
+@export("duckdb_value_varchar")
+pub fn value_varchar(result: QueryResult, col: u64, row: u64) -> Option<std.ffi.MutPtr<u8>> {
+    let value = cell(result, col, row)
+    if value is .Null { return .None }
+    provide { Native } { duplicate(value.format()) }
+}
+
+/// Accepts NULL or a caller-owned string from duckdb_value_varchar or duckdb_parameter_name.
+@export("duckdb_free")
+pub fn free(ptr: Option<std.ffi.MutPtr<u8>>) {
+    if ptr is .Some(s) { provide { Native } { Native.release(s) } }
+}

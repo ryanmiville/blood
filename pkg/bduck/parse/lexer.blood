@@ -1,0 +1,147 @@
+namespace bduck
+
+@derive(Copy, Eq, Show)
+priv enum TokenKind { Word, Quoted, Number, String, Symbol, Parameter }
+
+priv struct Token {
+    priv kind: TokenKind,
+    priv text: str,
+}
+
+priv fn quoted_token(sql: str, mut at: u64, quote: u8) -> Token fails { Error } {
+    at += 1
+    let text = ""
+    let start = at
+    while at < sql.len() {
+        if sql.byte(at) != quote {
+            at += 1
+            continue
+        }
+        text.push(sql[start..at])
+        at += 1
+        if at == sql.len() || sql.byte(at) != quote {
+            if quote == '"' && text.is_empty() { fail .Syntax("empty quoted identifier") }
+            let kind: TokenKind = if quote == '"' { .Quoted } else { .String }
+            return Token { kind, text: move text }
+        }
+        start = at
+        at += 1
+    }
+    fail .Syntax("unterminated quoted token")
+}
+
+priv fn scan_decimal(sql: str, mut at: u64) fails { Error } {
+    while at < sql.len() && std.text.is_ascii_digit(sql.byte(at)) { at += 1 }
+    if at < sql.len() && sql.byte(at) == '.' {
+        at += 1
+        while at < sql.len() && std.text.is_ascii_digit(sql.byte(at)) { at += 1 }
+    }
+    if at < sql.len() && std.text.ascii_lower(sql.byte(at)) == 'e' {
+        at += 1
+        if at < sql.len() && (sql.byte(at) == '+' || sql.byte(at) == '-') { at += 1 }
+        let start = at
+        while at < sql.len() && std.text.is_ascii_digit(sql.byte(at)) { at += 1 }
+        if at == start { fail .Syntax("expected exponent digits") }
+    }
+}
+
+priv fn skip_block_comment(sql: str, mut at: u64) fails { Error } {
+    at += 2
+    let depth: u64 = 1
+    while at + 1 < sql.len() {
+        if sql.byte(at) == '*' && sql.byte(at + 1) == '/' {
+            depth -= 1
+            at += 2
+            if depth == 0 { return }
+        } else if sql.byte(at) == '/' && sql.byte(at + 1) == '*' {
+            depth += 1
+            at += 2
+        } else {
+            at += 1
+        }
+    }
+    fail .Syntax("unterminated block comment")
+}
+
+priv fn tokenize(sql: str) -> Vec<Token> fails { Error } {
+    let tokens: Vec<Token> = []
+    let at: u64 = 0
+    while at < sql.len() {
+        let c = sql.byte(at)
+        let next: u8 = if at + 1 < sql.len() { sql.byte(at + 1) } else { 0 }
+        if std.text.is_ascii_space(c) {
+            at += 1
+            continue
+        }
+        if c == '-' && next == '-' {
+            at += 2
+            while at < sql.len() && sql.byte(at) != '\n' && sql.byte(at) != '\r' { at += 1 }
+            continue
+        }
+        if c == '/' && next == '*' {
+            skip_block_comment(sql, mut at)?
+            continue
+        }
+        let start = at
+        if c == '"' || c == '\'' {
+            tokens.push(quoted_token(sql, mut at, c)?)
+        } else if std.text.is_ascii_alpha(c) || c == '_' || c >= 128 {
+            at += 1
+            while at < sql.len() {
+                let b = sql.byte(at)
+                if !std.text.is_ascii_alnum(b) && b != '_' && b != '$' && b < 128 { break }
+                at += 1
+            }
+            tokens.push(Token { kind: .Word, text: std.text.ascii_lower_str(sql[start..at].clone()) })
+        } else if std.text.is_ascii_digit(c) || (c == '.' && std.text.is_ascii_digit(next)) {
+            scan_decimal(sql, mut at)?
+            tokens.push(Token { kind: .Number, text: sql[start..at].clone() })
+        } else if c == '?' || c == '$' {
+            at += 1
+            while at < sql.len() && std.text.is_ascii_digit(sql.byte(at)) { at += 1 }
+            if c == '$' && at == start + 1 { fail .Syntax("expected numeric parameter index") }
+            tokens.push(Token { kind: .Parameter, text: sql[start..at].clone() })
+        } else {
+            if (next == '=' && (c == '<' || c == '>' || c == '!' || c == '='))
+                || (next == '>' && c == '<')
+                || (c == next && (c == '|' || c == ':' || c == '/')) {
+                at += 2
+            } else {
+                at += 1
+            }
+            tokens.push(Token { kind: .Symbol, text: sql[start..at].clone() })
+        }
+    }
+    tokens
+}
+
+// Only unquoted words and operators participate in grammar decisions.
+priv fn peek(p: Parser) -> str {
+    if p.at >= p.tokens.len() { return "" }
+    match p.tokens[p.at].kind {
+        .Word | .Symbol => p.tokens[p.at].text.clone()
+        .Number => "<number>"
+        .String => "<string>"
+        .Parameter => "<parameter>"
+        .Quoted => "<identifier>"
+    }
+}
+
+priv fn eat(mut p: Parser, s: str) -> bool {
+    if p.at >= p.tokens.len() || !(p.tokens[p.at].kind is .Word | .Symbol)
+        || p.tokens[p.at].text != s { return false }
+    p.at += 1
+    true
+}
+
+priv fn expect(mut p: Parser, s: str) fails { Error } {
+    if !eat(mut p, s) { fail .Syntax("expected '$s' at token ${p.at + 1}") }
+}
+
+priv fn identifier(mut p: Parser) -> str fails { Error } {
+    if p.at >= p.tokens.len() || !(p.tokens[p.at].kind is .Word | .Quoted) {
+        fail .Syntax("expected identifier at token ${p.at + 1}")
+    }
+    p.at += 1
+    p.tokens[p.at - 1].text.clone()
+}

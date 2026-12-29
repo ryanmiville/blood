@@ -1,0 +1,21 @@
+namespace bduck
+
+priv fn with_scratch(dir: str, body: (std.os.Fd) -> () fails E)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError, E } {
+    let (pid, seed) = std.sys.Fs.temp_seed("bduck")
+    for attempt in 0..64 {
+        let path = std.os.temp_name(dir, "bduck", pid, std.u64.wrapping_add(seed, attempt))
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 384) catch {
+            std.sys.IoError { kind: .Exists, .. } => continue,
+            _ => ?,
+        }
+        {
+            errdefer { std.sys.Fs.remove(path) ?? () }
+            defer std.sys.Fs.close_quiet(move fd)
+            body(fd)?
+        }
+        std.sys.Fs.remove(path)?
+        return
+    }
+    fail Error.Io("Unable to create an exclusive scratch file in '$dir'")
+}

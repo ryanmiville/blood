@@ -1,0 +1,114 @@
+namespace bduck
+
+test "FILTER keeps each aggregate independent of WHERE, other filters and grouping" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let out = db.query_params("""
+            SELECT g, count(*) FILTER (WHERE p), count() FILTER (NOT p),
+                   sum(x) FILTER (WHERE p), sum(x) FILTER (NOT p), sum(x), avg(x) FILTER (x > ?)
+            FROM (VALUES (1,2.00,true),(1,4.00,false),(1,2.00,true),(2,NULL,NULL),
+                         (2,3.00,false),(3,8.00,true)) t(g,x,p)
+            WHERE g < 3 GROUP BY ALL ORDER BY g
+            """, [.Int(3)])?
+        assert out.rows == 2
+        assert out.columns[1].values[0] is .Int(2)
+        assert out.columns[2].values[0] is .Int(1)
+        assert out.columns[3].values[0].format() == "4.00"
+        assert out.columns[4].values[0].format() == "4.00"
+        assert out.columns[5].values[0].format() == "8.00"
+        assert out.columns[6].values[0] is .Real(x) && x == 4.0
+        assert out.columns[1].values[1] is .Int(0)
+        assert out.columns[3].values[1] is .Null
+        assert out.columns[4].values[1].format() == "3.00"
+        assert out.columns[6].values[1] is .Null
+    }
+}
+
+test "FILTER precedes DISTINCT even when the first duplicate did not match" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let sql = """
+            SELECT g, sum(DISTINCT x) FILTER (WHERE k), count(DISTINCT x) FILTER (k),
+                   count(*) FILTER (k), string_agg(DISTINCT s, ':') FILTER (k)
+            FROM (VALUES (1,5,'a',0),(1,2,'b',1),(2,8,'c',0),(1,5,'a',2),
+                         (1,2,'b',NULL),(1,5,'a',1)) t(g,x,s,k)
+            GROUP BY g
+            """
+        let out = db.query(sql)?
+        assert out.columns[1].values[0] is .Int(7)
+        assert out.columns[2].values[0] is .Int(2)
+        assert out.columns[3].values[0] is .Int(3)
+        assert out.columns[4].values[0].format() == "b:a"
+        assert out.columns[1].values[1] is .Null
+        assert out.columns[2].values[1] is .Int(0)
+        for limit in 1..=3 { compare_group_paths(sql, limit)? }
+        compare_group_paths("SELECT count(DISTINCT i) FILTER (false) FROM range(8) t(i)", 1)?
+        assert std.sys.Fs.list("/")?.is_empty()
+    }
+}
+
+test "FILTER binds predicate columns during Parquet pruning and hidden ORDER BY" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("COPY (SELECT i, i%2 AS g, 9 AS extra FROM range(8) t(i)) TO '/a.parquet'")?
+        let count = db.query("SELECT count(*) FILTER (i>2) FROM read_parquet('/a.parquet')")?
+        assert count.columns[0].values[0] is .Int(5)
+        assert count.columns[0].name.contains("FILTER (WHERE")
+        let groups = db.query("""
+            SELECT g, sum(i) FILTER (i>2) AS s FROM read_parquet('/a.parquet')
+            GROUP BY g HAVING count(*) FILTER (i>2)>1 ORDER BY sum(i) FILTER (i<4) DESC
+            """)?
+        assert groups.rows == 2 && groups.columns.len() == 2
+        assert groups.columns[0].values[0] is .Int(1)
+        assert groups.columns[1].values[0] is .Int(15)
+        assert groups.columns[1].values[1] is .Int(10)
+    }
+}
+
+test "FILTER restricts window reductions without changing frame membership" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT i, sum(x) FILTER (WHERE p) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW),
+                   count(DISTINCT x) FILTER (p) OVER (ORDER BY i), count(*) FILTER (p) OVER ()
+            FROM (VALUES (1,7,false),(2,7,true),(3,4,NULL),(4,7,true),(5,2,true)) t(i,x,p) ORDER BY i
+            """)?
+        assert out.rows == 5
+        assert out.columns[1].values[0] is .Null
+        assert out.columns[1].values[2] is .Int(7)
+        assert out.columns[1].values[3] is .Int(7)
+        assert out.columns[1].values[4] is .Int(9)
+        assert out.columns[2].values[3] is .Int(1)
+        assert out.columns[2].values[4] is .Int(2)
+        assert out.columns[3].values[0] is .Int(3)
+        let nested = db.query("""
+            SELECT i%2 AS g, sum(sum(i) FILTER (i>1)) FILTER (WHERE count(*) > 2) OVER ()
+            FROM range(5) t(i) GROUP BY 1 ORDER BY 1
+            """)?
+        assert nested.columns[1].values[0] is .Int(6)
+        assert nested.columns[1].values[1] is .Int(6)
+    }
+}
+
+test "FILTER validates clauses on empty input and preserves argument conversion errors" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        for sql in [
+            "SELECT count(*) FILTER (missing) FROM range(0)",
+            "SELECT count(*) FILTER (sum(range)>0) FROM range(0)",
+            "SELECT sum(range) FILTER (row_number() OVER ()>0) FROM range(0)",
+            "SELECT lower('a') FILTER (true)",
+            "SELECT rank() FILTER (true) OVER ()",
+            "SELECT first(1) FILTER (true) OVER ()",
+            "SELECT sum() FILTER (true)",
+        ] {
+            assert (try db.query(sql)) is .Err(.Bind)
+        }
+        assert (try db.query("SELECT count(*) FILTER (WHERE)")) is .Err(.Syntax)
+        let invalid = try db.query("SELECT sum(x::int) FILTER (x <> 'bad') FROM (VALUES ('bad'),('1')) t(x)")
+        assert invalid is .Err(.Invalid)
+        let out = db.query("SELECT count(*) FILTER (false), sum(range) FILTER (true) FROM range(0)")?
+        assert out.columns[0].values[0] is .Int(0)
+        assert out.columns[1].values[0] is .Null
+    }
+}

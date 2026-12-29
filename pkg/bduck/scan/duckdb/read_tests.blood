@@ -1,0 +1,182 @@
+namespace bduck
+
+test "opening a DuckDB path exposes a stable read-only snapshot of main" {
+    provide { std.sys.MemFs } {
+        let bytes = native_checkpoint()?
+        std.sys.Fs.write("/fixture.duckdb", bytes)?
+        let db = Database.open("/fixture.duckdb")?
+        assert db.is_read_only()
+        assert db.query("SHOW TABLES")?.rows == 3
+        let result = db.query("SELECT price FROM readings WHERE id < 0")?
+        assert result.rows == 1 && result.columns[0].values[0].format() == "-2.000"
+        assert db.query("SELECT count(*) FROM seq")?.columns[0].values[0] is .Int(4100)
+        assert (try db.query("SELECT count(*) FROM removed")) is .Err(.Unsupported)
+        for sql in ["CREATE TABLE t(i INT)", "UPDATE seq SET i=1", "DROP TABLE seq", "CHECKPOINT", "BEGIN"] {
+            assert (try db.query(sql)) is .Err(.Unsupported)
+        }
+        assert std.bytes.eq(std.sys.Fs.read("/fixture.duckdb")?, bytes)
+        std.sys.Fs.write("/fixture.duckdb.wal", b"open")?
+        assert (try Database.open("/fixture.duckdb")) is .Err(.Unsupported)
+        assert db.query("SELECT k FROM seq WHERE i = 4099")?.columns[0].values[0] is .Int(4)
+        assert (try Database.open("/missing.duckdb")) is .Err(.Io)
+        assert !std.sys.Fs.exists("/missing.duckdb")?
+    }
+}
+
+test "DuckDB temporal storage preserves pre-epoch fractions and day boundaries" {
+    assert stored_temporal(15, -1)? == "1969-12-31"
+    assert stored_temporal(15, -719528)? == "0001-01-01 (BC)"
+    assert stored_temporal(15, 2147483647)? == "infinity"
+    assert stored_temporal(16, 86_400_000_000)? == "24:00:00"
+    assert stored_temporal(17, -1)? == "1969-12-31 23:59:59"
+    assert stored_temporal(18, -1)? == "1969-12-31 23:59:59.999"
+    assert stored_temporal(19, -1)? == "1969-12-31 23:59:59.999999"
+    assert stored_temporal(20, -1)? == "1969-12-31 23:59:59.999999999"
+    assert stored_temporal(20, -std.i64.MAX)? == "-infinity"
+    assert stored_temporal(35, 123_000_000)? == "00:00:00.123"
+    assert (try stored_temporal(15, -2147483648)).is_err()
+    assert (try stored_temporal(16, -1)).is_err()
+    assert (try stored_temporal(17, std.i64.MIN)).is_err()
+}
+
+// Gzip-compressed checkpoint from the DuckDB v2.0.1 CLI (8d78114e90).
+// ATTACH 'testkey.duckdb' AS fixture (BLOCK_SIZE 65536, ROW_GROUP_SIZE 2048);
+// USE fixture;
+// CREATE TABLE old(id INT);
+// CREATE TABLE removed AS SELECT i FROM range(10) t(i);
+// CHECKPOINT;
+// DROP TABLE old;
+// DELETE FROM removed WHERE i = 2;
+// CREATE TABLE readings(id INT UNIQUE, amount DOUBLE, tag VARCHAR, flag BOOLEAN, price DECIMAL(12,3));
+// INSERT INTO readings VALUES (23,2.5,'yo',true,1200.301),(-1,3.25,'héllö',false,-2.000),(NULL,NULL,NULL,NULL,NULL);
+// CREATE TABLE seq AS SELECT i, (i % 7)::INTEGER k, 5-i q, NULL::INT z, 4.5::DOUBLE x FROM range(4100) t(i);
+// CREATE SCHEMA other;
+// CREATE TABLE other.events(ts TIMESTAMP PRIMARY KEY, amount DECIMAL(12,3));
+// CHECKPOINT;
+priv fn native_checkpoint() -> Vec<u8> fails { std.Malformed, std.compress.gzip.Error } {
+    let data = ""
+    data.push("H4sIAAAAAAAAA+3bXawcVR0A8DM7O7t7bylcCqagNfTFyBNpiZEaH7gGSCQGhZo++FQKd0svtL2lvTTAS6+ChpgYqzaKCYZqNB")
+    data.push("ETksYEoi9G0xjbBpUYY4gxfsQY/OChfqbKxzhfu3d37+7tlt62lP5+bXdm/3NmzseeM3NmZ3vHd75y4uPPTH731i23fOTlOIxl")
+    data.push("/403bLhh4+jtm2Zu2rRx4/vaH9iw/HEOfWHzf778/Mde+u37f/HQj79263Pj5Q4AAACcqauubd3wm9cf+mY0fHOt1l2tUrTKxW")
+    data.push("3nuFwAAADAyrlp4dA3Dv7u0Opaf7jzS4BVSTfk/h8AAAAuVjff/q+77v/3l15JKzMhvjfUZkI0E2qzIcyFbFnftW12dyi335tv")
+    data.push("yf9mG3eFYjVLsT0UadK0HZrbZx+ef2hvO0+c7x13AkWKeG7nTJoeC/nyeKiymWlna6vT9L4QdoQqnzy0UInaoZWm20MoE8zmac")
+    data.push("6yHM297V1z+9tFWTrrVXmi2Tzvy5ctzldreXkmO+WZzJNc6E8SztziuI+KIRTaIRQj7Vg+GtrF9maaHi/f5d3/4c6IiLYXw7cd")
+    data.push("plemEO1i9LV7olnkWFiY6h1dRYrJ7fkyH6GNHWWZo94yh255J8oj3x+ideUY7ux8IN+51rdzlXChtqRBomKojzp4UezJ4rhVc3")
+    data.push("ywKGkUOt+ZRlEU+n5flYTh6uUeYzRH53BF+cqce05PR6Lq7BXdnzfT2X48vP10xv1gfPB3gKdGpAMuWpMzoXEu5/mtve1tM7O7")
+    data.push("79uXT7C7b/ILZzJsxp+VZtuuuYd2z+fxtb3xeH7bfXnw2t5gffvOMjrZG0327J29t52H31FcO2vHwmXHQ5wXcHEqf6K4rMfHQ8")
+    data.push("jWsoIMTu7r7fCrej65j8sL6Ey4cstHb79ry21bO5XYuqHdTR1vDxMzYSrLLhTX4HqeVZTNK6LD9dksmBdrQ/5y/WKSdjhcJouy")
+    data.push("ZKeiTrIno/z1iaR4ncpfW/lLsXZ9MVsJ4Yp983N7s5pv3d/eu292bncU8k/lurwG2cFvK8/Tl+/fuHVD9qdKW6aZrNJUn+5s3i")
+    data.push("wX8BYqaYfvLbmFOttby33tB4tby2xZdbQl5chCDyzpetGDS1M9ujTVwwN9c7BOrXZ4Icrr9Pj6TqUeX5/XamCUJXPzO9p7TzPM")
+    data.push("ykTLVrpM0mjvb++eL4ZZtZrXPcuyNr8vL91VnQKXkmJKGedT4LjohDvKuWzf/PlAd4q7tjt/vqw7fy53buc9c3D/pVPoxeQHa3")
+    data.push("n6eFh+pfp0N9vqHDU9ZPbeOdyR2pllf6QYc1f0pX8hNH8artlx9JmdO48+X2T5yNziKfJn4Qc3/ryc5GcH3dRfguL+4fJhuYch")
+    data.push("mf+5PrKtF28nom5t4yW1PTnkAMvV9mRjZGMf2dPN8dmvHw/LNPHB5hiZJkWPLbfXRveg4oQcF8cedc8Y1c/oClYed2jup+lPY5")
+    data.push("RltIH5cW1kWcbuXGdZnCH/cae3OFWoebpuN6Iph/aWN13iqLjFHaLnuGPd8WY5J33X7OJa2fN+fuD9P6OBwMnaQOAPcd8988V/")
+    data.push("+98Ty84GPfXKpi9T+RCvjfEFSnrFkBNEufuBkV+hXNlzRqqyaoe7x8it0c3sqcbZ5fa91SOz+8xil05WpHKLaaNxvzzLjrNmZI")
+    data.push("7do4yR45K2LKyZ7gzqdPD00H0f5WsDv/oD3g5a/VOfNdNjnHfGOrGuH3leza9MnavGdSt11VhontfLxkvLXDbu7ub36T1v4+vG")
+    data.push("yvabetWw06O7zfpuno+tH9Ku9bEf1yzmdnj0xxh1c6t3M7v6rDI7NTqzT/X0mbtXom6ju0xlYryuM+pgY2R8Nj1n7PomPXPv/O")
+    data.push("uUJUO+01WKWfKLE+0sVXf+3axPJJOTE/WksaqRrTbiJGk1Go2k2UwazUarmUy06o16Y1WWIG5NZq+NJMnC9VaSNGtJvZrX95Sg")
+    data.push("OfqcMyz/xfl/qNaG3qUt1Tf/H94CPT0qWaYE8WSjUa/HSb2RNJJW9i+ZqNcbWf2zima1TPLKNrMU+ZZGHqjXJ+JGvKqVxHl79J")
+    data.push("Rg7FPTsHK8qUtXjyUtEY3b7YrSPBWvTGni3tIse1/W+W8zRXnz82TPXWrSDgfrvTedWeDVwcBfkoHAS42BwIlm5z51NhsxC2ml")
+    data.push("3N7MRtEDofZ492aws9IsjjK1pFDNdtjcm0H2/kfRQOBIbSBwOB4IfLE+cO+8sL4Y7P0ZfTYZ2O3UYOBPjYHAL5u9gVY7bOmrfB")
+    data.push("UuK/3YkkoXXwrUhv6s4Y1Ouy2O6IUfHn/luXy3A90P+hx15P4B9fShb33u3d1SfPL3f/v1P+45VyUY6ycWXAR6+m/fw7NlH33l")
+    data.push("YyE+FqLq6Vf+2CDvD8fK7b0PM7Lz+NO1xd/cZamm7tx8+x0f2vyJreVThq0bykdfi0+4LsBDrKDbcmnpjvtKZ8bR+V691hObCI")
+    data.push("vf8OXrg5PQ5GT/sQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABgpX349RPvffKe")
+    data.push("l6fWDcSjatkKIT7fZQIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    data.push("AAAOD82/Ta/OyTeybfuW4gHlXLVghxvuxub51m+9SI7XH5/n9pmuarjezfqfS6NP1jeuC19PNp+vf05jfSn6SpoOAlEqzGR33Y")
+    data.push("+JjMx8dbr8iCguct2Ds+ru65LkVDrjtJtUwrS7afSvss2X5y+HYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    data.push("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAuBRt/O/31734xOpb1mbraSZbLOTxV9NL2zV9rVSfLpeT01GoBe2TphNZG8R5Q8Rl")
+    data.push("ezwyt+PoMzt3Hn2+arEXo/5+NlEto7J7XfLt1+lfz965plhuOFXG9a/SWZ7WAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    data.push("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB4k971nkf/mk5u+vZrKZeoA3k/yJZrs0Ucld2iGUL+NsRVN2m+caFL")
+    data.push("uYLyOtYOLPQOg6h6ic7PqAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    data.push("AAAAAAgLem/wMgSL3XADAFAA==")
+    std.compress.gzip.decompress(std.enc.base64_decode_vec(data, .Standard)?, 339968)?
+}
+
+test "DuckDB catalog follows the newest checkpoint and includes scalar columns across schemas" {
+    let bytes = native_checkpoint()?
+    let result = duckdb_file_columns(bytes)?
+    assert result.rows == 13
+    assert result.columns[0].values[12] is .Text(s) && s == "other"
+    assert result.columns[1].values[12] is .Text(s) && s == "events"
+    assert result.columns[2].values[12] is .Text(s) && s == "amount"
+    assert result.columns[3].values[12] is .Text(s) && s == "DECIMAL(12,3)"
+    assert result.columns[4].values[12] is .Int(i) && i == 2
+    assert result.columns[5].values[12] is .Int(i) && i == 0
+    assert (try read_duckdb(bytes, "old")) is .Err(.Bind(_))
+}
+
+test "DuckDB scan combines uncompressed numeric values, RLE, dictionary strings and validity masks" {
+    let result = read_duckdb(native_checkpoint()?, "READINGS")?
+    assert result.rows == 3
+    assert result.columns[0].name == "id"
+    assert result.columns[0].values[0] is .Int(n) && n == 23
+    assert result.columns[0].values[1] is .Int(n) && n == -1
+    assert result.columns[1].values[0] is .Real(n) && n == 2.5
+    assert result.columns[1].values[1] is .Real(n) && n == 3.25
+    assert result.columns[2].values[0] is .Text(s) && s == "yo"
+    assert result.columns[2].values[1] is .Text(s) && s == "héllö"
+    assert result.columns[3].values[0] is .Bool(b) && b
+    assert result.columns[3].values[1] is .Bool(b) && !b
+    assert result.columns[4].precision is .Some(p) && p == 12
+    assert result.columns[4].values[0] is .Decimal(d) && d.to_str() == "1200.301"
+    for col in result.columns { assert col.values[2] is .Null }
+}
+
+test "DuckDB scan crosses metadata pages and reads three bit-packed row groups" {
+    let result = read_duckdb(native_checkpoint()?, "seq")?
+    assert result.rows == 4100
+    for i in 0..4100 {
+        assert result.columns[0].values[i] is .Int(n) && n == i.to_i64()
+        assert result.columns[1].values[i] is .Int(n) && n == i.to_i64() % 7
+        assert result.columns[2].values[i] is .Int(n) && n == 5 - i.to_i64()
+        assert result.columns[3].values[i] is .Null
+        assert result.columns[4].values[i] is .Real(n) && n == 4.5
+    }
+}
+
+test "DuckDB scan refuses deleted rows, truncated files and corrupt data or header blocks" {
+    let bytes = native_checkpoint()?
+    assert (try read_duckdb(bytes, "removed")) is .Err(.Unsupported(_))
+    assert (try duckdb_file_columns("DUCK")) is .Err(.Invalid(_))
+    assert (try duckdb_file_columns(bytes[0..bytes.len() - 1])) is .Err(.Invalid(_))
+    bytes[12288 + 3 * 65536 + 8] ^= 1
+    assert (try read_duckdb(bytes, "readings")) is .Err(.Invalid(_))
+    bytes[8192] ^= 1
+    assert (try duckdb_file_columns(bytes)) is .Err(.Invalid(_))
+}
+
+test "SQL scans checkpointed DuckDB tables and refuses every WAL sidecar" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("test.duckdb", native_checkpoint()?)?
+        let db = Database.memory()
+        let sql = "select price from read_duckdb('test.duckdb', 'readings') where id < 0"
+        let result = db.query(sql)?
+        assert result.rows == 1
+        assert result.columns[0].values[0] is .Decimal(d) && d.to_str() == "-2.000"
+        let metadata = "select column_name from duckdb_file_columns('test.duckdb') where table_name = 'readings'"
+        assert db.query(metadata)?.rows == 5
+        for suffix in [".wal", ".wal.checkpoint", ".wal.recovery"] {
+            let path = "test.duckdb$suffix"
+            std.sys.Fs.write(path, [])?
+            assert (try db.query(sql)) is .Err(.Unsupported(_))
+            assert (try db.query(metadata)) is .Err(.Unsupported(_))
+            std.sys.Fs.remove(path)?
+        }
+    }
+}
+
+test "DuckDB validates metadata chains and RLE offsets even with valid block checksums" {
+    let bytes = native_checkpoint()?
+    // The amount segment begins at offset 272 within data block 3.
+    let start: u64 = 12288 + 3 * 65536
+    bytes.put_u64_le(start + 8 + 272, std.u64.MAX)
+    let checksum = duckdb_checksum(bytes[start..start + 65536])
+    bytes.put_u64_le(start, checksum)
+    assert (try read_duckdb(bytes, "readings")) is .Err(.Invalid("Invalid DuckDB RLE offset"))
+    // The root stored in the second header is page 3 in metadata block 0.
+    let root = std.bytes.load_u64_le(bytes, 8192 + 16)
+    bytes.put_u64_le(12288 + 8 + 3 * 1016, root)
+    let changed = duckdb_checksum(bytes[12288..12288 + 65536])
+    bytes.put_u64_le(12288, changed)
+    assert (try duckdb_file_columns(bytes)) is .Err(.Invalid("Invalid DuckDB metadata chain"))
+}

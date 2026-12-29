@@ -1,0 +1,233 @@
+/// Projected, typed column vectors for flat row groups.
+namespace parquet
+
+/// Maximum combined value slots, validity masks and decoded byte payloads in a projection.
+pub const MAX_PROJECTION_BYTES: u64 = 1_073_741_824
+
+priv struct ColumnDecoder {
+    priv codec: CompressionCodec,
+    priv rows: u64,
+    priv remaining: u64,
+    priv valid: Vec<bool>,
+}
+
+/// Read the requested leaf indices in order, including duplicates, from one row group.
+/// An empty projection reads no pages. OPTIONAL fields have a validity mask even if
+/// every row is present. Null slots hold zero, false, or an empty string/byte vector.
+/// UTF-8 and JSON fields become strings. Other byte arrays retain their original bytes.
+/// Dates, times, timestamps and decimals retain their physical representation.
+pub fn read_row_group_slice(
+    file: [u8],
+    meta: FileMetaData,
+    rg_idx: u64,
+    columns: [u64],
+) -> Vec<Column> fails { Error } {
+    project_columns(file.len(), meta, rg_idx, columns) { d, leaf, start, len, sc =>
+        d.decode(file[start..start + len], leaf, mut sc)?
+    }?
+}
+
+/// Like read_row_group_slice, but request only the selected compressed chunks
+/// from a random-access source. Each read must return exactly the requested
+/// byte range. No single read exceeds MAX_PROJECTION_BYTES.
+pub fn read_row_group_with(
+    file_len: u64, meta: FileMetaData, rg_idx: u64, columns: [u64],
+    read: (u64, u64) -> Vec<u8> fails E,
+) -> Vec<Column> fails { Error, E } {
+    project_columns(file_len, meta, rg_idx, columns) { d, leaf, start, len, sc =>
+        if len > MAX_PROJECTION_BYTES { fail Error.SizeLimit }
+        let chunk = read(start, len)?
+        if chunk.len() != len { fail Error.Truncated }
+        d.decode(chunk, leaf, mut sc)?
+    }?
+}
+
+priv fn project_columns(
+    file_len: u64, meta: FileMetaData, rg_idx: u64, columns: [u64],
+    decode: (mut ColumnDecoder, LeafColumn, u64, u64, mut QueryScratch) -> Column fails E,
+) -> Vec<Column> fails { Error, E } {
+    if rg_idx >= meta.row_groups.len() {
+        fail Error.InvalidQuery { msg: "row group index out of range" }
+    }
+    let out: Vec<Column> = []
+    let sc = QueryScratch.new()
+    let remaining = MAX_PROJECTION_BYTES
+    for ci in columns {
+        check_col_index(meta, ci)?
+        let (codec, rows, start, len) = resolve_chunk_loc(meta, rg_idx, ci, file_len)?
+        let d = ColumnDecoder { codec, rows, remaining, valid: [] }
+        out.push(decode(mut d, meta.leaves[ci], start, len, mut sc)?)
+        remaining = d.remaining
+    }
+    out
+}
+
+priv fn ColumnDecoder.decode(
+    mut d: ColumnDecoder, chunk: [u8], leaf: LeafColumn, mut sc: QueryScratch,
+) -> Column fails { Error } {
+    let values: Column.Values = match leaf.phys_type {
+        .Boolean => .Boolean(d.read(chunk, leaf, mut sc) { bits, _ => bits != 0 }?),
+        .Int32 if leaf.is_unsigned => .Uint32(d.read(chunk, leaf, mut sc) { bits, _ => bits.to_u32() }?),
+        .Int32 => .Int32(d.read(chunk, leaf, mut sc) { bits, _ => bits.to_i32() }?),
+        .Int64 if leaf.is_unsigned => .Uint64(d.read(chunk, leaf, mut sc) { bits, _ => bits }?),
+        .Int64 => .Int64(d.read(chunk, leaf, mut sc) { bits, _ => bits.to_i64() }?),
+        .Float => .Float(d.read(chunk, leaf, mut sc) { bits, _ => std.f32.from_bits(bits.to_u32()) }?),
+        .Double => .Double(d.read(chunk, leaf, mut sc) { bits, _ => std.f64.from_bits(bits) }?),
+        .ByteArray if leaf.is_utf8 => .String(d.read(chunk, leaf, mut sc) { _, bytes =>
+            std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail Error.InvalidPage }
+        }?),
+        .FixedLenByteArray | .ByteArray => .Binary(d.read(chunk, leaf, mut sc) { _, bytes => bytes.to_vec() }?),
+        .Int96 => fail .UnsupportedType { code: physical_type_code(leaf.phys_type) },
+    }
+    let mask: Option<Vec<bool>> = if leaf.repetition == .Optional { .Some(std.mem.take(mut d.valid)) } else { .None }
+    Column { values: move values, valid: move mask }
+}
+
+@derive(Copy)
+priv enum ValueSource {
+    Plain,
+    Dictionary { len: u64 },
+    Delta,
+    RleBoolean,
+}
+
+/// Validate fixed-width payloads before indexing. Variable-size PLAIN byte arrays
+/// are checked entry by entry as their lengths are consumed.
+priv fn prepare_values(
+    page: PreparedPage,
+    pay: [u8],
+    leaf: LeafColumn,
+    dict_len: Option<u64>,
+    mut codes: Vec<u32>,
+    mut delta: Vec<i64>,
+) -> ValueSource fails { Error } {
+    let n = page.non_null
+    if n == 0 { return .Plain }
+    let pt = leaf.phys_type
+    if page.encoding == .Plain {
+        let bytes = match pt {
+            .Boolean => (n + 7) / 8,
+            .Int32 | .Float => n * 4,
+            .Int64 | .Double => n * 8,
+            .ByteArray => n * 4,
+            .FixedLenByteArray => n * leaf.type_length.to_u64(),
+            .Int96 => fail .UnsupportedType { code: physical_type_code(pt) },
+        }
+        if bytes > pay.len() { fail .Truncated }
+        return .Plain
+    }
+    if page.encoding == .RleDictionary || page.encoding == .PlainDictionary {
+        let len = dict_len ?? 0
+        if len == 0 { fail .InvalidDictionary }
+        decode_dict_codes(pay, n, mut codes)?
+        return .Dictionary { len: len }
+    }
+    if page.encoding == .DeltaBinaryPacked && (pt == .Int32 || pt == .Int64) {
+        decode_delta_binary_packed_i64(pay, n, pt == .Int32, mut delta)?
+        return .Delta
+    }
+    if page.encoding == .Rle && pt == .Boolean {
+        let pos: u64 = 0
+        let .Some(stream) = read_len_prefixed(pay, mut pos) else { fail .Truncated }
+        let _ = decode_rle_u32(stream, 1, n, mut codes)?
+        return .RleBoolean
+    }
+    fail .UnsupportedEncoding { code: encoding_code(page.encoding) }
+}
+
+priv fn dictionary_index(sc: QueryScratch, i: u64, len: u64) -> u64 fails { Error } {
+    let idx = sc.codes[i].to_u64()
+    if idx >= len { fail .InvalidDictionary }
+    idx
+}
+
+/// Preserve signedness and floating-point payloads until the final typed conversion.
+priv fn numeric_bits(pt: PhysicalType, src: ValueSource, pay: [u8], sc: QueryScratch, i: u64) -> u64 fails { Error } {
+    match src {
+        .Dictionary { len } => {
+            let code = dictionary_index(sc, i, len)?
+            if pt == .Double { return std.f64.to_bits(sc.dict_f64[code]) }
+            if pt == .Int64 { return sc.dict_i64[code].to_u64() }
+            sc.dict_i32[code].to_u32().to_u64()
+        },
+        .Delta => if pt == .Int32 { sc.delta_vals[i].to_u32().to_u64() } else { sc.delta_vals[i].to_u64() },
+        .RleBoolean => {
+            if sc.codes[i] > 1 { fail .InvalidRle }
+            sc.codes[i].to_u64()
+        },
+        .Plain => {
+            if pt == .Boolean { return (pay[i / 8].to_u64() >> (i % 8)) & 1 }
+            if pt == .Int32 || pt == .Float { return std.bytes.load_u32_le(pay, i * 4).to_u64() }
+            std.bytes.load_u64_le(pay, i * 8)
+        },
+    }
+}
+
+priv fn value_bytes(
+    leaf: LeafColumn,
+    src: ValueSource,
+    pay: [u8],
+    sc: QueryScratch,
+    i: u64,
+    mut pos: u64,
+) -> [u8] from { pay, sc } fails { Error } {
+    let fixed = leaf.phys_type == .FixedLenByteArray
+    let width = leaf.type_length.to_u64()
+    if src is .Dictionary { len } {
+        let code = dictionary_index(sc, i, len)?
+        if fixed {
+            if len > sc.dict_str_data.len() / width { fail .InvalidDictionary }
+            return sc.dict_str_data[code * width..(code + 1) * width]
+        }
+        return sc.dict_str_data[sc.dict_str_off[code]..sc.dict_str_off[code + 1]]
+    }
+    if fixed { return pay[i * width..(i + 1) * width] }
+    let .Some(entry) = read_len_prefixed(pay, mut pos) else { fail .Truncated }
+    entry
+}
+
+priv fn ColumnDecoder.read<T>(
+    mut d: ColumnDecoder,
+    chunk: [u8],
+    leaf: LeafColumn,
+    mut sc: QueryScratch,
+    decode: (u64, [u8]) -> T from {} fails E,
+) -> Vec<T> fails { Error, E } {
+    let rows = d.rows
+    let pt = leaf.phys_type
+    if pt == .FixedLenByteArray && leaf.type_length <= 0 { fail .InvalidPage }
+    let binary = pt == .ByteArray || pt == .FixedLenByteArray
+    let optional = leaf.repetition == .Optional
+    let slots = rows * std.mem.size_of<T>() + (if optional { rows } else { 0 })
+    if slots > d.remaining { fail .SizeLimit }
+    d.remaining -= slots
+    let out: Vec<T> = Vec.with_capacity(capped_reserve(rows))
+    let scan = ChunkScan {}
+    while out.len() < rows {
+        let (hdr, start, end, n) = next_data_page(mut scan, chunk, d.codec, pt, rows - out.len(), mut sc)?
+        let body = chunk[start..end]
+        let page = prepare_data_page(hdr, body, d.codec, optional, mut sc)?
+        let pay = page_payload(page, body, sc.page_buf.view_of())
+        let src = prepare_values(page, pay, leaf, scan.dict_len, mut sc.codes, mut sc.delta_vals)?
+        let pos: u64 = 0
+        let i: u64 = 0
+        for j in 0..n {
+            let present = page.all_valid || bitset_test(sc.def_bits, j)
+            if optional { d.valid.push(present) }
+            if !present {
+                out.push(decode(0, b"")?)
+                continue
+            }
+            if binary {
+                let bytes = value_bytes(leaf, src, pay, sc, i, mut pos)?
+                if bytes.len() > d.remaining { fail .SizeLimit }
+                d.remaining -= bytes.len()
+                out.push(decode(0, bytes)?)
+            } else {
+                out.push(decode(numeric_bits(pt, src, pay, sc, i)?, b"")?)
+            }
+            i += 1
+        }
+    }
+    out
+}

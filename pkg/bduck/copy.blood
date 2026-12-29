@@ -1,0 +1,153 @@
+namespace bduck
+
+@derive(Copy, Eq)
+priv enum FileFormat { Csv, Parquet, Arrow, Duckdb }
+
+priv fn named_format(name: str) -> FileFormat fails { Error } {
+    match std.text.ascii_lower_str(name) {
+        "csv" => .Csv,
+        "parquet" => .Parquet,
+        "arrow" => .Arrow,
+        "duckdb" => .Duckdb,
+        _ => fail .Unsupported("unknown file format '$name'"),
+    }
+}
+
+priv fn file_format(path: str) -> FileFormat fails { Error } {
+    let extension = std.path.extension(path) ?? fail .Unsupported("cannot infer the file format of '$path'")
+    named_format(extension)?
+}
+
+priv fn parse_copy_format(mut p: Parser, path: str, mut table: str) -> FileFormat fails { Error } {
+    if !eat(mut p, "(") { return file_format(path)? }
+    expect(mut p, "format")?
+    if p.at == p.tokens.len() { fail .Syntax("expected a COPY format") }
+    let format = named_format(p.tokens[p.at].text)?
+    p.at += 1
+    if format == .Duckdb && eat(mut p, ",") {
+        expect(mut p, "table")?
+        table = identifier(mut p)?
+    }
+    expect(mut p, ")")?
+    format
+}
+
+priv fn encode_csv(batch: Batch) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0..batch.columns.len() {
+        if i != 0 { out.push_byte(',') }
+        csv.write_field(mut out, batch.columns[i].name, csv.Options {})
+    }
+    out.push_byte('\n')
+    for row in 0..batch.rows {
+        for i in 0..batch.columns.len() {
+            if i != 0 { out.push_byte(',') }
+            let value = batch.columns[i].values[row]
+            if value is .Null { continue }
+            if value is .Text(s) && s.is_empty() { out.push_str("\"\"") }
+            else { csv.write_field(mut out, value.format(), csv.Options {}) }
+        }
+        out.push_byte('\n')
+    }
+    out.into_vec()
+}
+
+// check_table validates scale and precision before COPY. Narrow decimal
+// mantissas fit exactly in their physical signed integer representation.
+priv fn parquet_decimal_storage(col: Column, scale: u8) -> (parquet.ColumnType, parquet.Column.Values) {
+    let precision = (col.precision ?? 29).to_u32()
+    if precision <= 18 {
+        let integers = col.values.map { v =>
+            if v is .Decimal(d) {
+                let (lo, _) = decimal_words(d)
+                lo.to_i64()
+            } else { 0i64 }
+        }
+        if precision <= 9 {
+            return (.Decimal32 { precision, scale: scale.to_u32() }, .Int32(integers.map { n => n.to_i32() }))
+        }
+        return (.Decimal64 { precision, scale: scale.to_u32() }, .Int64(move integers))
+    }
+    let bytes = col.values.map { v =>
+        let raw: Vec<u8> = []
+        if v is .Decimal(d) {
+            let (lo, hi) = decimal_words(d)
+            raw.push_u64_be(hi)
+            raw.push_u64_be(lo)
+        }
+        move raw
+    }
+    (.DecimalFixed { len: 16, precision, scale: scale.to_u32() }, .Binary(move bytes))
+}
+
+priv fn encode_parquet(batch: Batch) -> Vec<u8> fails { Error } {
+    let fields: Vec<parquet.Field> = []
+    let columns: Vec<parquet.Column> = []
+    for col in batch.columns {
+        let (column_type, values): (parquet.ColumnType, parquet.Column.Values) = match col.ty {
+            .Bool => (.Boolean, .Boolean(col.values.map { v => v is .Bool(b) && b })),
+            .Int => (.Int64, .Int64(col.values.map { v => if v is .Int(n) { n } else { 0 } })),
+            .Real => (.Double, .Double(col.values.map { v => if v is .Real(x) { x } else { 0.0 } })),
+            .Decimal(scale) => parquet_decimal_storage(col, scale),
+            .Text | .Null => (.String, .String(col.values.map { v => if v is .Text(s) { s.clone() } else { "" } })),
+        }
+        let valid = col.values.map { v => !(v is .Null) }
+        fields.push(parquet.Field { name: col.name.clone(), column_type, nullable: true })
+        columns.push(parquet.Column { values: move values, valid: .Some(move valid) })
+    }
+    parquet.encode(fields, columns) catch { e => fail .Invalid("Parquet export failed: $e") }
+}
+
+priv fn export_path(mut p: Parser) -> str fails { Error } {
+    if peek(p) != "<string>" { fail .Syntax("expected a quoted export destination") }
+    p.at += 1
+    p.tokens[p.at - 1].text.clone()
+}
+
+priv fn publish_export(path: str, bytes: [u8], format: FileFormat) needs { std.sys.Fs } fails { Error } {
+    if format == .Duckdb { check_checkpoint(path)? }
+    publish_file(path, bytes, .Create) catch { e => fail .Io("cannot export to '$path': $e") }
+}
+
+priv fn export_database(db: Database, mut p: Parser) -> Batch needs { std.sys.Fs } fails { Error } {
+    expect(mut p, "export")?
+    expect(mut p, "database")?
+    let path = export_path(mut p)?
+    expect(mut p, "(")?
+    expect(mut p, "format")?
+    expect(mut p, "duckdb")?
+    expect(mut p, ")")?
+    end_statement(p)?
+    let bytes = db.encode_duckdb()?
+    publish_export(path, bytes, .Duckdb)?
+    Batch {}
+}
+
+priv fn copy_to(db: Database, mut p: Parser, params: [Value]) -> Batch needs { std.sys.Fs } fails { Error } {
+    expect(mut p, "copy")?
+    let table = "data"
+    let id = if eat(mut p, "(") {
+        let query = parse_query(mut p)?
+        expect(mut p, ")")?
+        query
+    } else {
+        let name = identifier(mut p)?
+        table = name.clone()
+        let q = select_all(mut p, Source { name: move name })?
+        append_query(mut p, move q)
+    }
+    expect(mut p, "to")?
+    let path = export_path(mut p)?
+    let format = parse_copy_format(mut p, path, mut table)?
+    end_statement(p)?
+    let batch = run_query(db, mut p, id, params)?
+    if format != .Duckdb { let _ = check_table(batch)? }
+    let bytes = match format {
+        .Csv => encode_csv(batch),
+        .Parquet => encode_parquet(batch)?,
+        .Arrow => encode_arrow(batch)?.into_vec(),
+        .Duckdb => encode_duckdb(batch, table)?,
+    }
+    publish_export(path, bytes, format)?
+    Batch { changed: batch.rows }
+}

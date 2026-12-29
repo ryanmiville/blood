@@ -1,0 +1,197 @@
+namespace sql.duckdb
+
+@derive(Eq, Show, sql.Row)
+priv struct Reading {
+    priv id: i64,
+    priv label: str,
+    priv valid: bool,
+    priv score: f64,
+    priv note: Option<str>,
+}
+
+test "DuckDB bindings preserve SQL-looking text, nullable fields and typed column order" {
+    provide { Memory } {
+        assert sql.Db.dialect() == .Duckdb
+        let label = "Montréal'); DELETE FROM readings; -- ?"
+        let note: Option<str> = .None
+        let _ = sql.exec("CREATE TABLE readings (id BIGINT, label VARCHAR, valid BOOLEAN, score DOUBLE, note VARCHAR)", [])?
+        assert sql"INSERT INTO readings VALUES (${7i64}, $label, ${true}, ${0.125f64}, $note)".exec()? == 1
+        let stmt = sql.frag("SELECT note, valid, score, label, id FROM readings WHERE id = ?").prepare()?
+        assert stmt.query_opt<Reading>([sql.int(8)])? is .None
+        let row = stmt.query_one<Reading>([sql.int(7)])?
+        assert row == Reading { id: 7, label, valid: true, score: 0.125, note }
+        let updated = sql"UPDATE readings SET note = ${"verified"} WHERE id = ${7i64} RETURNING *".returning_one<Reading>()?
+        assert updated.note == .Some("verified")
+        assert sql.scalar<i64>(r"SELECT $2 + $1 + $2", [sql.int(3), sql.int(5)])? == 13
+        assert sql.scalar<i64>("SELECT ?1 + ?1", [sql.int(4)])? == 8
+    }
+}
+
+test "fixed-point SQL results preserve precision and trailing zeros as text" {
+    provide { Memory } {
+        assert sql.scalar<str>("SELECT CAST(? AS DECIMAL(24,4))", [sql.text("9007199254740993.12")])? == "9007199254740993.1200"
+    }
+}
+
+test "empty result sets retain their column names and invalid bindings fail before execution" {
+    provide { Memory } {
+        let result = sql.Db.run(.Auto, .Query, "SELECT 42 AS answer WHERE false", [], 0)?
+        let .Rows { rows } = move result else { fail sql.Error.Internal }
+        assert rows.columns == ["answer"]
+        assert rows.items.is_empty()
+        assert (try sql.scalar<i64>("SELECT ?", [])) is .Err(.Usage)
+        assert (try sql.scalar<i64>("SELECT 1", [sql.int(1)])) is .Err(.Usage)
+        assert (try sql.exec("SELECT ?", [sql.bytes([255])])) is .Err(.Usage)
+        assert (try sql.exec("SELECT ?", [sql.ext(.Duckdb, 1, true, [])])) is .Err(.Usage)
+        assert (try sql.exec("SELECT 'unterminated", [])) is .Err(.Syntax)
+    }
+}
+
+@derive(Copy, sql.Row)
+priv struct Total {
+    priv n: i64,
+}
+
+test "batches see earlier writes and rollback follows a transaction body error" {
+    provide { Memory } {
+        sql.exec_script("CREATE TABLE events (id BIGINT); INSERT INTO events VALUES (1), (2);")?
+        assert (try sql.exec("INSERT INTO events VALUES (0); DELETE FROM events", [])) is .Err(.Syntax)
+        let count = sql.tx_write { mut tx =>
+            let batch = sql.batch()
+            let insert = batch.exec(sql"INSERT INTO events VALUES (${3i64})")
+            let tally = batch.query_one<Total>(sql"SELECT count(*) AS n FROM events")
+            let out = batch.run_in(tx)?
+            assert out.exec(insert)? == 1
+            out.one<Total>(tally)?.n
+        }?
+        assert count == 3
+        let aborted = try sql.tx { mut tx =>
+            let _ = tx.exec(sql"INSERT INTO events VALUES (4)")?
+            fail sql.Error.Usage
+        }
+        assert aborted is .Err(.Usage)
+        assert sql.column<i64>(sql"SELECT id FROM events ORDER BY id")? == [1, 2, 3]
+    }
+}
+
+test "an active transaction rejects unrelated calls and stale handles even on empty batches" {
+    provide { Memory } {
+        assert (try sql.Db.begin(.ReadOnly)) is .Err(.Usage)
+        let first = sql.Db.begin(.Immediate)?
+        assert (try sql.Db.begin(.Deferred)) is .Err(.Busy)
+        assert (try sql.Db.run_batch(.Auto, [])) is .Err(.Busy)
+        assert (try sql.exec_script("SELECT 1")) is .Err(.Busy)
+        assert (try sql.Db.run(.In(first), .Exec, "COMMIT", [], 0)) is .Err(.Usage)
+        sql.Db.rollback(first)?
+        let next = sql.Db.begin(.Exclusive)?
+        assert first != next
+        assert (try sql.Db.run_batch(.In(first), [])) is .Err(.Transaction)
+        assert (try sql.Db.commit(first)) is .Err(.Transaction)
+        assert (try sql.Db.rollback(first)) is .Err(.Transaction)
+        sql.Db.commit(next)?
+        assert (try sql.Db.rollback(next)) is .Err(.Transaction)
+    }
+}
+
+test "scripts discard unfinished transactions on success and failure" {
+    provide { Memory } {
+        let _ = sql.exec("CREATE TABLE events (id BIGINT)", [])?
+        assert (try sql.exec_script("BEGIN; INSERT INTO events VALUES (1)")) is .Err(.Transaction)
+        assert (try sql.exec_script("BEGIN; INSERT INTO events VALUES (2); SELECT missing FROM events")) is .Err(_)
+        assert sql.scalar<i64>("SELECT count(*) FROM events", [])? == 0
+    }
+}
+
+test "file scans use the filesystem supplied to Open and stay disabled under Memory" {
+    provide { std.sys.MemFs } {
+        let path = "/sales.csv"
+        std.sys.write_text(path, "region,amount\nEast,8\nWest,42\nWest,5\n")?
+        let area = "West"
+        let total = sql"SELECT sum(amount) FROM read_csv($path) WHERE region = $area"
+        provide { Memory } {
+            assert (try total.scalar<i64>()) is .Err(.Connection)
+        }
+        provide { Open("/catalog.bduck") } {
+            assert total.scalar<i64>()? == 47
+        }
+    }
+}
+
+test "reopening a bduck file sees only committed statements" {
+    provide { std.sys.MemFs } {
+        let path = "/catalog.bduck"
+        provide { Open(path) } {
+            let _ = sql.exec("CREATE TABLE events (id BIGINT)", [])?
+            sql.tx_write { mut tx =>
+                let _ = tx.exec(sql"INSERT INTO events VALUES (${12i64})")?
+            }?
+            let id = sql.Db.begin(.Deferred)?
+            let _ = sql.Db.run(.In(id), .Exec, "INSERT INTO events VALUES (50)", [], 0)?
+        }
+        provide { Open(path) } {
+            assert sql.scalar<i64>("SELECT id FROM events", [])? == 12
+        }
+    }
+}
+
+test "opening a DuckDB checkpoint exposes read-only SQL tables" {
+    provide { std.sys.MemFs } {
+        let db = bduck.Database.memory()
+        let _ = db.query("COPY (SELECT 7 AS v) TO '/demo.duckdb'")?
+        provide { Open("/demo.duckdb") } {
+            assert sql.scalar<i64>("SELECT v FROM data", [])? == 7
+            assert (try sql.exec("DELETE FROM data", [])) is .Err
+            assert sql.scalar<i64>("SELECT v FROM data", [])? == 7
+        }
+    }
+}
+
+test "a stale file commit remains rollbackable and preserves the winning writer" {
+    provide { std.sys.MemFs } {
+        let path = "/shared.bduck"
+        provide { Open(path) } {
+            let _ = sql.exec("CREATE TABLE events (id BIGINT)", [])?
+            let tx = sql.Db.begin(.Deferred)?
+            let _ = sql.Db.run(.In(tx), .Exec, "INSERT INTO events VALUES (1)", [], 0)?
+            provide { Open(path) } {
+                assert sql.exec("INSERT INTO events VALUES (2)", [])? == 1
+            }
+            assert (try sql.Db.commit(tx)) is .Err(.Connection)
+            sql.Db.rollback(tx)?
+        }
+        provide { Open(path) } {
+            assert sql.scalar<i64>("SELECT id FROM events", [])? == 2
+        }
+    }
+}
+
+priv layer FailCommitSync: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if how is .Stable { fail std.sys.io(.Denied, "commit sync") }
+        std.sys.Fs.sync(fd, how)?
+    }
+
+    ..
+}
+
+test "an uncertain commit retires its transaction ID and requires reopen before writing" {
+    provide { std.sys.MemFs } {
+        let path = "/shared.bduck"
+        provide { Open(path) } {
+            let _ = sql.exec("CREATE TABLE events (id BIGINT)", [])?
+        }
+        provide { FailCommitSync, Open(path) } {
+            let id = sql.Db.begin(.Deferred)?
+            let _ = sql.Db.run(.In(id), .Exec, "INSERT INTO events VALUES (1)", [], 0)?
+            assert (try sql.Db.commit(id)) is .Err(.Connection)
+            assert (try sql.Db.rollback(id)) is .Err(.Transaction)
+            assert (try sql.Db.commit(id)) is .Err(.Transaction)
+            assert (try sql.Db.begin(.Deferred)) is .Err(.Connection)
+            assert sql.scalar<i64>("SELECT count(*) FROM events", [])? == 1
+        }
+        provide { Open(path) } {
+            assert sql.scalar<i64>("SELECT count(*) FROM events", [])? == 1
+            assert sql.exec("INSERT INTO events VALUES (2)", [])? == 1
+        }
+    }
+}

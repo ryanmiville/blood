@@ -1,0 +1,253 @@
+namespace bduck
+
+/// A snapshot held in memory. Separate handles see changes by reopening the file.
+/// A transaction makes a private copy on the first write. Dropping the handle
+/// discards any uncommitted changes.
+pub struct Database {
+    pub options: Options = Options {},
+    priv tables: Map<str, Table> = Map.new(),
+    priv snapshot: Vec<u8> = [],
+    priv file: Option<Backing> = .None,
+    priv transaction: Transaction = .Idle,
+    priv changed: Set<str> = Set.new(),
+    priv uncertain: bool = false,
+    priv read_only: bool = false,
+}
+
+// Spans always point into the immutable journal image held by this handle,
+// even if another handle commits or replaces the file with a checkpoint.
+priv struct Table {
+    priv data: Table.Data,
+    priv used: u64,
+}
+
+priv enum Table.Data {
+    Stored { at: u64, len: u64, layout: arrow.BatchLayout },
+    Duckdb(StoredTable),
+    Loaded(Batch),
+}
+
+priv struct Backing {
+    priv path: str,
+    priv checksum: [u8; 32],
+    priv identity: Option<std.sys.FileId>,
+}
+
+priv enum Transaction { Idle, Reading, Writing(Map<str, Table>) }
+
+pub fn Database.memory() -> Database { Database {} }
+
+/// Opens an existing .duckdb checkpoint read-only. Other paths open a
+/// regular bduck file, creating an empty catalog if the path is absent.
+/// The binary format is specific to bduck. Keep the sibling .<name>.lock file
+/// in place for cooperating writers. Creation requires hard link support.
+/// Writes require a single link to the database. Commits append a checksummed
+/// transaction and request a stable file sync. Creation and checkpoints also
+/// sync the parent directory. Durability depends on the filesystem and device.
+/// An incomplete final transaction is ignored and removed by the next writer.
+/// Opening verifies the journal and inspects the currently visible IPC tables.
+/// SQL values are materialized on demand. The file is limited to 256 MiB,
+/// the expanded values and UTF-8 payloads together to 512 MiB.
+pub fn Database.open(path: str) -> Database needs { std.sys.Fs } fails { Error } {
+    if std.text.eq_ignore_ascii_case(std.path.extension(path) ?? "", "duckdb") {
+        return Database.open_duckdb(path)?
+    }
+    match try read_catalog(path) {
+        .Ok((bytes, identity)) => return decode_catalog(path, bytes.into_vec(), identity)?,
+        .Err(e) => if !(e.kind is .NotFound) { fail .Io("$e") },
+    }
+    let db = Database.memory()
+    let (bytes, checksum) = encode_record(db, .Checkpoint, std.crypto.sha256(CATALOG_MAGIC))?
+    publish_file(path, bytes, .CreateCatalog) catch {
+        e => {
+            if !(e.kind is .Exists) { fail .Io("$e") }
+            // Another opener won the creation race. Read its snapshot.
+            let (current, identity) = read_catalog(path) catch { error => fail .Io("$error") }
+            return decode_catalog(path, current.into_vec(), identity)?
+        },
+    }
+    sync_parent(path) catch {
+        e => fail .Io("Created '$path' but directory sync failed. Durability uncertain: $e"),
+    }
+    let stat = std.sys.Fs.stat(path) catch { e => fail .Io("Created '$path' but cannot verify it: $e") }
+    if stat.nlink != 1 { fail .Io("Created '$path' but expected a single file link") }
+    db.file = .Some(Backing { path: path.clone(), checksum, identity: stat.file_id() })
+    db
+}
+
+priv fn sync_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent_in(std.path.host_flavor(), path) ?? "."
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if dir.is_empty() { "." } else { dir }))?
+}
+
+priv fn read_catalog(path: str) -> (std.bytes.Bytes, Option<std.sys.FileId>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) { fail std.sys.io(.Invalid, path) }
+    // Readers need no sentinel. The descriptor pins a coherent snapshot
+    // across a checkpoint rename and the lock excludes in-place tail repair.
+    std.sys.Fs.lock(fd, .Shared)?
+    (std.sys.Fs.read_regular_bounded_fd(fd, MAX_CATALOG_BYTES)?, stat.file_id())
+}
+
+@derive(Copy)
+priv enum PublishMode { Create, CreateCatalog }
+
+priv fn stage_file(path: str, bytes: [u8]) -> std.sys.AtomicFile
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let staged = std.sys.AtomicFile.create(path, 0o600)?
+    staged.write_all(bytes) catch {
+        e => {
+            staged.abort()
+            fail e
+        },
+    }
+    move staged
+}
+
+// A hard link claims an absent destination without a window in which to
+// overwrite a concurrent creation. COPY only needs no-clobber publication.
+priv fn publish_file(path: str, bytes: [u8], mode: PublishMode)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (temp, fd) = stage_file(path, bytes)?.into_parts()
+    defer { std.sys.Fs.remove_os(temp) ?? () }
+    if mode is .CreateCatalog {
+        std.sys.Fs.sync(fd, .Stable) catch {
+            e => {
+                std.sys.Fs.close_quiet(move fd)
+                fail e
+            },
+        }
+    }
+    std.sys.Fs.close(move fd)?
+    std.sys.Fs.link_os(temp, std.path.OsPath.from_str(path))?
+}
+
+pub fn Database.in_transaction(db: Database) -> bool { !(db.transaction is .Idle) }
+
+/// True for a session reading an upstream checkpoint.
+pub fn Database.is_read_only(db: Database) -> bool { db.read_only }
+
+priv fn require_writable(db: Database) fails { Error } {
+    if db.read_only { fail .Unsupported("DuckDB checkpoints are read-only. Use COPY TO to export a new file") }
+    if db.uncertain { fail .Io("Prior commit outcome uncertain. Reopen the database before writing") }
+}
+
+pub fn Database.begin(mut db: Database) fails { Error } {
+    require_writable(db)?
+    if db.in_transaction() { fail .Invalid("A transaction is already active") }
+    db.transaction = .Reading
+}
+
+/// Failures before publication leave the transaction active. If the commit
+/// was published but its final sync failed, the transaction ends and further
+/// writes require reopening. Check the committed state before retrying.
+pub fn Database.commit(mut db: Database) needs { std.sys.Fs } fails { Error } {
+    if !db.in_transaction() { fail .Invalid("No transaction to commit") }
+    if db.transaction is .Writing { save_catalog(mut db, .Commit)? }
+    db.changed.clear()
+    db.transaction = .Idle
+}
+
+pub fn Database.rollback(mut db: Database) fails { Error } {
+    db.changed.clear()
+    let previous = std.mem.replace(mut db.transaction, .Idle)
+    match move previous {
+        .Idle => fail .Invalid("No transaction to roll back"),
+        .Reading => (),
+        .Writing(tables) => db.tables = move tables,
+    }
+}
+
+priv fn get_table(db: Database, name: str, scan: Scan = Scan { all: true }) -> Batch fails { Error } {
+    let .Some(table) = db.tables.get_view(name) else { fail .Bind("Table '$name' does not exist") }
+    match table.data {
+        .Duckdb(relation) => {
+            let file = checkpoint(db.snapshot)?
+            scan_checkpoint(mut file, db.snapshot, relation, scan)?
+        },
+        .Stored { at, len, layout } => {
+            if !scan.all && scan.names.is_empty() { return Batch { rows: layout.num_rows() } }
+            load_stored(db.snapshot[at..at + len], layout, scan.names)?
+        },
+        .Loaded(batch) => {
+            if scan.all { return batch.clone() }
+            let selected = projected_names(scan.names)
+            let result = Batch { rows: batch.rows }
+            for column in batch.columns {
+                if selected.contains(std.text.ascii_lower_str(column.name)) {
+                    result.columns.push(column.clone())
+                }
+            }
+            move result
+        },
+    }
+}
+
+priv fn put_table(mut db: Database, name: str, move table: Option<Batch>)
+    needs { std.sys.Fs } fails { Error } {
+    require_writable(db)?
+    check_table_name(name)?
+    let replacement: Option<Table> = match move table {
+        .Some(batch) => {
+            let used = check_table(batch)?
+            .Some(Table { data: .Loaded(move batch), used })
+        },
+        .None => .None,
+    }
+    if db.transaction is .Reading { db.transaction = .Writing(db.tables.clone()) }
+    let previous = match move replacement {
+        .Some(next) => db.tables.replace(name.clone(), move next),
+        .None => db.tables.shift_remove(name),
+    }
+    if db.file.is_some() { let _ = db.changed.insert(name.clone()) }
+    publish(mut db) catch {
+        e => {
+            if db.uncertain { fail e }
+            match move previous {
+                .Some(old) => db.tables.insert(name.clone(), move old),
+                .None => { let _ = db.tables.remove(name) },
+            }
+            fail e
+        },
+    }
+}
+
+priv fn publish(mut db: Database) needs { std.sys.Fs } fails { Error } {
+    if db.in_transaction() { return }
+    defer db.changed.clear()
+    save_catalog(mut db, .Commit)?
+}
+
+/// Replaces the file with one complete checkpoint of the committed tables.
+/// Requires a persistent database outside a transaction.
+pub fn Database.checkpoint(mut db: Database) needs { std.sys.Fs } fails { Error } {
+    require_writable(db)?
+    if db.in_transaction() { fail .Invalid("Cannot checkpoint inside a transaction") }
+    if db.file.is_none() { fail .Unsupported("CHECKPOINT requires a persistent database") }
+    save_catalog(mut db, .Checkpoint)?
+}
+
+priv fn check_table_name(name: str) fails { Error } {
+    if name.is_empty() || name.contains("\0") || name != std.text.ascii_lower_str(name) {
+        fail .Invalid("Invalid table name '$name'")
+    }
+}
+
+priv fn check_table(batch: Batch) -> u64 fails { Error } {
+    if batch.columns.is_empty() { fail .Invalid("A table needs at least one column") }
+    let names: Set<str> = Set.new()
+    for column in batch.columns {
+        if !names.insert(std.text.ascii_lower_str(column.name)) {
+            fail .Bind("Duplicate column '${column.name}'")
+        }
+    }
+    validate_batch(batch)?
+}
+
+priv fn charge_catalog(mut remaining: u64, used: u64) fails { Error } {
+    if used > remaining { fail .Limit("Expanded catalog exceeds $MAX_MATERIALIZED_BYTES bytes") }
+    remaining -= used
+}

@@ -1,0 +1,181 @@
+namespace bduck
+
+priv fn vector_result(sql: str, params: [Value]) -> Option<Batch> fails { Error } {
+    let p = Parser { tokens: tokenize(sql)? }
+    let id = parse_query(mut p)?
+    assert p.at == p.tokens.len()
+    vector_query(p.nodes, p.queries[id], params)?
+}
+
+priv fn check_vector_result(sql: str, params: [Value]) fails { Error } {
+    let p = Parser { tokens: tokenize(sql)? }
+    let id = parse_query(mut p)?
+    let q = p.queries[id].clone()
+    let .Some(got) = vector_query(p.nodes, q, params)? else { fail .Invalid("no vector plan for $sql") }
+    let input = sequence_batch(sequence(p.nodes, q.sources[0], params)?)?
+    if q.filter is .Some(filter) { input = filter_batch(p.nodes, filter, input, params)? }
+    q.items = expand_stars(mut p.nodes, q.items, input)?
+    let expected = if needs_grouping(p.nodes, q) {
+        aggregate(mut p.nodes, q, input, params)?
+    } else {
+        project(p.nodes, q.items, input, params)?
+    }
+    assert got.rows == expected.rows
+    assert got.columns.len() == expected.columns.len()
+    for i in 0..got.columns.len() {
+        let actual: view Column = got.columns[i]
+        let reference: view Column = expected.columns[i]
+        assert actual.ty == reference.ty
+        assert actual.name == reference.name
+        assert actual.values.len() == got.rows
+        for row in 0..got.rows {
+            assert compare(actual.values[row], reference.values[row])? == .Equal
+        }
+    }
+}
+
+test "integer vectors agree with scalar aggregates across partial batches and signed group keys" {
+    check_vector_result("""
+        SELECT t.x % 13 AS bucket, count(*), sum(x), min(x), max(x), avg(x), count(x * x)
+        FROM generate_series(10500, -10404, -3) t(x)
+        WHERE x >= -9000 AND x < 9800 AND x % 7 <> 3 GROUP BY bucket
+        """, [])?
+    check_vector_result("SELECT range % ?, sum(range * 3 + 1) FROM range(?) GROUP BY 1", [.Int(19), .Int(4361)])?
+    check_vector_result("SELECT i % 10, count(*) FROM range(2048) t(i) GROUP BY i % 10", [])?
+    check_vector_result("SELECT i % 5 AS k, sum(i) FROM range(4096) t(i) GROUP BY ALL", [])?
+}
+
+test "vector projections compact in source order and retain aliases" {
+    check_vector_result("SELECT x, x * x AS sq, 2 - x FROM range(-2200, 2230) t(x) WHERE x % 3 = 0 AND 2010 > x", [])?
+    check_vector_result("SELECT * FROM range(2049) WHERE range <= ? AND range > 2", [.Int(2048)])?
+    check_vector_result("SELECT * FROM generate_series(9223372036854775805, 9223372036854775807)", [])?
+}
+
+test "scalar and keyed vector reductions retain SQL empty group behavior" {
+    check_vector_result("SELECT count(*), sum(i), min(i), max(i), avg(i) FROM range(0) t(i)", [])?
+    check_vector_result("SELECT count(*), sum(i) FROM range(8000) t(i) WHERE i > 9000", [])?
+    check_vector_result("SELECT i % 3, count(*) FROM range(0) t(i) GROUP BY 1", [])?
+}
+
+test "vector arithmetic checks overflow on selected lanes only" {
+    assert (try vector_result("SELECT sum(i) FROM range(9223372036854775804, 9223372036854775807) t(i)", [])) is .Err(.Invalid)
+    assert (try vector_result("SELECT count(i + 1) FROM generate_series(9223372036854775807, 9223372036854775807) t(i)", [])) is .Err(.Invalid)
+    check_vector_result("SELECT count(*) FROM generate_series(1, 2) t(i) WHERE i = 1 AND i + 9223372036854775806 > 0", [])?
+}
+
+test "vector executor declines unsupported plans before scanning" {
+    assert vector_result("SELECT count(DISTINCT i) FROM range(10000000000) t(i)", [])?.is_none()
+    assert vector_result("SELECT min(i / 2) FROM range(10000000000) t(i)", [])?.is_none()
+    assert vector_result("SELECT count(*) FROM range", [])?.is_none()
+    assert vector_result("SELECT sum(i) OVER () FROM range(10) t(i)", [])?.is_none()
+}
+
+test "Parquet vectors preserve groups across projected row groups and skip impossible groups" {
+    let writer = parquet.Writer.new([
+        parquet.Field { name: "unrelated", column_type: .String },
+        parquet.Field { name: "k", column_type: .Int64 },
+        parquet.Field { name: "x", column_type: .Int64, nullable: true },
+    ])?
+    let file: Vec<u8> = []
+    writer.write_row_group([
+        parquet.Column { values: .String(["a"]) },
+        parquet.Column { values: .Int64([0]) },
+        parquet.Column { values: .Int64([0]), valid: .Some([false]) },
+    ], mut file)?
+    writer.write_row_group([
+        parquet.Column { values: .String(Vec.filled(2050, "b")) },
+        parquet.Column { values: .Int64(Vec.filled(2050, 4)) },
+        parquet.Column { values: .Int64(Vec.filled(2050, 10)), valid: .Some(Vec.filled(2050, true)) },
+    ], mut file)?
+    writer.write_row_group([
+        parquet.Column { values: .String(["c", "d", "e"]) },
+        parquet.Column { values: .Int64([0, 5, 4]) },
+        parquet.Column { values: .Int64([1, 42, 20]), valid: .Some([true, true, true]) },
+    ], mut file)?
+    writer.finish(mut file)?
+    let p = Parser { tokens: tokenize("""
+        SELECT k, count(*), sum(x), min(x), max(x), sum(k + x)
+        FROM read_parquet('numbers.parquet') WHERE k > 0 GROUP BY k
+        """)? }
+    let id = parse_query(mut p)?
+    let scan = plan_parquet(file, ["k", "x"], [ScanFilter { name: "k", op: ">", value: .Int(0) }])?
+    let result = vector_parquet(p.nodes, p.queries[id], [], scan) { rg =>
+        parquet.read_row_group_slice(file, scan.meta, rg, scan.indices)?
+    }?
+    let .Some(out) = move result else { fail Error.Invalid("missing integer plan") }
+    assert out.rows == 2
+    assert out.columns[0].values[0] is .Int(4)
+    assert out.columns[1].values[0] is .Int(2051)
+    assert out.columns[2].values[0] is .Int(20520)
+    assert out.columns[3].values[0] is .Int(10)
+    assert out.columns[4].values[0] is .Int(20)
+    assert out.columns[5].values[0] is .Int(28724)
+    assert out.columns[5].values[1] is .Int(47)
+    let all = plan_parquet(file, ["k", "x"], [])?
+    let fallback = vector_parquet(p.nodes, p.queries[id], [], all) { rg =>
+        parquet.read_row_group_slice(file, all.meta, rg, all.indices)?
+    }?
+    assert fallback.is_none()
+}
+
+test "an empty intermediate vector skips later failing predicates" {
+    check_vector_result("SELECT sum(i) FROM range(10) t(i) WHERE i < 0 AND i % 0 = 0", [])?
+    check_vector_result("SELECT i % -1, i % -7 FROM generate_series(-9223372036854775808, -9223372036854775806) t(i)", [])?
+    assert (try vector_result("SELECT sum(i % 0) FROM range(10) t(i)", [])) is .Err(.Invalid)
+}
+
+test "projection limits count surviving rows and leave the offset to the final operator" {
+    let result = vector_result("""
+        SELECT i + 1 AS x FROM range(1000000000) t(i)
+        WHERE i >= 2046 AND i % 2 = 0 LIMIT 2 OFFSET 3
+        """, [])?
+    let .Some(out) = result else { fail Error.Invalid("no vector plan") }
+    assert out.rows == 5
+    assert out.columns[0].values[0] is .Int(2047)
+    assert out.columns[0].values[4] is .Int(2055)
+    let empty = vector_result("SELECT * FROM range(1000000000) LIMIT 0 OFFSET 900000000", [])?
+    assert empty is .Some(batch) && batch.rows == 0
+    check_vector_result("SELECT range FROM range(17) ORDER BY 1 DESC LIMIT 1", [])?
+    check_vector_result("SELECT DISTINCT range % 2 FROM range(17) LIMIT 1", [])?
+    check_vector_result("SELECT sum(range) FROM range(17) LIMIT 1", [])?
+    check_vector_result("SELECT range FROM range(17) UNION SELECT 18 LIMIT 1", [])?
+}
+
+test "parallel sequence reductions merge ordered partitions with empty and overlapping groups" {
+    provide { std.tasks.PoolTasks } {
+        let sql = """
+            SELECT x % 13 AS bucket, count(*), sum(x), min(x), max(x)
+            FROM generate_series(60001, 0, -3) t(x)
+            WHERE x > ? AND x % 4 <> 0
+            GROUP BY bucket ORDER BY 1 DESC LIMIT 7 OFFSET 2
+            """
+        let serial = query_parallel(sql, [.Int(19000)], 1)?
+        let parallel = query_parallel(sql, [.Int(19000)], 4)?
+        assert parallel.rows == 7
+        assert parallel.columns[0].values[0] is .Int(10)
+        for i in 0..serial.columns.len() {
+            for row in 0..serial.rows {
+                assert compare(serial.columns[i].values[row], parallel.columns[i].values[row])? == .Equal
+            }
+        }
+        let empty = query_parallel("SELECT count(*), sum(range) FROM range(13000) WHERE range < 0", [], 3)?
+        assert empty.columns[0].values[0] is .Int(0)
+        assert empty.columns[1].values[0] is .Null
+        let global = query_parallel("SELECT count(*), sum(range) FROM range(100001)", [], 4)?
+        assert global.columns[0].values[0] is .Int(100001)
+        assert global.columns[1].values[0] is .Int(5000050000)
+        let mixed = query_parallel("SELECT sum(i), avg(i) FROM range(-3000, 3001) t(i)", [], 4)?
+        assert mixed.columns[0].values[0] is .Int(0)
+        assert mixed.columns[1].values[0] is .Real(x) && x == 0.0
+    }
+}
+
+test "parallel queries validate parameters and refuse unsupported plans and overflow" {
+    provide { std.tasks.PoolTasks } {
+        assert (try query_parallel("SELECT count(*) FROM foo", [], 2)) is .Err(.Unsupported)
+        assert (try query_parallel("SELECT count(*) FROM range(?)", [], 2)) is .Err(.Bind)
+        assert (try query_parallel("SELECT i FROM range(42) t(i); SELECT 1", [], 2)) is .Err(.Syntax)
+        assert (try query_parallel("SELECT sum(1000000000000000) FROM range(10000)", [], 2)) is .Err(.Invalid)
+        assert (try query_parallel("SELECT count(*) FROM range(10000)", [], 0)) is .Err(.Invalid)
+    }
+}

@@ -1,0 +1,210 @@
+namespace bduck
+
+test "Arrow temporal columns use exact epoch units, pre-epoch dates and fractional seconds" {
+    let days = arrow.PrimitiveBuilder.new<i32>()
+    days.append(-1)
+    days.append_null()
+    let clock = arrow.PrimitiveBuilder.new<i32>()
+    clock.append(1005)
+    clock.append(0)
+    let timestamps = arrow.PrimitiveBuilder.new<i64>()
+    timestamps.append(-1)
+    timestamps.append(std.i64.MAX)
+    let columns: Vec<arrow.Array> = [
+        days.finish_as(.Date32)?,
+        clock.finish_as(.Time32 { unit: .Millisecond })?,
+        timestamps.finish_as(.Timestamp { unit: .Nanosecond, timezone: .None })?,
+    ]
+    let schema = arrow.Schema.new([
+        arrow.Field.new("epoch", columns[0].data_type(), true),
+        arrow.Field.new("clock", columns[1].data_type(), false),
+        arrow.Field.new("stamp", columns[2].data_type(), false),
+    ])
+    let record = arrow.RecordBatch.new(schema.clone(), move columns)?
+    let result = read_arrow(arrow.write_stream(schema, [move record])?)?
+    assert result.columns[0].values[0].format() == "1969-12-31"
+    assert result.columns[0].values[1] is .Null
+    assert result.columns[1].values[0].format() == "00:00:01.005"
+    assert result.columns[2].values[0].format() == "1969-12-31 23:59:59.999999999"
+    assert result.columns[2].values[1].format() == "2262-04-11 23:47:16.854775807"
+}
+
+test "Arrow invalid times and dates fail without discarding a zone or sub-day component" {
+    let types: Vec<arrow.DataType> = [
+        .Date64, .Time64 { unit: .Microsecond }, .Timestamp { unit: .Second, timezone: .Some("UTC") },
+    ]
+    for ty in types {
+        let values = arrow.PrimitiveBuilder.new<i64>()
+        values.append(-1)
+        let schema = arrow.Schema.new([arrow.Field.new("t", ty.clone(), false)])
+        let record = arrow.RecordBatch.new(move schema, [values.finish_as(ty.clone())?])?
+        assert (try Batch.from_arrow(record)).is_err()
+    }
+}
+
+test "materialization accounts for Value slots before charging text and rejects oversized dimensions" {
+    let width = std.mem.size_of<Value>()
+    let rows = MAX_MATERIALIZED_BYTES / width
+    assert check_batch_size(rows, 1)? == MAX_MATERIALIZED_BYTES % width
+    assert (try check_batch_size(rows + 1, 1)).is_err()
+    assert (try check_batch_size(std.u64.MAX, 0)).is_err()
+    assert (try check_batch_size(1, std.u64.MAX)).is_err()
+}
+
+test "Arrow preserves scalar types, nulls, and empty text" {
+    let input = Batch {
+        rows: 2,
+        columns: [
+            Column { name: "flag", ty: .Bool, values: [.Bool(false), .Null] },
+            Column { name: "id", ty: .Int, values: [.Int(-7), .Null] },
+            Column { name: "price", ty: .Real, values: [.Null, .Real(1.25)] },
+            Column { name: "word", ty: .Text, values: [.Text(""), .Text("café")] },
+            Column { name: "missing", ty: .Null, values: [.Null, .Null] },
+        ],
+    }
+    let data = encode_arrow(input)?
+    let batch = read_arrow(data)?
+    let subset = read_arrow(data, ["WORD", "id", "Id"])?
+    assert subset.columns.len() == 2 && subset.rows == 2
+    assert subset.columns[0].name == "id" && subset.columns[1].name == "word"
+    assert subset.columns[0].values[0] is .Int(i) && i == -7
+    assert subset.columns[1].values[1] is .Text(s) && s == "café"
+    let count = read_arrow(data, ["missing_name"])?
+    assert count.rows == 2 && count.columns.is_empty()
+    assert batch.rows == 2
+    assert batch.columns[0].values[0] is .Bool(b) && !b
+    assert batch.columns[0].values[1] is .Null
+    assert batch.columns[1].values[0] is .Int(i) && i == -7
+    assert batch.columns[1].values[1] is .Null
+    assert batch.columns[2].values[0] is .Null
+    assert batch.columns[2].values[1] is .Real(x) && x == 1.25
+    assert batch.columns[3].values[0] is .Text(s) && s.is_empty()
+    assert batch.columns[3].values[1] is .Text(s) && s == "café"
+    assert batch.columns[4].ty == .Null
+    assert batch.columns[4].values[1] is .Null
+}
+
+test "Arrow streams and files concatenate batches in order and retain schemas without records" {
+    let schema = arrow.Schema.new([arrow.Field.new("id", .Int32, false)])
+    let first = arrow.RecordBatch.new(schema.clone(), [arrow.Array.from_i32s([1, 2])])?
+    let second = arrow.RecordBatch.new(schema.clone(), [arrow.Array.from_i32s([3])])?
+    let records = [move first, move second]
+    let stream = arrow.write_stream(schema, records)?
+    let file = arrow.write_file(schema, records)?
+    for data in [move stream, move file] {
+        let batch = read_arrow(data)?
+        assert batch.rows == 3
+        assert batch.columns[0].ty == .Int
+        for i in 0..3 { assert batch.columns[0].values[i] is .Int(v) && v == i.to_i64() + 1 }
+    }
+    let empty = read_arrow(arrow.write_stream(schema, [])?)?
+    assert empty.rows == 0
+    assert empty.columns[0].name == "id"
+    assert empty.columns[0].ty == .Int
+    let no_columns = Batch { rows: 3 }
+    assert Batch.from_arrow(no_columns.to_arrow()?)?.rows == 3
+    let unsupported = arrow.Schema.new([arrow.Field.new("bytes", .Binary, true)])
+    let binary = arrow.write_file(unsupported, [])?
+    assert (try read_arrow(binary)) is .Err(.Unsupported(_))
+}
+
+test "Arrow imports dictionary strings and widens numeric values" {
+    let keys = arrow.PrimitiveBuilder.new<i8>()
+    keys.append(1)
+    keys.append_null()
+    keys.append(0)
+    let .Primitive(indices) = keys.finish() else { assert false }
+    let strings = arrow.Array.from_str_options([.Some("red"), .None])?
+    let dict = arrow.DictionaryArray.from_parts(.Int8, false, move indices, move strings)?
+    let values = arrow.Array.Dictionary(move dict)
+    let floats = arrow.PrimitiveBuilder.new<f32>()
+    floats.append(1.5f32)
+    floats.append_null()
+    floats.append(-2.5f32)
+    let schema = arrow.Schema.new([
+        arrow.Field.new("color", values.data_type(), true),
+        arrow.Field.new("number", .Float32, true),
+    ])
+    let record = arrow.RecordBatch.new(move schema, [move values, floats.finish()])?
+    let batch = Batch.from_arrow(record)?
+    assert batch.columns[0].values[0] is .Null
+    assert batch.columns[0].values[1] is .Null
+    assert batch.columns[0].values[2] is .Text(s) && s == "red"
+    assert batch.columns[1].values[0] is .Real(x) && x == 1.5
+    assert batch.columns[1].values[1] is .Null
+}
+
+test "Arrow rejects inconsistent batches, out-of-range unsigned values, and oversized nulls" {
+    let invalid = Batch { rows: 1, columns: [Column { name: "x", ty: .Bool, values: [.Int(1)] }] }
+    assert (try invalid.to_arrow()) is .Err(.Invalid(_))
+    invalid.columns[0].values.clear()
+    assert (try invalid.to_arrow()) is .Err(.Invalid(_))
+    let unsigned = arrow.PrimitiveBuilder.new<u64>()
+    unsigned.append(std.u64.MAX)
+    let schema = arrow.Schema.new([arrow.Field.new("id", .UInt64, false)])
+    let record = arrow.RecordBatch.new(move schema, [unsigned.finish()])?
+    assert (try Batch.from_arrow(record)) is .Err(.Invalid(_))
+    let null_schema = arrow.Schema.new([arrow.Field.new("x", .Null, true)])
+    let huge = arrow.RecordBatch.new(move null_schema, [.Null(arrow.NullArray.new(std.i64.MAX.to_u64()))])?
+    assert (try Batch.from_arrow(huge)) is .Err(.Limit(_))
+    assert (try read_arrow("ARROW1")).is_err()
+    assert (try read_arrow("bad stream")).is_err()
+}
+
+test "Arrow Decimal128 retains signed 96-bit mantissas, precision, scale, and nulls" {
+    let negative = decimal.Decimal.from_parts(0, 1, true, 28)?
+    let zero = decimal.Decimal.from_i64_scale(0, 28)?
+    let input = Batch {
+        rows: 3,
+        columns: [
+            Column { name: "balance", ty: .Decimal(0), values: [
+                .Decimal(decimal.Decimal.MAX), .Decimal(decimal.Decimal.MIN), .Null,
+            ] },
+            Column { name: "rate", ty: .Decimal(28), precision: .Some(38), values: [
+                .Decimal(negative), .Decimal(zero), .Null,
+            ] },
+        ],
+    }
+    let record = input.to_arrow()?
+    assert record.schema().fields[0].data_type == arrow.DataType.Decimal128 { precision: 29, scale: 0 }
+    assert record.schema().fields[1].data_type == arrow.DataType.Decimal128 { precision: 38, scale: 28 }
+    let .Primitive(balance) = record.column(0) else { assert false }
+    assert balance.decimal128_at(0) == (std.u64.MAX, 4_294_967_295i64)
+    assert balance.decimal128_at(1) == (1u64, -4_294_967_296i64)
+    assert !balance.is_valid(2)
+    let .Primitive(rate) = record.column(1) else { assert false }
+    assert rate.decimal128_at(0) == (0u64, -1i64)
+    let restored = read_arrow(encode_arrow(input)?)?
+    assert restored.columns[1].precision == .Some(38)
+    assert restored.columns[1].ty == .Decimal(28)
+    assert restored.columns[0].values[0] is .Decimal(x) && x.exact_eq(decimal.Decimal.MAX)
+    assert restored.columns[0].values[1] is .Decimal(x) && x.exact_eq(decimal.Decimal.MIN)
+    assert restored.columns[1].values[0] is .Decimal(x) && x.exact_eq(negative)
+    assert restored.columns[1].values[1] is .Decimal(x) && x.exact_eq(zero)
+    assert restored.columns[1].values[2] is .Null
+}
+
+test "Arrow rejects unsupported scales and mantissas outside the declared or physical range" {
+    for scale in [-1i8, 29i8] {
+        let ty = arrow.DataType.Decimal128 { precision: 38, scale }
+        let schema = arrow.Schema.new([arrow.Field.new("x", move ty, true)])
+        let data = arrow.write_stream(schema, [])?
+        assert (try read_arrow(data)) is .Err(.Unsupported(_))
+    }
+    let ty = arrow.DataType.Decimal128 { precision: 38, scale: 2 }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(0)
+    bytes.push_u64_le(4_294_967_296)
+    let values = arrow.PrimitiveArray.from_parts(ty.clone(), arrow.Buffer.from_bytes(move bytes), arrow.NullBuffer.new_valid(1), 0, 1)?
+    let schema = arrow.Schema.new([arrow.Field.new("x", move ty, true)])
+    let record = arrow.RecordBatch.new(move schema, [.Primitive(move values)])?
+    assert (try Batch.from_arrow(record)) is .Err(.Invalid(_))
+    let d = decimal.Decimal.from_i64_scale(123, 2)?
+    let invalid = Batch { rows: 1, columns: [Column {
+        name: "x", ty: .Decimal(2), precision: .Some(2), values: [.Decimal(d)],
+    }] }
+    assert (try invalid.to_arrow()) is .Err(.Invalid(_))
+    invalid.columns[0].precision = .Some(3)
+    invalid.columns[0].ty = .Decimal(1)
+    assert (try invalid.to_arrow()) is .Err(.Invalid(_))
+}

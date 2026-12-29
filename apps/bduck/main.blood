@@ -1,0 +1,100 @@
+namespace bduckcli
+
+/// Run a SQL script and print its last result as tab-separated rows.
+@derive(cli.Command)
+priv struct Cli {
+    @cli.Command(help: "print column names as the first row") priv header: bool,
+    @cli.Command(help: "write comma-separated records with CSV quoting") priv csv: bool,
+    @cli.Command(value_name: "DIR", help: "existing directory for temporary operator files") priv scratch: Option<str>,
+    @cli.Command(value_name: "N", default: "0", help: "rows per external sort run (0 keeps keys in memory)") priv sort_rows: u64,
+    @cli.Command(value_name: "N", default: "0", help: "rows per hash join index or match vector (0 keeps state in memory)") priv join_rows: u64,
+    @cli.Command(value_name: "N", default: "0", help: "rows per GROUP BY sort run (0 uses in-memory hashing)") priv group_rows: u64,
+    @cli.Command(positional: true, value_name: "DB", help: "database path or :memory: for a private database") priv db: str,
+    @cli.Command(positional: true, value_name: "SQL", help: "SQL script (default: standard input)") priv sql: Option<str>,
+}
+
+priv fn write_field(mut out: std.bytes.Bytes, text: str, format: csv.Options) {
+    if format.delimiter == ',' {
+        csv.write_field(mut out, text, format)
+    } else {
+        out.push_str(text)
+    }
+}
+
+priv fn write_result(result: bduck.Batch, options: Cli) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if result.columns.is_empty() { return }
+    let format = if options.csv { csv.Options.rfc4180() } else { csv.Options.tsv() }
+    let out = std.bytes.Bytes.new()
+    if options.header {
+        for i in 0..result.columns.len() {
+            if i > 0 { out.push_byte(format.delimiter) }
+            write_field(mut out, result.columns[i].name, format)
+        }
+        out.push_byte('\n')
+    }
+    for row in 0..result.rows {
+        for i in 0..result.columns.len() {
+            if i > 0 { out.push_byte(format.delimiter) }
+            write_field(mut out, result.columns[i].values[row].format(), format)
+        }
+        out.push_byte('\n')
+        if out.len() >= 65_536 {
+            if !std.sys.Stdio.write_out_or_broken_pipe(out)? { return }
+            out.clear()
+        }
+    }
+    if !out.is_empty() { let _ = std.sys.Stdio.write_out_or_broken_pipe(out)? }
+}
+
+priv fn run(options: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, bduck.Error, std.Malformed } {
+    let sql = if options.sql is .Some(text) {
+        text.clone()
+    } else {
+        std.sys.Stdio.read_all_bytes(134_217_728)?.into_str()?
+    }
+    let nul = sql.find("\x00") ?? sql.len()
+    if nul != sql.len() { fail std.Malformed { at: nul } }
+    if sql.trim().is_empty() { return 0 }
+    let db = if options.db == ":memory:" { bduck.Database.memory() } else { bduck.Database.open(options.db)? }
+    db.options = bduck.Options {
+        sort_rows: options.sort_rows,
+        join_rows: options.join_rows,
+        group_rows: options.group_rows,
+        scratch: (options.scratch ?? "").clone(),
+    }
+    let result = db.query(sql)?
+    write_result(result, options)?
+    0
+}
+
+/// Reject invalid UTF-8 before a path can be confused with a name containing U+FFFD.
+priv fn exec_raw(raw: [std.bytes.Bytes]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let options = cli.parse_versioned_bytes<Cli>("bduck", "bduck 0.1.0", raw) catch {
+        u => {
+            if u.code != 0 { return cli.report(move u) }
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(u.message) catch { std.sys.IoError => return 1 }
+            return 0
+        }
+    }
+    if (options.sort_rows > 0 || options.join_rows > 0 || options.group_rows > 0) && (options.scratch ?? "").is_empty() {
+        return cli.report(cli.refuse("error: supply --scratch DIR when limiting sort, join or group rows"))
+    }
+    run(options) catch {
+        std.Malformed => cli.report(cli.refuse("error: SQL must be UTF-8 without NUL bytes"))
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("bduck: $path: $kind")
+            1
+        }
+        e => {
+            std.sys.Stdio.eprintln("bduck: $e")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess } {
+        std.sys.Process.ignore_sigpipe()
+        exec_raw(std.os.args_bytes().view_of())
+    }
+}

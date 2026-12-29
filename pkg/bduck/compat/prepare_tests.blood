@@ -1,0 +1,107 @@
+namespace bduck.compat
+
+test "numeric metadata and owned bindings survive execution and reset" {
+    let database: u64 = 0
+    let connection: u64 = 0
+    let statement: u64 = 0
+    assert open(.None, mut database) == SUCCESS
+    defer close(mut database)
+    assert connect(database, mut connection) == SUCCESS
+    defer disconnect(mut connection)
+    let sql = c"SELECT ?::BIGINT AS n, ? AS flag, ? AS v, ? AS msg, ? AS empty, '?' AS literal /* ? */"
+    assert prepare(connection, .Some(sql), mut statement) == SUCCESS
+    defer destroy_prepare(mut statement)
+    assert prepare_error(statement).is_none()
+    assert parameter_count(statement) == 5
+    let name = parameter_name(statement, 2)
+    assert name.is_some()
+    free(name)
+    let index: u64 = 0
+    assert bind_parameter_index(statement, mut index, .Some(c"2")) == SUCCESS
+    assert index == 2
+    assert bind_parameter_index(statement, mut index, .Some(c"x")) == ERROR
+    assert parameter_name(statement, 0).is_none()
+    assert parameter_type(statement, 1) == 5
+    assert parameter_type(statement, 2) == 0
+    assert bind_int32(statement, 0, 1) == ERROR
+    assert bind_int64(statement, 6, 1) == ERROR
+    assert bind_int32(statement, 1, 42) == SUCCESS
+    assert bind_boolean(statement, 2, true) == SUCCESS
+    assert parameter_type(statement, 2) == 1
+    assert bind_double(statement, 3, -0.5) == SUCCESS
+    assert bind_varchar(statement, 4, .Some(c"'; DROP TABLE facts; --")) == SUCCESS
+    assert execute_prepared(statement, .None) == ERROR
+    assert bind_null(statement, 5) == SUCCESS
+    assert execute_prepared(statement, .None) == SUCCESS
+    provide { std.sys.Fs.Empty } {
+        let rows = run_prepared(statement)?
+        assert rows.columns[0].values[0] is .Int(42)
+        assert rows.columns[1].values[0] is .Bool(true)
+        assert rows.columns[2].values[0] is .Real(x) && x == -0.5
+        assert rows.columns[3].values[0] is .Text(s) && s == "'; DROP TABLE facts; --"
+        assert rows.columns[4].values[0] is .Null
+    }
+    assert bind_varchar_length(statement, 4, b"ok") == SUCCESS
+    assert bind_varchar_length(statement, 4, [255]) == ERROR
+    assert bind_int64(statement, 1, 5000000000) == SUCCESS
+    provide { std.sys.Fs.Empty } {
+        let rows = run_prepared(statement)?
+        assert rows.columns[0].values[0] is .Int(5000000000)
+        assert rows.columns[3].values[0] is .Text(s) && s == "ok"
+    }
+    assert bind_varchar_length(statement, 4, b"a\0b") == SUCCESS
+    provide { std.sys.Fs.Empty } {
+        let rows = run_prepared(statement)?
+        assert rows.columns[3].values[0] is .Text(s) && s == "a\0b"
+    }
+    assert clear_bindings(statement) == SUCCESS
+    assert parameter_type(statement, 1) == 5
+    assert parameter_type(statement, 2) == 0
+    assert execute_prepared(statement, .None) == ERROR
+}
+
+test "prepare does not write and old statements cannot access a new connection" {
+    let database: u64 = 0
+    let connection: u64 = 0
+    let statement: u64 = 0
+    assert open(.None, mut database) == SUCCESS
+    defer close(mut database)
+    assert connect(database, mut connection) == SUCCESS
+    assert query(connection, .Some(c"CREATE TABLE facts(n BIGINT)"), .None) == SUCCESS
+    assert prepare(connection, .Some(c"INSERT INTO facts VALUES (?)"), mut statement) == SUCCESS
+    assert bind_int32(statement, 1, 8) == SUCCESS
+    provide { std.sys.Fs.Empty } {
+        assert execute(connection, "SELECT * FROM facts")?.rows == 0
+        assert run_prepared(statement)?.changed == 1
+    }
+    disconnect(mut connection)
+    assert connect(database, mut connection) == SUCCESS
+    defer disconnect(mut connection)
+    assert execute_prepared(statement, .None) == ERROR
+    let stale = statement
+    destroy_prepare(mut statement)
+    assert statement == 0
+    assert bind_null(stale, 1) == ERROR
+    provide { std.sys.Fs.Empty } {
+        assert execute(connection, "SELECT * FROM facts")?.rows == 1
+    }
+}
+
+test "a failed prepare retains a diagnostic until destruction" {
+    let database: u64 = 0
+    let connection: u64 = 0
+    assert open(.None, mut database) == SUCCESS
+    defer close(mut database)
+    assert connect(database, mut connection) == SUCCESS
+    defer disconnect(mut connection)
+    for sql in [c"SELECT (", c"SELECT 1; SELECT 2", c"SELECT ?9223372036854775807"] {
+        let statement: u64 = 0
+        assert prepare(connection, .Some(sql), mut statement) == ERROR
+        assert prepare_error(statement).is_some()
+        assert parameter_count(statement) == 0
+        assert clear_bindings(statement) == ERROR
+        assert execute_prepared(statement, .None) == ERROR
+        destroy_prepare(mut statement)
+        assert statement == 0
+    }
+}

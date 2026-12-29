@@ -1,0 +1,126 @@
+namespace bduck
+
+priv fn delta_header() -> str {
+    let schema = r#"{"type":"struct","fields":[{"name":"id","type":"long","nullable":false,"metadata":{}},{"name":"city","type":"string","nullable":true,"metadata":{}}]}"#
+    let encoded = std.json.encode(schema)
+    let log = r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}"#
+    log.push("\n")
+    log.push("{\"metaData\":{\"id\":\"b4aa88b5-cb03-409a-8d3f-9a69e646c52c\",\"format\":{\"provider\":\"parquet\",\"options\":{}},\"schemaString\":$encoded,\"partitionColumns\":[],\"configuration\":{}}}\n")
+    log
+}
+
+priv fn delta_add(path: str, size: u64) -> str {
+    "{\"add\":{\"path\":\"$path\",\"size\":$size,\"partitionValues\":{},\"modificationTime\":1,\"dataChange\":true}}\n"
+}
+
+test "Delta replays the entire versioned log and opens only live files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/prices/_delta_log")?
+        let file = parquet.encode([
+            parquet.Field { name: "id", column_type: .Int64 },
+            parquet.Field { name: "city", column_type: .String, nullable: true },
+        ], [
+            parquet.Column { values: .Int64([42]) },
+            parquet.Column { values: .String(["Paris"]) },
+        ])?
+        let size = file.len()
+        std.sys.Fs.write("/prices/a b.parquet", file)?
+        std.sys.Fs.write("/prices/b.parquet", file)?
+        let first = delta_header()
+        first.push(delta_add("removed.parquet", 10))
+        first.push(delta_add("a%20b.parquet", size))
+        std.sys.write_text("/prices/_delta_log/00000000000000000000.json", first)?
+        let second = r#"{"remove":{"path":"removed.parquet","dataChange":true}}"#
+        second.push("\n")
+        second.push(delta_add("b.parquet", size))
+        std.sys.write_text("/prices/_delta_log/00000000000000000001.json", second)?
+        let result = read_delta("/prices")?
+        assert result.rows == 2
+        assert result.columns[0].values[0] is .Int(n) && n == 42
+        assert result.columns[1].values[1] is .Text(s) && s == "Paris"
+        let db = Database.memory()
+        let selected = db.query("SELECT city FROM delta_scan('/prices') WHERE id = 42")?
+        assert selected.rows == 2
+        assert selected.columns[0].values[0] is .Text(s) && s == "Paris"
+    }
+}
+
+test "Delta preserves the declared schema when no files remain" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/empty/_delta_log")?
+        std.sys.write_text("/empty/_delta_log/00000000000000000000.json", delta_header())?
+        let result = read_delta("/empty")?
+        assert result.rows == 0
+        assert result.columns[0].ty == .Int
+        assert result.columns[1].ty == .Text
+    }
+}
+
+test "Delta refuses gaps, checkpoints and schema changes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/t/_delta_log")?
+        std.sys.write_text("/t/_delta_log/00000000000000000000.json", delta_header())?
+        std.sys.write_text("/t/_delta_log/00000000000000000002.json", delta_header())?
+        assert (try read_delta("/t")) is .Err(.Invalid)
+        std.sys.Fs.remove("/t/_delta_log/00000000000000000002.json")?
+        std.sys.write_text("/t/_delta_log/00000000000000000001.json", r#"{"metaData":{}}"#)?
+        assert (try read_delta("/t")) is .Err(.Unsupported)
+        std.sys.write_text("/t/_delta_log/_last_checkpoint", "{}")?
+        assert (try read_delta("/t")) is .Err(.Unsupported)
+    }
+}
+
+test "Delta refuses deletion vectors, escaping paths and missing files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/t/_delta_log")?
+        let first = delta_header()
+        std.sys.write_text("/t/_delta_log/00000000000000000000.json", first)?
+        let next = "/t/_delta_log/00000000000000000001.json"
+        std.sys.write_text(next, r#"{"add":{"path":"x","deletionVector":{"cardinality":1}}}"#)?
+        assert (try read_delta("/t")) is .Err(.Unsupported)
+        std.sys.write_text(next, delta_add("%2e%2e/outside.parquet", 42))?
+        assert (try read_delta("/t")) is .Err(.Invalid)
+        std.sys.write_text(next, delta_add("missing.parquet", 42))?
+        assert (try read_delta("/t")) is .Err(.Io)
+    }
+}
+
+test "Delta refuses unsupported protocols, partitioned tables and malformed actions" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/t/_delta_log")?
+        let log = "/t/_delta_log/00000000000000000000.json"
+        let first = delta_header()
+        std.sys.write_text(log, first.replace(r#""minReaderVersion":1"#, r#""minReaderVersion":3"#))?
+        assert (try read_delta("/t")) is .Err(.Unsupported)
+        std.sys.write_text(log, first.replace(r#""partitionColumns":[]"#, r#""partitionColumns":["city"]"#))?
+        assert (try read_delta("/t")) is .Err(.Unsupported)
+        first.push(r#"{"add":{"path":"missing.parquet"},"remove":{}}"#)
+        std.sys.write_text(log, first)?
+        assert (try read_delta("/t")) is .Err(.Invalid)
+    }
+}
+
+test "Delta checks file sizes and physical schemas before returning a snapshot" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/t/_delta_log")?
+        let file = parquet.encode([
+            parquet.Field { name: "id", column_type: .Int32 },
+            parquet.Field { name: "city", column_type: .String },
+        ], [
+            parquet.Column { values: .Int32([42]) },
+            parquet.Column { values: .String(["Paris"]) },
+        ])?
+        std.sys.Fs.write("/t/part.parquet", file)?
+        let log = "/t/_delta_log/00000000000000000000.json"
+        let first = delta_header()
+        first.push(delta_add("part.parquet", file.len()))
+        std.sys.write_text(log, first)?
+        assert (try read_delta("/t")) is .Err(.Invalid)
+        let corrected = first.replace("long", "integer")
+        std.sys.write_text(log, corrected)?
+        assert read_delta("/t")?.rows == 1
+        let wrong_size = corrected.replace("${file.len()}", "${file.len() + 1}")
+        std.sys.write_text(log, wrong_size)?
+        assert (try read_delta("/t")) is .Err(.Invalid)
+    }
+}

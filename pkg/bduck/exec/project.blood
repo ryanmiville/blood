@@ -1,0 +1,213 @@
+namespace bduck
+
+priv fn empty_like(input: Batch) -> Batch {
+    let out = Batch {}
+    for col in input.columns {
+        out.columns.push(Column { name: col.name.clone(), qualifier: col.qualifier.clone(), ty: col.ty, precision: col.precision })
+    }
+    out
+}
+
+priv fn take_rows(input: Batch, rows: [u64]) -> Batch {
+    let out = empty_like(input)
+    out.rows = rows.len()
+    for i in 0..input.columns.len() {
+        let values: Vec<Value> = Vec.with_capacity(rows.len())
+        for row in rows { values.push(input.columns[i].values[row].clone()) }
+        out.columns[i].values = move values
+    }
+    out
+}
+
+priv fn select_rows(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> Vec<u64> fails { Error } {
+    let _ = infer(nodes, id, input, params)?
+    let selected: Vec<u64> = []
+    for row in 0..input.rows {
+        if truth(eval(nodes, id, input, row, params)?)? { selected.push(row) }
+    }
+    selected
+}
+
+priv fn filter_batch(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> Batch fails { Error } {
+    let selected = select_rows(nodes, id, input, params)?
+    take_rows(input, selected)
+}
+
+priv fn has_window(nodes: [Expr], id: u64) -> bool {
+    if nodes[id].window.is_some() { return true }
+    if nodes[id].kind == .Column { return false }
+    for child in nodes[id].args {
+        if has_window(nodes, child) { return true }
+    }
+    false
+}
+
+priv fn expand_stars(mut nodes: Vec<Expr>, items: [Item], input: Batch) -> Vec<Item> fails { Error } {
+    let out: Vec<Item> = []
+    for item in items {
+        if nodes[item.id].kind != .Star {
+            let name = if item.alias.is_empty() { expr_name(nodes, item.id) } else { item.alias.clone() }
+            out.push(Item { id: item.id, alias: move name })
+            continue
+        }
+        if !item.alias.is_empty() { fail .Bind("Cannot alias a star expression") }
+        let before = out.len()
+        let qualifier = nodes[item.id].qualifier.clone()
+        for i in 0..input.columns.len() {
+            let col: view Column = input.columns[i]
+            if !qualifier.is_empty() && !std.text.eq_ignore_ascii_case(col.qualifier, qualifier) { continue }
+            let id = nodes.len()
+            nodes.push(Expr { kind: .Column, name: col.name.clone(), qualifier: col.qualifier.clone(), args: [i] })
+            out.push(Item { id, alias: col.name.clone() })
+        }
+        if before == out.len() { fail .Bind("Star expression has no matching columns") }
+    }
+    out
+}
+
+priv fn expr_precision(nodes: [Expr], id: u64, input: Batch, params: [Value] = []) -> Option<u8> fails { Error } {
+    let expr: view Expr = nodes[id]
+    if expr.kind == .Column { return input.columns[resolve_column(input, expr)?].precision }
+    if expr.kind == .Call { return scalar_precision(nodes, expr, input, params)? }
+    if expr.kind == .Unary && (expr.name == "-" || expr.name == "+") {
+        return expr_precision(nodes, expr.args[0], input, params)?
+    }
+    expr.precision
+}
+
+priv fn project(nodes: [Expr], items: [Item], input: Batch, params: [Value]) -> Batch fails { Error } {
+    let out = Batch { rows: input.rows }
+    let budget = check_batch_size(input.rows, items.len())?
+    for item in items {
+        let name = if item.alias.is_empty() { expr_name(nodes, item.id) } else { item.alias.clone() }
+        let ty = infer(nodes, item.id, input, params)?
+        let values: Vec<Value> = Vec.with_capacity(input.rows)
+        for row in 0..input.rows {
+            let value = eval(nodes, item.id, input, row, params)?
+            if value is .Text(text) {
+                if text.len() > budget { fail .Limit("Projected strings exceed the materialization limit") }
+                budget -= text.len()
+            }
+            values.push(move value)
+        }
+        let precision = expr_precision(nodes, item.id, input, params)?
+        out.columns.push(Column { name: move name, ty, values: move values, precision })
+    }
+    out
+}
+
+priv fn row_key(input: Batch, row: u64, hidden: u64 = 0) -> str {
+    let fingerprint = ""
+    for i in 0..input.columns.len() - hidden { fingerprint.push(key(input.columns[i].values[row])) }
+    fingerprint
+}
+
+// Keep the first row's sort keys, but compare only the visible columns.
+priv fn distinct_rows(input: Batch, hidden: u64 = 0) -> Batch {
+    let seen: Set<str> = Set.new()
+    let rows: Vec<u64> = []
+    for row in 0..input.rows {
+        if seen.insert(row_key(input, row, hidden)) { rows.push(row) }
+    }
+    take_rows(input, rows)
+}
+
+// Align the integer digits and scale separately. When two fixed decimals
+// exceed the 38-digit schema limit the integer part takes precedence.
+priv fn set_column_type(a: Column, b: Column) -> (Type, Option<u8>) {
+    let ty = common_type(a.ty, b.ty)
+    let .Decimal(scale) = ty else { return (ty, .None) }
+    if a.ty is .Decimal(x) && b.ty is .Decimal(y) {
+        let .Some(p) = a.precision else { return (ty, .None) }
+        let .Some(q) = b.precision else { return (ty, .None) }
+        let whole = std.num.max(p - x, q - y)
+        let width = std.num.min(38, whole + scale)
+        return (.Decimal(width - whole), .Some(width))
+    }
+    let precision = if a.ty is .Decimal { a.precision } else { b.precision }
+    if (a.ty == .Int || b.ty == .Int) && precision is .Some(p) {
+        // SQL integers in bduck are signed BIGINTs.
+        return (ty, .Some(std.num.min(38, std.num.max(p, 19 + scale))))
+    }
+    (ty, precision)
+}
+
+priv fn promote_column(mut column: Column, ty: Type, precision: Option<u8>) fails { Error } {
+    column.precision = precision
+    if ty == column.ty { return }
+    for i in 0..column.values.len() {
+        column.values[i] = if ty is .Decimal(scale) && precision is .Some(width) {
+            cast_fixed_decimal(column.values[i], scale, width)?
+        } else { cast(column.values[i], ty)? }
+    }
+    column.ty = ty
+}
+
+// With ALL, a matching right row is consumed once. Without ALL, removing
+// or inserting its key prevents any further output for the same row.
+priv fn matching_rows(left: Batch, right: Batch, op: SetOperation) -> Vec<u64> {
+    let rows: Vec<u64> = []
+    if op.all {
+        let counts = std.BTreeMap.new<str, u64>()
+        for row in 0..right.rows {
+            let k = row_key(right, row)
+            let n = counts.get_cloned(k) ?? 0
+            counts.insert(move k, n + 1)
+        }
+        for row in 0..left.rows {
+            let k = row_key(left, row)
+            let n = counts.get_cloned(k) ?? 0
+            if n > 0 { counts.insert(move k, n - 1) }
+            if (n > 0) == (op.kind == .Intersect) { rows.push(row) }
+        }
+    } else {
+        let keys = std.BTreeSet.new<str>()
+        for row in 0..right.rows { let _ = keys.insert(row_key(right, row)) }
+        for row in 0..left.rows {
+            let k = row_key(left, row)
+            let keep = if op.kind == .Intersect { keys.remove(k) } else { keys.insert(move k) }
+            if keep { rows.push(row) }
+        }
+    }
+    rows
+}
+
+priv fn combine_batches(move left: Batch, move right: Batch, op: SetOperation) -> Batch fails { Error } {
+    if left.columns.len() != right.columns.len() { fail .Bind("${set_name(op.kind)} requires equal column counts") }
+    if op.kind == .Union { let _ = check_batch_size(left.rows + right.rows, left.columns.len())? }
+    for i in 0..left.columns.len() {
+        let (ty, precision) = set_column_type(left.columns[i], right.columns[i])
+        promote_column(mut left.columns[i], ty, precision)?
+        promote_column(mut right.columns[i], ty, precision)?
+        if op.kind == .Union {
+            let values = std.mem.take(mut right.columns[i].values)
+            left.columns[i].values.append_move(move values)
+        }
+    }
+    if op.kind != .Union { return take_rows(left, matching_rows(left, right, op)) }
+    left.rows += right.rows
+    if op.all { return move left }
+    distinct_rows(left)
+}
+
+priv fn values_batch(nodes: [Expr], rows: [Vec<u64>], params: [Value]) -> Batch fails { Error } {
+    if rows.is_empty() { fail .Bind("VALUES requires rows") }
+    let unit = Batch { rows: 1 }
+    let out = Batch { rows: rows.len() }
+    for c in 0..rows[0].len() {
+        let ty: Type = .Null
+        for row in rows { ty = common_type(ty, infer(nodes, row[c], unit, params)?) }
+        let values: Vec<Value> = Vec.with_capacity(rows.len())
+        for row in rows { values.push(cast(eval(nodes, row[c], unit, 0, params)?, ty)?) }
+        out.columns.push(Column { name: "col$c", ty, values: move values })
+    }
+    out
+}
+
+priv fn qualify(mut input: Batch, name: str, aliases: [str]) fails { Error } {
+    if aliases.len() > input.columns.len() { fail .Bind("Too many aliases for '$name'") }
+    for i in 0..input.columns.len() {
+        input.columns[i].qualifier = name.clone()
+        if i < aliases.len() { input.columns[i].name = aliases[i].clone() }
+    }
+}

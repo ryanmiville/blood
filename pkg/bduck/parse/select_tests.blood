@@ -1,0 +1,112 @@
+namespace bduck
+
+priv fn parsed_query(sql: str) -> Parser fails { Error } {
+    let p = Parser { tokens: tokenize(sql)? }
+    let root = parse_query(mut p)?
+    assert root + 1 == p.queries.len()
+    assert p.depth == 0
+    if p.at != p.tokens.len() { fail .Syntax("unexpected trailing tokens") }
+    p
+}
+
+test "a SELECT keeps aliases, join conditions and grouping clauses separate" {
+    let p = parsed_query("""
+        SELECT DISTINCT d.name AS "group", sum(s.amount) revenue
+        FROM sales s LEFT OUTER JOIN departments AS d ON s.dept = d.id
+        JOIN regions r USING (region, country)
+        WHERE s.amount > 0 GROUP BY d.name HAVING sum(s.amount) > 50
+        ORDER BY revenue DESC NULLS FIRST, 1 ASC LIMIT 5 OFFSET 3
+        """)?
+    let q = p.queries[0]
+    assert q.distinct
+    assert q.items.len() == 2
+    assert q.items[0].alias == "group"
+    assert q.items[1].alias == "revenue"
+    assert q.sources.len() == 3
+    assert q.sources[0].alias == "s"
+    assert q.sources[1].join == .Left
+    assert q.sources[1].on.is_some()
+    assert q.sources[2].join == .Inner
+    assert q.sources[2].using == ["region", "country"]
+    assert q.filter.is_some()
+    assert q.groups.len() == 1
+    assert q.having.is_some()
+    assert q.order.len() == 2
+    assert q.order[0].desc
+    assert q.order[0].nulls_first
+    assert !q.order[1].desc
+    assert q.limit == .Some(5)
+    assert q.offset == 3
+}
+
+test "FROM first accepts a projection or supplies a wildcard" {
+    let p = parsed_query("FROM range(2, 10, 2) t(i) SELECT i, count(*) GROUP BY ALL")?
+    let q = p.queries[0]
+    assert q.sources[0].name == "range"
+    assert q.sources[0].function
+    assert q.sources[0].args.len() == 3
+    assert q.sources[0].columns == ["i"]
+    assert q.items.len() == 2
+    assert q.group_all
+    let files = parsed_query("FROM 'A.CSV' c, read_parquet('b.parquet') p CROSS JOIN read_arrow(?) a")?
+    let scans = files.queries[0]
+    assert files.nodes[scans.items[0].id].kind == .Star
+    assert scans.sources.len() == 3
+    assert scans.sources[0].name == "read_csv"
+    assert files.nodes[scans.sources[0].args[0]].value is .Text(path) && path == "A.CSV"
+    assert scans.sources[1].name == "read_parquet"
+    assert scans.sources[2].name == "read_arrow"
+    assert scans.sources[2].join == .Cross
+}
+
+test "nested queries and CTEs retain their own ORDER BY and LIMIT" {
+    let p = parsed_query("""
+        WITH a(i) AS (VALUES (1), (2)), b AS (FROM a LIMIT 1)
+        SELECT * FROM (SELECT i FROM b ORDER BY i DESC) t
+        UNION ALL SELECT 3 UNION SELECT 4 ORDER BY 1 LIMIT 2
+        """)?
+    let root = p.queries[p.queries.len() - 1]
+    assert root.ctes.len() == 2
+    assert root.ctes[0].columns == ["i"]
+    assert p.queries[root.ctes[0].query].sources[0].values.len() == 2
+    assert p.queries[root.ctes[1].query].limit == .Some(1)
+    assert root.order.len() == 1
+    assert root.limit == .Some(2)
+    let .Some(last) = root.compound else { fail Error.Syntax("missing last UNION term") }
+    assert last.kind == .Union && !last.all
+    assert p.queries[last.right].order.is_empty()
+    let .Some(left) = root.sources[0].query else { fail Error.Syntax("missing first UNION") }
+    assert p.queries[left].compound is .Some(first) && first.kind == .Union && first.all
+    let .Some(inner) = p.queries[left].sources[0].query else { fail Error.Syntax("missing subquery") }
+    assert p.queries[inner].order[0].desc
+}
+
+test "incomplete SELECT clauses and inconsistent VALUES rows are refused" {
+    let cases: Vec<str> = [
+        "SELECT FROM t", "SELECT 1 AS FROM t", "SELECT * FROM", "FROM t JOIN s",
+        "FROM a LEFT b", "FROM a JOIN b USING ()", "FROM a CROSS JOIN b ON true",
+        "SELECT 1 GROUP 1", "SELECT 1 ORDER BY", "SELECT 1 LIMIT -1",
+        "SELECT 1 OFFSET 0.5", "SELECT 1 LIMIT 18446744073709551616",
+        "WITH t AS (SELECT 1), t AS (SELECT 2) FROM t", "SELECT 1 UNION ALL",
+        "VALUES (1, 2), (3)", "FROM (VALUES (1), (2)) t(x,)", "FROM (SELECT 1",
+    ]
+    for sql in cases {
+        let result = try parsed_query(sql)
+        assert result.is_err()
+    }
+}
+
+test "UNION removes earlier duplicates before UNION ALL appends rows and applies the final sort" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let result = db.query("""
+            WITH t(i) AS (VALUES (3), (3), (1))
+            FROM t UNION SELECT 2 UNION ALL SELECT 2
+            ORDER BY i DESC LIMIT 3 OFFSET 1
+            """)?
+        assert result.rows == 3
+        assert result.columns[0].values[0] is .Int(a) && a == 2
+        assert result.columns[0].values[1] is .Int(b) && b == 2
+        assert result.columns[0].values[2] is .Int(c) && c == 1
+    }
+}

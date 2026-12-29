@@ -1,0 +1,99 @@
+namespace bduck_trust
+
+priv const TABLES: [str; 8] = ["region", "nation", "supplier", "customer", "part", "partsupp", "orders", "lineitem"]
+
+priv fn csv_path(directory: str, table: str) -> str {
+    std.path.join(directory, "$table.csv").replace("'", "''")
+}
+
+// Only the extension's known TPC-H names and types can enter a cast expression.
+priv fn projection(column: str, ty: str) -> str fails { Error } {
+    if column.is_empty() || !std.text.is_ascii_lower(column.byte(0)) {
+        fail Error { message: "invalid TPC-H column name" }
+    }
+    for i in 0..column.len() {
+        if !std.text.is_ascii_lower(column.byte(i)) && column.byte(i) != '_' {
+            fail Error { message: "invalid TPC-H column name" }
+        }
+    }
+    match ty {
+        "INTEGER" | "BIGINT" | "VARCHAR" | "DATE" | "DECIMAL(15,2)" => "CAST($column AS $ty) AS $column",
+        _ => fail Error { message: "unexpected TPC-H type for $column" },
+    }
+}
+
+priv fn registration(directory: str, schema: str) -> str fails { Error } {
+    let register = "BEGIN;"
+    let columns = schema.lines()
+    for table in TABLES {
+        let expressions: Vec<str> = []
+        for line in columns {
+            let fields = line.split("\t")
+            if fields.len() != 3 { fail Error { message: "invalid TPC-H schema row" } }
+            if fields[0] == table { expressions.push(projection(fields[1], fields[2])?) }
+        }
+        if expressions.is_empty() { fail Error { message: "missing TPC-H schema for $table" } }
+        let select = std.text.join(expressions, ", ")
+        let csv = csv_path(directory, table)
+        register.push("CREATE TABLE $table AS SELECT $select FROM read_csv('$csv', all_varchar = true);")
+    }
+    register.push("COMMIT;")
+    register
+}
+
+// Hex preserves the extension's multiline SQL across the CLI's row delimiters.
+priv fn tpch_queries(output: str) -> Vec<Query> fails { Error } {
+    let lines = output.lines()
+    if lines.len() != 22 { fail Error { message: "expected 22 TPC-H queries, received ${lines.len()}" } }
+    let queries: Vec<Query> = []
+    for i in 0..lines.len() {
+        let fields = lines[i].split("\t")
+        let number = i + 1
+        if fields.len() != 2 || fields[0] != "$number" || fields[1].is_empty() {
+            fail Error { message: "expected TPC-H query $number" }
+        }
+        let sql = try {
+            std.text.from_utf8(std.enc.hex_decode_vec(fields[1])?)?
+        } catch {
+            std.Malformed { .. } => fail Error { message: "invalid encoding for TPC-H query $number" },
+        }
+        queries.push(Query { group: .Tpch, name: "tpch/$number", sql: move sql })
+    }
+    queries
+}
+
+priv fn scale_factor(scale: Option<str>) -> str fails { Error } {
+    match scale ?? "0.001" {
+        "0.001" => "0.001",
+        "0.01" => "0.01",
+        "0.1" => "0.1",
+        _ => fail Error { message: "--scale must be 0.001, 0.01 or 0.1" },
+    }
+}
+
+priv fn tpch(engines: Engines, directory: str, options: Options)
+    -> Vec<Query> needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Error } {
+    let generate = "SET autoinstall_known_extensions=false; SET autoload_known_extensions=false;"
+    if options.extension_directory is .Some(path) {
+        let escaped = path.replace("'", "''")
+        generate.push("SET extension_directories=['$escaped'];")
+    }
+    let scale = scale_factor(options.scale)?
+    generate.push("LOAD tpch; CALL dbgen(sf=$scale);")
+    if options.shared_checkpoint {
+        generate.push("CHECKPOINT;")
+    } else {
+        for table in TABLES {
+            let csv = csv_path(directory, table)
+            generate.push("COPY $table TO '$csv' (FORMAT CSV, HEADER);")
+        }
+    }
+    generate.push("SELECT query_nr, hex(query) FROM tpch_queries() ORDER BY query_nr;")
+    let queries = tpch_queries(execute(reference(engines.duckdb, generate, engines.oracle_db))?.rows)?
+    if options.shared_checkpoint { return move queries }
+    let metadata = "SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_schema='main' ORDER BY table_name, ordinal_position;"
+    let schema = execute(reference(engines.duckdb, metadata, engines.oracle_db))?.rows
+    let register = registration(directory, schema)?
+    let _ = execute(candidate(engines, register))?
+    queries
+}

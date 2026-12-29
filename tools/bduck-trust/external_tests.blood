@@ -1,0 +1,49 @@
+namespace bduck_trust
+
+test "workload SQL stays verbatim and query IDs preserve physical line numbers" {
+    let lines = "-- header\r\n\r\n  SELECT count(*) FROM hits;  \r\nSELECT 'a; b' AS x; -- name\n"
+    let queries = parse_workload(lines)?
+    assert queries.len() == 2
+    assert queries[0].name == "workload/3"
+    assert queries[0].sql == "  SELECT count(*) FROM hits;  "
+    assert queries[1].name == "workload/4"
+    assert queries[1].sql == "SELECT 'a; b' AS x; -- name"
+    assert (try parse_workload("  -- only comments\n\n")).is_err()
+    assert (try parse_workload("SELECT 1;\x00")).is_err()
+}
+
+test "Parquet registration escapes the file path and rejects SQL in the name" {
+    let setup = import_parquet("/tmp/o'neil/hits.parquet", "hits_2")?
+    assert setup == "CREATE TABLE hits_2 AS SELECT * FROM read_parquet('/tmp/o''neil/hits.parquet');"
+    assert (try import_parquet("data.parquet", "hits; DROP TABLE x")).is_err()
+    assert (try import_parquet("data.parquet", "1hit")).is_err()
+}
+
+test "workload options reject incompatible inputs before starting either CLI" {
+    validate(cli.parse<Options>(["--workload", "queries.sql", "--parquet", "data.parquet", "--table", "hits"])?)?
+    assert (try validate(cli.parse<Options>(["--workload", "queries.sql", "--group", "tpch"])?)).is_err()
+    assert (try validate(cli.parse<Options>(["--parquet", "data.parquet"])?)).is_err()
+    assert (try validate(cli.parse<Options>(["--workload", "queries.sql", "--table", "hits"])?)).is_err()
+}
+
+test "spill options create private scratch and reach only the bduck command" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bduck-trust", { directory =>
+            let options = cli.parse<Options>(["--spill-rows", "17", "--group", "join"])?
+            validate(options)?
+            let engines = Engines { bduck: "bduck", duckdb: "duckdb", candidate_args: spill_args(options, directory)? }
+            let scratch = std.path.join(directory, "scratch")
+            assert std.sys.Fs.stat(scratch)?.kind is .Dir
+            let query = "SELECT 1;"
+            let trial = candidate(engines, query)
+            assert trial.args == [
+                "--sort-rows", "17", "--join-rows", "17", "--group-rows", "17", "--scratch", scratch, ":memory:", query.clone(),
+            ]
+            let oracle = reference(engines.duckdb, query)
+            assert !oracle.args.contains("--scratch")
+            assert !oracle.args.contains("--join-rows")
+            assert oracle.args[oracle.args.len() - 1] == query
+        })?
+    }
+    assert (try validate(cli.parse<Options>(["--spill-rows", "0"])?)).is_err()
+}

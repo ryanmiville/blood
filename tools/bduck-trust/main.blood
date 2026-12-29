@@ -1,0 +1,239 @@
+namespace bduck_trust
+
+@derive(cli.Command)
+priv struct Options {
+    @cli.Command(default: "bduck", value_name: "PATH", help: "Blood CLI executable")
+    priv bduck: str,
+    @cli.Command(default: "duckdb", value_name: "PATH", help: "DuckDB reference executable")
+    priv duckdb: str,
+    @cli.Command(default: "all", value_name: "GROUP", help: "Built-in workloads, tpch or seeded differential checks")
+    priv group: Group,
+    @cli.Command(value_name: "PATH", help: "DuckDB extension directory for the tpch group")
+    priv extension_directory: Option<str>,
+    @cli.Command(value_name: "SF", help: "TPC-H scale factor (0.001, 0.01 or 0.1, default 0.001)")
+    priv scale: Option<str>,
+    @cli.Command(help: "Run TPC-H with both CLIs reading the same DuckDB checkpoint")
+    priv shared_checkpoint: bool,
+    @cli.Command(value_name: "N", help: "Differential seed (default 1)")
+    priv seed: Option<u64>,
+    @cli.Command(value_name: "N", help: "Number of differential checks (default 48)")
+    priv cases: Option<u64>,
+    @cli.Command(long: "case", value_name: "INDEX", help: "Replay one zero-based differential case")
+    priv replay: Option<u64>,
+    @cli.Command(value_name: "N", help: "Set bduck sort, join and group row budgets with private scratch")
+    priv spill_rows: Option<u64>,
+    @cli.Command(value_name: "PATH", help: "Trusted SQL file, one query per line, instead of built-in groups")
+    priv workload: Option<str>,
+    @cli.Command(value_name: "PATH", help: "Import a local Parquet file into both databases for --workload")
+    priv parquet: Option<str>,
+    @cli.Command(value_name: "NAME", help: "Table name for --parquet (default hits)")
+    priv table: Option<str>,
+    @cli.Command(help: "Compare outputs once without timing")
+    priv check_only: bool,
+}
+
+priv struct Error {
+    priv message: str,
+}
+
+priv struct Engines {
+    priv bduck: str,
+    priv duckdb: str,
+    priv candidate_db: str = ":memory:",
+    priv oracle_db: str = ":memory:",
+    priv candidate_args: Vec<str> = [],
+}
+
+priv fn validate(options: Options) fails { Error } {
+    if options.spill_rows is .Some(0) { fail Error { message: "--spill-rows must be positive" } }
+    if options.workload.is_some() && options.group != .All {
+        fail Error { message: "choose either --workload or --group" }
+    }
+    if options.workload.is_none() && options.parquet.is_some() {
+        fail Error { message: "--parquet requires --workload" }
+    }
+    if options.parquet.is_none() && options.table.is_some() {
+        fail Error { message: "--table requires --parquet" }
+    }
+    if options.group != .Tpch && (options.scale.is_some() || options.extension_directory.is_some() || options.shared_checkpoint) {
+        fail Error { message: "--scale, --extension-directory and --shared-checkpoint require --group tpch" }
+    }
+    if options.group != .Differential && (options.seed.is_some() || options.cases.is_some() || options.replay.is_some()) {
+        fail Error { message: "--seed, --cases and --case require --group differential" }
+    }
+    if options.replay.is_some() && options.cases.is_some() {
+        fail Error { message: "choose either --case or --cases" }
+    }
+    let count = options.cases ?? 48
+    if count == 0 || count > 1000 { fail Error { message: "--cases must be between 1 and 1000" } }
+}
+
+priv fn executable(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Error } {
+    let .Some(path) = std.sys.which(name, .BinaryOnly) else {
+        fail Error { message: "executable not found: $name" }
+    }
+    let resolved = std.sys.Fs.resolve(path)?
+    let bytes = std.sys.Fs.stat(resolved)?.len
+    std.sys.Stdio.write_out("$name\t$bytes bytes\t$resolved\n")?
+    resolved
+}
+
+priv fn command(program: str, sql: str, move args: Vec<str>, database: str = ":memory:") -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.args.push(database.clone())
+    cmd.args.push(sql.clone())
+    cmd.timeout_ns = 30_000_000_000
+    cmd
+}
+
+priv fn candidate(engines: Engines, sql: str) -> std.sys.Command {
+    command(engines.bduck, sql, engines.candidate_args.clone(), engines.candidate_db)
+}
+
+priv fn spill_args(options: Options, directory: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(rows) = options.spill_rows else { return [] }
+    let scratch = std.path.join(directory, "scratch")
+    std.sys.Fs.create_dir_mode(scratch, 448)?
+    ["--sort-rows", "$rows", "--join-rows", "$rows", "--group-rows", "$rows", "--scratch", scratch.clone()]
+}
+
+priv fn reference(program: str, sql: str, database: str = ":memory:") -> std.sys.Command {
+    command(program, sql, [
+        "-no-agent", "-no-init", "-batch", "-bail", "-list", "-noheader", "-separator", "\t", "-nullvalue", "NULL",
+    ], database)
+}
+
+priv struct Run {
+    priv elapsed_ms: f64,
+    priv rows: str,
+}
+
+priv fn execute(cmd: std.sys.Command) -> Run needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Error } {
+    let start = std.sys.Clock.now()
+    let output = std.sys.run_bytes(cmd, 1_048_576) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail Error { message: "${cmd.program} timed out" },
+        _ => ?,
+    }
+    let elapsed = std.sys.Clock.now() - start
+    Run { elapsed_ms: elapsed.to_f64() / 1_000_000.0, rows: rows(cmd.program, output)? }
+}
+
+priv fn rows(program: str, output: std.sys.BytesOutput) -> str fails { Error } {
+    if output.truncated { fail Error { message: "$program exceeded the 1 MiB capture limit" } }
+    if output.timed_out { fail Error { message: "$program timed out" } }
+    if output.spawn is .Some(err) { fail Error { message: "$program: ${err.kind}" } }
+    if !(output.status is .Code { code: 0 }) {
+        let stderr = std.text.from_utf8_lossy(output.stderr)
+        let reason = match output.status {
+            .Code { code } => "exit $code",
+            .Signal { number } => "signal $number",
+            .Unknown => "unknown exit",
+        }
+        fail Error { message: "$program ($reason): $stderr" }
+    }
+    std.text.from_utf8(output.stdout) catch {
+        std.Malformed { at } => fail Error { message: "$program returned invalid UTF-8 at byte $at" },
+    }
+}
+
+priv fn check(expected: str, actual: str, source: str) fails { Error } {
+    if actual != expected {
+        fail Error { message: "DuckDB output:\n$expected\n$source output:\n$actual" }
+    }
+}
+
+priv fn median_ms(mut samples: Vec<f64>) -> str {
+    std.perf.stats.sort_f64(mut samples)
+    std.text.fmt_f64_fixed(std.perf.stats.median_sorted(samples), 3)
+}
+
+priv fn compare(query: Query, candidate: std.sys.Command, oracle: std.sys.Command, check_only: bool)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Error } {
+    let expected = execute(oracle)?.rows
+    check(expected, execute(candidate)?.rows, "bduck")?
+    if check_only {
+        std.sys.Stdio.write_out("PASS\t${query.name}\n")?
+        return
+    }
+    let blood_samples: Vec<f64> = []
+    let duck_samples: Vec<f64> = []
+    for slot in std.perf.stats.build_abba_schedule(2, 6) {
+        if slot.index == 0 {
+            let run = execute(candidate)?
+            check(expected, run.rows, "bduck")?
+            blood_samples.push(run.elapsed_ms)
+        } else {
+            let run = execute(oracle)?
+            check(expected, run.rows, "DuckDB repeat")?
+            duck_samples.push(run.elapsed_ms)
+        }
+    }
+    let blood_ms = median_ms(mut blood_samples)
+    let duck_ms = median_ms(mut duck_samples)
+    std.sys.Stdio.write_out("PASS\t${query.name}\t$blood_ms\t$duck_ms\n")?
+}
+
+priv fn run(options: Options, directory: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Error } {
+    validate(options)?
+    let engines = Engines {
+        bduck: executable(options.bduck)?,
+        duckdb: executable(options.duckdb)?,
+        candidate_args: spill_args(options, directory)?,
+    }
+    if options.group is .Differential { return differential(engines, options)? }
+    if options.group is .Tpch || options.parquet.is_some() {
+        engines.oracle_db = std.path.join(directory, "oracle.duckdb")
+        engines.candidate_db = if options.shared_checkpoint { engines.oracle_db.clone() }
+            else { std.path.join(directory, "candidate.db") }
+    }
+    let queries = if options.workload is .Some(file) {
+        external_workload(engines, file, options)?
+    } else if options.group is .Tpch {
+        let queries = tpch(engines, directory, options)?
+        let candidate_size = std.sys.Fs.stat(engines.candidate_db)?.len
+        let oracle_size = std.sys.Fs.stat(engines.oracle_db)?.len
+        let mode = if options.shared_checkpoint { "shared DuckDB checkpoint" } else { "separate databases" }
+        std.sys.Stdio.write_out("TPC-H\t$mode\tbduck $candidate_size bytes\tduckdb $oracle_size bytes\n")?
+        move queries
+    } else {
+        let path = std.path.join(directory, "numbers.parquet")
+        if options.group is .All | .Parquet {
+            let _ = execute(reference(engines.duckdb, fixture(path)))?
+        }
+        workloads(options.group, path)
+    }
+    if !options.check_only {
+        std.sys.Stdio.write_out("status\tquery\tbduck ms\tduckdb ms\n")?
+    }
+    let failures: u64 = 0
+    for query in queries {
+        let trial = candidate(engines, query.sql)
+        let oracle = reference(engines.duckdb, query.sql, engines.oracle_db)
+        compare(query, trial, oracle, options.check_only) catch {
+            Error { message } => {
+                failures += 1
+                std.sys.Stdio.eprintln("FAIL\t${query.name}\n${query.sql}\n$message")
+            },
+            _ => ?,
+        }
+    }
+    if failures == 0 { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        cli.run_as<Options>("bduck-trust", "", { options =>
+            std.r#test.with_temp_dir("bduck-trust", { directory => run(options, directory)? }) catch {
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("$path: $kind")
+                    2
+                },
+                Error { message } => {
+                    std.sys.Stdio.eprintln(message)
+                    2
+                },
+            }
+        })
+    }
+}

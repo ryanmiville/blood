@@ -1,0 +1,321 @@
+namespace bduck
+
+@derive(Copy, Eq)
+priv struct JoinKey {
+    priv left: u64,
+    priv right: u64,
+    priv ty: Type,
+    priv null_safe: bool = false,
+}
+
+priv struct Join.Condition {
+    priv keys: Vec<JoinKey> = [],
+    priv residual: Vec<u64> = [],
+}
+
+priv fn conjuncts(nodes: [Expr], id: u64, mut terms: Vec<u64>) {
+    let expr: view Expr = nodes[id]
+    if expr.kind is .Binary && expr.name == "and" {
+        for child in expr.args { conjuncts(nodes, child, mut terms) }
+    } else {
+        terms.push(id)
+    }
+}
+
+priv fn equates_columns(nodes: [Expr], id: u64) -> bool {
+    let expr: view Expr = nodes[id]
+    expr.kind is .Binary && (expr.name == "=" || expr.name == "is not distinct from")
+        && nodes[expr.args[0]].kind is .Column && nodes[expr.args[1]].kind is .Column
+}
+
+/// Every true conjunction implies both children's keys. For a disjunction
+/// only the intersection is necessary, including under SQL's NULL semantics.
+priv fn required_keys(nodes: [Expr], id: u64, schema: Batch, width: u64) -> Vec<JoinKey> fails { Error } {
+    let expr: view Expr = nodes[id]
+    if equates_columns(nodes, id) {
+        let i = resolve_column(schema, nodes[expr.args[0]])?
+        let j = resolve_column(schema, nodes[expr.args[1]])?
+        if (i < width) == (j < width) { return [] }
+        return [JoinKey {
+            left: std.num.min(i, j),
+            right: std.num.max(i, j) - width,
+            ty: comparison_type(schema.columns[i].ty, schema.columns[j].ty),
+            null_safe: expr.name == "is not distinct from",
+        }]
+    }
+    if expr.kind != .Binary || (expr.name != "and" && expr.name != "or") { return [] }
+    let a = required_keys(nodes, expr.args[0], schema, width)?
+    if expr.name == "or" && a.is_empty() { return [] }
+    let b = required_keys(nodes, expr.args[1], schema, width)?
+    if expr.name == "or" {
+        a.retain { part => b.contains(part) }
+    } else {
+        for part in b {
+            if !a.contains(part) { a.push(part) }
+        }
+    }
+    a
+}
+
+priv fn split_condition(nodes: [Expr], id: u64, schema: Batch, width: u64, mut condition: Join.Condition) fails { Error } {
+    let keys = required_keys(nodes, id, schema, width)?
+    let direct = !keys.is_empty() && equates_columns(nodes, id)
+    for part in keys {
+        // Branch guards may prevent a fallible text conversion or decimal rescaling.
+        if !direct {
+            let a = schema.columns[part.left].ty
+            let b = schema.columns[width + part.right].ty
+            if a != b && (a is .Text || b is .Text || part.ty is .Decimal) { continue }
+        }
+        if !condition.keys.contains(part) { condition.keys.push(part) }
+    }
+    if !direct { condition.residual.push(id) }
+}
+
+priv fn join_condition(nodes: [Expr], source: Source, left: Batch, right: Batch, schema: Batch, params: [Value]) -> Join.Condition fails { Error } {
+    let condition = Join.Condition {}
+    let seen: Set<u64> = Set.new()
+    for name in source.using {
+        let i = column_index(left, "", name)?
+        if !seen.insert(i) { continue }
+        let j = column_index(right, "", name)?
+        let ty = comparison_type(left.columns[i].ty, right.columns[j].ty)
+        condition.keys.push(JoinKey { left: i, right: j, ty })
+    }
+    if source.on is .Some(id) {
+        let _ = infer(nodes, id, schema, params)?
+        let terms: Vec<u64> = []
+        conjuncts(nodes, id, mut terms)
+        for term in terms { split_condition(nodes, term, schema, left.columns.len(), mut condition)? }
+    }
+    condition
+}
+
+@derive(Copy)
+priv enum Join.Side { Left, Right }
+
+// Integer equality is common enough that formatting a temporary string for
+// each build and probe row dominates the cost of the index.
+@derive(Eq, Hash)
+priv enum JoinValue { Integer(i64), Encoded(str) }
+
+/// Without equality keys the single empty key visits every pair in a nested loop.
+priv fn join_key(keys: [JoinKey], input: Batch, side: Join.Side, row: u64) -> Option<JoinValue> fails { Error } {
+    let encoded = ""
+    for part in keys {
+        let index = if side is .Left { part.left } else { part.right }
+        let value: view Value = input.columns[index].values[row]
+        if value is .Null && !part.null_safe { return .None }
+        if keys.len() == 1 && part.ty == .Int && !(value is .Null) {
+            if value is .Int(n) { return .Some(.Integer(n)) }
+            let .Int(n) = cast(value, .Int)? else { fail .Invalid("Expected integer join key") }
+            return .Some(.Integer(n))
+        }
+        if type_of(value) == part.ty || value is .Null {
+            encoded.push(key(value))
+        } else {
+            encoded.push(key(cast(value, part.ty)?))
+        }
+    }
+    .Some(.Encoded(move encoded))
+}
+
+priv struct JoinIndex {
+    priv heads: Map<JoinValue, u64> = Map.new(),
+    priv next: Vec<Option<u64>>,
+}
+
+/// One contiguous chain table avoids a separate vector allocation for every distinct key.
+priv fn join_index(keys: [JoinKey], input: Batch, side: Join.Side) -> JoinIndex fails { Error } {
+    let index = JoinIndex { next: Vec.filled(input.rows, .None) }
+    for n in 0..input.rows {
+        let row = input.rows - 1 - n
+        let .Some(k) = join_key(keys, input, side, row)? else { continue }
+        index.next[row] = index.heads.replace(move k, row)
+    }
+    index
+}
+
+/// A Cartesian product has a known size. Reject it before allocating any row buffers.
+priv fn check_cross(left: Batch, right: Batch) fails { Error } {
+    let rows = left.rows.checked_mul(right.rows) ?? fail .Limit("Too many rows in cross join")
+    let _ = check_batch_size(rows, left.columns.len() + right.columns.len())?
+    if rows == 0 { return }
+    let limit = check_batch_size(0, 0)?
+    if validate_batch(left)? * right.rows + validate_batch(right)? * left.rows > limit {
+        fail .Limit("Cross join exceeds the materialization limit")
+    }
+}
+
+priv fn append_side(mut out: Batch, offset: u64, input: Batch, row: Option<u64>, mut text: u64, limit: u64) fails { Error } {
+    for i in 0..input.columns.len() {
+        if row is .Some(r) {
+            let value: view Value = input.columns[i].values[r]
+            if value is .Text(s) {
+                text += s.len()
+                if text > limit { fail .Limit("Join exceeds the materialization limit") }
+            }
+            out.columns[offset + i].values.push(value.to_owned())
+        } else {
+            out.columns[offset + i].values.push(.Null)
+        }
+    }
+}
+
+priv fn append_pair(mut out: Batch, mut text: u64, left: Batch, right: Batch, i: Option<u64>, j: Option<u64>) fails { Error } {
+    let limit = check_batch_size(out.rows + 1, out.columns.len())?
+    if text > limit { fail .Limit("Join exceeds the materialization limit") }
+    append_side(mut out, 0, left, i, mut text, limit)?
+    append_side(mut out, left.columns.len(), right, j, mut text, limit)?
+    out.rows += 1
+}
+
+priv fn passes_join(nodes: [Expr], residual: [u64], input: Batch, params: [Value]) -> bool fails { Error } {
+    for id in residual {
+        if !truth(eval(nodes, id, input, input.rows - 1, params)?)? { return false }
+    }
+    true
+}
+
+/// USING keeps each key in its left position. Only a full join coalesces both sides.
+priv fn merge_using(mut out: Batch, keys: [JoinKey], width: u64, join: Join) fails { Error } {
+    let omit = Vec.filled(out.columns.len(), false)
+    for part in keys {
+        let i = part.left
+        let j = width + part.right
+        omit[j] = true
+        if join is .Right { out.columns.swap(i, j) }
+        if !(join is .Full) { continue }
+        let ty = common_type(out.columns[i].ty, out.columns[j].ty)
+        for row in 0..out.rows {
+            if out.columns[i].values[row] is .Null {
+                let value = cast(out.columns[j].values[row], ty)?
+                out.columns[i].values[row] = move value
+            } else if out.columns[i].ty != ty {
+                let value = cast(out.columns[i].values[row], ty)?
+                out.columns[i].values[row] = move value
+            }
+        }
+        out.columns[i].ty = ty
+    }
+    let at: u64 = 0
+    out.columns.retain { _ =>
+        at += 1
+        !omit[at - 1]
+    }
+}
+
+priv fn join_batches(nodes: [Expr], source: Source, left: Batch, right: Batch, params: [Value], options: Options = Options {})
+    -> Batch needs { std.sys.Fs } fails { Error } {
+    let out = empty_like(left)
+    let rhs = empty_like(right)
+    out.columns.append_move(move rhs.columns)
+    let condition = join_condition(nodes, source, left, right, out, params)?
+    if source.join is .Cross { check_cross(left, right)? }
+    let budget = options.join_rows
+    let spill = budget > 0 && !condition.keys.is_empty() && (
+        std.num.min(left.rows, right.rows) > budget
+        || (left.rows > budget && (source.join is .Left | .Full | .Semi | .Anti))
+        || (right.rows > budget && (source.join is .Right | .Full))
+    )
+    try {
+        if spill {
+            if options.scratch.is_empty() { fail Error.Limit("Hash join needs a scratch directory") }
+            with_scratch(options.scratch) { fd =>
+                match_pairs(nodes, condition, source.join, left, right, params, .Some(fd), mut out)?
+            }?
+        } else {
+            match_pairs(nodes, condition, source.join, left, right, params, .None, mut out)?
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io("Hash join scratch directory '${options.scratch}': $kind"),
+        _ => ?,
+    }
+    if !source.using.is_empty() && !(source.join is .Semi | .Anti) {
+        merge_using(mut out, condition.keys, left.columns.len(), source.join)?
+    }
+    out
+}
+
+priv fn match_pairs(nodes: [Expr], condition: Join.Condition, join: Join, left: Batch, right: Batch, params: [Value],
+    disk: Option<view std.os.Fd>, mut out: Batch) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let text: u64 = 0
+    let existence = join is .Semi | .Anti
+    let keep_left = join is .Left | .Full | .Semi | .Anti
+    let keep_right = join is .Right | .Full
+    let build_left = !condition.keys.is_empty() && left.rows < right.rows
+    let n = if build_left { left.rows } else { right.rows }
+    let matched_left = MatchFlags { offset: 0, count: if keep_left { left.rows } else { 0 } }
+    let matched_right = MatchFlags { offset: 0, count: if keep_right { right.rows } else { 0 } }
+    let index = if disk is .Some(fd) {
+        if build_left {
+            build_partitions(fd, condition.keys, left, true, matched_left.count, matched_right.count)?
+        } else {
+            build_partitions(fd, condition.keys, right, false, matched_left.count, matched_right.count)?
+        }
+        matched_left.offset = n * 16
+        matched_right.offset = n * 16 + matched_left.count
+        JoinIndex { next: [] }
+    } else {
+        matched_left.bits = Vec.filled(matched_left.count, false)
+        matched_right.bits = Vec.filled(matched_right.count, false)
+        if build_left { join_index(condition.keys, left, .Left)? }
+        else { join_index(condition.keys, right, .Right)? }
+    }
+    // Probe and emit in the same order regardless of where the chains live.
+    let probes = if n == 0 { 0 } else if build_left { right.rows } else { left.rows }
+    for probe in 0..probes {
+        let encoded = if build_left { join_key(condition.keys, right, .Right, probe)? }
+            else { join_key(condition.keys, left, .Left, probe)? }
+        let .Some(k) = encoded else { continue }
+        let candidate = if disk is .Some(fd) { read_link(fd, partition_offset(k, n), n)? }
+            else { index.heads.lookup(k) }
+        while candidate is .Some(build) {
+            if disk is .Some(fd) {
+                candidate = next_link(fd, n, build)?
+                // The hash chooses a partition, never SQL equality.
+                let actual = if build_left { join_key(condition.keys, left, .Left, build)? }
+                    else { join_key(condition.keys, right, .Right, build)? }
+                let .Some(full) = actual else { fail Error.Io("Invalid hash join scratch row") }
+                if full != k { continue }
+            } else {
+                candidate = index.next[build]
+            }
+            let i = if build_left { build } else { probe }
+            let j = if build_left { probe } else { build }
+            if existence && matched(matched_left, i, disk)? { continue }
+            if !existence || !condition.residual.is_empty() {
+                let before = text
+                append_pair(mut out, mut text, left, right, .Some(i), .Some(j))?
+                let passes = passes_join(nodes, condition.residual, out, params)?
+                if !passes || existence {
+                    text = before
+                    out.rows -= 1
+                    for col in mut out.columns { col.values.truncate(out.rows) }
+                }
+                if !passes { continue }
+            }
+            if keep_left { mark_match(mut matched_left, i, disk)? }
+            if keep_right { mark_match(mut matched_right, j, disk)? }
+            if existence && !build_left { break }
+        }
+        if existence && build_left && disk.is_none() && condition.residual.is_empty() { let _ = index.heads.remove(k) }
+    }
+    if existence {
+        out = empty_like(left)
+        for i in 0..left.rows {
+            if matched(matched_left, i, disk)? == (join is .Semi) {
+                let limit = check_batch_size(out.rows + 1, out.columns.len())?
+                append_side(mut out, 0, left, .Some(i), mut text, limit)?
+                out.rows += 1
+            }
+        }
+        return
+    }
+    for i in 0..matched_left.count {
+        if !matched(matched_left, i, disk)? { append_pair(mut out, mut text, left, right, .Some(i), .None)? }
+    }
+    for j in 0..matched_right.count {
+        if !matched(matched_right, j, disk)? { append_pair(mut out, mut text, left, right, .None, .Some(j))? }
+    }
+}

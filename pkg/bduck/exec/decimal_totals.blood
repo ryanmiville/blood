@@ -1,0 +1,126 @@
+namespace bduck
+
+// A step produces one nullable decimal for the current row. Only strict
+// decimal arithmetic is decomposed. CASE and all other expressions retain
+// the scalar evaluator's conditional evaluation and type conversions.
+@derive(Copy)
+priv enum DecimalStep {
+    Column(u64),
+    Constant(decimal.Decimal),
+    Binary { left: u64, right: u64, scale: u8 },
+    Scalar,
+}
+
+@derive(Copy)
+priv struct DecimalTerm {
+    priv id: u64,
+    priv step: DecimalStep,
+}
+
+priv fn decimal_term(
+    nodes: [Expr], id: u64, input: Batch, params: [Value], mut terms: Vec<DecimalTerm>,
+) -> u64 fails { Error } {
+    for i in 0..terms.len() {
+        if same_expr(nodes, terms[i].id, id) { return i }
+    }
+    let expr: view Expr = nodes[id]
+    let step: DecimalStep = if expr.kind == .Column {
+        .Column(resolve_column(input, expr)?)
+    } else if expr.kind == .Literal && !(expr.value is .Null) {
+        .Constant(decimal_operand(expr.value)?)
+    } else if expr.kind == .Binary && infer(nodes, id, input, params)? is .Decimal(scale) {
+        let left = decimal_term(nodes, expr.args[0], input, params, mut terms)?
+        let right = decimal_term(nodes, expr.args[1], input, params, mut terms)?
+        .Binary { left, right, scale }
+    } else {
+        .Scalar
+    }
+    let slot = terms.len()
+    terms.push(DecimalTerm { id, step })
+    slot
+}
+
+priv fn eval_decimal_term(
+    term: DecimalTerm, nodes: [Expr], input: Batch, row: u64, params: [Value], values: [Option<decimal.Decimal>],
+) -> Option<decimal.Decimal> fails { Error } {
+    match term.step {
+        .Column(i) => {
+            let .Some(value) = input.columns[i].values.get_view(row) else { fail .Invalid("Missing row $row in column $i") }
+            if value is .Null { .None } else { .Some(decimal_operand(value)?) }
+        },
+        .Constant(n) => .Some(n),
+        .Binary { left, right, scale } => {
+            let .Some(x) = values[left] else { return .None }
+            let .Some(y) = values[right] else { return .None }
+            .Some(decimal_operation(nodes[term.id].name, x, y, scale)?)
+        },
+        .Scalar => {
+            let value = eval(nodes, term.id, input, row, params)?
+            if value is .Null { .None } else { .Some(decimal_operand(value)?) }
+        },
+    }
+}
+
+@derive(Copy)
+priv struct DecimalSum {
+    priv count: i64 = 0,
+    priv total: decimal.Decimal = decimal.Decimal.ZERO,
+}
+
+priv struct DecimalReduction {
+    priv slot: u64,
+    priv scale: u8,
+    priv sums: Vec<DecimalSum>,
+    priv outputs: Vec<u64> = [],
+}
+
+/// SUM and AVG over the same decimal expression share one exact total and
+/// non-null count per group. Intermediate expressions live for one row only.
+priv fn decimal_totals(
+    nodes: [Expr], plan: GroupPlan, input: Batch, params: [Value], groups: [u64],
+    selection: Option<[u64]>, mut grouped: Batch,
+) fails { Error } {
+    let terms: Vec<DecimalTerm> = []
+    let reductions: Vec<DecimalReduction> = []
+    for i in 0..plan.aggregates.len() {
+        let agg: view Aggregate = plan.aggregates[i]
+        if agg.distinct || agg.filter.is_some() || !(agg.kind is .Sum | .Avg) { continue }
+        let .Some(arg) = agg.arg else { continue }
+        let .Decimal(scale) = infer(nodes, arg, input, params)? else { continue }
+        let slot = decimal_term(nodes, arg, input, params, mut terms)?
+        let result = for j in 0..reductions.len() {
+            if reductions[j].slot == slot { break j }
+        } else { reductions.len() }
+        if result == reductions.len() {
+            reductions.push(DecimalReduction { slot, scale, sums: Vec.filled(grouped.rows, DecimalSum {}) })
+        }
+        reductions[result].outputs.push(i)
+    }
+    if reductions.is_empty() { return }
+    let values = Vec.filled<Option<decimal.Decimal>>(terms.len(), .None)
+    let count = if selection is .Some(rows) { rows.len() } else { input.rows }
+    for pos in 0..count {
+        let row = if selection is .Some(rows) { rows[pos] } else { pos }
+        let group: u64 = if groups.is_empty() { 0 } else { groups[pos] }
+        for i in 0..terms.len() {
+            values[i] = eval_decimal_term(terms[i], nodes, input, row, params, values)?
+        }
+        for reduction in mut reductions {
+            let .Some(value) = values[reduction.slot] else { continue }
+            let previous = reduction.sums[group]
+            let total = if previous.count == 0 { value }
+                else { decimal_operation("+", previous.total, value, reduction.scale)? }
+            reduction.sums[group] = DecimalSum { count: previous.count + 1, total }
+        }
+    }
+    for reduction in reductions {
+        for i in reduction.outputs {
+            let column: Vec<Value> = Vec.with_capacity(grouped.rows)
+            for sum in reduction.sums {
+                let state = Accumulator { count: sum.count, value: .Decimal(sum.total) }
+                column.push(finish_aggregate(state, plan.aggregates[i])?)
+            }
+            grouped.columns[plan.keys.len() + i].values = move column
+        }
+    }
+}

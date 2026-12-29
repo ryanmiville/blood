@@ -4,32 +4,28 @@
        --data-out compiler/drive/packages/catalog_data.blood -->
 # First-party packages
 
-Reuse a package instead of hand-rolling it, even for small helpers:
-
 ```sh
 blood pkg add <name>
 blood map '<name>.*' --docs
 ```
 
-When a package needs capabilities, FFI, callbacks, or transitive grants, `blood pkg add` prints
-the exact `--caps`, `--allow-ffi`, `--allow-callback`, and `Grant` lines without modifying files.
-Add any printed `Grant`s first, then re-run `blood pkg add` with the printed flags (or add both
-the printed `Dep` and `Grant` snippets and run `blood pkg lock`; see `blood guide packages`).
-Inside the Blood workspace itself, add `Dep { name: "<name>" }` with no `source`. Packages marked
-`early` have had less testing and change more often; packages marked `workspace-only` cannot be
-fetched as external `.Blood` dependencies. In the `Authority` column, `ffi` means the package
-declares its own `ffi:` block (not transitive `Dep { allow_ffi: true }`), and `ffi (via dep)`
-marks a wrapper that forwards a dependency's `extern service` in its `needs`.
+For capabilities, FFI, callbacks or grants, `blood pkg add` prints flags and snippets before
+editing. Add the `Grant`s and rerun with those flags, or add both `Dep` and `Grant` snippets
+and run `blood pkg lock`. See `blood guide packages`.
+
+Within Blood, use `Dep { name: "<name>" }` without `source`. Packages marked `early` have less
+testing and change more often. Only the Blood workspace can use `workspace-only` packages.
+`ffi` marks a package's own `ffi:` block. `ffi (via dep)` marks a wrapper that forwards a
+dependency's `extern service` in its `needs`.
 
 > **Unaudited crypto and TLS:** `std.crypto`, BLAKE3 in `std.hash`, `bls`, `kzg`, `merkle`,
 > `secp256k1`, `tls`, and packages built on them (such as `jwt`) are early pre-alpha and
 > unaudited. Do not use them in production.
 
-**Already in `std` (no `pkg add`):** `std.Redacted` (secrets), `std.sync.SingleFlight` (in-flight
-dedup), `std.tasks` (structured concurrency, `SimClock`; also `std.sim.SimClock`),
-`std.sys.Clock.{Test,Fixed}` (deterministic test clocks), `std.sys.MemFs` (in-memory filesystem
-for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI parsing),
-`std.compress` (gzip, deflate, zstd), `std.json`, `std.url`, `std.SecureMap` (untrusted keys).
+**In `std`:** `std.Redacted` (secrets), `std.sync.SingleFlight` (dedup), `std.tasks` (concurrency),
+`std.{tasks,sim}.SimClock`, `std.sys.Clock.{Test,Fixed}`, `std.sys.MemFs` (test filesystem),
+`std.Log` (`log` provides sinks), `cli.Command`, `std.compress` (gzip, deflate, zstd),
+`std.json`, `std.url`, `std.SecureMap` (untrusted keys).
 
 ## Data formats
 
@@ -68,14 +64,19 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 
 | Package | Purpose | Authority |
 |---|---|---|
+| `bduck` (early) | columnar SQL with a subset of DuckDB syntax for CSV, Parquet and Arrow | `Fs` |
+| `bduck.cabi` (early, workspace-only) | in-memory `bduck` sessions for C and WebAssembly | `Fs`, `ffi` |
+| `bduck.compat` (early, workspace-only) | native DuckDB C API subset for in-memory `bduck` | `Fs`, `ffi` |
+| `bduck.remote` (early) | reads selected Parquet row groups and columns over HTTP(S) | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
 | `bsqlite` | reads and writes SQLite 3 files, also from C and WebAssembly | `Clock`, `Fs`, `Stdio` |
 | `bsqlite.cabi` (workspace-only) | reads and writes SQLite 3 files, also from C and WebAssembly | `Clock`, `Fs`, `Stdio`, `ffi` |
 | `kv` | an embedded key-value store | `Fs` |
 | `pg` | a PostgreSQL client | `Clock`, `Fs`, `Net`, `Random` |
 | `redis` (early) | a Redis client | `Clock`, `Fs`, `Net`, `Random` |
-| `sql` | one interface for SQL databases, on `bsqlite` or `pg` | `Clock` |
-| `sql.sqlite` | one interface for SQL databases, on `bsqlite` or `pg` | `Clock`, `Fs`, `Stdio` |
-| `sql.pg` | one interface for SQL databases, on `bsqlite` or `pg` | `Clock`, `Fs`, `Net`, `Random` |
+| `sql` | SQL interface for `bsqlite`, `pg` and `bduck` | `Clock` |
+| `sql.sqlite` | `sql.Db` adapter for `bsqlite` | `Clock`, `Fs`, `Stdio` |
+| `sql.pg` | `sql.Db` adapter for PostgreSQL | `Clock`, `Fs`, `Net`, `Random` |
+| `sql.duckdb` (early) | `sql.Db` adapter for `bduck` | `Clock`, `Fs` |
 
 ## Networking
 

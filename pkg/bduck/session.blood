@@ -1,0 +1,151 @@
+namespace bduck
+
+/// Runs a script in order and returns its last result. Earlier autocommits
+/// survive a later error. An explicit transaction remains open until ended.
+pub fn Database.query(mut db: Database, sql: str) -> Batch needs { std.sys.Fs } fails { Error } {
+    let p = Parser { tokens: tokenize(sql)? }
+    if parameter_count(p.tokens)? > 0 { fail .Bind("Use query_params to supply parameter values") }
+    let result = Batch {}
+    while p.at < p.tokens.len() {
+        if eat(mut p, ";") { continue }
+        result = statement(mut db, mut p, [], .Script)?
+        end_statement(p)?
+        p.nodes.clear()
+        p.queries.clear()
+    }
+    result
+}
+
+/// Executes one statement with bound values. Session transaction control is
+/// separate, so this entry point is suitable inside a managed transaction.
+pub fn Database.query_params(mut db: Database, sql: str, params: [Value]) -> Batch needs { std.sys.Fs } fails { Error } {
+    let p = bound_parser(sql, params)?
+    statement(mut db, mut p, params, .Bound)?
+}
+
+priv fn single_statement(sql: str) -> Parser fails { Error } {
+    let p = Parser { tokens: tokenize(sql)? }
+    let ended = false
+    for t in p.tokens {
+        if t.kind == .Symbol && t.text == ";" {
+            ended = true
+        } else if ended {
+            fail .Syntax("Expected one statement")
+        }
+    }
+    p
+}
+
+priv fn bound_parser(sql: str, params: [Value]) -> Parser fails { Error } {
+    let p = single_statement(sql)?
+    let expected = parameter_count(p.tokens)?
+    if params.len() != expected { fail .Bind("Expected $expected parameters, received ${params.len()}") }
+    p
+}
+
+/// Inspect positional parameters without executing SQL. Requires contiguous
+/// one-based slots. Only direct casts in queries supply known types. Mutation
+/// syntax and catalog checks are deferred until execution.
+pub fn parameter_types(sql: str) -> Vec<Option<Type>> fails { Error } {
+    let p = single_statement(sql)?
+    let count = parameter_count(p.tokens, .Consecutive)?
+    let types = Vec.filled<Option<Type>>(count, .None)
+    if starts_subquery(p) || peek(p) == "(" {
+        let _ = parse_query(mut p)?
+        end_statement(p)?
+        let unknown = Vec.filled<Value>(count, .Null)
+        let conflicts: Set<u64> = Set.new()
+        for id in 0..p.nodes.len() {
+            let e: view Expr = p.nodes[id]
+            if e.kind != .Cast || p.nodes[e.args[0]].kind != .Param { continue }
+            let slot = parameter_index(p.nodes[e.args[0]], unknown)?
+            if conflicts.contains(slot) { continue }
+            let ty = infer(p.nodes, id, Batch {}, unknown)?
+            if types[slot] is .Some(previous) && previous != ty {
+                let _ = conflicts.insert(slot)
+                types[slot] = .None
+            } else { types[slot] = .Some(ty) }
+        }
+    } else if !is_mutation(peek(p)) {
+        if peek(p) == "" || peek(p) == ";" { fail .Syntax("Expected one statement") }
+        fail .Unsupported("Cannot prepare '${peek(p)}'")
+    }
+    types
+}
+
+/// Installs a validated Arrow batch as a table, replacing any previous contents.
+pub fn Database.register(mut db: Database, name: str, data: arrow.RecordBatch) needs { std.sys.Fs } fails { Error } {
+    let table = Batch.from_arrow(data)?
+    put_table(mut db, std.text.ascii_lower_str(name), .Some(move table))?
+}
+
+priv fn end_statement(p: Parser) fails { Error } {
+    if p.at < p.tokens.len() && peek(p) != ";" {
+        fail .Syntax("Unexpected '${peek(p)}' at token ${p.at + 1}")
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Mode { Script, Bound }
+
+priv fn is_mutation(command: str) -> bool {
+    match command {
+        "create" | "drop" | "insert" | "update" | "delete" | "truncate" => true,
+        _ => false,
+    }
+}
+
+priv fn statement(mut db: Database, mut p: Parser, params: [Value], mode: Mode) -> Batch needs { std.sys.Fs } fails { Error } {
+    let command = peek(p)
+    match command {
+        "select" | "from" | "with" | "values" | "(" => {
+            let id = parse_query(mut p)?
+            end_statement(p)?
+            run_query(db, mut p, id, params)?
+        },
+        "explain" => {
+            p.at += 1
+            let id = parse_query(mut p)?
+            end_statement(p)?
+            explain(p, id)
+        },
+        "checkpoint" => {
+            if mode == .Bound { fail .Unsupported("CHECKPOINT requires a session") }
+            p.at += 1
+            end_statement(p)?
+            db.checkpoint()?
+            Batch {}
+        },
+        "begin" | "commit" | "rollback" | "end" => {
+            if mode == .Bound { fail .Unsupported("Transaction control requires a session") }
+            p.at += 1
+            let _ = eat(mut p, "transaction")
+            end_statement(p)?
+            if command == "begin" { db.begin()? }
+            else if command == "rollback" { db.rollback()? }
+            else { db.commit()? }
+            Batch {}
+        },
+        "copy" => copy_to(db, mut p, params)?,
+        "export" => export_database(db, mut p)?,
+        cmd if is_mutation(cmd) => mutate(mut db, mut p, params)?,
+        "show" => {
+            p.at += 1
+            expect(mut p, "tables")?
+            end_statement(p)?
+            let names = db.tables.keys_view().to_vec()
+            names.sort()
+            let col = Column { name: "name", ty: .Text }
+            for name in names { col.values.push(.Text(name.clone())) }
+            Batch { columns: [move col], rows: names.len() }
+        },
+        "" => fail .Syntax("Expected a statement"),
+        _ => fail .Unsupported("Statement '$command'"),
+    }
+}
+
+/// Imports an Arrow IPC file or stream as one table.
+pub fn Database.register_ipc(mut db: Database, name: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    let table = read_arrow(bytes)?
+    put_table(mut db, std.text.ascii_lower_str(name), .Some(move table))?
+}

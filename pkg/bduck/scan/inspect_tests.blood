@@ -1,0 +1,89 @@
+namespace bduck
+
+test "Native inspection matches the decoded table charge and retains the decimal schema" {
+    let input = Batch {
+        rows: 2,
+        columns: [
+            Column { name: "name", ty: .Text, values: [.Text("café"), .Null] },
+            Column { name: "id", ty: .Int, values: [.Int(7), .Int(9)] },
+            Column { name: "fee", ty: .Decimal(2), precision: .Some(6), values: [
+                .Decimal(decimal.Decimal.from_i64_scale(-130, 2)?), .Null,
+            ] },
+            Column { name: "active", ty: .Bool, values: [.Bool(false), .Bool(true)] },
+            Column { name: "score", ty: .Real, values: [.Real(-1.25), .Null] },
+            Column { name: "missing", ty: .Null, values: [.Null, .Null] },
+        ],
+    }
+    let data = encode_arrow(input)?
+    let (layout, bytes) = inspect_arrow(data)?
+    let schema = arrow_columns(layout.schema(), 0)?
+    let restored = load_stored(data, layout, [])?
+    assert restored.rows == input.rows && restored.columns.len() == input.columns.len()
+    for i in 0..input.columns.len() {
+        for row in 0..input.rows {
+            assert restored.columns[i].values[row].format() == input.columns[i].values[row].format()
+        }
+    }
+    let subset = load_stored(data, layout, ["FEE", "iD"])?
+    assert subset.columns.len() == 2 && subset.rows == 2
+    assert subset.columns[0].name == "id" && subset.columns[1].name == "fee"
+    assert subset.columns[1].values[0].format() == "-1.30"
+    assert bytes == validate_batch(input)?
+    assert schema.rows == 0
+    assert schema.columns.len() == input.columns.len()
+    for i in 0..schema.columns.len() {
+        assert schema.columns[i].name == input.columns[i].name
+        assert schema.columns[i].ty == input.columns[i].ty
+        assert schema.columns[i].precision == input.columns[i].precision
+        assert schema.columns[i].values.is_empty()
+    }
+}
+
+test "Native inspection excludes bytes stored under null text slots" {
+    let offsets = std.bytes.Bytes.new()
+    offsets.push_u32_le(0)
+    offsets.push_u32_le(3)
+    offsets.push_u32_le(5)
+    let nulls = arrow.NullBuilder.new()
+    nulls.append_null()
+    nulls.append_valid()
+    let strings = arrow.BinaryArray.from_parts(
+        .Utf8, arrow.Buffer.from_bytes(move offsets), arrow.Buffer.from_slice("abcde"), nulls.finish(), 0, 2
+    )?
+    let schema = arrow.Schema.new([arrow.Field.new("text", .Utf8, true)])
+    let record = arrow.RecordBatch.new(schema.clone(), [.Binary(move strings)])?
+    let data = arrow.write_file(schema, [move record])?
+    let (_, bytes) = inspect_arrow(data)?
+    assert bytes == 2 * std.mem.size_of<Value>() + 2
+}
+
+test "Native inspection rejects extra records, compressed bodies and unsupported encodings" {
+    let schema = arrow.Schema.new([arrow.Field.new("id", .Int64, false)])
+    let record = arrow.RecordBatch.new(schema.clone(), [arrow.Array.from_i64s([1, 2])])?
+    let data = arrow.write_file(schema, [record.clone(), record.clone()])?
+    assert (try inspect_arrow(data)).is_err()
+    let compressed = arrow.write_file_with(schema, [move record], arrow.IpcWriteOptions { compression: .Zstd })?
+    assert (try inspect_arrow(compressed)).is_err()
+    let narrow = arrow.Schema.new([arrow.Field.new("id", .Int32, false)])
+    let other = arrow.RecordBatch.new(narrow.clone(), [arrow.Array.from_i32s([1])])?
+    let other_file = arrow.write_file(narrow, [move other])?
+    assert (try inspect_arrow(other_file)).is_err()
+}
+
+test "Native inspection validates decimal magnitudes and rejects oversized bufferless columns" {
+    let ty = arrow.DataType.Decimal128 { precision: 4, scale: 2 }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(10_000)
+    bytes.push_u64_le(0)
+    let values = arrow.PrimitiveArray.from_parts(
+        ty.clone(), arrow.Buffer.from_bytes(move bytes), arrow.NullBuffer.new_valid(1), 0, 1
+    )?
+    let schema = arrow.Schema.new([arrow.Field.new("amount", move ty, true)])
+    let record = arrow.RecordBatch.new(schema.clone(), [.Primitive(move values)])?
+    let data = arrow.write_file(schema, [move record])?
+    assert (try inspect_arrow(data)) is .Err(.Invalid(_))
+    let nulls = arrow.Schema.new([arrow.Field.new("missing", .Null, true)])
+    let huge = arrow.RecordBatch.new(nulls.clone(), [.Null(arrow.NullArray.new(std.i64.MAX.to_u64()))])?
+    let large_file = arrow.write_file(nulls, [move huge])?
+    assert (try inspect_arrow(large_file)) is .Err(.Limit(_))
+}

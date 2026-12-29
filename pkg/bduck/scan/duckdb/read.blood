@@ -1,0 +1,853 @@
+namespace bduck
+
+// Single-file checkpoints, storage version 69. The wire definitions are in
+// DuckDB v2.0.1 src/storage/{single_file_block_manager,checkpoint_manager}.cpp,
+// storage/serialization/ and storage/metadata/metadata_manager.cpp.
+priv struct Checkpoint {
+    priv size: u64,
+    priv root: u64,
+    priv verified: Vec<bool>,
+    priv budget: u64 = MAX_CATALOG_BYTES,
+}
+
+@derive(Copy)
+priv struct MetadataPointer {
+    priv id: u64,
+    priv offset: u64,
+}
+
+priv struct StoredColumn {
+    priv name: str,
+    priv kind: u64,
+    priv sql_type: str,
+    priv precision: Option<u8> = .None,
+    priv scale: u8 = 0,
+}
+
+priv struct StoredTable {
+    priv schema: str,
+    priv name: str,
+    priv columns: Vec<StoredColumn>,
+    priv pointer: MetadataPointer,
+    priv rows: u64,
+}
+
+// DuckDB's checksum for whole, unencrypted blocks of 64-bit words.
+@overflow(wrap)
+priv fn duckdb_checksum(block: [u8]) -> u64 {
+    let checksum: u64 = 5381
+    for i in 1..(block.len() / 8) {
+        checksum ^= std.bytes.load_u64_le(block, i * 8) * 0xbf58476d1ce4e5b9
+    }
+    checksum
+}
+
+priv fn verify_duckdb_block(block: [u8]) fails { Error } {
+    if duckdb_checksum(block) != std.bytes.load_u64_le(block, 0) { fail .Invalid("DuckDB block checksum mismatch") }
+}
+
+priv fn checkpoint(bytes: [u8]) -> Checkpoint fails { Error } {
+    if bytes.len() < 12288 || !bytes[8..12].starts_with("DUCK") { fail .Invalid("Expected a DuckDB database") }
+    if bytes.len() > MAX_CATALOG_BYTES { fail .Limit("DuckDB file exceeds $MAX_CATALOG_BYTES bytes") }
+    verify_duckdb_block(bytes[0..4096])?
+    if std.bytes.load_u64_le(bytes, 12) != 999 { fail .Unsupported("Expected DuckDB storage version 69") }
+    for i in 20..52 {
+        if bytes[i] != 0 { fail .Unsupported("DuckDB encryption or file flags") }
+    }
+    verify_duckdb_block(bytes[4096..8192])?
+    verify_duckdb_block(bytes[8192..12288])?
+    let header: u64 = if std.bytes.load_u64_le(bytes, 4104) > std.bytes.load_u64_le(bytes, 8200) { 4096 } else { 8192 }
+    if std.bytes.load_u64_le(bytes, header + 56) != 69 { fail .Unsupported("Expected DuckDB storage version 69") }
+    if std.bytes.load_u64_le(bytes, header + 48) != 2048 { fail .Unsupported("Nonstandard DuckDB vector size") }
+    let size = std.bytes.load_u64_le(bytes, header + 40)
+    let count = std.bytes.load_u64_le(bytes, header + 32)
+    if size < 16384 || size > 262144 || (size & (size - 1)) != 0 || count > (bytes.len() - 12288) / size {
+        fail .Invalid("Invalid DuckDB block layout")
+    }
+    Checkpoint { size, root: std.bytes.load_u64_le(bytes, header + 16), verified: Vec.filled(count, false) }
+}
+
+priv fn Checkpoint.block(mut db: Checkpoint, bytes: [u8], id: u64) -> u64 fails { Error } {
+    if id >= db.verified.len() { fail .Invalid("Invalid DuckDB block number") }
+    let at = 12288 + id * db.size
+    if !db.verified[id] {
+        verify_duckdb_block(bytes[at..at + db.size])?
+        db.verified[id] = true
+    }
+    at + 8
+}
+
+// Each physical block holds 64 metadata pages. A page starts with a link
+// to another page, and even a single serialized field can span that link.
+priv fn Checkpoint.metadata(mut db: Checkpoint, bytes: [u8], pointer: MetadataPointer) -> Vec<u8> fails { Error } {
+    let size = ((db.size - 8) / 64 / 8) * 8
+    let pages: Set<u64> = Set.new()
+    let data: Vec<u8> = []
+    let id = pointer.id
+    let offset = std.num.max(pointer.offset, 8)
+    while id != std.u64.MAX {
+        let index = id >> 56
+        if index >= 64 || offset > size || !pages.insert(id) { fail .Invalid("Invalid DuckDB metadata chain") }
+        let at = db.block(bytes, id & 0x00ffffffffffffff)? + index * size
+        if size > db.budget { fail .Limit("DuckDB metadata read limit exceeded") }
+        db.budget -= size
+        data.push_bytes(bytes[at + offset..at + size])
+        id = std.bytes.load_u64_le(bytes, at)
+        offset = 8
+    }
+    data
+}
+
+@derive(Copy)
+priv struct Metadata {
+    priv data: [u8],
+    priv at: u64 = 0,
+}
+
+priv fn Metadata.take(mut r: Metadata, size: u64) -> u64 fails { Error } {
+    if size > r.data.len() - r.at { fail .Invalid("Truncated DuckDB metadata") }
+    let at = r.at
+    r.at += size
+    at
+}
+
+priv fn Metadata.optional(mut r: Metadata, field: u16) -> bool fails { Error } {
+    if r.data.len() - r.at < 2 { fail .Invalid("Missing DuckDB metadata field") }
+    if std.bytes.load_u16_le(r.data, r.at) != field { return false }
+    r.at += 2
+    true
+}
+
+priv fn Metadata.field(mut r: Metadata, field: u16) fails { Error } {
+    if !r.optional(field)? {
+        let actual = std.bytes.load_u16_le(r.data, r.at)
+        fail .Unsupported("DuckDB metadata field $actual where $field was expected")
+    }
+}
+
+priv fn Metadata.end(mut r: Metadata) fails { Error } { r.field(65535)? }
+
+priv fn Metadata.number(mut r: Metadata) -> u64 fails { Error } {
+    let .Ok { value, next } = bind.read_uleb128(r.data, r.at) else { fail .Invalid("Invalid DuckDB integer") }
+    r.at = next
+    value
+}
+
+priv fn Metadata.property(mut r: Metadata, field: u16) -> u64 fails { Error } {
+    r.field(field)?
+    r.number()?
+}
+
+priv fn Metadata.present(mut r: Metadata) fails { Error } {
+    if r.number()? != 1 { fail .Invalid("Missing DuckDB object") }
+}
+
+priv fn Metadata.text(mut r: Metadata) -> str fails { Error } {
+    let size = r.number()?
+    let at = r.take(size)?
+    std.text.from_utf8_slice(r.data[at..r.at]) ?? fail .Invalid("Invalid UTF-8 in DuckDB catalog")
+}
+
+priv fn Metadata.pointer(mut r: Metadata) -> MetadataPointer fails { Error } {
+    let id: u64 = if r.optional(100)? { r.number()? } else { 0 }
+    let offset: u64 = if r.optional(101)? { r.number()? } else { 0 }
+    r.end()?
+    MetadataPointer { id, offset }
+}
+
+priv fn Metadata.block_pointer(mut r: Metadata) -> (i64, u64) fails { Error } {
+    r.field(100)?
+    let block = r.signed()?
+    let offset: u64 = if r.optional(101)? { r.number()? } else { 0 }
+    r.end()?
+    (block, offset)
+}
+
+priv fn Metadata.dependencies(mut r: Metadata) fails { Error } {
+    for _ in 0..r.property(100)? {
+        r.field(100)?
+        let _ = r.property(100)?
+        if r.optional(102)? { let _ = r.text()? }
+        if r.optional(103)? {
+            for _ in 0..r.number()? { let _ = r.text()? }
+        }
+        if r.optional(104)? { let _ = r.text()? }
+        r.end()?
+        if r.optional(101)? { let _ = r.text()? }
+        if r.optional(102)? {
+            if r.optional(100)? { let _ = r.number()? }
+            r.end()?
+        }
+        r.end()?
+    }
+    r.end()?
+}
+
+priv fn stored_type_name(kind: u64) -> str fails { Error } {
+    match kind {
+        10 => "BOOLEAN", 11 => "TINYINT", 12 => "SMALLINT", 13 => "INTEGER", 14 => "BIGINT",
+        15 => "DATE", 16 => "TIME", 17 => "TIMESTAMP_S", 18 => "TIMESTAMP_MS", 19 => "TIMESTAMP",
+        20 => "TIMESTAMP_NS",
+        22 => "FLOAT", 23 => "DOUBLE", 25 => "VARCHAR", 26 => "BLOB", 27 => "INTERVAL",
+        28 => "UTINYINT", 29 => "USMALLINT", 30 => "UINTEGER", 31 => "UBIGINT",
+        32 => "TIMESTAMP WITH TIME ZONE", 34 => "TIME WITH TIME ZONE", 35 => "TIME_NS",
+        36 => "BIT", 39 => "BIGNUM", 49 => "UHUGEINT", 50 => "HUGEINT", 54 => "UUID",
+        _ => fail .Unsupported("DuckDB logical type $kind"),
+    }
+}
+
+priv fn Metadata.column_type(mut r: Metadata, move name: str) -> StoredColumn fails { Error } {
+    let kind = r.property(100)?
+    if kind != 21 { return StoredColumn { name: move name, kind, sql_type: stored_type_name(kind)? } }
+    r.field(101)?
+    r.present()?
+    if r.property(100)? != 2 { fail .Invalid("Invalid DuckDB decimal type") }
+    let width = r.property(200)?
+    let scale: u64 = if r.optional(201)? { r.number()? } else { 0 }
+    r.end()?
+    if width == 0 || width > 38 || scale > width { fail .Invalid("Invalid DuckDB decimal width or scale") }
+    // DECIMAL uses a signed physical integer, with precision supplied by the catalog.
+    let storage: u64 = if width <= 4 { 12 } else if width <= 9 { 13 } else if width <= 18 { 14 } else { 50 }
+    StoredColumn {
+        name: move name, kind: storage, sql_type: "DECIMAL($width,$scale)",
+        precision: .Some(width.to_u8()), scale: scale.to_u8(),
+    }
+}
+
+priv fn Metadata.constraints(mut r: Metadata) fails { Error } {
+    for _ in 0..r.number()? {
+        r.present()?
+        let kind = r.property(100)?
+        match kind {
+            1 => { let _ = r.property(200)? },
+            3 => {
+                if r.optional(200)? { let _ = r.number()? }
+                let _ = r.property(201)?
+                if r.optional(202)? {
+                    for _ in 0..r.number()? { let _ = r.text()? }
+                }
+            },
+            _ => fail .Unsupported("DuckDB constraint type $kind"),
+        }
+        r.end()?
+    }
+}
+
+// A full table scan ignores the index pages but must consume the allocator
+// descriptors and scalar options embedded in a constraint-backed index.
+priv fn Metadata.index_storage(mut r: Metadata) fails { Error } {
+    if r.optional(100)? { let _ = r.text()? }
+    if r.optional(101)? { let _ = r.number()? }
+    if r.optional(102)? {
+        for _ in 0..r.number()? {
+            if r.optional(100)? { let _ = r.number()? }
+            for field in 101..106 {
+                if r.optional(field.to_u16())? {
+                    for _ in 0..r.number()? {
+                        if field == 102 {
+                            let _ = r.block_pointer()?
+                        } else { let _ = r.number()? }
+                    }
+                }
+            }
+            r.end()?
+        }
+    }
+    if r.optional(103)? {
+        for _ in 0..r.number()? {
+            r.field(0)?
+            let _ = r.text()?
+            r.field(1)?
+            r.field(100)?
+            let kind = r.property(100)?
+            r.end()?
+            if kind != 31 && kind != 10 { fail .Unsupported("DuckDB index option type $kind") }
+            if r.property(101)? == 0 { let _ = r.property(102)? }
+            r.end()?
+            r.end()?
+        }
+    }
+    r.end()?
+}
+
+priv fn Metadata.table(mut r: Metadata, move schema: str, move name: str) -> StoredTable fails { Error } {
+    r.field(200)?
+    if r.text()? != name { fail .Invalid("Inconsistent DuckDB table name") }
+    r.field(201)?
+    let columns: Vec<StoredColumn> = []
+    let count = r.property(100)?
+    if count > 65536 { fail .Limit("DuckDB table exceeds 65536 columns") }
+    for _ in 0..count {
+        r.field(100)?
+        let column = r.text()?
+        r.field(101)?
+        let definition = r.column_type(move column)?
+        r.end()?
+        if r.property(103)? != 0 { fail .Unsupported("Generated DuckDB column") }
+        let _ = r.property(104)?
+        r.end()?
+        columns.push(move definition)
+    }
+    r.end()?
+    if r.optional(202)? { r.constraints()? }
+    r.end()?
+    r.field(101)?
+    let pointer = r.pointer()?
+    let rows = r.property(102)?
+    if rows > std.i64.MAX.to_u64() || columns.is_empty() { fail .Invalid("Invalid DuckDB table dimensions") }
+    if r.property(103)? != 0 { fail .Unsupported("DuckDB index pointers") }
+    for _ in 0..r.property(104)? { r.index_storage()? }
+    let _ = r.property(105)?
+    r.end()?
+    StoredTable { schema: move schema, name: move name, columns: move columns, pointer, rows }
+}
+
+priv fn Checkpoint.tables(mut db: Checkpoint, bytes: [u8]) -> Vec<StoredTable> fails { Error } {
+    if db.root == std.u64.MAX { return [] }
+    let root = MetadataPointer { id: db.root, offset: 8 }
+    let data = db.metadata(bytes, root)?
+    let r = Metadata { data }
+    let tables: Vec<StoredTable> = []
+    let remaining = MAX_CATALOG_BYTES
+    let count = r.property(100)?
+    if count > 65536 { fail .Limit("DuckDB catalog exceeds 65536 entries") }
+    for _ in 0..count {
+        let kind = r.property(99)?
+        if kind != 1 && kind != 2 { fail .Unsupported("DuckDB catalog entry type $kind") }
+        r.field(100)?
+        r.present()?
+        if r.property(100)? != kind { fail .Invalid("Inconsistent DuckDB catalog entry") }
+        let _ = r.property(105)?
+        if r.optional(106)? { let _ = r.text()? }
+        if r.optional(109)? { r.dependencies()? }
+        r.field(111)?
+        let parts = r.property(100)?
+        if kind == 2 {
+            for _ in 0..parts { let _ = r.text()? }
+            r.end()?
+            r.end()?
+            r.end()?
+        } else {
+            if parts != 3 { fail .Unsupported("DuckDB nested schema") }
+            let _ = r.text()?
+            let schema = r.text()?
+            let name = r.text()?
+            r.end()?
+            let table = r.table(move schema, move name)?
+            let size = std.mem.size_of<StoredTable>() + table.name.len() + table.schema.len()
+            for column in table.columns {
+                size += std.mem.size_of<StoredColumn>() + column.name.len() + column.sql_type.len()
+            }
+            if size > remaining { fail .Limit("DuckDB catalog exceeds materialization limit") }
+            remaining -= size
+            tables.push(move table)
+        }
+    }
+    r.end()?
+    tables
+}
+
+/// Reads scalar column definitions from a closed, checkpointed DuckDB v2.0
+/// database. Only ordinary tables and schemas are supported. estimated_size
+/// counts physical rows, including deletions pending compaction. Files and
+/// materialized results are each limited to 256 MiB. Both APIs accept at
+/// most 65536 catalog entries and 65536 columns per table.
+pub fn duckdb_file_columns(bytes: [u8]) -> Batch fails { Error } {
+    let db = checkpoint(bytes)?
+    let result = Batch { columns: [
+        Column { name: "schema_name", ty: .Text },
+        Column { name: "table_name", ty: .Text },
+        Column { name: "column_name", ty: .Text },
+        Column { name: "data_type", ty: .Text },
+        Column { name: "column_index", ty: .Int },
+        Column { name: "estimated_size", ty: .Int },
+    ] }
+    let remaining = MAX_CATALOG_BYTES
+    for table in db.tables(bytes)? {
+        for i in 0..table.columns.len() {
+            let column: view StoredColumn = table.columns[i]
+            let size = table.schema.len() + table.name.len() + column.name.len() + column.sql_type.len() + 6 * std.mem.size_of<Value>()
+            if size > remaining { fail .Limit("DuckDB catalog exceeds materialization limit") }
+            remaining -= size
+            result.columns[0].values.push(.Text(table.schema.clone()))
+            result.columns[1].values.push(.Text(table.name.clone()))
+            result.columns[2].values.push(.Text(column.name.clone()))
+            result.columns[3].values.push(.Text(column.sql_type.clone()))
+            result.columns[4].values.push(.Int(i.to_i64() + 1))
+            result.columns[5].values.push(.Int(table.rows.to_i64()))
+            result.rows += 1
+        }
+    }
+    result
+}
+
+priv fn Metadata.signed(mut r: Metadata) -> i64 fails { Error } {
+    let input = std.bytes.Reader.new(r.data[r.at..r.data.len()])
+    let value = binfmt.read_sleb128(mut input) ?? fail .Invalid("Invalid DuckDB signed integer")
+    r.at += input.pos()
+    value
+}
+
+priv fn Metadata.fixed(mut r: Metadata, size: u64) -> u64 fails { Error } {
+    let at = r.take(size)?
+    match size {
+        1 => r.data[at].to_u64(),
+        2 => std.bytes.load_u16_le(r.data, at).to_u64(),
+        4 => std.bytes.load_u32_le(r.data, at).to_u64(),
+        8 => std.bytes.load_u64_le(r.data, at),
+        _ => fail .Invalid("Invalid DuckDB numeric width"),
+    }
+}
+
+priv fn scalar_width(kind: u64) -> u64 fails { Error } {
+    match kind {
+        10 | 11 | 28 => 1,
+        12 | 29 => 2,
+        13 | 22 | 30 => 4,
+        14 | 23 => 8,
+        _ => fail .Unsupported("DuckDB physical type $kind"),
+    }
+}
+
+priv fn scalar_value(kind: u64, raw: u64) -> Value fails { Error } {
+    match kind {
+        10 => .Bool(raw.to_u8() != 0),
+        11 => .Int(raw.to_i8().to_i64()),
+        12 => .Int(raw.to_i16().to_i64()),
+        13 => .Int(raw.to_i32().to_i64()),
+        14 => .Int(raw.to_i64()),
+        22 => .Real(std.f32.from_bits(raw.to_u32()).to_f64()),
+        23 => .Real(std.f64.from_bits(raw)),
+        28 => .Int(raw.to_u8().to_i64()),
+        29 => .Int(raw.to_u16().to_i64()),
+        30 => .Int(raw.to_u32().to_i64()),
+        _ => fail .Unsupported("DuckDB physical type $kind"),
+    }
+}
+
+priv struct SegmentStats {
+    priv has_null: bool,
+    priv has_value: bool,
+    priv minimum: Value = .Null,
+}
+
+priv fn Metadata.bound(mut r: Metadata, kind: u64) -> Value fails { Error } {
+    let value: Value = .Null
+    if r.property(100)? == 1 {
+        r.field(101)?
+        let raw = match kind {
+            22 | 23 => r.fixed(scalar_width(kind)?)?,
+            11 | 12 | 13 | 14 => r.signed()?.to_u64(),
+            _ => r.number()?,
+        }
+        value = scalar_value(kind, raw)?
+    }
+    r.end()?
+    value
+}
+
+priv fn Metadata.statistics(mut r: Metadata, kind: u64) -> SegmentStats fails { Error } {
+    let stats = SegmentStats { has_null: r.property(100)? == 1, has_value: r.property(101)? == 1 }
+    let _ = r.property(102)?
+    r.field(103)?
+    if kind == 25 {
+        if r.optional(204)? { let _ = r.number()? }
+        if r.optional(205)? {
+            let size = r.number()?
+            let _ = r.take(size)?
+        }
+        let _ = r.property(206)?
+        if r.optional(207)? { let _ = r.number()? }
+    } else if kind != 53 {
+        r.field(200)?
+        stats.minimum = r.bound(kind)?
+        r.field(201)?
+        let _ = r.bound(kind)?
+    }
+    r.end()?
+    r.end()?
+    stats
+}
+
+priv fn Metadata.table_stats(mut r: Metadata, columns: [StoredColumn]) fails { Error } {
+    if r.property(100)? != columns.len() { fail .Invalid("DuckDB statistics column count mismatch") }
+    for column in columns {
+        r.present()?
+        r.field(100)?
+        let _ = r.statistics(physical_kind(column.kind))?
+        if r.optional(101)? {
+            r.present()?
+            if r.optional(100)? { let _ = r.number()? }
+            if r.optional(101)? { let _ = r.number()? }
+            if r.optional(102)? {
+                r.present()?
+                let _ = r.property(100)?
+                let size = r.property(101)?
+                let _ = r.take(size)?
+                r.end()?
+            }
+            r.end()?
+        }
+        r.end()?
+    }
+    if r.optional(101)? {
+        // Empty reservoir descriptor. Stored sample chunks have their own
+        // row serialization and are rejected at the object boundary.
+        r.present()?
+        if r.optional(100)? {
+            r.present()?
+            if r.optional(100)? { let _ = r.number()? }
+            r.field(101)?
+            let _ = r.take(8)?
+            for field in 102..105 {
+                if r.optional(field.to_u16())? { let _ = r.number()? }
+            }
+            r.end()?
+        }
+        if r.property(101)? != 1 { fail .Unsupported("DuckDB sample type") }
+        if r.optional(102)? { let _ = r.number()? }
+        if r.optional(200)? { let _ = r.number()? }
+        r.end()?
+    }
+    r.end()?
+}
+
+priv struct Segment {
+    priv count: u64,
+    priv block: i64,
+    priv offset: u64,
+    priv encoding: u64,
+    priv size: u64,
+    priv stats: SegmentStats,
+}
+
+priv fn Metadata.segment(mut r: Metadata, kind: u64, remaining: u64) -> Segment fails { Error } {
+    let count = r.property(101)?
+    if count == 0 || count > remaining { fail .Invalid("Invalid DuckDB segment row count") }
+    r.field(102)?
+    let (block, offset) = r.block_pointer()?
+    let encoding = r.property(103)?
+    r.field(104)?
+    let stats = r.statistics(kind)?
+    r.field(106)?
+    r.present()?
+    let size = r.number()?
+    r.end()?
+    Segment { count, block, offset, encoding, size, stats: move stats }
+}
+
+priv fn Checkpoint.payload(mut db: Checkpoint, bytes: [u8], segment: Segment) -> [u8] from { bytes } fails { Error } {
+    let at = db.block(bytes, segment.block.to_u64())?
+    let room = db.size - 8
+    if segment.offset > room || segment.size > room - segment.offset { fail .Invalid("DuckDB segment outside block") }
+    let start = at + segment.offset
+    bytes[start..start + segment.size]
+}
+
+// Packed arrays have little-endian bit order, padded to groups of 32.
+priv fn packed_field(data: [u8], width: u64, i: u64) -> u64 fails { Error } {
+    let bit = i * width
+    if bit + width > data.len() * 8 { fail .Invalid("Truncated DuckDB packed values") }
+    let value: u64 = 0
+    let done: u64 = 0
+    while done < width {
+        let shift = (bit + done) % 8
+        let take = std.num.min(width - done, 8 - shift)
+        let byte = data[(bit + done) / 8].to_u64()
+        value |= ((byte >> shift) & ((1u64 << take) - 1)) << done
+        done += take
+    }
+    value
+}
+
+priv fn packed_values(data: [u8], kind: u64, count: u64, mut out: Vec<Value>) fails { Error } {
+    let size = scalar_width(kind)?
+    let groups = (count + 2047) / 2048
+    if data.len() < 8 + groups * 4 || std.bytes.load_u64_le(data, 0) != data.len() {
+        fail .Invalid("Invalid DuckDB bitpacking header")
+    }
+    let end = data.len() - groups * 4
+    for group in 0..groups {
+        // Descriptors are stored in reverse group order.
+        let at = data.len() - 4 * (group + 1)
+        let offset = std.bytes.load_u24_le(data, at).to_u64()
+        let mode = data[at + 3]
+        let limit = if group + 1 == groups { end } else { std.bytes.load_u24_le(data, at - 4).to_u64() }
+        if offset < 8 || offset > limit || limit > end || mode < 2 || mode > 5 || kind == 22 || kind == 23 {
+            fail .Invalid("Invalid DuckDB bitpacking group")
+        }
+        let r = Metadata { data: data[offset..limit] }
+        let base = r.fixed(size)?
+        let second: u64 = if mode == 2 { 0 } else { r.fixed(size)? }
+        let width: u64 = if mode >= 4 { second } else { 0 }
+        let previous: u64 = if mode == 4 { r.fixed(size)? } else { 0 }
+        let n = std.num.min(count - group * 2048, 2048)
+        let payload = r.data[r.at..r.data.len()]
+        if width > size * 8 || payload.len() < ((n + 31) / 32) * width * 4 {
+            fail .Invalid("Invalid DuckDB bitpacking width")
+        }
+        for i in 0..n {
+            let raw = if mode == 3 {
+                base.wrapping_add(i.wrapping_mul(second))
+            } else {
+                base.wrapping_add(packed_field(payload, width, i)?)
+            }
+            if mode == 4 {
+                previous = previous.wrapping_add(raw)
+                raw = previous
+            }
+            out.push(scalar_value(kind, raw)?)
+        }
+    }
+}
+
+priv fn numeric_values(data: [u8], kind: u64, segment: Segment, mut out: Vec<Value>) fails { Error } {
+    let size = scalar_width(kind)?
+    let r = Metadata { data }
+    match segment.encoding {
+        1 => {
+            for _ in 0..segment.count { out.push(scalar_value(kind, r.fixed(size)?)?) }
+        },
+        3 => {
+            let offset = r.fixed(8)?
+            if offset < 8 || offset > data.len() { fail .Invalid("Invalid DuckDB RLE offset") }
+            let runs = Metadata { data: data[offset..data.len()] }
+            let left = segment.count
+            while left > 0 {
+                let count = runs.fixed(2)?
+                if count == 0 || count > left || r.at + size > offset { fail .Invalid("Invalid DuckDB RLE run") }
+                let value = scalar_value(kind, r.fixed(size)?)?
+                for _ in 0..count { out.push(value.clone()) }
+                left -= count
+            }
+        },
+        6 => packed_values(data, kind, segment.count, mut out)?,
+        _ => fail .Unsupported("DuckDB numeric compression ${segment.encoding}"),
+    }
+}
+
+priv fn push_duckdb_text(text: [u8], mut remaining: u64, mut out: Vec<Value>) fails { Error } {
+    if text.len() > remaining { fail .Limit("DuckDB text exceeds materialization limit") }
+    remaining -= text.len()
+    let value = std.text.from_utf8_slice(text) ?? fail .Invalid("Invalid DuckDB UTF-8")
+    out.push(.Text(move value))
+}
+
+priv fn text_values(data: [u8], segment: Segment, mut remaining: u64, mut out: Vec<Value>) fails { Error } {
+    let r = Metadata { data }
+    let size = r.fixed(4)?
+    let count = r.fixed(4)?
+    if segment.encoding == 1 {
+        // Plain text grows backwards from the dictionary end.
+        if count > data.len() || count < size + 8 + segment.count * 4 { fail .Invalid("Invalid DuckDB string dictionary") }
+        let previous: u64 = 0
+        for _ in 0..segment.count {
+            let offset = r.fixed(4)?.to_i32().to_i64()
+            let current = offset.unsigned_abs()
+            if current > size || current < previous { fail .Invalid("Invalid DuckDB string offset") }
+            if offset < 0 && previous != current { fail .Unsupported("DuckDB overflow string") }
+            push_duckdb_text(data[count - current..count - previous], mut remaining, mut out)?
+            previous = current
+        }
+        return
+    }
+    match segment.encoding {
+        7 => standalone_fsst(data, segment.count, size, count, mut remaining, mut out)?,
+        15 => dictionary_text(data, segment.count, size, count, mut remaining, mut out)?,
+        _ => fail .Unsupported("DuckDB string compression ${segment.encoding}"),
+    }
+}
+
+priv fn Checkpoint.validity(mut db: Checkpoint, bytes: [u8], mut r: Metadata, start: u64, kind: u64, mut out: Vec<Value>) fails { Error } {
+    r.field(101)?
+    let at = start
+    for _ in 0..r.property(100)? {
+        let segment = r.segment(53, out.len() - at)?
+        match segment.encoding {
+            1 => {
+                let bits = db.payload(bytes, segment)?
+                for i in 0..segment.count {
+                    if packed_field(bits, 1, i)? == 0 { out[at + i] = .Null }
+                }
+            },
+            2 => {
+                if segment.stats.has_null == segment.stats.has_value { fail .Invalid("Invalid DuckDB constant validity") }
+                if segment.stats.has_null {
+                    for i in 0..segment.count { out[at + i] = .Null }
+                }
+            },
+            14 if kind == 25 => (),
+            _ => fail .Unsupported("DuckDB validity compression ${segment.encoding}"),
+        }
+        at += segment.count
+    }
+    if at != out.len() { fail .Invalid("DuckDB validity row count mismatch") }
+    r.end()?
+}
+
+priv fn Checkpoint.column(mut db: Checkpoint, bytes: [u8], pointer: MetadataPointer, kind: u64, count: u64, mut remaining: u64, mut out: Vec<Value>) fails { Error } {
+    let data = db.metadata(bytes, pointer)?
+    let r = Metadata { data }
+    let start = out.len()
+    let end = start + count
+    for _ in 0..r.property(100)? {
+        let segment = r.segment(kind, end - out.len())?
+        if segment.encoding == 2 {
+            if kind == 25 { fail .Unsupported("DuckDB constant string") }
+            for _ in 0..segment.count { out.push(segment.stats.minimum.clone()) }
+        } else {
+            let payload = db.payload(bytes, segment)?
+            if kind == 25 { text_values(payload, segment, mut remaining, mut out)? }
+            else { numeric_values(payload, kind, segment, mut out)? }
+        }
+    }
+    if out.len() != end { fail .Invalid("DuckDB segment row count mismatch") }
+    db.validity(bytes, mut r, start, kind, mut out)?
+    r.end()?
+}
+
+priv fn Metadata.group(mut r: Metadata, start: u64, remaining: u64, columns: u64) -> (u64, Vec<MetadataPointer>) fails { Error } {
+    if r.property(100)? != start { fail .Unsupported("Non-contiguous DuckDB row groups") }
+    let count = r.property(101)?
+    if count == 0 || count > remaining || r.property(102)? != columns { fail .Invalid("Invalid DuckDB row group") }
+    let pointers: Vec<MetadataPointer> = []
+    for _ in 0..columns { pointers.push(r.pointer()?) }
+    if r.property(103)? != 0 { fail .Unsupported("DuckDB row deletions") }
+    let _ = r.property(104)?
+    if r.optional(105)? {
+        for _ in 0..r.number()? { let _ = r.number()? }
+    }
+    if r.optional(106)? { let _ = r.number()? }
+    if r.optional(107)? {
+        for _ in 0..r.number()? { let _ = r.number()? }
+    }
+    r.end()?
+    (count, move pointers)
+}
+
+// Temporal payloads and segment statistics use the signed integer codecs.
+priv fn physical_kind(kind: u64) -> u64 {
+    match kind {
+        15 => 13,
+        16 | 17 | 18 | 19 | 20 | 35 => 14,
+        _ => kind,
+    }
+}
+
+priv fn stored_temporal(kind: u64, raw: i64) -> str fails { Error } {
+    let unit: TemporalUnit = match kind {
+        15 => .Date,
+        16 => .Time,
+        17 => .TimestampS,
+        18 => .TimestampMs,
+        19 => .Timestamp,
+        20 => .TimestampNs,
+        35 => .TimeNs,
+        _ => fail .Unsupported("DuckDB temporal type $kind"),
+    }
+    if !(unit is .Time | .TimeNs) {
+        let bound: i64 = if unit == .Date { 2147483647 } else { std.i64.MAX }
+        if raw == bound { return "infinity" }
+        if raw == -bound { return "-infinity" }
+        if raw < -bound || raw > bound { fail .Invalid("Invalid DuckDB temporal value") }
+    }
+    temporal_text(unit, raw)?
+}
+
+priv fn scan_checkpoint(mut db: Checkpoint, bytes: [u8], table: StoredTable, scan: Scan) -> Batch fails { Error } {
+    let selected = projected_names(scan.names)
+    let indices: Vec<u64> = []
+    let batch = Batch {}
+    for slot in 0..table.columns.len() {
+        let column: view StoredColumn = table.columns[slot]
+        if !scan.all && !selected.contains(std.text.ascii_lower_str(column.name)) { continue }
+        indices.push(slot)
+        let ty: Type = match column.kind {
+            10 => .Bool,
+            11 | 12 | 13 | 14 | 28 | 29 | 30 => .Int,
+            22 | 23 => .Real,
+            15 | 16 | 17 | 18 | 19 | 20 | 25 | 35 => .Text,
+            _ => fail .Unsupported("DuckDB column type ${column.sql_type}"),
+        }
+        if column.precision.is_some() { ty = .Decimal(column.scale) }
+        batch.columns.push(Column { name: column.name.clone(), ty, precision: column.precision })
+    }
+    let remaining = check_batch_size(table.rows, indices.len())?
+    let data = db.metadata(bytes, table.pointer)?
+    let r = Metadata { data }
+    r.table_stats(table.columns)?
+    let groups = r.fixed(8)?
+    for _ in 0..groups {
+        let (rows, pointers) = r.group(batch.rows, table.rows - batch.rows, table.columns.len())?
+        for i in 0..indices.len() {
+            let slot = indices[i]
+            db.column(bytes, pointers[slot], physical_kind(table.columns[slot].kind), rows, mut remaining, mut batch.columns[i].values)?
+        }
+        batch.rows += rows
+    }
+    if batch.rows != table.rows { fail .Invalid("DuckDB table row count mismatch") }
+    // Apply logical types after validity. A NULL slot can hold any bit pattern.
+    for i in 0..batch.columns.len() {
+        let column: view StoredColumn = table.columns[indices[i]]
+        let kind = column.kind
+        if kind != physical_kind(kind) {
+            for row in 0..batch.rows {
+                if batch.columns[i].values[row] is .Int(raw) {
+                    let text = stored_temporal(kind, raw)?
+                    if text.len() > remaining { fail .Limit("DuckDB text exceeds materialization limit") }
+                    remaining -= text.len()
+                    batch.columns[i].values[row] = .Text(move text)
+                }
+            }
+        }
+        let .Some(precision) = column.precision else { continue }
+        for row in 0..batch.rows {
+            if batch.columns[i].values[row] is .Int(raw) {
+                let value = decimal.Decimal.from_i64_scale(raw, column.scale) ?? fail .Invalid("Invalid DuckDB decimal scale")
+                check_decimal_precision(value, precision)?
+                batch.columns[i].values[row] = .Decimal(value)
+            }
+        }
+    }
+    batch
+}
+
+/// Reads a main-schema table from a closed, checkpointed DuckDB v2.0 file.
+/// Supports plain, constant, RLE and bit-packed numeric data, DECIMAL through
+/// precision 18, dates, times and timestamps without time zones as text,
+/// and plain, dictionary or FSST-compressed VARCHAR. The file and cumulative
+/// metadata reads are each limited to 256 MiB, expanded data to 512 MiB. Does not replay WAL,
+/// apply deletes, or bind views. Catalog limits match duckdb_file_columns.
+pub fn read_duckdb(bytes: [u8], table: str) -> Batch fails { Error } {
+    scan_duckdb(bytes, table, Scan { all: true })?
+}
+
+priv fn scan_duckdb(bytes: [u8], table: str, scan: Scan) -> Batch fails { Error } {
+    let db = checkpoint(bytes)?
+    let tables = db.tables(bytes)?
+    for item in tables {
+        if std.text.eq_ignore_ascii_case(item.schema, "main") && std.text.eq_ignore_ascii_case(item.name, table) {
+            return scan_checkpoint(mut db, bytes, item, scan)?
+        }
+    }
+    fail .Bind("No DuckDB table 'main.$table'")
+}
+
+/// Load a read-only snapshot of the main schema from a closed, checkpointed
+/// DuckDB file, regardless of its extension. Leave the file unchanged during
+/// open. Column data and row-group metadata are validated when queried.
+pub fn Database.open_duckdb(path: str) -> Database needs { std.sys.Fs } fails { Error } {
+    let bytes = checkpoint_bytes(path)?
+    let file = checkpoint(bytes)?
+    let catalog = file.tables(bytes)?
+    let db = Database { read_only: true }
+    for relation in move catalog {
+        if !std.text.eq_ignore_ascii_case(relation.schema, "main") { continue }
+        let name = std.text.ascii_lower_str(relation.name)
+        check_table_name(name)?
+        if db.tables.contains(name) { fail .Invalid("Duplicate DuckDB table '$name'") }
+        db.tables.insert(move name, Table { data: .Duckdb(move relation), used: 0 })
+    }
+    db.snapshot = bytes.into_vec()
+    db
+}

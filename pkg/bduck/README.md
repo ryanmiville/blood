@@ -1,0 +1,99 @@
+# bduck
+
+bduck is an embedded analytical SQL engine written in Blood. It parses and executes a subset of DuckDB SQL, reads columnar data and stores its own databases. The core has no DuckDB or Python dependency. Use the upstream DuckDB CLI as an independent reference in the [comparison suite](../../tools/bduck-trust/README.md).
+
+## Try it
+
+```sh
+blood build bduckcli.main -o /tmp/bduck
+/tmp/bduck --header :memory: "SELECT i % 3 AS bucket, sum(i) AS total FROM range(10) t(i) GROUP BY bucket ORDER BY bucket"
+```
+
+The totals are 18, 12 and 15. To save a table, give the [CLI](../../apps/bduck/README.md) a file name in place of `:memory:`. Use a separate path for each database format.
+
+In a Blood workspace add `Dep { name: "bduck", caps: [.Fs] }`. The filesystem provider controls what SQL can read and write. A memory database can still access files if its provider allows it. For a private in-memory session without host file access, use `std.sys.Fs.Empty`.
+
+```blood
+provide { std.sys.Fs.Empty } {
+    let db = bduck.Database.memory()
+    let _ = db.query("CREATE TABLE sales(region VARCHAR, price DECIMAL(9,2))")?
+    let _ = db.query_params("INSERT INTO sales VALUES (?, ?)", [.Text("West"), .Text("8.50")])?
+    let result = db.query_params("SELECT sum(price) FROM sales WHERE region = ?", [.Text("West")])?
+    assert result.rows == 1
+    assert result.columns[0].values[0].format() == "8.50"
+}
+```
+
+`query` executes a script and returns its last result. `query_params` accepts a single statement with bound values. Use trusted SQL and bind data separately. `Batch` stores named, typed columns, a row count and the count of changed rows. Empty results retain their schema. For row mapping and transactions through `sql.Db`, use [sql.duckdb](../sql/duckdb/README.md).
+
+## Files and Arrow
+
+```sql
+CREATE TABLE orders AS
+    SELECT id, amount::DECIMAL(15,2) AS amount
+    FROM read_csv('orders.csv', all_varchar = true);
+COPY orders TO 'orders.parquet' (FORMAT PARQUET);
+SELECT sum(amount) FROM read_parquet('orders.parquet') WHERE amount > 10;
+COPY (SELECT * FROM orders ORDER BY id) TO 'orders.arrow' (FORMAT ARROW);
+```
+
+* CSV input expects a header. Inference examines all records. Use `all_varchar = true` to preserve leading zeros before casting. Plain empty fields are NULL and quoted empty fields are empty strings.
+* [Parquet](../parquet/README.md) supports selected flat columns, projection and row-group filtering using statistics. The engine reads the footer and requests the column chunks it needs. A count from metadata can succeed without inspecting data pages.
+* `read_arrow` accepts Arrow IPC files and streams. Use `Database.register` for an Arrow record batch or `register_ipc` for bytes. Both replace the named table. `Batch.to_arrow` returns a record batch.
+* `COPY TO` creates a new CSV, Parquet, Arrow or DuckDB file. It refuses to overwrite an existing path. A database rollback does not undo an exported file.
+* [Delta Lake](scan/delta.md) and [Iceberg](scan/iceberg.md) scans read supported local, unpartitioned Parquet snapshots. Keep directories stable during a scan.
+* [bduck.remote](remote/README.md) uses a caller-provided HTTP client for ranged reads from a trusted URL. It supports presigned URLs. SQL itself has no network provider.
+
+## Opening databases
+
+For a writable database use `Database.open("sales.bduck")`. A path ending in `.duckdb` opens an existing upstream file read-only. All other paths open or create a **BDUCK v2** database. Each handle sees a stable snapshot. `BEGIN`, `COMMIT` and `ROLLBACK` group changes within a writable handle. Earlier autocommits survive an error in a script.
+
+The journal starts with a checkpoint and appends checksummed transactions containing changed Arrow IPC tables and dropped table names. Open validates the journal and the visible table layouts. A query loads the columns it needs. Recovery ignores a torn final append, which the next writer truncates. `CHECKPOINT` rewrites the committed snapshot outside a transaction. File creation uses hard links. Writers require one link to the database and coordinate through a sibling lock file. Keep the lock file in place. Reopen after a stale-writer conflict.
+
+Commits request an ordered flush of the body and a stable flush of the commit marker. Creation and checkpoint replacement also sync the parent directory. Durability depends on the operating system, filesystem and device. Errors before publication leave an explicit transaction active. An uncertain commit ends the transaction and blocks further writes on the handle. Reopen and check the committed state before retrying.
+
+The file limit is 256 MiB. Decoded value slots and text payloads are limited to 512 MiB per materialized batch and across the native catalog. These limits exclude other working memory. There is no row-level concurrent update or automatic refresh.
+
+To read an existing **DuckDB** database, checkpoint it and close its writer first. `Database.open_duckdb(path)` opens the main schema read-only regardless of the file extension. Column data are checked when queried. To import individual tables into a writable session, use the following SQL.
+
+```sql
+SELECT * FROM duckdb_file_columns('sales.duckdb');
+SELECT count(*) FROM read_duckdb('sales.duckdb', 'orders');
+```
+
+The reader targets unencrypted DuckDB v2.0 checkpoints with storage version 69. It supports ordinary main-schema tables with selected numeric, decimal, temporal and string encodings. It rejects WAL sidecars, row deletions and unsupported catalog entries or compression. Keep the source file unchanged. The reader cannot replay DuckDB's WAL or update a DuckDB database.
+
+To exchange data in the other direction, use the bduck export syntax below. The output is a new DuckDB checkpoint containing uncompressed tables in the `main` schema. `COPY orders` preserves the source name. Query exports use `data` by default. `EXPORT DATABASE` includes all tables visible to the session, including uncommitted edits. A rollback leaves the exported file in place. Exports use bduck's names and types and omit constraints and indexes.
+
+```sql
+COPY orders TO 'orders.duckdb';
+COPY (SELECT id, amount FROM orders WHERE amount > 0)
+    TO 'positive.duckdb' (FORMAT DUCKDB, TABLE sales);
+EXPORT DATABASE 'snapshot.duckdb' (FORMAT DUCKDB);
+```
+
+`encode_duckdb(batch, table)` and `db.encode_duckdb()` produce the corresponding bytes in memory. Identical snapshots share a deterministic database ID. The writer supports BOOLEAN, BIGINT, DOUBLE, VARCHAR and fixed decimals with explicit precision through 18. Untyped NULL columns become nullable VARCHAR. Identifiers may be up to 4,096 bytes and text values up to 4,095 bytes. Each table is limited to 256 columns. The snapshot shares one 256 KiB metadata block and a 256 MiB file limit.
+
+## Execution limits
+
+The engine handles CTEs, joins, scalar and correlated subqueries, grouped reductions, aggregate `FILTER`, window functions and set operations. Windows support `ROWS`, `GROUPS` and `RANGE` frames. Finite `RANGE` offsets require one numeric ordering key. `EXPLAIN` shows the logical plan. Correlated aggregates require equality keys. Correlated queries with explicit grouping, ordering, limits, set operations or windows have restrictions. SQL coverage, type coercion and error behavior differ from upstream.
+
+SQL integers use signed 64-bit storage. Dates, times and timestamps use text. Arrow and Parquet imports reject timestamps with time zones or UTC adjustment. Fixed-point values have a 96-bit mantissa and scale up to 28. SQL declarations support precision up to 28. Imported wider decimal metadata and widened sum metadata do not increase arithmetic capacity. Overflow can therefore occur earlier than in upstream DuckDB.
+
+Eligible integer scans run in vectors. `query_parallel` uses `std.tasks.Tasks` for supported sequence reductions. The regular session API runs serially. `Database.query_batches` delivers up to 2,048 rows per Arrow batch and stops when the consumer returns false. Simple unordered projections and filters on sequences and Parquet stream directly. Other plans materialize first.
+
+Set `db.options.scratch` to an existing private directory before setting the following nonzero row limits. Zero keeps the corresponding operator in memory.
+
+| Option | Working data moved to scratch |
+| --- | --- |
+| `sort_rows` | Row IDs for sorted runs and merging |
+| `join_rows` | Hash buckets, chains and match flags for large joins |
+| `group_rows` | Sorted row IDs and per-row markers for distinct reductions |
+
+Inputs and results stay resident. A single group's strings or quantile samples can still grow with the group. These settings do not impose a process memory limit.
+
+## Embedding and verification
+
+* [bduck.cabi](cabi/README.md) exposes a Blood-specific in-memory Arrow IPC interface for native C and freestanding WebAssembly.
+* [bduck.compat](compat/README.md) implements selected DuckDB C calls for a thread-pinned, in-memory connection on supported 64-bit hosts. Check its ABI and runtime trap limits before use.
+* Run `blood test pkg/bduck/ pkg/parquet/ pkg/sql/duckdb/ apps/bduck/` for the integrated tests. The [standalone harness](../../tools/bduck-trust/README.md) checks complete CLI output against DuckDB, including seeded SQL, TPC-H queries and forced spills. Its timings include process startup and output formatting.

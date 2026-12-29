@@ -1,0 +1,220 @@
+namespace bduck
+
+priv struct SortPlan {
+    priv nodes: [Expr],
+    priv params: [Value],
+    priv order: [Sort],
+    priv columns: Vec<Option<u64>> = [],
+}
+
+priv struct RankedRow {
+    priv row: u64,
+    priv keys: Vec<Value>,
+}
+
+priv fn order_position(nodes: [Expr], id: u64, width: u64) -> Option<u64> fails { Error } {
+    let expr: view Expr = nodes[id]
+    if expr.kind is .Unary && expr.name == "-" {
+        let arg: view Expr = nodes[expr.args[0]]
+        if arg.kind is .Literal && arg.value is .Int(n) { fail .Bind("ORDER BY position -$n is out of range") }
+    }
+    if expr.kind is .Literal && expr.value is .Int(n) {
+        if n < 1 || n.to_u64() > width { fail .Bind("ORDER BY position $n is out of range") }
+        return .Some(n.to_u64() - 1)
+    }
+    .None
+}
+
+priv fn sort_column(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> Option<u64> fails { Error } {
+    let expr: view Expr = nodes[id]
+    if expr.kind is .Column { return .Some(resolve_column(input, expr)?) }
+    if order_position(nodes, id, input.columns.len())? is .Some(slot) { return .Some(slot) }
+    let _ = infer(nodes, id, input, params)?
+    .None
+}
+
+priv fn rank_row(plan: SortPlan, input: Batch, row: u64) -> RankedRow fails { Error } {
+    let keys = Vec.with_capacity<Value>(plan.order.len())
+    for i in 0..plan.order.len() {
+        if plan.columns[i] is .Some(slot) {
+            keys.push(input.columns[slot].values[row].clone())
+        } else {
+            keys.push(eval(plan.nodes, plan.order[i].id, input, row, plan.params)?)
+        }
+    }
+    RankedRow { row, keys }
+}
+
+// Break ties by input position so LIMIT and run boundaries never change peers.
+priv fn compare_rank(order: [Sort], a: RankedRow, b: RankedRow) -> Ordering fails { Error } {
+    let c = compare_order(order, a.keys, b.keys)?
+    if c is .Equal { a.row.cmp(b.row) } else { c }
+}
+
+// std.BinaryHeap requires an infallible Ord. Here comparisons use the
+// query's ORDER BY terms and can fail during SQL type coercion.
+priv fn sift_rank(mut heap: Vec<RankedRow>, order: [Sort], root: u64) fails { Error } {
+    let i = root
+    while i < heap.len() / 2 {
+        let child = i * 2 + 1
+        if child + 1 < heap.len() && compare_rank(order, heap[child], heap[child + 1])? is .Less {
+            child += 1
+        }
+        if !(compare_rank(order, heap[i], heap[child])? is .Less) { break }
+        heap.swap(i, child)
+        i = child
+    }
+}
+
+priv fn sorted_run(plan: SortPlan, input: Batch, start: u64, end: u64, keep: u64) -> Vec<RankedRow> fails { Error } {
+    let rows = Vec.with_capacity<RankedRow>(keep)
+    for row in start..start + keep {
+        rows.push(rank_row(plan, input, row)?)
+    }
+    if keep < end - start {
+        // The latest of the best LIMIT + OFFSET rows stays at the root.
+        let i = keep / 2
+        while i > 0 {
+            i -= 1
+            sift_rank(mut rows, plan.order, i)?
+        }
+        for row in start + keep..end {
+            let candidate = rank_row(plan, input, row)?
+            if compare_rank(plan.order, candidate, rows[0])? is .Less {
+                rows[0] = move candidate
+                sift_rank(mut rows, plan.order, 0)?
+            }
+        }
+    }
+    rows.sort_by({ a, b => compare_rank(plan.order, a, b)? })?
+    rows
+}
+
+priv fn order_batch(nodes: [Expr], q: Query, input: Batch, params: [Value], options: Options) -> Batch
+    needs { std.sys.Fs } fails { Error } {
+    let plan = SortPlan { nodes, params, order: q.order }
+    for term in q.order {
+        plan.columns.push(sort_column(nodes, term.id, input, params)?)
+    }
+    let start = std.num.min(input.rows, q.offset)
+    let count = std.num.min(input.rows - start, q.limit ?? input.rows)
+    let end = start + count
+    let rows = Vec.with_capacity<u64>(count)
+    if count == 0 { return take_rows(input, rows) }
+    if q.order.is_empty() {
+        for i in start..end { rows.push(i) }
+    } else if options.sort_rows == 0 || end <= options.sort_rows {
+        let sorted = sorted_run(plan, input, 0, input.rows, end)?
+        for i in start..end { rows.push(sorted[i].row) }
+    } else {
+        if options.scratch.is_empty() { fail .Limit("ORDER BY needs a scratch directory to spill sorted runs") }
+        spill_sort(plan, input, options, start, end, mut rows) catch {
+            std.sys.IoError { kind, .. } => fail .Io("ORDER BY scratch directory '${options.scratch}': $kind"),
+            _ => ?,
+        }
+    }
+    take_rows(input, rows)
+}
+
+// Only row IDs go to disk. The projected batch stays resident and expressions
+// are pure, so each merge needs just the two heads' keys and fixed I/O buffers.
+priv struct RunReader {
+    priv at: u64,
+    priv end: u64,
+    priv block: Vec<u8> = [],
+    priv pos: u64 = 0,
+    priv head: RankedRow = RankedRow { row: 0, keys: [] },
+}
+
+priv fn RunReader.read(mut r: RunReader, fd: std.os.Fd, total: u64) -> u64
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if r.pos == r.block.len() {
+        let size = std.num.min(r.end - r.at, 1024)
+        r.block = std.sys.Fs.read_exact_at(fd, r.at * 8, size * 8)?
+        r.pos = 0
+    }
+    let row = std.bytes.load_u64_le(r.block, r.pos)
+    if row >= total { fail Error.Io("Invalid row in ORDER BY run") }
+    r.at += 1
+    r.pos += 8
+    row
+}
+
+priv fn advance_run(mut r: RunReader, fd: std.os.Fd, plan: SortPlan, input: Batch) -> bool
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if r.at == r.end { return false }
+    let row = r.read(fd, input.rows)?
+    r.head = rank_row(plan, input, row)?
+    true
+}
+
+priv fn merge_runs(fd: std.os.Fd, plan: SortPlan, input: Batch, src: u64, width: u64)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let dest = (input.rows - src) * 8
+    let at = src
+    let end = src + input.rows
+    while at < end {
+        let mid = std.num.min(at + width, end)
+        let stop = std.num.min(mid + width, end)
+        let left = RunReader { at, end: mid }
+        let right = RunReader { at: mid, end: stop }
+        let a = advance_run(mut left, fd, plan, input)?
+        let b = advance_run(mut right, fd, plan, input)?
+        while a || b {
+            if !b || (a && compare_rank(plan.order, left.head, right.head)? is .Less) {
+                out.push_u64_le(left.head.row)
+                a = advance_run(mut left, fd, plan, input)?
+            } else {
+                out.push_u64_le(right.head.row)
+                b = advance_run(mut right, fd, plan, input)?
+            }
+            if out.len() == 8192 {
+                dest += std.sys.Fs.write_at(fd, dest, out)?
+                out.clear()
+            }
+        }
+        at = stop
+    }
+    if !out.is_empty() { let _ = std.sys.Fs.write_at(fd, dest, out)? }
+}
+
+/// Two alternating arrays of row IDs occupy the prefix of the scratch file.
+priv fn sort_bytes(rows: u64) -> u64 fails { Error } {
+    if rows > std.sys.MAX_FILE_LEN / 16 { fail .Limit("Sorted runs exceed the scratch file size limit") }
+    rows * 16
+}
+
+priv fn sort_runs(fd: std.os.Fd, plan: SortPlan, input: Batch, run_size: u64) -> RunReader
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let _ = sort_bytes(input.rows)?
+    let at: u64 = 0
+    let bytes = std.bytes.Bytes.new()
+    while at < input.rows {
+        let stop = std.num.min(at + run_size, input.rows)
+        let run = sorted_run(plan, input, at, stop, stop - at)?
+        bytes.clear()
+        for entry in run { bytes.push_u64_le(entry.row) }
+        let _ = std.sys.Fs.write_at(fd, at * 8, bytes)?
+        at = stop
+    }
+    // Alternate the input and output halves of the same file on each pass.
+    let src: u64 = 0
+    let width = run_size
+    while width < input.rows {
+        merge_runs(fd, plan, input, src, width)?
+        src = input.rows - src
+        width *= 2
+    }
+    RunReader { at: src, end: src + input.rows }
+}
+
+priv fn spill_sort(plan: SortPlan, input: Batch, options: Options, start: u64, end: u64, mut rows: Vec<u64>)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    with_scratch(options.scratch) { fd =>
+        let result = sort_runs(fd, plan, input, options.sort_rows)?
+        result.end = result.at + end
+        result.at += start
+        while result.at < result.end { rows.push(result.read(fd, input.rows)?) }
+    }?
+}

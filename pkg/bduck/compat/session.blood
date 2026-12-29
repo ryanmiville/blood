@@ -1,0 +1,82 @@
+namespace bduck.compat
+
+priv struct Catalog {
+    priv database: bduck.Database,
+    priv connected: bool = false,
+    priv closed: bool = false,
+}
+
+@derive(Copy)
+priv struct Connection { priv catalog: u64 }
+
+priv const SUCCESS: i32 = 0
+priv const ERROR: i32 = 1
+
+/// Accept NULL and ":memory:". Use opaque handles only on their opening thread.
+@export("duckdb_open")
+pub fn open(path: Option<std.ffi.CStr>, mut database: u64) -> i32 {
+    database = 0
+    if path is .Some(text) && (text.to_str() ?? "") != ":memory:" { return ERROR }
+    let .Ok(id) = std.hot.try_box_new(Catalog { database: bduck.Database.memory() }) else { return ERROR }
+    database = id
+    SUCCESS
+}
+
+/// A live connection keeps its catalog until disconnect.
+@export("duckdb_close")
+pub fn close(mut database: u64) {
+    let id = database
+    let .Some(connected) = std.hot.try_with_box_mut<Catalog, bool>(id) { mut c =>
+        c.closed = true
+        c.connected
+    } else { return }
+    database = 0
+    if !connected { let _ = std.hot.try_box_drop<Catalog>(id) }
+}
+
+/// A catalog permits one live connection at a time.
+@export("duckdb_connect")
+pub fn connect(database: u64, mut connection: u64) -> i32 {
+    connection = 0
+    let .Some(catalog) = std.hot.try_box_take<Catalog>(database) else { return ERROR }
+    defer std.hot.box_put(database, move catalog)
+    if catalog.connected || catalog.closed { return ERROR }
+    let .Ok(id) = std.hot.try_box_new(Connection { catalog: database }) else { return ERROR }
+    catalog.connected = true
+    connection = id
+    SUCCESS
+}
+
+@export("duckdb_disconnect")
+pub fn disconnect(mut connection: u64) {
+    let id = connection
+    let .Some(link) = std.hot.try_box_into_inner<Connection>(id) else { return }
+    connection = 0
+    let .Some(closed) = std.hot.try_with_box_mut<Catalog, bool>(link.catalog) { mut c =>
+        if c.database.in_transaction() { c.database.rollback() ?? () }
+        c.connected = false
+        c.closed
+    } else { return }
+    if closed { let _ = std.hot.try_box_drop<Catalog>(link.catalog) }
+}
+
+priv fn sql_text(query: Option<std.ffi.CStr>) -> str fails { bduck.Error } {
+    let .Some(sql) = query else { fail .Invalid("Expected SQL") }
+    sql.to_str() catch { std.Malformed { at } => fail .Invalid("Invalid UTF-8 at byte $at") }
+}
+
+priv fn catalog_id(connection: u64) -> u64 fails { bduck.Error } {
+    let .Some(id) = std.hot.try_with_box<Connection, u64>(connection) { link => link.catalog } else {
+        fail .Invalid("Invalid connection")
+    }
+    id
+}
+
+priv fn execute(connection: u64, text: str, params: Option<[bduck.Value]> = .None)
+    -> bduck.Batch needs { std.sys.Fs } fails { bduck.Error } {
+    let id = catalog_id(connection)?
+    let .Some(catalog) = std.hot.try_box_take<Catalog>(id) else { fail .Invalid("Invalid database") }
+    defer std.hot.box_put(id, move catalog)
+    if params is .Some(values) { return catalog.database.query_params(text, values)? }
+    catalog.database.query(text)?
+}

@@ -1,0 +1,159 @@
+namespace bduck_trust
+
+priv enum Shape { Scalar, Nulls, Relation(str) }
+
+// Each part is a complete SELECT expression or a complete VALUES row.
+priv struct Sample {
+    priv shape: Shape,
+    priv parts: Vec<str>,
+}
+
+priv fn sql(sample: Sample) -> str {
+    let list = std.text.join(sample.parts, ", ")
+    match sample.shape {
+        .Scalar | .Nulls => "SELECT $list;",
+        .Relation(body) => "WITH t(id, k, v) AS (VALUES $list) $body;",
+    }
+}
+
+priv fn nullable(mut rng: std.rand.Rng, bound: i64) -> str {
+    if rng.below(4) == 0 { return "NULL" }
+    "${rng.range_i64(-bound, bound + 1)}"
+}
+
+priv fn scalar(mut rng: std.rand.Rng) -> Sample {
+    let a = rng.range_i64(-100, 101)
+    let b = rng.range_i64(1, 11)
+    let c = rng.range_i64(-50, 51)
+    let operators: [str; 3] = ["+", "-", "*"]
+    let op = operators[rng.below(3)]
+    Sample { shape: .Scalar, parts: [
+        "($a $op $b) * $c",
+        "$a // $b",
+        "$a % $b",
+        "abs($a - $c)",
+        "CASE WHEN $a < $c THEN $a ELSE $c END",
+        "CAST($a AS DECIMAL(8,2)) * $b",
+        "length('duck' || CAST($a AS VARCHAR))",
+    ] }
+}
+
+priv fn nulls(mut rng: std.rand.Rng) -> Sample {
+    let a = nullable(mut rng, 3)
+    let b = nullable(mut rng, 3)
+    let c = nullable(mut rng, 3)
+    let truth: [str; 3] = ["TRUE", "FALSE", "NULL"]
+    let x = truth[rng.below(3)]
+    let y = truth[rng.below(3)]
+    Sample { shape: .Nulls, parts: [
+        "$x AND $y", "$x OR $y", "NOT $x", "$a = $b",
+        "$a IS DISTINCT FROM $b", "$a IS NOT DISTINCT FROM $b",
+        "$a BETWEEN $b AND $c", "$a NOT IN ($b, NULL, $c)",
+        "coalesce($a, $b, $c)", "nullif($a, $b)",
+        "CASE WHEN $x THEN $a ELSE $b END",
+    ] }
+}
+
+priv fn relation(mut rng: std.rand.Rng, index: u64) -> Sample {
+    let rows: Vec<str> = []
+    let count = rng.range_u64(2, 11)
+    for id in 0..count {
+        let key = nullable(mut rng, 2)
+        let value = nullable(mut rng, 9)
+        rows.push("($id, $key, $value)")
+    }
+    let threshold = rng.range_i64(-4, 5)
+    let body = match index % 12 {
+        0 => "SELECT k, count(*), count(v), sum(v), min(v), max(v) FROM t GROUP BY k ORDER BY k NULLS FIRST",
+        1 => "SELECT id, k, v FROM t WHERE v >= $threshold OR k IS NULL ORDER BY v DESC NULLS LAST, id LIMIT 4",
+        2 => "SELECT a.id, b.id, a.v + b.v FROM t a LEFT JOIN t b ON a.k = b.k AND b.v > $threshold ORDER BY 1, 2",
+        3 => "SELECT id, rank() OVER (PARTITION BY k ORDER BY v), sum(v) OVER (PARTITION BY k ORDER BY id) FROM t ORDER BY id",
+        4 => "SELECT DISTINCT k, v FROM t ORDER BY 1 NULLS LAST, 2 NULLS FIRST",
+        5 => "SELECT id, k FROM t WHERE v NOT IN (SELECT v FROM t WHERE k = 0) ORDER BY id",
+        6 => "SELECT k, count(DISTINCT v) FROM t GROUP BY k HAVING sum(v) > $threshold ORDER BY k",
+        7 => "SELECT k FROM t WHERE v > $threshold UNION SELECT k FROM t WHERE v IS NULL ORDER BY 1",
+        8 => "SELECT k FROM t INTERSECT SELECT k FROM t WHERE v > $threshold ORDER BY 1",
+        9 => "SELECT k FROM t INTERSECT ALL SELECT k FROM t WHERE v > $threshold ORDER BY 1",
+        10 => "SELECT k FROM t EXCEPT SELECT k FROM t WHERE v > $threshold ORDER BY 1",
+        _ => "SELECT k FROM t EXCEPT ALL SELECT k FROM t WHERE v > $threshold ORDER BY 1",
+    }
+    Sample { shape: .Relation(move body), parts: move rows }
+}
+
+priv fn sample(seed: u64, index: u64) -> Sample {
+    let rng = std.rand.seeded(std.rand.splitmix_word(seed, index))
+    match index % 3 {
+        0 => scalar(mut rng),
+        1 => nulls(mut rng),
+        _ => relation(mut rng, index / 3),
+    }
+}
+
+priv enum Difference {
+    Rows { expected: str, actual: str },
+    Rejection(str),
+}
+
+priv fn mismatch(engines: Engines, query: str) -> Option<Difference>
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Error } {
+    let expected = execute(reference(engines.duckdb, query))?.rows
+    let actual = execute(candidate(engines, query)) catch {
+        Error { message } => return .Some(.Rejection(move message)),
+        _ => ?,
+    }
+    if actual.rows == expected { return .None }
+    .Some(.Rows { expected: move expected, actual: move actual.rows })
+}
+
+priv fn same_failure(original: Difference, probe: Difference) -> bool {
+    match original {
+        .Rows => probe is .Rows,
+        .Rejection(message) => probe is .Rejection(other) && message == other,
+    }
+}
+
+priv fn evidence(diff: Difference) -> str {
+    match diff {
+        .Rejection(message) => message.clone(),
+        .Rows { expected, actual } => {
+            let offset = std.bytes.common_prefix_len(expected, actual)
+            let line = std.bytes.count_byte(expected[0..expected.floor_char_boundary(offset)], '\n') + 1
+            let left = std.text.fmt_quoted(expected.split("\n").get_cloned(line - 1) ?? "")
+            let right = std.text.fmt_quoted(actual.split("\n").get_cloned(line - 1) ?? "")
+            "first difference at byte $offset, line $line\nDuckDB: $left\nbduck: $right"
+        },
+    }
+}
+
+// Try deleting one whole part at a time. Only keep a verified failing query.
+priv fn reduce(engines: Engines, mut sample: Sample, mut diff: Difference)
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Error } {
+    let i = sample.parts.len()
+    while i > 0 && sample.parts.len() > 1 {
+        i -= 1
+        let probe = sample.clone()
+        let _ = probe.parts.try_remove(i)
+        let .Some(next) = mismatch(engines, sql(probe))? else { continue }
+        if same_failure(diff, next) {
+            sample = move probe
+            diff = move next
+        }
+    }
+}
+
+priv fn differential(engines: Engines, options: Options) -> u8
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Error } {
+    let seed = options.seed ?? 1
+    let count = if options.replay.is_some() { 1 } else { options.cases ?? 48 }
+    let failures: u64 = 0
+    for i in 0..count {
+        let index = options.replay ?? i
+        let input = sample(seed, index)
+        let .Some(diff) = mismatch(engines, sql(input))? else { continue }
+        failures += 1
+        reduce(engines, mut input, mut diff)?
+        std.sys.Stdio.eprintln("FAIL --group differential --seed $seed --case $index\n${sql(input)}\n${evidence(diff)}")
+    }
+    std.sys.Stdio.write_out("differential seed $seed, ${count - failures}/$count passed\n")?
+    if failures == 0 { 0 } else { 1 }
+}

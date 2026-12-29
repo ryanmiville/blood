@@ -1,0 +1,232 @@
+namespace bduck
+
+test "EXISTS handles null keys, aliases, inner filters and residual comparisons" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            WITH t(k,v) AS (VALUES (1,4), (1,9), (2,7), (NULL,1))
+            SELECT a.v, EXISTS (SELECT * FROM t b WHERE b.k=a.k AND a.v <> b.v AND b.v>5) AS hit,
+                   NOT EXISTS (SELECT 1 FROM t c WHERE c.k=a.k) AS missing
+            FROM t a ORDER BY a.v
+            """)?
+        assert b.rows == 4
+        assert b.columns[1].values[0] is .Bool(v) && !v
+        assert b.columns[2].values[0] is .Bool(v) && v
+        assert b.columns[1].values[1] is .Bool(v) && v
+        assert b.columns[1].values[2] is .Bool(v) && !v
+        assert b.columns[1].values[3] is .Bool(v) && !v
+    }
+}
+
+test "correlated scalar aggregates share composite keys and preserve empty group values" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            WITH sales(id,region,price) AS (VALUES (1,'a',2), (1,'b',8), (1,'a',6), (2,'a',7))
+            SELECT item, (SELECT 0.5::double * sum(price) FROM sales WHERE item=id AND region=zone) AS amount,
+                   (SELECT count(*) FROM sales WHERE id=item) AS n
+            FROM (VALUES (1,'a'), (1,'b'), (3,'x')) s(item,zone)
+            """)?
+        assert b.rows == 3
+        assert b.columns[1].values[0] is .Real(v) && v == 4.0
+        assert b.columns[1].values[1] is .Real(v) && v == 4.0
+        assert b.columns[1].values[2] is .Null
+        assert b.columns[2].values[0] is .Int(n) && n == 3
+        assert b.columns[2].values[2] is .Int(n) && n == 0
+    }
+}
+
+test "correlated membership returns unknown for misses with a null candidate" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            WITH vals(a,b) AS (VALUES (1,3), (1,NULL), (2,5))
+            SELECT x IN (SELECT b FROM vals WHERE a=k)
+            FROM (VALUES (1,3), (1,7), (2,3), (3,NULL)) t(k,x)
+            """)?
+        assert b.columns[0].values[0] is .Bool(v) && v
+        assert b.columns[0].values[1] is .Null
+        assert b.columns[0].values[2] is .Bool(v) && !v
+        assert b.columns[0].values[3] is .Bool(v) && !v
+    }
+}
+
+test "correlated scalar cardinality is checked per matching key" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            SELECT (SELECT y FROM (VALUES (1,4), (1,5), (2,7)) s(x,y) WHERE x=t.k)
+            FROM (VALUES (2), (3)) t(k)
+            """)?
+        assert b.columns[0].values[0] is .Int(v) && v == 7
+        assert b.columns[0].values[1] is .Null
+        let bad = try db.query("SELECT (SELECT i FROM range(3) s(i) WHERE i>=k) FROM (VALUES (1)) t(k)")
+        assert bad is .Err(.Invalid(_))
+    }
+}
+
+test "a correlated aggregate can join its inner sources before grouping" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            WITH products(k) AS (VALUES (1), (2)), inventory(part,supplier) AS (VALUES (1,8), (1,9)),
+                 costs(vendor,price) AS (VALUES (8,5), (9,3))
+            SELECT k, (SELECT min(price) FROM inventory, costs WHERE supplier=vendor AND part=k)
+            FROM products
+            """)?
+        assert b.rows == 2
+        assert b.columns[1].values[0] is .Int(v) && v == 3
+        assert b.columns[1].values[1] is .Null
+    }
+}
+
+test "correlation distinguishes null-safe comparisons and coerces mixed key types" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            WITH t(x) AS (VALUES (NULL), (2))
+            SELECT EXISTS (SELECT 1 FROM t WHERE x=k),
+                   EXISTS (SELECT 1 FROM t WHERE x IS NOT DISTINCT FROM k)
+            FROM (VALUES (NULL), ('2'), ('3')) s(k)
+            """)?
+        assert b.columns[0].values[0] is .Bool(v) && !v
+        assert b.columns[1].values[0] is .Bool(v) && v
+        assert b.columns[0].values[1] is .Bool(v) && v
+        assert b.columns[0].values[2] is .Bool(v) && !v
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn test_probe(nodes: [Expr], input: Batch, row: u64) -> Value fails { Error } {
+    eval(nodes, 2, input, row, [])?
+}
+
+test "integer probes borrow residual columns and check every duplicate without allocating" {
+    let text = "a long string that cannot be stored inline"
+    let probe = Probe { kind: .Exists, conditions: [
+        Correlation { op: "<>", inner_first: true },
+        Correlation { op: "=", inner_first: false },
+    ] }
+    let inner = Batch { rows: 2, columns: [
+        Column { name: "v", ty: .Text, values: [.Text(text.clone()), .Text("other")] },
+        Column { name: "k", ty: .Int, values: [.Int(std.i64.MIN), .Int(std.i64.MIN)] },
+    ] }
+    let input = Batch { rows: 3, columns: [
+        Column { name: "v", ty: .Text, values: [.Text(text.clone()), .Text(text.clone()), .Null] },
+        Column { name: "k", ty: .Int, values: [.Int(std.i64.MIN), .Null, .Int(std.i64.MIN)] },
+    ] }
+    let indexed = index_probe(move probe, move inner)?
+    let nodes: Vec<Expr> = [
+        Expr { kind: .Column, args: [0] }, Expr { kind: .Column, args: [1] },
+        Expr { kind: .Call, args: [0, 1], probe: .Some(Box.new(move indexed)) },
+    ]
+    assert test_probe(nodes, input, 0)? is .Bool(true)
+    assert test_probe(nodes, input, 1)? is .Bool(false)
+    assert test_probe(nodes, input, 2)? is .Bool(false)
+}
+
+test "EXISTS retains computed outer aliases after grouping" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            SELECT n+1 AS j, count(*) FROM range(3) a(n) GROUP BY n
+            HAVING EXISTS (SELECT * FROM range(3) b(k) WHERE k=j) ORDER BY j
+            """)?
+        assert b.rows == 2
+        assert b.columns[0].values[0] is .Int(1)
+        assert b.columns[0].values[1] is .Int(2)
+    }
+}
+
+test "EXISTS star preserves counts, filters, aliases and set operations on native tables" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE t AS SELECT 1 AS k, 'payload' AS v")?
+        let b = db.query("""
+            SELECT EXISTS (SELECT * FROM t), EXISTS (SELECT * FROM t WHERE false),
+                   EXISTS (SELECT count(*) FROM t WHERE false), EXISTS (SELECT * FROM t LIMIT 0),
+                   EXISTS (SELECT * FROM t EXCEPT SELECT * FROM t), (SELECT count(*) FROM t)
+            """)?
+        assert b.columns[0].values[0] is .Bool(true)
+        assert b.columns[1].values[0] is .Bool(false)
+        assert b.columns[2].values[0] is .Bool(true)
+        assert b.columns[3].values[0] is .Bool(false)
+        assert b.columns[4].values[0] is .Bool(false)
+        assert b.columns[5].values[0] is .Int(1)
+        assert (try db.query("SELECT EXISTS (SELECT missing.* FROM t)")) is .Err(.Bind(_))
+        assert (try db.query("SELECT EXISTS (SELECT * FROM t WHERE absent=1)")) is .Err(.Bind(_))
+        let hit = db.query("SELECT EXISTS (SELECT * FROM t WHERE t.k=a.id) FROM range(2) a(id)")?
+        assert hit.columns[0].values[0] is .Bool(false)
+        assert hit.columns[0].values[1] is .Bool(true)
+    }
+}
+
+test "correlated aggregate keys and residual comparisons accept outer arithmetic" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let totals = db.query("""
+            SELECT i, (SELECT sum(y) FROM (VALUES (1,2),(2,3),(3,5)) x(k,y) WHERE x.k=t.i+1)
+            FROM (VALUES (0),(1),(2)) t(i) ORDER BY i
+            """)?
+        assert totals.rows == 3
+        assert totals.columns[1].values[0] is .Int(2)
+        assert totals.columns[1].values[1] is .Int(3)
+        assert totals.columns[1].values[2] is .Int(5)
+        let misses = db.query("""
+            SELECT i, (SELECT j FROM (VALUES (1,4),(2,5),(3,6)) x(k,j) WHERE x.k=t.i AND x.j>t.i+3)
+            FROM (VALUES (1),(2),(3)) t(i) ORDER BY i
+            """)?
+        assert misses.rows == 3
+        for value in misses.columns[1].values { assert value is .Null }
+    }
+}
+
+test "computed outer arguments bind across optimized join inputs and retain SQL comparison order" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let hits = db.query_params("""
+            SELECT i,j FROM range(3) a(i), range(2) b(j)
+            WHERE EXISTS (SELECT * FROM (VALUES (2,5), (3,2)) x(k,v)
+                          WHERE CAST(abs(a.i) AS BIGINT) + b.j = x.k AND a.i + ? < x.v)
+            ORDER BY i,j
+            """, [.Int(2)])?
+        assert hits.rows == 2
+        assert hits.columns[0].values[0] is .Int(1) && hits.columns[1].values[0] is .Int(1)
+        assert hits.columns[0].values[1] is .Int(2) && hits.columns[1].values[1] is .Int(0)
+        let nulls = db.query("""
+            SELECT i IN (SELECT v FROM (VALUES (NULL,1), (3,NULL)) x(k,v)
+                         WHERE x.k IS NOT DISTINCT FROM CASE WHEN i=1 THEN NULL ELSE i+1 END)
+            FROM (VALUES (1),(2)) t(i)
+            """)?
+        assert nulls.columns[0].values[0] is .Bool(true)
+        assert nulls.columns[0].values[1] is .Null
+    }
+}
+
+test "local names, constants and ambiguous columns are not lifted into an outer query" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let local = db.query("""
+            SELECT (SELECT count(*) FROM (VALUES (1,0),(2,0)) x(k,i)
+                    WHERE x.k=i+1 AND x.k=1+0)
+            FROM (VALUES (0),(1)) t(i)
+            """)?
+        assert local.rows == 2
+        for value in local.columns[0].values { assert value is .Int(1) }
+        let ambiguous = try db.query("""
+            SELECT (SELECT count(*) FROM (VALUES (1,0)) x(k,i), (VALUES (0)) z(i) WHERE x.k=i+1)
+            FROM (VALUES (0)) t(i)
+            """)
+        assert ambiguous is .Err(.Bind(message)) && message.contains("Ambiguous")
+        let unknown = try db.query("""
+            SELECT (SELECT count(*) FROM (VALUES (1)) x(k) WHERE x.k=x.missing+1)
+            FROM (VALUES (0)) t(missing)
+            """)
+        assert unknown is .Err(.Bind(message)) && message.contains("x.missing")
+        let invalid = try db.query("""
+            SELECT (SELECT count(*) FROM (VALUES (1)) x(k) WHERE x.k=t.s+1)
+            FROM (VALUES ('bad')) t(s)
+            """)
+        assert invalid is .Err(.Bind(_))
+    }
+}

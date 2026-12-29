@@ -1,0 +1,315 @@
+namespace bduck
+
+// A decoded SQL batch owns Value slots as well as its variable-width payloads.
+// The wire formats retain their own (smaller) limits on input and decompression.
+priv const MAX_MATERIALIZED_BYTES: u64 = 512 * 1024 * 1024
+
+// Limit row counts even for bufferless columns and zero-column batches.
+// Return the remaining UTF-8 budget after accounting for each Value slot.
+priv fn check_batch_size(rows: u64, columns: u64) -> u64 fails { Error } {
+    let max_cells = MAX_MATERIALIZED_BYTES / std.mem.size_of<Value>()
+    if rows > max_cells / std.num.max(columns, 1) {
+        fail .Limit("batch exceeds the materialization limit")
+    }
+    MAX_MATERIALIZED_BYTES - rows * columns * std.mem.size_of<Value>()
+}
+
+/// Returns the bytes charged for Value slots and expanded UTF-8 data.
+priv fn validate_batch(batch: Batch) -> u64 fails { Error } {
+    let remaining = check_batch_size(batch.rows, batch.columns.len())?
+    for column in batch.columns {
+        if column.name.is_empty() { fail .Invalid("empty column name") }
+        if column.ty is .Decimal(scale) {
+            if scale > decimal.Decimal.MAX_SCALE { fail .Invalid("Decimal scale $scale exceeds ${decimal.Decimal.MAX_SCALE}") }
+            if column.precision is .Some(p) && (p < 1 || p > 38 || p < scale) {
+                fail .Invalid("Invalid DECIMAL($p,$scale)")
+            }
+        } else if column.precision.is_some() {
+            fail .Invalid("Unexpected precision for ${column.name}")
+        }
+        if column.values.len() != batch.rows { fail .Invalid("wrong row count for ${column.name}") }
+        for value in column.values {
+            if !(value is .Null) && type_of(value) != column.ty {
+                fail .Invalid("wrong value type for ${column.name}")
+            }
+            if value is .Decimal(d) && column.precision is .Some(p) { check_decimal_precision(d, p)? }
+            if value is .Text(s) {
+                if s.len() > remaining { fail .Limit("batch exceeds the materialization limit") }
+                remaining -= s.len()
+            }
+        }
+    }
+    MAX_MATERIALIZED_BYTES - remaining
+}
+
+priv fn arrow_error(error: arrow.Error) -> Error {
+    if error is .SizeLimit || error is .DepthLimit || error is .IntegerOverflow { return .Limit("Arrow $error") }
+    if error is .UnsupportedType || error is .UnsupportedCompression { return .Unsupported("Arrow $error") }
+    .Invalid("Arrow $error")
+}
+
+priv fn arrow_type(ty: arrow.DataType) -> (Type, Option<u8>) fails { Error } {
+    match ty {
+        .Null => (.Null, .None),
+        .Boolean => (.Bool, .None),
+        .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32 | .UInt64 => (.Int, .None),
+        .Float32 | .Float64 => (.Real, .None),
+        .Decimal128 { scale, precision } => {
+            if scale < 0 || scale > decimal.Decimal.MAX_SCALE.to_i8() {
+                fail .Unsupported("Arrow Decimal128 scale $scale is outside 0..${decimal.Decimal.MAX_SCALE}")
+            }
+            if scale.to_u8() > precision { fail .Unsupported("Arrow Decimal128 scale $scale exceeds precision $precision") }
+            (.Decimal(scale.to_u8()), .Some(precision))
+        },
+        .Utf8 | .LargeUtf8 | .Date32 | .Date64 | .Time32 | .Time64 => (.Text, .None),
+        .Timestamp { timezone, .. } => {
+            if timezone.is_some() { fail .Unsupported("Arrow timestamp with a time zone") }
+            (.Text, .None)
+        },
+        .Dictionary { value_type, .. } => arrow_type(value_type.view())?,
+        .Binary | .LargeBinary | .FixedSizeBinary | .Duration | .List | .LargeList | .FixedSizeList | .Struct =>
+            fail .Unsupported("Arrow type $ty"),
+    }
+}
+
+// Arrow stores a signed two's-complement integer. Decimal stores sign and magnitude.
+priv fn negate_decimal_words(lo: u64, hi: u64) -> (u64, u64) {
+    let (low, borrow) = std.u64.borrowing_sub(0, lo, false)
+    let (high, _) = std.u64.borrowing_sub(0, hi, borrow)
+    (low, high)
+}
+
+priv fn read_decimal_words(lo: u64, hi: i64, scale: u8, precision: u8) -> decimal.Decimal fails { Error } {
+    let (low, high) = if hi < 0 { negate_decimal_words(lo, hi.to_u64()) } else { (lo, hi.to_u64()) }
+    let d = decimal.Decimal.from_u128_scale(low, high, hi < 0, scale) catch {
+        std.Overflow => fail .Invalid("Decimal mantissa exceeds 96 bits"),
+        decimal.InvalidScale { .. } => fail .Unsupported("Decimal scale $scale"),
+    }
+    check_decimal_precision(d, precision)?
+    d
+}
+
+priv fn decimal_words(d: decimal.Decimal) -> (u64, u64) {
+    let (lo, hi, negative, _) = d.to_parts()
+    if negative { negate_decimal_words(lo, hi.to_u64()) } else { (lo, hi.to_u64()) }
+}
+
+priv fn arrow_time(values: arrow.PrimitiveArray, row: u64) -> str fails { Error } {
+    match values.data_type() {
+        .Date32 => temporal_text(.Date, values.i32_at(row).to_i64())?,
+        .Date64 => {
+            let ms = values.i64_at(row)
+            if ms % 86_400_000 != 0 { fail .Invalid("Arrow Date64 requires whole days") }
+            temporal_text(.Date, ms / 86_400_000)?
+        },
+        .Time32 { unit } => {
+            let raw = values.i32_at(row).to_i64()
+            let us = raw * if unit == .Second { 1_000_000 } else { 1000 }
+            if us < 0 || us >= 86_400_000_000 { fail .Invalid("Arrow Time32 outside day") }
+            temporal_text(.Time, us)?
+        },
+        .Time64 { unit } => {
+            let raw = values.i64_at(row)
+            let ns = unit == .Nanosecond
+            let end: i64 = if ns { 86_400_000_000_000 } else { 86_400_000_000 }
+            if raw < 0 || raw >= end { fail .Invalid("Arrow Time64 outside day") }
+            temporal_text(if ns { .TimeNs } else { .Time }, raw)?
+        },
+        .Timestamp { unit, .. } => {
+            let resolution: TemporalUnit = match unit {
+                .Second => .TimestampS,
+                .Millisecond => .TimestampMs,
+                .Microsecond => .Timestamp,
+                .Nanosecond => .TimestampNs,
+            }
+            temporal_text(resolution, values.i64_at(row))?
+        },
+        _ => fail .Unsupported("Arrow type ${values.data_type()}"),
+    }
+}
+
+priv fn arrow_primitive(values: arrow.PrimitiveArray, row: u64, mut remaining: u64) -> Value fails { Error } {
+    match values.data_type() {
+        .Int8 => .Int(values.i8_at(row).to_i64()),
+        .Int16 => .Int(values.i16_at(row).to_i64()),
+        .Int32 => .Int(values.i32_at(row).to_i64()),
+        .Int64 => .Int(values.i64_at(row)),
+        .UInt8 => .Int(values.u8_at(row).to_i64()),
+        .UInt16 => .Int(values.u16_at(row).to_i64()),
+        .UInt32 => .Int(values.u32_at(row).to_i64()),
+        .UInt64 => {
+            let n = values.u64_at(row)
+            if n > std.i64.MAX.to_u64() { fail .Invalid("Arrow UInt64 exceeds BIGINT") }
+            .Int(n.to_i64())
+        },
+        .Float32 => .Real(values.f32_at(row).to_f64()),
+        .Float64 => .Real(values.f64_at(row)),
+        .Date32 | .Date64 | .Time32 | .Time64 | .Timestamp => {
+            let text = arrow_time(values, row)?
+            if text.len() > remaining { fail .Limit("batch exceeds the materialization limit") }
+            remaining -= text.len()
+            .Text(move text)
+        },
+        .Decimal128 { scale, precision } => {
+            let (lo, hi) = values.decimal128_at(row)
+            .Decimal(read_decimal_words(lo, hi, scale.to_u8(), precision)?)
+        },
+        _ => fail .Unsupported("Arrow type ${values.data_type()}"),
+    }
+}
+
+priv fn arrow_value(array: arrow.Array, row: u64, mut remaining: u64) -> Value fails { Error } {
+    if array.is_null(row) { return .Null }
+    match array {
+        .Null => .Null,
+        .Boolean(values) => .Bool(values.value(row)),
+        .Primitive(values) => arrow_primitive(values, row, mut remaining)?,
+        .Binary(values) => {
+            let len = values.bytes_at(row).len()
+            if len > remaining { fail .Limit("batch exceeds the materialization limit") }
+            remaining -= len
+            let .Some(s) = values.get_str(row) catch { e => fail arrow_error(e) } else {
+                fail .Invalid("missing Arrow string")
+            }
+            .Text(move s)
+        },
+        .Dictionary(values) => arrow_value(values.values(), values.key_index(row), mut remaining)?,
+        .FixedSizeBinary | .List | .FixedSizeList | .Struct => fail .Unsupported("nested or binary Arrow column"),
+    }
+}
+
+priv fn arrow_columns(schema: arrow.Schema, rows: u64) -> Batch fails { Error } {
+    let columns: Vec<Column> = []
+    for field in schema.fields {
+        if field.name.is_empty() { fail .Invalid("empty column name") }
+        let (ty, precision) = arrow_type(field.data_type)?
+        columns.push(Column { name: field.name.clone(), ty, precision, values: Vec.with_capacity(rows) })
+    }
+    Batch { columns: move columns, rows }
+}
+
+priv fn append_arrow(mut out: Batch, batch: arrow.RecordBatch, mut remaining: u64, indices: [u64] = []) fails { Error } {
+    for i in 0..out.columns.len() {
+        let array = batch.column(if indices.is_empty() { i } else { indices[i] })
+        for row in 0..batch.num_rows() {
+            out.columns[i].values.push(arrow_value(array, row, mut remaining)?)
+        }
+    }
+}
+
+/// Import scalar Arrow columns, widening integers and floats and decoding dictionaries.
+/// Value slots and expanded UTF-8 payloads together must fit within 512 MiB.
+pub fn Batch.from_arrow(batch: arrow.RecordBatch) -> Batch fails { Error } {
+    let remaining = check_batch_size(batch.num_rows(), batch.num_columns())?
+    let out = arrow_columns(batch.schema(), batch.num_rows())?
+    append_arrow(mut out, batch, mut remaining)?
+    move out
+}
+
+priv fn read_arrow(data: [u8], names: [str] = []) -> Batch fails { Error } {
+    let (schema, batches) = if data.starts_with("ARROW1") {
+        arrow.read_file(data) catch { e => fail arrow_error(e) }
+    } else {
+        arrow.read_stream(data) catch { e => fail arrow_error(e) }
+    }
+    let rows: u64 = 0
+    for batch in batches {
+        rows = rows.checked_add(batch.num_rows()) catch { std.Overflow => fail .Limit("too many Arrow rows") }
+    }
+    let indices: Vec<u64> = []
+    if !names.is_empty() {
+        let selected = projected_names(names)
+        for i in 0..schema.num_fields() {
+            if selected.contains(std.text.ascii_lower_str(schema.fields[i].name)) { indices.push(i) }
+        }
+        schema = schema.project(indices) catch { e => fail arrow_error(e) }
+    }
+    let remaining = check_batch_size(rows, schema.num_fields())?
+    let out = arrow_columns(schema, rows)?
+    for batch in batches { append_arrow(mut out, batch, mut remaining, indices)? }
+    move out
+}
+
+priv fn decimal_array(values: [Value], scale: u8, precision: u8) -> arrow.Array fails { Error } {
+    let bytes = std.bytes.Bytes.with_capacity(values.len() * 16)
+    let nulls = arrow.NullBuilder.with_capacity(values.len())
+    for value in values {
+        if value is .Decimal(d) {
+            let (low, high) = decimal_words(d)
+            bytes.push_u64_le(low)
+            bytes.push_u64_le(high)
+            nulls.append_valid()
+        } else {
+            bytes.push_u64_le(0)
+            bytes.push_u64_le(0)
+            nulls.append_null()
+        }
+    }
+    let ty = arrow.DataType.Decimal128 { precision, scale: scale.to_i8() }
+    let array = arrow.PrimitiveArray.from_parts(
+        move ty, arrow.Buffer.from_bytes(move bytes), nulls.finish(), 0, values.len()
+    ) catch { e => fail arrow_error(e) }
+    .Primitive(move array)
+}
+
+priv fn arrow_array(column: Column) -> arrow.Array fails { Error } {
+    let n = column.values.len()
+    match column.ty {
+        .Null => .Null(arrow.NullArray.new(n)),
+        .Bool => {
+            let builder = arrow.BooleanBuilder.with_capacity(n)
+            for value in column.values {
+                if value is .Bool(v) { builder.append(v) } else { builder.append_null() }
+            }
+            builder.finish()
+        },
+        .Int => {
+            let builder = arrow.PrimitiveBuilder.with_capacity<i64>(n)
+            for value in column.values {
+                if value is .Int(v) { builder.append(v) } else { builder.append_null() }
+            }
+            builder.finish()
+        },
+        .Real => {
+            let builder = arrow.PrimitiveBuilder.with_capacity<f64>(n)
+            for value in column.values {
+                if value is .Real(v) { builder.append(v) } else { builder.append_null() }
+            }
+            builder.finish()
+        },
+        // The largest 96-bit mantissa has 29 decimal digits.
+        .Decimal(scale) => decimal_array(column.values, scale, column.precision ?? 29)?,
+        .Text => {
+            let builder = arrow.StringBuilder.with_capacity(n, 0)
+            for value in column.values {
+                if value is .Text(s) {
+                    builder.append(s) catch { e => fail arrow_error(e) }
+                } else {
+                    builder.append_null()
+                }
+            }
+            builder.finish()
+        },
+    }
+}
+
+/// Export columns in order, preserving nulls and row counts even for zero columns.
+pub fn Batch.to_arrow(batch: Batch) -> arrow.RecordBatch fails { Error } {
+    let _ = validate_batch(batch)?
+    let fields: Vec<arrow.Field> = []
+    let arrays: Vec<arrow.Array> = []
+    for column in batch.columns {
+        let array = arrow_array(column)?
+        fields.push(arrow.Field.new(column.name, array.data_type(), true))
+        arrays.push(move array)
+    }
+    let schema = arrow.Schema.new(move fields)
+    arrow.RecordBatch.with_row_count(move schema, move arrays, batch.rows) catch { e => fail arrow_error(e) }
+}
+
+priv fn encode_arrow(batch: Batch) -> std.bytes.Bytes fails { Error } {
+    let record = batch.to_arrow()?
+    let writer = arrow.FileWriter.new(record.schema().to_owned()) catch { e => fail arrow_error(e) }
+    writer.write_batch(record) catch { e => fail arrow_error(e) }
+    writer.finish() catch { e => fail arrow_error(e) }
+}

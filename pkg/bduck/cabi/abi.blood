@@ -1,0 +1,100 @@
+namespace bduck.cabi
+
+/// The native runtime returns zero on a trap at the export boundary.
+@export("BDUCK_TRAP")
+pub const TRAP: i32 = 0
+@export("BDUCK_OK")
+pub const OK: i32 = 1
+@export("BDUCK_ERROR")
+pub const ERROR: i32 = -1
+@export("BDUCK_INVALID_HANDLE")
+pub const INVALID_HANDLE: i32 = -2
+@export("BDUCK_SHORT_BUFFER")
+pub const SHORT_BUFFER: i32 = -3
+@export("BDUCK_HANDLE_LIMIT")
+pub const HANDLE_LIMIT: i32 = -4
+
+priv struct Session {
+    priv database: bduck.Database,
+    priv response: Vec<u8> = [],
+}
+
+/// The caller owns a thread-pinned handle until close.
+@export("bduck_open")
+pub fn open(mut db: u64) -> i32 {
+    db = 0
+    let session = Session { database: bduck.Database.memory() }
+    let .Ok(handle) = std.hot.try_box_new(move session) else { return HANDLE_LIMIT }
+    db = handle
+    OK
+}
+
+@derive(Copy)
+priv enum Request { Query([u8]), Register { name: [u8], ipc: [u8] } }
+
+priv fn utf8(bytes: [u8]) -> str fails { bduck.Error } {
+    std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { at } => fail .Invalid("expected UTF-8 at byte $at")
+    }
+}
+
+priv fn execute(mut database: bduck.Database, request: Request) -> Vec<u8> needs { std.sys.Fs } fails { bduck.Error } {
+    let batch = match request {
+        .Register { name, ipc } => {
+            database.register_ipc(utf8(name)?, ipc)?
+            return []
+        }
+        .Query(sql) => database.query(utf8(sql)?)?.to_arrow()?
+    }
+    let writer = arrow.StreamWriter.new(batch.schema().to_owned()) catch { e => fail .Invalid("Arrow IPC $e") }
+    writer.write_batch(batch) catch { e => fail .Invalid("Arrow IPC $e") }
+    writer.finish().into_vec()
+}
+
+priv fn submit(db: u64, request: Request, mut needed: u64) -> i32 needs { std.sys.Fs } {
+    needed = 0
+    let .Some(session) = std.hot.try_box_take<Session>(db) else { return INVALID_HANDLE }
+    defer std.hot.box_put(db, move session)
+    session.response = []
+    let status = match try execute(mut session.database, request) {
+        .Ok(bytes) => {
+            session.response = move bytes
+            OK
+        }
+        .Err(e) => {
+            session.response = std.bytes.of_str("$e")
+            ERROR
+        }
+    }
+    needed = session.response.len()
+    status
+}
+
+/// Replace the previous response. On OK, needed counts Arrow IPC stream bytes.
+/// On ERROR, it counts UTF-8 diagnostic bytes without a NUL terminator.
+@export("bduck_query")
+pub fn query(db: u64, sql: [u8], mut needed: u64) -> i32 {
+    provide { std.sys.Fs.Empty } { submit(db, .Query(sql), mut needed) }
+}
+
+/// Replace a named table from an Arrow IPC stream or file. On OK the response is empty.
+@export("bduck_register")
+pub fn register(db: u64, name: [u8], ipc: [u8], mut needed: u64) -> i32 {
+    provide { std.sys.Fs.Empty } { submit(db, .Register { name, ipc }, mut needed) }
+}
+
+/// Copy the complete response. Leaves short buffers untouched and permits repeated reads.
+@export("bduck_read")
+pub fn read(db: u64, mut out: [u8]) -> i32 {
+    let .Some(session) = std.hot.try_box_take<Session>(db) else { return INVALID_HANDLE }
+    defer std.hot.box_put(db, move session)
+    if out.len() < session.response.len() { return SHORT_BUFFER }
+    let _ = std.slice.copy_bytes(mut out, session.response)
+    OK
+}
+
+/// Discard this session, its response, tables and any uncommitted changes.
+@export("bduck_close")
+pub fn close(db: u64) -> i32 {
+    if std.hot.try_box_drop<Session>(db) { OK } else { INVALID_HANDLE }
+}

@@ -1,0 +1,170 @@
+namespace bduck
+
+priv fn window_input() -> Batch {
+    Batch { rows: 5, columns: [
+        Column { name: "g", ty: .Text, values: [.Text("a"), .Null, .Text("a"), .Text("a"), .Null] },
+        Column { name: "x", ty: .Int, values: [.Int(2), .Null, .Int(2), .Int(1), .Int(5)] },
+    ] }
+}
+
+priv fn window_result(sql: str, input: Batch, params: [Value] = []) -> Vec<str> fails { Error } {
+    let p = Parser { tokens: tokenize(sql)? }
+    let id = parse_expr(mut p)?
+    assert p.at == p.tokens.len()
+    let batch = input.clone()
+    windows(mut p.nodes, [Item { id }], mut batch, params)?
+    let ty = infer(p.nodes, id, batch, params)?
+    let result: Vec<str> = []
+    for row in 0..batch.rows {
+        let value = eval(p.nodes, id, batch, row, params)?
+        assert value is .Null || type_of(value) == ty
+        result.push(value.format())
+    }
+    result
+}
+
+test "window ranks preserve source row order and group null partition keys" {
+    let input = window_input()
+    assert window_result("row_number() over (partition by g order by x)", input)? == ["2", "2", "3", "1", "1"]
+    assert window_result("rank() over (order by x desc nulls first)", input)? == ["3", "1", "3", "5", "2"]
+    assert window_result("dense_rank() over (order by x desc nulls first)", input)? == ["3", "1", "3", "4", "2"]
+    assert window_result("percent_rank() over (order by x)", input)? == ["0.25", "1.0", "0.25", "0.0", "0.75"]
+    assert window_result("cume_dist() over (order by x)", input)? == ["0.6", "1.0", "0.6", "0.2", "0.8"]
+    assert window_result("ntile(2) over (order by x)", input)? == ["1", "2", "1", "1", "2"]
+    assert window_result("ntile(10) over (order by x)", input)? == ["2", "5", "3", "1", "4"]
+    assert window_result("rank() over (order by g, x desc)", input)? == ["1", "5", "1", "3", "4"]
+    assert window_result("percent_rank() over ()", Batch { rows: 1 })? == ["0.0"]
+}
+
+test "window aggregates run through peers and reset on partition changes" {
+    let input = window_input()
+    assert window_result("sum(x) over (partition by g order by x)", input)? == ["5", "5", "5", "1", "5"]
+    assert window_result("sum(x) over (order by x nulls first)", input)? == ["5", "NULL", "5", "1", "10"]
+    assert window_result("count(*) over (partition by g)", input)? == ["3", "2", "3", "3", "2"]
+    assert window_result("count(distinct x) over (order by x)", input)? == ["2", "3", "2", "1", "3"]
+    assert window_result("x + rank() over (order by x)", input)? == ["4", "NULL", "4", "2", "9"]
+    assert window_result("sum(x) over () - x", input)? == ["8", "NULL", "8", "9", "5"]
+}
+
+test "window navigation distinguishes missing rows from null values" {
+    let input = window_input()
+    assert window_result("lag(x, 1, -1) over (partition by g order by x nulls first)", input)? == ["1", "-1", "2", "-1", "NULL"]
+    assert window_result("lead(x) over (partition by g order by x)", input)? == ["2", "NULL", "NULL", "2", "NULL"]
+    assert window_result("lag(x, -1) over (partition by g order by x)", input)? == ["2", "NULL", "NULL", "2", "NULL"]
+    assert window_result("first_value(x) over (partition by g order by x)", input)? == ["1", "5", "1", "1", "5"]
+    assert window_result("last_value(x) over (order by x)", input)? == ["2", "NULL", "2", "1", "5"]
+    assert window_result("nth_value(x, 2) over (order by x)", input)? == ["2", "2", "2", "NULL", "2"]
+    assert window_result("lead(x, 0) over (order by x)", input)? == ["2", "NULL", "2", "1", "5"]
+    assert window_result("lag(x, -9223372036854775808, 0) over ()", input)? == ["0", "0", "0", "0", "0"]
+}
+
+test "window binding rejects invalid expressions even on empty input" {
+    let input = Batch {}
+    assert window_result("rank() over ()", input)?.is_empty()
+    assert (try window_result("rank(1) over ()", input)) is .Err(.Bind)
+    assert (try window_result("lag(distinct 1) over ()", input)) is .Err(.Bind)
+    assert (try window_result("lag(row_number() over ()) over ()", input)) is .Err(.Bind)
+    assert (try window_result("sum(x) over ()", input)) is .Err(.Bind)
+    assert (try window_result("rank() over (order by missing)", input)) is .Err(.Bind)
+    assert (try window_result("ntile(0) over ()", window_input())) is .Err(.Invalid)
+}
+
+test "ROWS frames count individual ties and clip at partition edges" {
+    let input = window_input()
+    assert window_result("sum(x) over (order by x rows unbounded preceding)", input)? == ["3", "10", "5", "1", "10"]
+    assert window_result("sum(x) over (order by x rows 1 preceding)", input)? == ["3", "5", "4", "1", "7"]
+    assert window_result("sum(x) over (partition by g order by x rows between 1 preceding and 1 following)", input)?
+        == ["5", "5", "4", "3", "5"]
+    assert window_result("sum(x) over (rows between current row and unbounded following)", input)?
+        == ["10", "8", "8", "6", "5"]
+    assert window_result("count(*) over (order by x rows between 1 following and 2 following)", input)?
+        == ["2", "0", "2", "2", "1"]
+    assert window_result("count(*) over (rows between 1 preceding and 2 preceding)", input)?
+        == ["0", "0", "0", "0", "0"]
+    assert window_result("sum(x) over (rows between 2 following and 1 following)", input)?
+        == ["NULL", "NULL", "NULL", "NULL", "NULL"]
+}
+
+test "value functions use ROWS frames while ranking and offsets use the partition" {
+    let input = window_input()
+    assert window_result("first_value(x) over (order by x rows between 1 following and unbounded following)", input)?
+        == ["2", "NULL", "5", "2", "NULL"]
+    assert window_result("last_value(x) over (order by x rows between 1 preceding and 1 preceding)", input)?
+        == ["1", "5", "2", "NULL", "2"]
+    assert window_result("nth_value(x, 2) over (order by x rows between 1 preceding and 1 following)", input)?
+        == ["2", "NULL", "2", "2", "5"]
+    assert window_result("rank() over (order by x rows current row)", input)? == ["2", "5", "2", "1", "4"]
+    assert window_result("lag(x) over (order by x rows current row)", input)? == ["1", "5", "2", "NULL", "2"]
+    assert window_result("lead(x) over (order by x rows current row)", input)? == ["2", "NULL", "5", "2", "NULL"]
+}
+
+test "ROWS offsets bind expressions, parameters and extreme distances" {
+    let input = window_input()
+    assert window_result("sum(x) over (order by x rows between coalesce(x, 0) preceding and 1 following)", input)?
+        == ["5", "NULL", "10", "3", "10"]
+    assert window_result("sum(x) over (order by x rows ? preceding)", input, [.Int(1)])?
+        == ["3", "5", "4", "1", "7"]
+    assert window_result("count(*) over (rows between 9223372036854775807 preceding and 9223372036854775807 following)", input)?
+        == ["5", "5", "5", "5", "5"]
+    assert (try window_result("count(*) over (rows missing preceding)", Batch {})) is .Err(.Bind)
+    assert (try window_result("count(*) over (rows -1 preceding)", input)) is .Err(.Invalid)
+    assert (try window_result("count(*) over (rows null preceding)", input)) is .Err(.Invalid)
+    assert (try window_result("count(*) over (rows row_number() over () preceding)", input)) is .Err(.Bind)
+}
+
+test "RANGE uses value distances and includes tied endpoints across sort directions" {
+    let input = window_input()
+    assert window_result("sum(x) over (order by x range current row)", input)? == ["4", "NULL", "4", "1", "5"]
+    assert window_result("sum(x) over (order by x range ? preceding)", input, [.Int(1)])?
+        == ["5", "NULL", "5", "1", "5"]
+    assert window_result("sum(x) over (order by x desc nulls first range between current row and 1 following)", input)?
+        == ["5", "NULL", "5", "1", "5"]
+    assert window_result("count(*) over (order by x range between 0.5 preceding and 0.5 following)", input)?
+        == ["2", "1", "2", "1", "1"]
+    assert window_result("sum(x) over (range current row)", input)? == ["10", "10", "10", "10", "10"]
+    assert (try window_result("sum(x) over (range 1 preceding)", input)) is .Err(.Bind)
+    assert (try window_result("sum(x) over (order by x, g range 1 preceding)", input)) is .Err(.Bind)
+    assert (try window_result("sum(x) over (order by g range 1 preceding)", input)) is .Err(.Bind)
+    assert (try window_result("sum(x) over (order by x range -1 preceding)", input)) is .Err(.Invalid)
+}
+
+test "GROUPS moves between peer groups and clips to each partition" {
+    let input = window_input()
+    assert window_result("count(*) over (order by x groups between 1 preceding and 1 following)", input)?
+        == ["4", "2", "4", "3", "4"]
+    assert window_result("sum(x) over (order by x groups 1 preceding)", input)? == ["5", "5", "5", "1", "9"]
+    assert window_result("last_value(x) over (order by x groups between current row and 1 following)", input)?
+        == ["5", "NULL", "5", "2", "NULL"]
+    assert window_result("count(*) over (partition by g order by x groups between 1 following and 2 following)", input)?
+        == ["0", "0", "0", "2", "1"]
+    assert window_result("count(*) over (groups 1 preceding)", input)? == ["5", "5", "5", "5", "5"]
+}
+
+test "window syntax rejects reversed directions and unsupported frame clauses" {
+    for sql in [
+        "sum(x) over (rows 1 following)",
+        "sum(x) over (rows between unbounded following and unbounded following)",
+        "sum(x) over (rows between current row and unbounded preceding)",
+        "sum(x) over (rows between current row and 1 preceding)",
+        "sum(x) over (rows between 2 following and 1 preceding)",
+        "sum(x) over (rows between 1 preceding and current)",
+    ] {
+        assert (try window_result(sql, window_input())) is .Err(.Syntax)
+    }
+    assert (try window_result("sum(x) over (rows current row exclude ties)", window_input())) is .Err(.Unsupported)
+}
+
+test "frame expressions participate in rendering and projection matching" {
+    let p = Parser { tokens: tokenize("""
+        sum(x) over (partition by g rows 1 preceding),
+        sum(x) over (partition by g rows between 1 preceding and current row),
+        sum(x) over (partition by g rows between 2 preceding and current row),
+        sum(x) over (partition by g groups 1 preceding)
+        """)? }
+    let ids = parse_expr_list(mut p)?
+    assert expr_name(p.nodes, ids[0]) == "sum(x) OVER (PARTITION BY g ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)"
+    assert same_expr(p.nodes, ids[0], ids[1])
+    assert !same_expr(p.nodes, ids[0], ids[2])
+    assert !same_expr(p.nodes, ids[0], ids[3])
+    assert expr_name(p.nodes, ids[3]) == "sum(x) OVER (PARTITION BY g GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW)"
+}

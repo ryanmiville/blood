@@ -1,0 +1,147 @@
+namespace bduck
+
+// The sorter reuses the file prefix for every pass. Behind it, each DISTINCT
+// reduction has a byte per source row, followed by a sparse output permutation.
+// The permutation is indexed by a group's first source row, so a final linear
+// read restores the hash executor's order without keeping a group index.
+priv struct GroupSpill {
+    priv marks: Vec<Option<u64>> = [],
+    priv positions: u64,
+}
+
+priv fn group_layout(rows: u64, aggregates: [Aggregate]) -> GroupSpill fails { Error } {
+    let layout = GroupSpill { positions: sort_bytes(rows)? }
+    for agg in aggregates {
+        if agg.distinct {
+            if rows > std.sys.MAX_FILE_LEN - layout.positions { fail .Limit("DISTINCT scratch file too large") }
+            layout.marks.push(.Some(layout.positions))
+            layout.positions += rows
+        } else {
+            layout.marks.push(.None)
+        }
+    }
+    if rows > (std.sys.MAX_FILE_LEN - layout.positions) / 8 { fail .Limit("GROUP BY scratch file too large") }
+    layout
+}
+
+// Stable sorting on (keys, arguments) puts peers in source order. Mark
+// the first passing row in each run so FILTER precedes DISTINCT, including
+// for order-sensitive reductions.
+priv fn mark_distinct(
+    fd: std.os.Fd, start: u64, plan: SortPlan, input: Batch, run_size: u64, filter: Option<u64>,
+) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let reader = sort_runs(fd, plan, input, run_size)?
+    let previous: Vec<Value> = []
+    while advance_run(mut reader, fd, plan, input)? {
+        if !aggregate_accepts(filter, plan.nodes, input, reader.head.row, plan.params)? { continue }
+        if previous.is_empty() || compare_order(plan.order, previous, reader.head.keys)? != .Equal {
+            let _ = std.sys.Fs.write_at(fd, start + reader.head.row, [1u8])?
+            previous = std.mem.take(mut reader.head.keys)
+        }
+    }
+}
+
+priv fn finish_group(states: [Accumulator], plan: GroupPlan, mut grouped: Batch) fails { Error } {
+    for i in 0..states.len() {
+        grouped.columns[plan.keys.len() + i].values.push(finish_aggregate(states[i], plan.aggregates[i])?)
+    }
+}
+
+priv fn fold_groups(
+    fd: std.os.Fd, layout: GroupSpill, order: SortPlan, plan: GroupPlan, input: Batch, run_size: u64, mut grouped: Batch,
+) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let reader = sort_runs(fd, order, input, run_size)?
+    let states: Vec<Accumulator> = []
+    let previous: Vec<Value> = []
+    let position = std.bytes.Bytes.new()
+    while advance_run(mut reader, fd, order, input)? {
+        let row = reader.head.row
+        if grouped.rows == 0 || compare_order(order.order, previous, reader.head.keys)? != .Equal {
+            if grouped.rows != 0 { finish_group(states, plan, mut grouped)? }
+            states = Vec.filled(plan.aggregates.len(), Accumulator {})
+            grouped.rows += 1
+            let _ = check_batch_size(grouped.rows, grouped.columns.len())?
+            position.clear()
+            position.push_u64_le(grouped.rows)
+            let _ = std.sys.Fs.write_at(fd, layout.positions + row * 8, position)?
+            previous = std.mem.take(mut reader.head.keys)
+            for i in 0..previous.len() { grouped.columns[i].values.push(previous[i].clone()) }
+        }
+        for i in 0..plan.aggregates.len() {
+            if layout.marks[i] is .Some(start) {
+                let mark = std.sys.Fs.read_exact_at(fd, start + row, 1)?
+                if mark[0] == 0 { continue }
+            }
+            accumulate(mut states[i], plan.aggregates[i], order.nodes, input, row, order.params)?
+        }
+    }
+    if grouped.rows != 0 { finish_group(states, plan, mut grouped)? }
+}
+
+// Move strings and other values into source order. Only the two sets of
+// result slots and a fixed-size block are needed while reordering.
+priv fn restore_groups(fd: std.os.Fd, positions: u64, rows: u64, mut grouped: Batch)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let out = empty_like(grouped)
+    let at: u64 = 0
+    while at < rows {
+        let n = std.num.min(rows - at, 1024)
+        let block = std.sys.Fs.read_exact_at(fd, positions + at * 8, n * 8)?
+        for i in 0..n {
+            let id = std.bytes.load_u64_le(block, i * 8)
+            if id == 0 { continue }
+            if id > grouped.rows { fail Error.Io("Invalid GROUP BY scratch row") }
+            for j in 0..grouped.columns.len() {
+                let value = std.mem.replace(mut grouped.columns[j].values[id - 1], Value.Null)
+                out.columns[j].values.push(move value)
+            }
+            out.rows += 1
+        }
+        at += n
+    }
+    if out.rows != grouped.rows { fail Error.Io("Missing GROUP BY scratch row") }
+    grouped = move out
+}
+
+priv fn reduce_on_disk(
+    fd: std.os.Fd, nodes: [Expr], mut plan: GroupPlan, input: Batch, params: [Value], run_size: u64, mut grouped: Batch,
+) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let layout = group_layout(input.rows, plan.aggregates)?
+    std.sys.Fs.truncate(fd, layout.positions + input.rows * 8)?
+    let keys: Vec<Sort> = []
+    for id in plan.keys { keys.push(Sort { id }) }
+    for i in 0..plan.aggregates.len() {
+        let .Some(start) = layout.marks[i] else { continue }
+        let terms = keys.clone()
+        let call: view Expr = nodes[plan.calls[i]]
+        for arg in call.args[0..call_arity(call)] { terms.push(Sort { id: arg }) }
+        let order = SortPlan { nodes, params, order: terms, columns: Vec.filled(terms.len(), Option.None) }
+        mark_distinct(fd, start, order, input, run_size, plan.aggregates[i].filter)?
+        plan.aggregates[i].distinct = false
+        plan.aggregates[i].filter = .None
+    }
+    let order = SortPlan { nodes, params, order: keys, columns: Vec.filled(keys.len(), Option.None) }
+    fold_groups(fd, layout, order, plan, input, run_size, mut grouped)?
+    restore_groups(fd, layout.positions, input.rows, mut grouped)?
+}
+
+priv fn spill_groups(mut nodes: Vec<Expr>, q: Query, input: Batch, params: [Value], options: Options) -> Batch
+    needs { std.sys.Fs } fails { Error } {
+    let plan = plan_groups(mut nodes, q, input, params)?
+    let distinct = for agg in plan.aggregates {
+        if agg.distinct { break true }
+    } else { false }
+    if plan.keys.is_empty() && !distinct {
+        let grouped = hash_aggregate(nodes, plan, q, input, params)?
+        return project_groups(mut nodes, plan, q, move grouped, params)?
+    }
+    let grouped = group_schema(nodes, plan, input, params)?
+    if options.scratch.is_empty() { fail .Limit("GROUP BY needs a scratch directory to spill groups") }
+    with_scratch(options.scratch) { fd =>
+        reduce_on_disk(fd, nodes, mut plan, input, params, options.group_rows, mut grouped)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io("GROUP BY scratch directory '${options.scratch}': $kind"),
+        _ => ?,
+    }
+    project_groups(mut nodes, plan, q, move grouped, params)?
+}

@@ -1,0 +1,175 @@
+namespace bduck
+
+test "a sequence can stop before materializing a large result" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let count = db.query_batches("FROM range(?)", [.Int(10_000_000_000)]) { batch =>
+            assert batch.num_rows() == VECTOR_ROWS
+            false
+        }?
+        assert count == VECTOR_ROWS
+        let n = db.query_batches("FROM range(10000000000) OFFSET 9999999999", []) { batch =>
+            let data = Batch.from_arrow(batch)?
+            assert data.columns[0].values[0] is .Int(last) && last == 9_999_999_999
+            true
+        }?
+        assert n == 1
+    }
+}
+
+test "sequence filters precede offset and limit and keep nulls across vectors" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let sql = """
+            SELECT t.i * 2 AS n, CASE WHEN i % 4 = 0 THEN 'even' ELSE NULL END AS label
+            FROM generate_series(0, 10000000000) t(i) WHERE i % ? = 0 LIMIT 2201 OFFSET 1030
+            """
+        let seen: u64 = 0
+        let count = db.query_batches(sql, [.Int(2)]) { batch =>
+            let result = Batch.from_arrow(batch)?
+            assert result.rows > 0 && result.rows <= VECTOR_ROWS
+            assert result.columns[0].name == "n"
+            for row in 0..result.rows {
+                let i = seen + 1030
+                assert result.columns[0].values[row] is .Int(n) && n == i.to_i64() * 4
+                if i % 2 == 0 { assert result.columns[1].values[row] is .Text(s) && s == "even" }
+                else { assert result.columns[1].values[row] is .Null }
+                seen += 1
+            }
+            true
+        }?
+        assert count == 2201
+        assert seen == count
+    }
+}
+
+test "empty and limited queries still bind and deliver a schema exactly once" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        for suffix in ["WHERE false", "LIMIT 0", "OFFSET 100", "ORDER BY x LIMIT 0"] {
+            let calls: u64 = 0
+            let n = db.query_batches("SELECT range + 1 AS x FROM range(4) $suffix", []) { batch =>
+                assert batch.num_rows() == 0
+                assert batch.schema().fields[0].name == "x"
+                assert batch.schema().fields[0].data_type is .Int64
+                calls += 1
+                true
+            }?
+            assert n == 0
+            assert calls == 1
+        }
+        assert (try db.query_batches("SELECT bogus FROM range(0)", [], { _ => true })) is .Err(.Bind)
+        assert (try db.query_batches("FROM range(?)", [], { _ => true })) is .Err(.Bind)
+        assert (try db.query_batches("SELECT 1; SELECT 2", [], { _ => true })) is .Err(.Syntax)
+        assert (try db.query_batches("DROP TABLE x", [], { _ => true })) is .Err(.Syntax)
+    }
+}
+
+test "materialized queries preserve global ordering before batch boundaries" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let seen: u64 = 0
+        let count = db.query_batches("SELECT i FROM range(4097) t(i) ORDER BY i DESC", []) { batch =>
+            assert batch.num_rows() <= VECTOR_ROWS
+            let data = Batch.from_arrow(batch)?
+            for value in data.columns[0].values {
+                assert value is .Int(n) && n == 4096 - seen.to_i64()
+                seen += 1
+            }
+            true
+        }?
+        assert count == 4097
+        assert seen == count
+    }
+}
+
+@derive(Copy)
+priv struct SinkFailure {}
+
+test "consumer failures stop delivery and preserve the original error" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let calls: u64 = 0
+        let stopped = db.query_batches("FROM range(10000000000)", []) { _ =>
+            calls += 1
+            if calls == 2 { fail SinkFailure {} }
+            true
+        } catch {
+            SinkFailure => 0u64,
+            _ => ?,
+        }
+        assert stopped == 0
+        assert calls == 2
+    }
+}
+
+test "Parquet streaming prunes columns and binds nullable rows across groups" {
+    provide { std.sys.MemFs } {
+        let writer = parquet.Writer.new([
+            parquet.Field { name: "id", column_type: .Int64 },
+            parquet.Field { name: "city", column_type: .String, nullable: true },
+            parquet.Field { name: "unused", column_type: .Binary },
+        ])?
+        let file: Vec<u8> = []
+        writer.write_row_group([
+            parquet.Column { values: .Int64(Vec.filled(2050, 1i64)) },
+            parquet.Column { values: .String(Vec.filled(2050, "Oslo")) },
+            parquet.Column { values: .Binary(Vec.filled(2050, [1u8])) },
+        ], mut file)?
+        writer.write_row_group([
+            parquet.Column { values: .Int64([2, 4, 5]) },
+            parquet.Column { values: .String(["", "Paris", "Rome"]), valid: .Some([false, true, true]) },
+            parquet.Column { values: .Binary([[1u8], [2u8], [3u8]]) },
+        ], mut file)?
+        writer.finish(mut file)?
+        std.sys.Fs.write("/cities.parquet", file)?
+        let db = Database.memory()
+        let sql = "SELECT t.id + 1 AS n, city FROM read_parquet(?) t WHERE id > ? LIMIT 3 OFFSET 2049"
+        let values: Vec<str> = []
+        let count = db.query_batches(sql, [.Text("/cities.parquet"), .Int(0)]) { batch =>
+            let result = Batch.from_arrow(batch)?
+            for row in 0..result.rows {
+                values.push(result.columns[0].values[row].format())
+                values.push(result.columns[1].values[row].format())
+            }
+            true
+        }?
+        assert count == 3
+        assert values == ["2", "Oslo", "3", "NULL", "5", "Paris"]
+        let calls: u64 = 0
+        let none = db.query_batches("SELECT id FROM '/cities.parquet' WHERE id > 9", []) { batch =>
+            calls += 1
+            assert batch.num_rows() == 0
+            assert batch.schema().fields[0].name == "id"
+            true
+        }?
+        assert none == 0
+        assert calls == 1
+    }
+}
+
+test "early stop and limit avoid decoding a damaged later Parquet group" {
+    provide { std.sys.MemFs } {
+        let writer = parquet.Writer.new([parquet.Field { name: "k", column_type: .Int64 }])?
+        let file: Vec<u8> = []
+        writer.write_row_group([parquet.Column { values: .Int64([1, 2]) }], mut file)?
+        writer.write_row_group([parquet.Column { values: .Int64([3, 4]) }], mut file)?
+        writer.finish(mut file)?
+        let meta = parquet.read_metadata_slice(file)?
+        let .Some(chunk) = meta.row_groups[1].columns[0].meta_data else { assert false }
+        file[chunk.data_page_offset.to_u64()] = 0
+        std.sys.Fs.write("/broken.parquet", file)?
+        let db = Database.memory()
+        let sql = "SELECT k FROM parquet_scan('/broken.parquet')"
+        assert db.query_batches(sql, [], { _ => false })? == 2
+        assert db.query_batches("$sql LIMIT 1", [], { _ => true })? == 1
+        assert db.query_batches("$sql WHERE k < 3", [], { _ => true })? == 2
+        assert db.query_batches("$sql OFFSET 4", [], { _ => true })? == 0
+        assert (try db.query_batches(sql, [], { _ => true })) is .Err(.Invalid)
+        assert db.query("SELECT count(*) FROM '/broken.parquet'")?.columns[0].values[0] is .Int(4)
+        assert db.query("SELECT sum(k) FROM '/broken.parquet' WHERE k < 3")?.columns[0].values[0] is .Int(3)
+        assert db.query("$sql LIMIT 1")?.rows == 1
+        assert db.query("SELECT k::VARCHAR FROM '/broken.parquet' WHERE k < 3")?.rows == 2
+        assert (try db.query(sql)) is .Err(.Invalid)
+    }
+}

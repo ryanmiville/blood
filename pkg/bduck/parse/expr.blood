@@ -1,0 +1,426 @@
+namespace bduck
+
+// Both nested syntax and the resulting tree have a depth budget. A long
+// left-associative sum can build a deep tree without nesting parser calls.
+priv const MAX_EXPR_DEPTH: u64 = 96
+
+priv fn enter_parse(mut p: Parser) fails { Error } {
+    if p.depth >= MAX_EXPR_DEPTH { fail .Limit("SQL nesting depth exceeded") }
+    p.depth += 1
+}
+
+priv fn append_expr(mut p: Parser, move node: Expr) -> u64 fails { Error } {
+    let height: u64 = 0
+    for id in node.args { height = std.num.max(height, p.nodes[id].height) }
+    if node.window is .Some(w) {
+        for id in w.partition { height = std.num.max(height, p.nodes[id].height) }
+        for sort in w.order { height = std.num.max(height, p.nodes[sort.id].height) }
+        for id in frame_offsets(w) { height = std.num.max(height, p.nodes[id].height) }
+    }
+    if height >= MAX_EXPR_DEPTH { fail .Limit("SQL expression depth exceeded") }
+    node.height = height + 1
+    let id = p.nodes.len()
+    p.nodes.push(move node)
+    id
+}
+
+priv fn parse_expr_list(mut p: Parser) -> Vec<u64> fails { Error } {
+    let args: Vec<u64> = [parse_expr(mut p)?]
+    while eat(mut p, ",") { args.push(parse_expr(mut p)?) }
+    args
+}
+
+priv fn parse_sort(mut p: Parser) -> Vec<Sort> fails { Error } {
+    let order: Vec<Sort> = []
+    loop {
+        let id = parse_expr(mut p)?
+        let desc = eat(mut p, "desc")
+        if !desc { let _ = eat(mut p, "asc") }
+        let nulls_first = false
+        if eat(mut p, "nulls") {
+            nulls_first = eat(mut p, "first")
+            if !nulls_first { expect(mut p, "last")? }
+        }
+        order.push(Sort { id, desc, nulls_first })
+        if !eat(mut p, ",") { break }
+    }
+    order
+}
+
+priv fn parse_row_bound(mut p: Parser) -> RowBound fails { Error } {
+    if eat(mut p, "current") {
+        expect(mut p, "row")?
+        return .Current
+    }
+    if eat(mut p, "unbounded") {
+        if eat(mut p, "preceding") { return .UnboundedPreceding }
+        expect(mut p, "following")?
+        return .UnboundedFollowing
+    }
+    let offset = parse_expr(mut p)?
+    if eat(mut p, "preceding") { return .Preceding(offset) }
+    expect(mut p, "following")?
+    .Following(offset)
+}
+
+priv fn parse_frame(mut p: Parser, unit: FrameUnit) -> WindowFrame fails { Error } {
+    let between = eat(mut p, "between")
+    let start = parse_row_bound(mut p)?
+    let end: RowBound = if between {
+        expect(mut p, "and")?
+        parse_row_bound(mut p)?
+    } else { .Current }
+    if start is .UnboundedFollowing { fail .Syntax("Frame start cannot be UNBOUNDED FOLLOWING") }
+    if end is .UnboundedPreceding { fail .Syntax("Frame end cannot be UNBOUNDED PRECEDING") }
+    if start is .Following && end is .Current | .Preceding {
+        fail .Syntax("A FOLLOWING frame cannot end at or before CURRENT ROW")
+    }
+    if start is .Current && end is .Preceding {
+        fail .Syntax("A CURRENT ROW frame cannot end at a PRECEDING row")
+    }
+    WindowFrame { unit, start, end }
+}
+
+priv fn parse_window(mut p: Parser) -> Window fails { Error } {
+    expect(mut p, "(")?
+    let w = Window {}
+    if eat(mut p, "partition") {
+        expect(mut p, "by")?
+        w.partition = parse_expr_list(mut p)?
+    }
+    if eat(mut p, "order") {
+        expect(mut p, "by")?
+        w.order = parse_sort(mut p)?
+    }
+    if eat(mut p, "rows") { w.frame = .Some(parse_frame(mut p, .Rows)?) }
+    else if eat(mut p, "range") { w.frame = .Some(parse_frame(mut p, .Range)?) }
+    else if eat(mut p, "groups") { w.frame = .Some(parse_frame(mut p, .Groups)?) }
+    if peek(p) == "exclude" {
+        fail .Unsupported("Window ${std.text.ascii_upper_str(peek(p))} clause")
+    }
+    expect(mut p, ")")?
+    w
+}
+
+priv fn parse_call(mut p: Parser, move name: str) -> u64 fails { Error } {
+    let node = Expr { kind: .Call, name: move name }
+    if !eat(mut p, ")") {
+        node.distinct = eat(mut p, "distinct")
+        if !node.distinct { let _ = eat(mut p, "all") }
+        node.args = parse_expr_list(mut p)?
+        if node.name == "substring" && node.args.len() == 1 && eat(mut p, "from") {
+            node.args.push(parse_expr(mut p)?)
+            if eat(mut p, "for") { node.args.push(parse_expr(mut p)?) }
+        }
+        expect(mut p, ")")?
+    }
+    if eat(mut p, "filter") {
+        if !is_aggregate(node.name) { fail .Bind("FILTER requires an aggregate function") }
+        expect(mut p, "(")?
+        let _ = eat(mut p, "where")
+        node.args.push(parse_expr(mut p)?)
+        node.filtered = true
+        expect(mut p, ")")?
+    }
+    if eat(mut p, "over") {
+        if node.filtered && (node.name == "first" || node.name == "last") {
+            fail .Bind("FILTER is not supported for the '${node.name}' window function")
+        }
+        node.window = .Some(parse_window(mut p)?)
+    }
+    append_expr(mut p, move node)?
+}
+
+priv fn parse_case(mut p: Parser) -> u64 fails { Error } {
+    let node = Expr { kind: .Case }
+    if peek(p) != "when" {
+        node.name = "simple"
+        node.args.push(parse_expr(mut p)?)
+    }
+    expect(mut p, "when")?
+    loop {
+        node.args.push(parse_expr(mut p)?)
+        expect(mut p, "then")?
+        node.args.push(parse_expr(mut p)?)
+        if !eat(mut p, "when") { break }
+    }
+    if eat(mut p, "else") {
+        node.args.push(parse_expr(mut p)?)
+    } else {
+        node.args.push(append_expr(mut p, Expr { kind: .Literal })?)
+    }
+    expect(mut p, "end")?
+    append_expr(mut p, move node)?
+}
+
+/// DECIMAL defaults to (18,3). A precision alone requests scale zero.
+priv fn parse_decimal_type(mut p: Parser) -> (u8, u8) fails { Error } {
+    if !eat(mut p, "(") { return (18, 3) }
+    let precision = parse_count(mut p)?
+    let scale = if eat(mut p, ",") { parse_count(mut p)? } else { 0 }
+    expect(mut p, ")")?
+    if precision < 1 || scale > precision { fail .Bind("Invalid DECIMAL($precision,$scale)") }
+    if precision > 28 { fail .Unsupported("DECIMAL precision above 28") }
+    (precision.to_u8(), scale.to_u8())
+}
+
+priv fn parse_cast_target(mut p: Parser, arg: u64, mode: str) -> u64 fails { Error } {
+    let name = std.text.ascii_lower_str(identifier(mut p)?)
+    if name == "double" { let _ = eat(mut p, "precision") }
+    let node = Expr { kind: .Cast, name: move name, qualifier: mode.clone(), args: [arg] }
+    if (try parse_type(node.name)) is .Ok(.Decimal) {
+        let (precision, scale) = parse_decimal_type(mut p)?
+        node.precision = .Some(precision)
+        node.scale = .Some(scale)
+    }
+    append_expr(mut p, move node)?
+}
+
+priv fn parse_number(s: str) -> Value fails { Error } {
+    // DuckDB treats exponent notation and literals wider than DECIMAL(38,s) as doubles.
+    if s.contains("e") || s.contains("E") || (s.len() > 39 && s.contains(".")) {
+        let x = std.num.parse_f64(s) catch { std.Malformed { .. } => fail .Syntax("invalid real literal") }
+        return .Real(x)
+    }
+    if (try s.find(".")) is .Ok(dot) {
+        let scale = s.len() - dot - 1
+        if scale > decimal.Decimal.MAX_SCALE.to_u64() { fail .Unsupported("DECIMAL scale above 28") }
+        let x = decimal.Decimal.parse_exact(s) ?? fail .Invalid("DECIMAL literal out of range")
+        if x.scale().to_u64() != scale { fail .Invalid("DECIMAL literal out of range") }
+        return .Decimal(x)
+    }
+    let x = std.num.parse_i64(s) catch {
+        std.Malformed { .. } => fail .Syntax("invalid integer literal")
+        std.Overflow { .. } => fail .Invalid("integer literal is outside BIGINT range")
+    }
+    .Int(x)
+}
+
+priv fn parameter_slot(spelling: str, mut slots: u64) -> u64 fails { Error } {
+    let index = if spelling == "?" {
+        slots + 1
+    } else {
+        std.num.parse_u64(spelling[1..spelling.len()]) catch {
+            std.Malformed { .. } => fail .Syntax("invalid parameter index")
+            std.Overflow { .. } => fail .Limit("parameter index too large")
+        }
+    }
+    if index == 0 { fail .Syntax("parameter indices start at 1") }
+    if index > std.i64.MAX.to_u64() { fail .Limit("parameter index too large") }
+    slots = std.num.max(slots, index)
+    index
+}
+
+@derive(Copy)
+priv enum ParameterSlots { Sparse, Consecutive }
+
+priv fn parameter_count(tokens: [Token], mode: ParameterSlots = .Sparse) -> u64 fails { Error } {
+    let slots: u64 = 0
+    let used: Set<u64> = Set.new()
+    for token in tokens {
+        if token.kind != .Parameter { continue }
+        let index = parameter_slot(token.text, mut slots)?
+        if mode is .Consecutive { let _ = used.insert(index) }
+    }
+    if mode is .Consecutive && used.len() != slots { fail .Bind("Expected consecutive parameters starting at 1") }
+    slots
+}
+
+priv fn starts_subquery(p: Parser) -> bool {
+    match peek(p) {
+        "select" | "with" | "values" | "from" => true
+        _ => false
+    }
+}
+
+// The parser records the exact nodes to replace, so no SQL function name,
+// including a quoted one, can impersonate a subquery.
+priv fn parse_subquery(mut p: Parser, kind: Quantifier, move args: Vec<u64>) -> u64 fails { Error } {
+    if p.subqueries.is_empty() { fail .Unsupported("Subqueries require a SELECT or VALUES context") }
+    let level = p.subqueries.len() - 1
+    let query = parse_query(mut p)?
+    expect(mut p, ")")?
+    let name: str = if kind == .Scalar { "scalar_subquery" } else if kind == .Exists { "exists" } else { "in" }
+    let node = append_expr(mut p, Expr { kind: .Call, name: move name, qualifier: "QUERY #$query", args: move args })?
+    p.subqueries[level].push(Subquery { node, query, kind })
+    node
+}
+
+priv fn parse_atom(mut p: Parser) -> u64 fails { Error } {
+    if p.at == p.tokens.len() { fail .Syntax("expected expression at end of SQL") }
+    let kind = p.tokens[p.at].kind
+    let word = peek(p)
+    if word == "(" {
+        p.at += 1
+        if starts_subquery(p) { return parse_subquery(mut p, .Scalar, [])? }
+        let id = parse_expr(mut p)?
+        expect(mut p, ")")?
+        return id
+    }
+    if word == "exists" {
+        p.at += 1
+        expect(mut p, "(")?
+        return parse_subquery(mut p, .Exists, [])?
+    }
+    if word == "*" {
+        p.at += 1
+        return append_expr(mut p, Expr { kind: .Star })?
+    }
+    if word == "-" || word == "+" || word == "not" {
+        p.at += 1
+        if word == "-" && p.at < p.tokens.len() && p.tokens[p.at].kind == .Number
+            && p.tokens[p.at].text == "9223372036854775808" {
+            p.at += 1
+            return append_expr(mut p, Expr { kind: .Literal, value: .Int(std.i64.MIN) })?
+        }
+        let arg = parse_precedence(mut p, if word == "not" { 3 } else { 10 })?
+        return append_expr(mut p, Expr { kind: .Unary, name: move word, args: [arg] })?
+    }
+    if word == "case" {
+        p.at += 1
+        return parse_case(mut p)?
+    }
+    if word == "date" && p.at + 1 < p.tokens.len() && p.tokens[p.at + 1].kind == .String {
+        p.at += 1
+        let literal = parse_atom(mut p)?
+        return append_expr(mut p, Expr { kind: .Cast, name: "date", args: [literal] })?
+    }
+    if word == "extract" {
+        p.at += 1
+        expect(mut p, "(")?
+        let unit = identifier(mut p)?
+        let field = append_expr(mut p, Expr { kind: .Literal, value: .Text(move unit) })?
+        expect(mut p, "from")?
+        let date = parse_expr(mut p)?
+        expect(mut p, ")")?
+        return append_expr(mut p, Expr { kind: .Call, name: "date_part", args: [field, date] })?
+    }
+    if word == "cast" || word == "try_cast" {
+        p.at += 1
+        expect(mut p, "(")?
+        let arg = parse_expr(mut p)?
+        expect(mut p, "as")?
+        let id = parse_cast_target(mut p, arg, if word == "try_cast" { "try" } else { "" })?
+        expect(mut p, ")")?
+        return id
+    }
+    if word == "null" || word == "true" || word == "false" {
+        p.at += 1
+        let value: Value = if word == "null" { .Null } else { .Bool(word == "true") }
+        return append_expr(mut p, Expr { kind: .Literal, value: move value })?
+    }
+    if kind == .Number || kind == .String || kind == .Parameter {
+        let text = p.tokens[p.at].text.clone()
+        p.at += 1
+        if kind == .Parameter {
+            let index = parameter_slot(text, mut p.params)?
+            return append_expr(mut p, Expr { kind: .Param, value: .Int(index.to_i64()) })?
+        }
+        let value: Value = if kind == .String { .Text(move text) } else { parse_number(text)? }
+        return append_expr(mut p, Expr { kind: .Literal, value: move value })?
+    }
+    if starts_clause(p) && !(p.at + 1 < p.tokens.len() && p.tokens[p.at + 1].text == "(") {
+        fail .Syntax("expected expression before '$word'")
+    }
+    let name = identifier(mut p)?
+    if eat(mut p, "(") { return parse_call(mut p, std.text.ascii_lower_str(name))? }
+    if eat(mut p, ".") {
+        if eat(mut p, "*") { return append_expr(mut p, Expr { kind: .Star, qualifier: move name })? }
+        let col = identifier(mut p)?
+        return append_expr(mut p, Expr { kind: .Column, qualifier: move name, name: move col })?
+    }
+    append_expr(mut p, Expr { kind: .Column, name: move name })?
+}
+
+priv const COMPARISON_LEVEL: u64 = 5
+priv const PREDICATE_LEVEL: u64 = 6
+
+priv fn precedence(op: str) -> u64 {
+    match op {
+        "or" => 1
+        "and" => 2
+        "is" => 4
+        "=" | "==" | "<>" | "!=" | "<" | ">" | "<=" | ">=" => COMPARISON_LEVEL
+        "in" | "between" | "like" | "ilike" | "not" => PREDICATE_LEVEL
+        "||" => 7
+        "+" | "-" => 8
+        "*" | "/" | "//" | "%" => 9
+        "::" => 11
+        _ => 0
+    }
+}
+
+priv fn parse_predicate(mut p: Parser, lhs: u64, op: str) -> u64 fails { Error } {
+    if op == "is" {
+        let negated = eat(mut p, "not")
+        let target = peek(p)
+        if target == "null" || target == "true" || target == "false" {
+            p.at += 1
+            let name = if negated { "is not $target" } else { "is $target" }
+            return append_expr(mut p, Expr { kind: .Unary, name: move name, args: [lhs] })?
+        }
+        if !eat(mut p, "distinct") {
+            fail .Syntax("expected NULL, TRUE, FALSE or DISTINCT FROM after IS")
+        }
+        expect(mut p, "from")?
+        let name = if negated { "is not distinct from" } else { "is distinct from" }
+        let rhs = parse_precedence(mut p, COMPARISON_LEVEL)?
+        return append_expr(mut p, Expr { kind: .Binary, name: move name, args: [lhs, rhs] })?
+    }
+    if op == "between" {
+        let lo = parse_precedence(mut p, PREDICATE_LEVEL + 1)?
+        expect(mut p, "and")?
+        let hi = parse_precedence(mut p, PREDICATE_LEVEL + 1)?
+        return append_expr(mut p, Expr { kind: .Call, name: "between", args: [lhs, lo, hi] })?
+    }
+    if op == "in" {
+        expect(mut p, "(")?
+        if starts_subquery(p) { return parse_subquery(mut p, .In, [lhs])? }
+        let args: Vec<u64> = [lhs, parse_expr(mut p)?]
+        while eat(mut p, ",") { args.push(parse_expr(mut p)?) }
+        expect(mut p, ")")?
+        return append_expr(mut p, Expr { kind: .Call, name: "in", args: move args })?
+    }
+    let rhs = parse_precedence(mut p, precedence(op) + 1)?
+    if (op == "like" || op == "ilike") && eat(mut p, "escape") {
+        let escape = parse_precedence(mut p, PREDICATE_LEVEL + 1)?
+        let name = if op == "like" { "like_escape" } else { "ilike_escape" }
+        return append_expr(mut p, Expr { kind: .Call, name: move name, args: [lhs, rhs, escape] })?
+    }
+    let name = match op { "!=" => "<>", "==" => "=", _ => op.clone() }
+    append_expr(mut p, Expr { kind: .Binary, name: move name, args: [lhs, rhs] })?
+}
+
+priv fn parse_precedence(mut p: Parser, minimum: u64) -> u64 fails { Error } {
+    enter_parse(mut p)?
+    defer p.depth -= 1
+    let lhs = parse_atom(mut p)?
+    loop {
+        let op = peek(p)
+        let level = precedence(op)
+        if level < minimum { break }
+        p.at += 1
+        if op == "::" {
+            lhs = parse_cast_target(mut p, lhs, "")?
+        } else if op == "not" {
+            let predicate = peek(p)
+            if predicate != "between" && predicate != "in" && predicate != "like" && predicate != "ilike" {
+                fail .Syntax("expected BETWEEN, IN, LIKE or ILIKE after NOT")
+            }
+            p.at += 1
+            let id = parse_predicate(mut p, lhs, predicate)?
+            lhs = append_expr(mut p, Expr { kind: .Unary, name: "not", args: [id] })?
+        } else if level == COMPARISON_LEVEL || level == PREDICATE_LEVEL || op == "is" {
+            lhs = parse_predicate(mut p, lhs, op)?
+            if level == COMPARISON_LEVEL && precedence(peek(p)) == COMPARISON_LEVEL {
+                fail .Syntax("combine comparisons with AND")
+            }
+        } else {
+            let rhs = parse_precedence(mut p, level + 1)?
+            lhs = append_expr(mut p, Expr { kind: .Binary, name: move op, args: [lhs, rhs] })?
+        }
+    }
+    lhs
+}
+
+priv fn parse_expr(mut p: Parser) -> u64 fails { Error } { parse_precedence(mut p, 1)? }

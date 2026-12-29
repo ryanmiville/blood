@@ -1,0 +1,222 @@
+namespace bduck
+
+priv fn evaluate_expression(sql: str) -> Value fails { Error } {
+    let p = Parser { tokens: tokenize(sql)? }
+    let id = parse_expr(mut p)?
+    assert p.at == p.tokens.len()
+    let ty = infer(p.nodes, id, Batch {}, [])?
+    let value = eval(p.nodes, id, Batch {}, 0, [])?
+    assert value is .Null || ty == type_of(value)
+    value
+}
+
+test "qualified references bind once and preserve row and parameter selection" {
+    let batch = Batch {
+        rows: 2,
+        columns: [
+            Column { qualifier: "a", name: "n", ty: .Int, values: [.Int(3), .Int(4)] },
+            Column { qualifier: "b", name: "N", ty: .Int, values: [.Int(7), .Int(8)] },
+        ],
+    }
+    assert (try column_index(batch, "", "n")) is .Err(.Bind)
+    assert (try column_index(batch, "c", "n")) is .Err(.Bind)
+    let p = Parser { tokens: tokenize("B.n + ?")? }
+    let id = parse_expr(mut p)?
+    let params: Vec<Value> = [.Int(2)]
+    assert (try infer(p.nodes, id, batch, [])) is .Err(.Bind)
+    assert infer(p.nodes, id, batch, params)? == .Int
+    assert eval(p.nodes, id, batch, 0, params)? is .Int(x) && x == 9
+    bind_expr(mut p.nodes, id, batch)?
+    bind_expr(mut p.nodes, id, batch)?
+    assert p.nodes[0].args == [1]
+    assert eval(p.nodes, id, batch, 1, params)? is .Int(y) && y == 10
+}
+
+test "three valued predicates preserve unknown except for decisive operands" {
+    assert evaluate_expression("null and false")? is .Bool(false)
+    assert evaluate_expression("null or true")? is .Bool(true)
+    assert evaluate_expression("true and null")? is .Null
+    assert evaluate_expression("null or false")? is .Null
+    assert evaluate_expression("not null")? is .Null
+    assert evaluate_expression("null = null")? is .Null
+    assert evaluate_expression("null is not distinct from null")? is .Bool(true)
+    assert evaluate_expression("null is distinct from 4")? is .Bool(true)
+    assert evaluate_expression("null is not false")? is .Bool(true)
+    assert evaluate_expression("null is true")? is .Bool(false)
+    assert evaluate_expression("3 is true")? is .Bool(true)
+    assert evaluate_expression("3 is not distinct from true")? is .Bool(false)
+    assert evaluate_expression("3 in (null, 3, 4)")? is .Bool(true)
+    assert evaluate_expression("3 not in (2, null)")? is .Null
+    assert evaluate_expression("3 between null and 2")? is .Bool(false)
+    assert evaluate_expression("3 between null and 4")? is .Null
+    assert evaluate_expression("3 not between 1 and 3")? is .Bool(false)
+}
+
+test "bound literal casts preserve labels and types and defer failed conversions" {
+    let input = Batch { rows: 1 }
+    for sql in ["'1998-09-02'::date", "1::decimal(9,3)", "try_cast('bad' as bigint)", "NULL::bigint"] {
+        let p = Parser { tokens: tokenize(sql)? }
+        let id = parse_expr(mut p)?
+        let expected = eval(p.nodes, id, input, 0, [])?
+        let label = expr_name(p.nodes, id)
+        let ty = infer(p.nodes, id, input, [])?
+        let precision = expr_precision(p.nodes, id, input, [])?
+        bind_expr(mut p.nodes, id, input)?
+        assert expr_name(p.nodes, id) == label
+        assert infer(p.nodes, id, input, [])? == ty
+        assert expr_precision(p.nodes, id, input, [])? == precision
+        assert compare(eval(p.nodes, id, input, 0, [])?, expected)? == .Equal
+    }
+    let p = Parser { tokens: tokenize("? OR 'bad'::date = '1998-09-02'")? }
+    let id = parse_expr(mut p)?
+    bind_expr(mut p.nodes, id, input)?
+    assert eval(p.nodes, id, input, 0, [.Bool(true)])? is .Bool(true)
+    assert (try eval(p.nodes, id, input, 0, [.Bool(false)])) is .Err(.Invalid)
+}
+
+test "window partitions and order keys bind before the first row" {
+    let input = Batch { columns: [
+        Column { name: "team", ty: .Text },
+        Column { name: "points", ty: .Int },
+    ] }
+    let p = Parser { tokens: tokenize("rank() over (partition by team order by points desc)")? }
+    let id = parse_expr(mut p)?
+    bind_expr(mut p.nodes, id, input)?
+    let .Some(window) = p.nodes[id].window else { fail Error.Invalid("expected a window") }
+    assert p.nodes[window.partition[0]].args == [0]
+    assert p.nodes[window.order[0].id].args == [1]
+}
+
+test "left associative expressions evaluate up to the parser depth limit" {
+    let sql = "1"
+    for i in 1..MAX_EXPR_DEPTH { sql.push(" + 1") }
+    assert evaluate_expression(sql)? is .Int(n) && n == MAX_EXPR_DEPTH.to_i64()
+    sql.push(" + 1")
+    assert (try evaluate_expression(sql)) is .Err(.Limit)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn evaluate_membership(nodes: [Expr]) -> Value fails { Error } {
+    eval(nodes, 1, Batch {}, 0, [])?
+}
+
+test "IN borrows the subquery index and checks empty input before NULL" {
+    let nodes: Vec<Expr> = [
+        Expr { kind: .Literal },
+        Expr { kind: .Call, name: "in", args: [0] },
+    ]
+    nodes[1].members = .Some(Box.new(membership_index(Column { name: "n", ty: .Int })))
+    assert infer(nodes, 1, Batch {}, [])? == .Bool
+    assert evaluate_membership(nodes)? is .Bool(false)
+    let column = Column { name: "n", ty: .Int, values: [.Int(7), .Null] }
+    nodes[1].members = .Some(Box.new(membership_index(move column)))
+    assert evaluate_membership(nodes)? is .Null
+    nodes[0].value = .Int(7)
+    assert evaluate_membership(nodes)? is .Bool(true)
+}
+
+test "like matches Unicode scalars and retries percent against repeated suffixes" {
+    assert evaluate_expression("'a🦆b' like 'a_b'")? is .Bool(true)
+    assert evaluate_expression("'a🦆b' like 'a__b'")? is .Bool(false)
+    assert evaluate_expression("'Örebro' ilike 'ö%O'")? is .Bool(true)
+    assert evaluate_expression("'éabéabb' like '%éab_'")? is .Bool(true)
+    assert evaluate_expression("'' like '%%'")? is .Bool(true)
+    assert evaluate_expression("'a' not like 'A'")? is .Bool(true)
+    assert evaluate_expression("null like '%'")? is .Null
+}
+
+test "LIKE ESCAPE quotes wildcards and respects NOT and case folding" {
+    assert evaluate_expression("'a%b' LIKE 'a!%b' ESCAPE '!'")? is .Bool(true)
+    assert evaluate_expression("'axb' NOT LIKE 'a!%b' ESCAPE '!'")? is .Bool(true)
+    assert evaluate_expression("'a_b' ILIKE 'A!_B' ESCAPE '!'")? is .Bool(true)
+    assert evaluate_expression("'a_b' NOT ILIKE 'A!_B' ESCAPE '!'")? is .Bool(false)
+    assert evaluate_expression("'XzX' ilike 'xa%x' escape 'A'")? is .Bool(false)
+    assert evaluate_expression("'a!' like 'a!!' escape '!'")? is .Bool(true)
+    assert evaluate_expression("'a%' like 'a%%' escape '%'")? is .Bool(true)
+    assert evaluate_expression("'x%🐦' like '%!%_' escape '!'")? is .Bool(true)
+    assert evaluate_expression("'abc' like 'ab%' escape ''")? is .Bool(true)
+    assert evaluate_expression("'abc' like '%' escape null")? is .Null
+    assert evaluate_expression("null not ilike '%' escape '!'")? is .Null
+    assert evaluate_expression("'abc' not like null escape '!'")? is .Null
+    assert (try evaluate_expression("'abc' like 'a%' escape '!!'")) is .Err(.Syntax)
+    assert (try evaluate_expression("'abc' like '%!' escape '!'")) is .Err(.Syntax)
+    assert (try evaluate_expression("'abc' like 'abc' escape 1")) is .Err(.Bind)
+    assert (try evaluate_expression("like_escape('abc','a%')")) is .Err(.Bind)
+}
+
+test "null safe comparisons and extrema agree on typed values" {
+    assert evaluate_expression("true is distinct from 1 = 1")? is .Bool(false)
+    assert evaluate_expression("1 is distinct from null is true")? is .Bool(true)
+    assert evaluate_expression("null is not distinct from null and false")? is .Bool(false)
+    assert evaluate_expression("1.00 is not distinct from 1")? is .Bool(true)
+    assert evaluate_expression("greatest(2, 1.50, null)")?.format() == "2.00"
+    assert evaluate_expression("least(null, 'z', 'a')")?.format() == "a"
+    assert evaluate_expression("least(null, null)")? is .Null
+}
+
+test "conditional expressions check both branches and evaluate only the selected one" {
+    assert evaluate_expression("case 2 when 2 then 4 else 'bad'::int end")? is .Int(x) && x == 4
+    assert evaluate_expression("case null when null then 7 end")? is .Null
+    assert evaluate_expression("case when null then 7 when true then 1 else 1.5 end")? is .Decimal(y) && y.to_str() == "1.0"
+    assert evaluate_expression("if(false, 'bad'::int, 42)")? is .Int(z) && z == 42
+    assert evaluate_expression("coalesce(null, 7, 'bad'::int)")? is .Int(n) && n == 7
+    assert evaluate_expression("greatest(null::double, 1)")? is .Real(m) && m == 1.0
+    assert evaluate_expression("try_cast('bad' as int)")? is .Null
+    assert evaluate_expression("true or cast('bad' as bool)")? is .Bool(true)
+    assert (try evaluate_expression("case when true then 3 else missing end")) is .Err(.Bind)
+    assert (try evaluate_expression("between(1)")) is .Err(.Bind)
+    assert (try evaluate_expression("in()")) is .Err(.Bind)
+}
+
+test "numeric operators distinguish real division and checked integer arithmetic" {
+    assert evaluate_expression("5 / 2")? is .Real(x) && x == 2.5
+    assert evaluate_expression("-5 // 2")? is .Int(n) && n == -2
+    assert (try evaluate_expression("5 // 0")) is .Err(.Invalid)
+    assert (try evaluate_expression("5 % 0")) is .Err(.Invalid)
+    assert (try evaluate_expression("5::double // 0")) is .Err(.Invalid)
+    assert evaluate_expression("5::double % 0")? is .Real(r) && r.is_nan()
+    assert evaluate_expression("-9223372036854775808 % -1")? is .Int(0)
+    assert evaluate_expression("1 / 0")? is .Real(inf) && inf.is_infinite()
+    assert evaluate_expression("'duck' || (1 + 2 * 3)")? is .Text(s) && s == "duck7"
+    assert (try evaluate_expression("9223372036854775807 + 1")) is .Err(.Invalid)
+    assert (try evaluate_expression("-(-9223372036854775808)")) is .Err(.Invalid)
+    assert (try evaluate_expression("-9223372036854775808 // -1")) is .Err(.Invalid)
+}
+
+test "fixed point literals retain their scale through arithmetic" {
+    assert evaluate_expression("0.1 + 0.20")?.format() == "0.30"
+    assert evaluate_expression("99.90 - 1.234")?.format() == "98.666"
+    assert evaluate_expression("1.20 * 2.5")?.format() == "3.000"
+    assert evaluate_expression("0.00 * 2.50")?.format() == "0.0000"
+    assert evaluate_expression("1.00 - 1.0")?.format() == "0.00"
+    assert evaluate_expression("-5.50 % 2")?.format() == "-1.50"
+    assert evaluate_expression("2 * +.50")?.format() == "1.00"
+    assert evaluate_expression("1.")? is .Decimal(d) && d.scale() == 0
+    assert evaluate_expression("1.00e+2")? is .Real(x) && x == 100.0
+    assert evaluate_expression("1.25 / 2")? is .Real(a) && a == 0.625
+    assert evaluate_expression("1.9 // 1.00")? is .Real(b) && b == 1.9
+    assert evaluate_expression("1.50 + 1e0")? is .Real(c) && c == 2.5
+    assert evaluate_expression("0.1000000000000000000000000001 + 0.1000000000000000000000000002")?.format() == "0.2000000000000000000000000003"
+}
+
+test "decimal casts round before checking precision" {
+    assert evaluate_expression("1::decimal")?.format() == "1.000"
+    assert evaluate_expression("1.50::dec(3)")?.format() == "2"
+    assert evaluate_expression("cast(-1.245 as numeric(5,2))")?.format() == "-1.25"
+    assert evaluate_expression("cast(99.994 as decimal(4,2))")?.format() == "99.99"
+    assert evaluate_expression("try_cast(99.995 as decimal(4,2))")? is .Null
+    assert evaluate_expression("try_cast('bad' as decimal(4,2))")? is .Null
+    assert evaluate_expression("null::decimal(8,3)")? is .Null
+    assert (try evaluate_expression("100::decimal(4,2)")) is .Err(.Invalid)
+    assert (try evaluate_expression("1::decimal(0)")) is .Err(.Bind)
+    assert (try evaluate_expression("1::decimal(2,3)")) is .Err(.Bind)
+    assert (try evaluate_expression("1::decimal(29,3)")) is .Err(.Unsupported)
+    assert (try evaluate_expression("1::decimal(4,)")) is .Err(.Syntax)
+}
+
+test "decimal overflow is an error instead of an implicit scale change" {
+    assert (try evaluate_expression("1.25 % 0")) is .Err(.Invalid)
+    assert (try evaluate_expression("999999999999999999999999999.9 * 99")) is .Err(.Invalid)
+    assert (try evaluate_expression("0.0000000000000000000000000001 * 0.1")) is .Err(.Unsupported)
+    assert (try evaluate_expression("12345678901234567890.0 + 0.0000000001")) is .Err(.Invalid)
+}

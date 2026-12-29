@@ -11,6 +11,7 @@ test "PyArrow empty int64 column with and without a dictionary" {
         let file = std.enc.base64_decode_vec(encoded, .Standard)?
         let meta = read_metadata_slice(file)?
         assert meta.num_rows == 0 && meta.row_groups.len() == 1
+        assert read_row_group_slice(file, meta, 0, [0])?[0].len() == 0
         let sum = sum_column_slice(file, meta, 0)?
         assert sum.count == 0 && sum.nulls == 0 && sum.sum == I128.zero()
         let stats = stats_column_slice(file, meta, 0)?
@@ -27,7 +28,13 @@ test "PyArrow unsigned dictionary sums, extrema and filters preserve the sign bi
     // Default Snappy dictionary encoding, write_statistics=False.
     let file = std.enc.base64_decode_vec(b"UEFSMRUEFRAVFEwVBBUAEgAACBz/////AQAAABUAFRIVFiwVBhUQFQYVBhwAAAAJIAIAAAADBQEDAhUEFSAVJEwVBBUAEgAAEDz//////////wEAAAAAAAAAFQAVEhUWLBUGFRAVBhUGHAAAAAkgAgAAAAMFAQMCFQQVEBUUTBUEFQASAAAIHP////8BAAAAFQAVEhUWLBUGFRAVBhUGHAAAAAkgAgAAAAMFAQMCFQQVIBUkTBUEFQASAAAQPP//////////AQAAAAAAAAAVABUSFRYsFQYVEBUGFQYcAAAACSACAAAAAwUBAwIVBBlcNQAYBnNjaGVtYRUIABUCJQIYA3UzMiUaTKwTIBIAAAAVBCUCGAN1NjQlHEysE0ASAAAAFQIlAhgDczMyABUEJQIYA3M2NAAWBhkcGUwmABwVAhk1AAYQGRgDdTMyFQIWBhZkFmwmOCYIKSwVBBUAFQIAFQAVEBUCADwpBhkmAgQAAAAmABwVBBk1AAYQGRgDdTY0FQIWBhZ0FnwmtAEmdCksFQQVABUCABUAFRAVAgA8KQYZJgIEAAAAJgAcFQIZNQAGEBkYA3MzMhUCFgYWZBZsJqACJvABKSwVBBUAFQIAFQAVEBUCADwpBhkmAgQAAAAmABwVBBk1AAYQGRgDczY0FQIWBhZ0FnwmnAMm3AIpLBUEFQAVAgAVABUQFQIAPCkGGSYCBAAAABawAxYGJggW0AMAKCBwYXJxdWV0LWNwcC1hcnJvdyB2ZXJzaW9uIDI1LjAuMRlMHAAAHAAAHAAAHAAAAGoBAABQQVIx", .Standard)?
     let meta = read_metadata_slice(file)?
+    let projected = read_row_group_slice(file, meta, 0, [1, 0, 2, 3])?
+    assert projected[0].values == .Uint64([std.u64.MAX, 0, 1])
+    assert projected[1].values == .Uint32([std.u32.MAX, 0, 1])
+    assert projected[2].values == .Int32([-1, 0, 1])
+    assert projected[3].values == .Int64([-1, 0, 1])
     for col in 0..4 {
+        assert projected[col].valid == .Some([true, false, true])
         let sum = sum_column_slice(file, meta, col)?
         assert sum.count == 2 && sum.nulls == 1
         let stats = stats_column_slice(file, meta, col)?
@@ -137,6 +144,15 @@ test "DuckDB 2.0.1 33-bit INT32 and UINT32 delta pages decode cleanly" {
     for (encoded, is_unsigned, nulls, min_i, max_i, want_sum, want_gt0) in cases {
         let file = std.enc.base64_decode_vec(encoded, .Standard)?
         let meta = read_metadata_slice(file)?
+        let projected = read_row_group_slice(file, meta, 0, [0])?
+        if is_unsigned {
+            assert projected[0].values == .Uint32([2147483648, 0, std.u32.MAX, 0])
+        } else if nulls == 1 {
+            assert projected[0].values == .Int32([std.i32.MIN, 0, std.i32.MAX, std.i32.MIN, std.i32.MAX])
+            assert projected[0].valid == .Some([true, false, true, true, true])
+        } else {
+            assert projected[0].values == .Int32([std.i32.MIN, std.i32.MAX, std.i32.MIN, std.i32.MAX])
+        }
         let stats = stats_column_slice(file, meta, 0)?
         assert stats.count == 4
         assert stats.nulls == nulls

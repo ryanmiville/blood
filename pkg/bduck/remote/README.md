@@ -1,0 +1,47 @@
+# bduck.remote
+
+Read selected Parquet row groups and columns from a trusted HTTP or HTTPS object URL.
+The application provides `http.Client`. The core `bduck` package and its SQL file readers
+have no HTTP dependency.
+
+## Load a projection into SQL
+
+This example reads the first row group of an object and registers one column in a
+database. The URL can include a presigned query string.
+
+```blood
+pub fn first_group_total(url: str) -> bduck.Batch
+    needs { http.Client, std.sys.Fs } fails { bduck.remote.Error, bduck.Error, parquet.Error } {
+    let file = bduck.remote.File.open(url)?
+    let amount = parquet.find_column(file.metadata(), "amount")?
+    let batch = file.read([0], [amount])?
+    let db = bduck.Database.memory()
+    db.register("orders", batch.to_arrow()?)?
+    db.query("SELECT sum(amount) FROM orders")?
+}
+```
+
+Group and column indices start at zero. `read` preserves the supplied order and
+duplicates. An empty group list returns an empty batch with the projected schema.
+An empty column list returns only the row count. Use `parquet.row_group_can_match`
+on the footer to skip impossible groups, then apply the exact filter to the data.
+SQL operates on the registered snapshot. Later SQL filters cannot reduce earlier downloads.
+
+## Object storage and limits
+
+- Supply the final object URL from trusted application configuration. Use an HTTPS
+  endpoint or signed GET URL for object stores. The adapter does not resolve
+  `s3://` paths, discover credentials, sign requests, or follow redirects itself.
+  Keep redirect and decompression middleware disabled. Protect signed URLs in
+  client logs and choose the client's network policy explicitly.
+- Opening issues three range GETs for the four-byte header, eight-byte trailer,
+  and bounded footer. The first response must contain a strong UTF-8 ETag.
+  Subsequent requests send `If-Match` and require the same ETag and total size.
+  Each response must return `206`, the exact byte range, identity encoding and
+  the exact body length. A changed object fails the read. Reopen it to start over.
+- Each requested column chunk is fetched separately and buffered with a response
+  limit equal to its declared length. Parquet bounds the footer and each projection.
+  The combined result must fit bduck's batch limit. Read one group per call when
+  the selected groups together exceed that budget.
+- The repository's TLS implementation is pre-alpha and unaudited. See the
+  [HTTP client guide](../../http/README.md) for provider setup and transport policies.

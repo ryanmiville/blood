@@ -1,0 +1,318 @@
+namespace bduck
+
+priv fn type_of(v: Value) -> Type {
+    match v {
+        .Null => .Null
+        .Bool(_) => .Bool
+        .Int(_) => .Int
+        .Real(_) => .Real
+        .Decimal(d) => .Decimal(d.scale())
+        .Text(_) => .Text
+    }
+}
+
+priv fn parse_type(name: str) -> Type fails { Error } {
+    match std.text.ascii_lower_str(name) {
+        "bool" | "boolean" | "logical" => .Bool
+        "int" | "integer" | "int4" | "int32" | "signed" | "integral" => .Int
+        "bigint" | "int8" | "int64" | "long" => .Int
+        "decimal" | "dec" | "numeric" => .Decimal(3)
+        "double" | "double precision" | "float8" | "float" | "real" | "float4" => .Real
+        "varchar" | "text" | "string" | "char" | "bpchar" | "nvarchar" => .Text
+        _ => fail .Unsupported("unsupported type '$name'")
+    }
+}
+
+priv fn common_type(a: Type, b: Type) -> Type {
+    if a is .Text || b is .Text { return .Text }
+    if a is .Real || b is .Real { return .Real }
+    if a is .Decimal(x) && b is .Decimal(y) { return .Decimal(std.num.max(x, y)) }
+    if a is .Decimal { return a }
+    if b is .Decimal { return b }
+    if a is .Int || b is .Int { return .Int }
+    if a is .Bool || b is .Bool { return .Bool }
+    .Null
+}
+// Comparisons coerce text to the other operand's type. A result column
+// combining text with another type instead promotes both operands to text.
+priv fn comparison_type(a: Type, b: Type) -> Type {
+    if a is .Text && !(b is .Null) { return b }
+    if b is .Text && !(a is .Null) { return a }
+    common_type(a, b)
+}
+
+priv fn truth(v: Value) -> bool fails { Error } {
+    match v {
+        .Null => false
+        .Bool(b) => b
+        .Int(i) => i != 0
+        .Real(x) => x != 0.0
+        .Decimal(d) => !d.is_zero()
+        .Text(s) => match std.text.ascii_lower_str(s) {
+            "true" | "t" | "yes" | "y" | "1" => true
+            "false" | "f" | "no" | "n" | "0" => false
+            _ => fail .Invalid("cannot cast '$s' to BOOLEAN")
+        }
+    }
+}
+
+priv fn numeric_text(s: str, radix: u8) -> str from {} fails { Error } {
+    if !s.contains("_") { return s.clone() }
+    for i in 0..s.len() {
+        if s.byte(i) != '_' { continue }
+        if i == 0 || i + 1 == s.len() { fail .Invalid("invalid numeric separator in '$s'") }
+        let before = s.byte(i - 1)
+        let after = s.byte(i + 1)
+        let valid = if radix == 16 {
+            std.text.is_ascii_hexdigit(before) && std.text.is_ascii_hexdigit(after)
+        } else {
+            std.text.is_ascii_digit(before) && std.text.is_ascii_digit(after)
+        }
+        if !valid { fail .Invalid("invalid numeric separator in '$s'") }
+    }
+    s.replace("_", "")
+}
+
+// The upper bound is exclusive because i64.MAX rounds up to 2^63 in f64.
+priv fn in_integer_range(x: f64) -> bool {
+    x >= std.i64.MIN.to_f64() && x < 9223372036854775808.0
+}
+
+priv fn decimal_scale(x: decimal.Decimal, scale: u8) -> decimal.Decimal fails { Error } {
+    x.rescale(scale, .HalfAwayFromZero) catch {
+        decimal.InvalidScale { .. } => fail .Invalid("DECIMAL scale $scale exceeds 28")
+        std.Overflow => fail .Invalid("DECIMAL out of range")
+    }
+}
+
+priv fn decimal_to_integer(x: decimal.Decimal) -> i64 fails { Error } {
+    let rounded = decimal_scale(x, 0)?
+    rounded.to_i64_trunc() catch { std.Overflow => fail .Invalid("BIGINT out of range") }
+}
+
+priv fn decimal_from_mantissa(whole: decimal.Decimal, scale: u8) -> decimal.Decimal fails { Error } {
+    decimal.Decimal.from_parts(whole.mantissa_lo(), whole.mantissa_hi(), whole.is_negative(), scale) catch {
+        decimal.InvalidScale { .. } => fail .Invalid("invalid DECIMAL scale $scale")
+    }
+}
+
+priv fn prefixed_integer(trimmed: str) -> Option<u64> fails { Error } {
+    if trimmed.starts_with("0x") || trimmed.starts_with("0X") || trimmed.starts_with("0b") || trimmed.starts_with("0B") {
+        let radix: u8 = if std.text.ascii_lower(trimmed.byte(1)) == 'x' { 16 } else { 2 }
+        let raw: view str = trimmed[2..trimmed.len()]
+        let digits = numeric_text(raw.to_owned(), radix)?
+        if digits.starts_with("-") || digits.starts_with("+") { fail .Invalid("invalid integer '$trimmed'") }
+        let value = std.num.parse_u64_radix(digits, radix) catch { _ => fail .Invalid("invalid integer '$trimmed'") }
+        return .Some(value)
+    }
+    .None
+}
+
+priv fn parse_integer(text: str) -> i64 fails { Error } {
+    let trimmed = text.trim()
+    if prefixed_integer(trimmed)? is .Some(n) {
+        if n > std.i64.MAX.to_u64() { fail .Invalid("cannot cast '$text' to BIGINT") }
+        return n.to_i64()
+    }
+    let s = numeric_text(trimmed, 10)?
+    let parsed: Option<i64> = try std.num.parse_i64(s)
+    if parsed is .Some(i) { return i }
+    decimal_to_integer(parse_decimal(s, 0)?)?
+}
+
+priv fn parse_decimal(s: str, scale: u8) -> decimal.Decimal fails { Error } {
+    let d = decimal.Decimal.parse_exact(s) catch {
+        decimal.Inexact => return round_decimal_text(s, scale)?
+        std.Malformed { .. } => fail .Invalid("cannot cast '$s' to DECIMAL")
+        std.Overflow => fail .Invalid("DECIMAL out of range")
+    }
+    decimal_scale(d, scale)?
+}
+
+// The standard parser validated the syntax but the input exceeds its
+// precision. Shift the decimal point before rounding so an intermediate
+// rounding at scale 28 cannot turn an almost-half into a tie.
+priv fn round_decimal_text(s: str, scale: u8) -> decimal.Decimal fails { Error } {
+    let end = std.num.min(s.find("e") ?? s.len(), s.find("E") ?? s.len())
+    let exponent: i64 = if end == s.len() { 0 } else {
+        std.num.parse_i64(s[end + 1..s.len()]) catch { _ => fail .Invalid("DECIMAL exponent out of range") }
+    }
+    let point = (s.find(".") ?? end).to_i64().saturating_add(exponent).saturating_add(scale.to_i64())
+    let sign: i64 = if s.starts_with("-") || s.starts_with("+") { 1 } else { 0 }
+    if point < sign { return decimal_scale(decimal.Decimal.ZERO, scale)? }
+    let mantissa: view str = s[0..end]
+    let digits = mantissa.to_owned().replace(".", "")
+    let at = point.to_u64()
+    if at > digits.len() { fail .Invalid("DECIMAL out of range") }
+    let whole = if point == sign { decimal.Decimal.ZERO } else {
+        decimal.Decimal.parse(digits[0..at]) catch { _ => fail .Invalid("DECIMAL out of range") }
+    }
+    if at < digits.len() && digits.byte(at) >= '5' {
+        let step = if s.starts_with("-") { decimal.Decimal.NEG_ONE } else { decimal.Decimal.ONE }
+        whole = whole.add_with(step, .HalfAwayFromZero) catch { _ => fail .Invalid("DECIMAL out of range") }
+    }
+    decimal_from_mantissa(whole, scale)?
+}
+
+priv fn decimal_from_real(x: f64, scale: u8) -> decimal.Decimal fails { Error } {
+    // DuckDB rounds the scaled binary value, so 1.005::DOUBLE becomes
+    // 1.00 at scale two, while the exact decimal 1.005 rounds to 1.01.
+    let scaled = (x * 10.0f64.pow(scale.to_f64())).round()
+    if !scaled.is_finite() { fail .Invalid("DECIMAL out of range") }
+    if in_integer_range(scaled) {
+        return decimal.Decimal.from_i64_scale(scaled.to_i64(), scale) catch { _ => fail .Invalid("invalid DECIMAL scale $scale") }
+    }
+    let digits = ""
+    std.text.push_f64(mut digits, scaled, 0)
+    let whole = decimal.Decimal.parse(digits) catch { _ => fail .Invalid("DECIMAL out of range") }
+    decimal_from_mantissa(whole, scale)?
+}
+
+priv fn cast_decimal(v: Value, scale: u8) -> decimal.Decimal fails { Error } {
+    match v {
+        .Null => fail .Invalid("cannot convert NULL to a decimal value")
+        .Bool(b) => decimal_scale(if b { decimal.Decimal.ONE } else { decimal.Decimal.ZERO }, scale)?
+        .Int(i) => decimal_scale(decimal.Decimal.from_i64(i), scale)?
+        .Real(x) => decimal_from_real(x, scale)?
+        .Decimal(d) => decimal_scale(d, scale)?
+        .Text(s) => parse_decimal(numeric_text(s.trim(), 10)?, scale)?
+    }
+}
+
+/// Convert a non-NULL value to an unsigned 64-bit integer. Floating-point
+/// ties round to even. Decimal and text ties round away from zero.
+pub fn Value.to_u64(v: Value) -> u64 fails { Error } {
+    if v is .Int(n) {
+        if n < 0 { fail .Invalid("UBIGINT out of range") }
+        return n.to_u64()
+    }
+    if v is .Real(x) {
+        let n = x.round_ties_even()
+        if n >= 0.0 && n < 18446744073709551616.0 { return n.to_u64() }
+        fail .Invalid("UBIGINT out of range")
+    }
+    if v is .Text(s) {
+        let text = s.trim()
+        if prefixed_integer(text)? is .Some(n) { return n }
+        if text.starts_with("-") && text != "-0" { fail .Invalid("cannot cast '$s' to UBIGINT") }
+    }
+    let rounded = cast_decimal(v, 0)?
+    rounded.to_u64_trunc() catch { std.Overflow => fail .Invalid("UBIGINT out of range") }
+}
+
+/// Apply SQL CAST conversion, preserving NULL for every destination type.
+pub fn cast(v: Value, ty: Type) -> Value fails { Error } {
+    if v is .Null { return .Null }
+    if ty is .Null { fail .Invalid("cannot cast a non-NULL value to NULL") }
+    if ty is .Bool { return .Bool(truth(v)?) }
+    if ty is .Text { return .Text(v.format()) }
+    if ty is .Decimal(scale) { return .Decimal(cast_decimal(v, scale)?) }
+    match v {
+        .Null => .Null
+        .Bool(b) => {
+            let i: i64 = if b { 1 } else { 0 }
+            if ty is .Int { .Int(i) } else { .Real(i.to_f64()) }
+        }
+        .Int(i) => if ty is .Int { .Int(i) } else { .Real(i.to_f64()) }
+        .Real(x) => {
+            if ty is .Real { return .Real(x) }
+            let rounded = x.round_ties_even()
+            if !in_integer_range(rounded) { fail .Invalid("BIGINT out of range") }
+            .Int(rounded.to_i64())
+        }
+        .Decimal(d) => if ty is .Int { .Int(decimal_to_integer(d)?) } else { .Real(d.to_f64()) }
+        .Text(s) => {
+            if ty is .Int { return .Int(parse_integer(s)?) }
+            let x = std.num.parse_f64(numeric_text(s.trim(), 10)?) catch { _ => fail .Invalid("cannot cast '$s' to DOUBLE") }
+            .Real(x)
+        }
+    }
+}
+
+// Decimal.cmp compares unaligned mantissas without overflowing. Only text
+// needs to be rounded to the other operand's scale.
+priv fn comparison_decimal(v: Value, scale: u8) -> decimal.Decimal fails { Error } {
+    if v is .Decimal(d) { return d }
+    cast_decimal(v, if v is .Text { scale } else { 0 })?
+}
+
+// SQL predicates handle unknowns before comparing. Sorting and grouping
+// use a total order with NULL last and every NaN equal to every other NaN.
+priv fn compare(a: Value, b: Value) -> Ordering fails { Error } {
+    if a is .Null { return if b is .Null { .Equal } else { .Greater } }
+    if b is .Null { return .Less }
+    if a is .Text(x) && b is .Text(y) { return x.cmp(y) }
+    let ty = comparison_type(type_of(a), type_of(b))
+    if ty is .Decimal(scale) {
+        return comparison_decimal(a, scale)?.cmp(comparison_decimal(b, scale)?)
+    }
+    let left = cast(a, ty)?
+    let right = cast(b, ty)?
+    if left is .Bool(x) && right is .Bool(y) { return x.cmp(y) }
+    if left is .Int(x) && right is .Int(y) { return x.cmp(y) }
+    if left is .Real(x) && right is .Real(y) { return x.cmp(y) }
+    fail .Invalid("incompatible comparison")
+}
+
+// Short lengths occupy the ASCII control range, disjoint from every
+// type tag. Append the payload directly to composite keys.
+priv fn append_text_key(mut encoded: str, s: str) {
+    if s.len() < 32 {
+        std.text.push_scalar(mut encoded, s.len().to_u32())
+    } else {
+        encoded.push("s${s.len()}:")
+    }
+    encoded.push(s)
+}
+
+// Each key is self-delimiting, including text with embedded separators.
+// Integral doubles share the integer encoding, including both signed zeros.
+priv fn key(v: Value) -> str {
+    match v {
+        .Null => "n"
+        .Bool(b) => if b { "t" } else { "f" }
+        .Int(i) => "i$i:"
+        .Decimal(d) => {
+            let normalized = d.normalize()
+            if normalized.scale() == 0 {
+                let i: Option<i64> = try normalized.to_i64_trunc()
+                if i is .Some(value) { return "i$value:" }
+            }
+            "d${normalized.to_str()}:"
+        }
+        .Real(x) => {
+            if x.is_nan() { return "q" }
+            if in_integer_range(x) && x == x.trunc() { return "i${x.to_i64()}:" }
+            "r${x.to_bits()}:"
+        }
+        .Text(s) => {
+            let encoded = ""
+            append_text_key(mut encoded, s)
+            encoded
+        }
+    }
+}
+
+priv fn format_real(x: f64) -> str {
+    if x.is_nan() { return "nan" }
+    let text = ""
+    std.text.push_f64_shortest(mut text, x)
+    let at = text.find("e") ?? text.len()
+    if at == text.len() { return text }
+    let exponent = text[at + 1..text.len()]
+    if !exponent.starts_with("-") { return "${text[0..at]}e+$exponent" }
+    if exponent.len() == 2 { return "${text[0..at]}e-0${exponent[1..2]}" }
+    text
+}
+
+/// The SQL display text for one value, with NULL written as `NULL`.
+pub fn Value.format(v: Value) -> str {
+    match v {
+        .Null => "NULL"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Int(i) => "$i"
+        .Real(x) => format_real(x)
+        .Decimal(d) => d.to_str()
+        .Text(s) => s.clone()
+    }
+}

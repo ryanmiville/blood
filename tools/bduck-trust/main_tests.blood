@@ -1,0 +1,61 @@
+namespace bduck_trust
+
+test "the two CLIs receive identical SQL as one argument" {
+    let sql = "SELECT 1, NULL;"
+    let candidate = command("bduck", sql, [])
+    let oracle = reference("duckdb", sql)
+    assert candidate.args == [":memory:", sql.clone()]
+    assert oracle.args == [
+        "-no-agent", "-no-init", "-batch", "-bail", "-list", "-noheader", "-separator", "\t", "-nullvalue", "NULL",
+        ":memory:", sql,
+    ]
+}
+
+test "a failed or incomplete capture cannot pass as an empty result" {
+    let output = std.sys.BytesOutput { status: .Code { code: 0 }, stdout: [] }
+    assert rows("bduck", output)? == ""
+    output.truncated = true
+    assert (try rows("bduck", output)).is_err()
+    output.truncated = false
+    output.timed_out = true
+    assert (try rows("bduck", output)).is_err()
+    output.timed_out = false
+    output.status = .Code { code: 1 }
+    assert (try rows("bduck", output)).is_err()
+    output.status = .Code { code: 0 }
+    output.stdout = [255]
+    assert (try rows("bduck", output)).is_err()
+}
+
+test "row comparison preserves order, multiplicity, nulls and delimiters" {
+    let expected = "1\tNULL\n2\t3\n"
+    check(expected, expected, "bduck")?
+    assert (try check(expected, "2\t3\n1\tNULL\n", "bduck")).is_err()
+    assert (try check(expected, "1\tNULL\n2\t3\n2\t3\n", "bduck")).is_err()
+    assert (try check(expected, "1\t\n2\t3\n", "bduck")).is_err()
+    assert (try check(expected, "1\tNULL\n2\t3", "bduck")).is_err()
+}
+
+test "every group selects a nonempty disjoint subset of all workloads" {
+    let groups: Vec<Group> = [.Range, .Aggregate, .Filter, .Join, .Order, .Parquet]
+    let count: u64 = 0
+    for group in groups {
+        let queries = workloads(group, "numbers.parquet")
+        assert !queries.is_empty()
+        for query in queries { assert query.group == group }
+        count += queries.len()
+    }
+    assert count == workloads(.All, "numbers.parquet").len()
+}
+
+test "the fixture and both Parquet readers escape a quote in the temporary path" {
+    let path = "/tmp/o'neil/numbers.parquet"
+    let quoted = "'/tmp/o''neil/numbers.parquet'"
+    assert fixture(path).contains(quoted)
+    for query in workloads(.Parquet, path) { assert query.sql.contains(quoted) }
+}
+
+test "median timing excludes a single slow run" {
+    let samples: Vec<f64> = [9.0, 2.0, 2.0, 1.0, 5.0, 3.0]
+    assert median_ms(mut samples) == "2.500"
+}

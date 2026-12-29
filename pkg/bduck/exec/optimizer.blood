@@ -1,0 +1,213 @@
+namespace bduck
+
+/// Track each original slot as joins combine the inputs in a different order.
+@derive(Copy)
+priv struct Join.Slot {
+    priv input: u64,
+    priv column: u64,
+}
+
+@derive(Copy)
+priv struct Join.Reference {
+    priv node: u64,
+    priv slot: u64,
+}
+
+priv struct Join.Predicate {
+    priv id: u64,
+    priv columns: Vec<Join.Reference> = [],
+    priv equi: bool,
+    priv applied: bool = false,
+}
+
+@derive(Copy, Eq)
+priv struct Join.Step {
+    priv left: u64,
+    priv right: u64,
+}
+
+priv fn collect_references(nodes: [Expr], id: u64, mut columns: Vec<Join.Reference>) {
+    if nodes[id].kind is .Column {
+        columns.push(Join.Reference { node: id, slot: nodes[id].args[0] })
+        return
+    }
+    for child in nodes[id].args { collect_references(nodes, child, mut columns) }
+}
+
+/// Equal endpoints identify a local filter. A predicate requiring more than
+/// two current inputs stays pending until some of those inputs have joined.
+priv fn available_step(term: Join.Predicate, slots: [Join.Slot]) -> Option<Join.Step> {
+    if term.applied { return .None }
+    if term.columns.is_empty() { return .Some(Join.Step { left: 0, right: 0 }) }
+    let a = slots[term.columns[0].slot].input
+    let b = a
+    for ref in term.columns {
+        let input = slots[ref.slot].input
+        if input == a || input == b { continue }
+        if b != a { return .None }
+        b = input
+    }
+    .Some(Join.Step { left: std.num.min(a, b), right: std.num.max(a, b) })
+}
+
+/// Prefer a hash edge, then any available predicate, then a Cartesian product.
+/// Use observed row counts after each filter and join to break ties.
+priv fn choose_step(inputs: [Batch], active: [u64], terms: [Join.Predicate], slots: [Join.Slot]) -> Join.Step {
+    let best = Join.Step { left: active[0], right: active[1] }
+    let rank: u64 = 0
+    for term in terms {
+        let .Some(step) = available_step(term, slots) else { continue }
+        let priority: u64 = if term.equi { 2 } else { 1 }
+        if priority < rank { continue }
+        if priority == rank && inputs[step.left].rows * inputs[step.right].rows
+            >= inputs[best.left].rows * inputs[best.right].rows { continue }
+        rank = priority
+        best = step
+    }
+    best
+}
+
+priv fn conjunction(mut nodes: Vec<Expr>, ids: [u64]) -> u64 {
+    if ids.len() == 1 { return ids[0] }
+    let mid = ids.len() / 2
+    let a = conjunction(mut nodes, ids[0..mid])
+    let b = conjunction(mut nodes, ids[mid..ids.len()])
+    let id = nodes.len()
+    nodes.push(Expr { kind: .Binary, name: "and", args: [a, b] })
+    id
+}
+
+priv fn step_filter(mut nodes: Vec<Expr>, mut terms: Vec<Join.Predicate>, slots: [Join.Slot], step: Join.Step, width: u64) -> Option<u64> {
+    let ids: Vec<u64> = []
+    for term in mut terms {
+        if available_step(term, slots) != .Some(step) { continue }
+        term.applied = true
+        for ref in term.columns {
+            let slot = slots[ref.slot]
+            let offset = if slot.input == step.left { 0 } else { width }
+            nodes[ref.node].args[0] = slot.column + offset
+        }
+        ids.push(term.id)
+    }
+    if ids.is_empty() { return .None }
+    .Some(conjunction(mut nodes, ids))
+}
+
+priv fn restore_filter(mut nodes: Vec<Expr>, terms: [Join.Predicate], original: u64) {
+    nodes.truncate(original)
+    for term in terms {
+        for ref in term.columns { nodes[ref.node].args[0] = ref.slot }
+    }
+}
+
+/// Derive a necessary single-input filter. An AND can lose either arm, but
+/// an OR needs a constraint in both arms. The original OR still checks pairs.
+priv fn input_filter(mut nodes: Vec<Expr>, id: u64, input: u64, slots: [Join.Slot], schema: Batch) -> Option<u64> {
+    if nodes[id].kind != .Binary { return .None }
+    let a = nodes[id].args[0]
+    let b = nodes[id].args[1]
+    if nodes[id].name == "=" {
+        let col = if nodes[a].kind == .Column { a } else { b }
+        let literal = if col == a { b } else { a }
+        if nodes[col].kind != .Column || nodes[literal].kind != .Literal { return .None }
+        let slot = nodes[col].args[0]
+        // A guard in the full predicate may suppress a failing conversion.
+        if slots[slot].input != input || type_of(nodes[literal].value) != schema.columns[slot].ty { return .None }
+        return .Some(id)
+    }
+    let either = nodes[id].name == "or"
+    if !either && nodes[id].name != "and" { return .None }
+    let lhs = input_filter(mut nodes, a, input, slots, schema)
+    if either && lhs.is_none() { return .None }
+    let rhs = input_filter(mut nodes, b, input, slots, schema)
+    let .Some(i) = lhs else { return rhs }
+    let .Some(j) = rhs else { return if either { .None } else { lhs } }
+    if same_expr(nodes, i, j) { return lhs }
+    let name = nodes[id].name.clone()
+    let result = nodes.len()
+    nodes.push(Expr { kind: .Binary, name: move name, args: [i, j] })
+    .Some(result)
+}
+
+priv fn optimized_joins(mut nodes: Vec<Expr>, mut q: Query, move inputs: Vec<Batch>, params: [Value], options: Options = Options {}) -> Batch needs { std.sys.Fs } fails { Error } {
+    let schema = Batch {}
+    let slots: Vec<Join.Slot> = []
+    let active: Vec<u64> = []
+    for i in 0..inputs.len() {
+        active.push(i)
+        let part = empty_like(inputs[i])
+        for column in 0..part.columns.len() { slots.push(Join.Slot { input: i, column }) }
+        schema.columns.append_move(move part.columns)
+    }
+
+    // Bind against the complete namespace before any columns can disappear.
+    if q.receiver is .Some(receiver) {
+        prepare_correlation(mut nodes, mut q, receiver, schema, params)?
+    }
+    let ids: Vec<u64> = []
+    if q.filter is .Some(root) {
+        let _ = infer(nodes, root, schema, params)?
+        bind_expr(mut nodes, root, schema)?
+        conjuncts(nodes, root, mut ids)
+    }
+    let original = nodes.len()
+    let terms: Vec<Join.Predicate> = []
+    for id in ids {
+        let term = Join.Predicate { id, equi: equates_columns(nodes, id) }
+        collect_references(nodes, id, mut term.columns)
+        if nodes[id].kind == .Binary && nodes[id].name == "or" {
+            let sources: Set<u64> = Set.new()
+            for ref in term.columns { let _ = sources.insert(slots[ref.slot].input) }
+            if sources.len() > 1 {
+                for i in sources.items_view() {
+                    let .Some(filter) = input_filter(mut nodes, id, i, slots, schema) else { continue }
+                    let local = Join.Predicate { id: filter, equi: false }
+                    collect_references(nodes, filter, mut local.columns)
+                    terms.push(move local)
+                }
+            }
+        }
+        terms.push(move term)
+    }
+    defer restore_filter(mut nodes, terms, original)
+    for i in active {
+        let local = Join.Step { left: i, right: i }
+        if step_filter(mut nodes, mut terms, slots, local, 0) is .Some(filter) {
+            let rows = select_rows(nodes, filter, inputs[i], params)?
+            if rows.len() != inputs[i].rows {
+                // select_rows returns increasing indices. Swapping each value
+                // into its final slot preserves order and avoids text copies.
+                for col in mut inputs[i].columns {
+                    for j in 0..rows.len() { col.values.swap(j, rows[j]) }
+                    col.values.truncate(rows.len())
+                }
+                inputs[i].rows = rows.len()
+            }
+        }
+        if inputs[i].rows == 0 { return schema }
+    }
+    while active.len() > 1 {
+        active.sort_by { a, b => inputs[a].rows.cmp(inputs[b].rows) }
+        let step = choose_step(inputs, active, terms, slots)
+        let width = inputs[step.left].columns.len()
+        let on = step_filter(mut nodes, mut terms, slots, step, width)
+        let join: Join = if on.is_some() { .Inner } else { .Cross }
+        let left = std.mem.replace(mut inputs[step.left], Batch {})
+        let right = std.mem.replace(mut inputs[step.right], Batch {})
+        inputs[step.left] = join_batches(nodes, Source { join, on }, left, right, params, options)?
+        if inputs[step.left].rows == 0 { return schema }
+        for slot in mut slots {
+            if slot.input == step.right {
+                slot.input = step.left
+                slot.column += width
+            }
+        }
+        active.retain { i => i != step.right }
+    }
+    let result = std.mem.replace(mut inputs[active[0]], Batch {})
+    schema.rows = result.rows
+    for i in 0..slots.len() {
+        schema.columns[i].values = std.mem.take(mut result.columns[slots[i].column].values)
+    }
+    schema
+}

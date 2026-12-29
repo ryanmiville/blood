@@ -1,0 +1,175 @@
+namespace bduck
+
+@derive(Eq, Show)
+pub enum Error { Syntax(str), Bind(str), Unsupported(str), Invalid(str), Io(str), Limit(str) }
+
+@derive(Show)
+pub enum Value { Null, Bool(bool), Int(i64), Real(f64), Decimal(decimal.Decimal), Text(str) }
+
+@derive(Copy, Eq, Show)
+pub enum Type { Null, Bool, Int, Real, Decimal(u8), Text }
+
+pub struct Column {
+    pub name: str,
+    pub qualifier: str = "",
+    pub ty: Type,
+    /// Declared decimal width, when the column has a fixed schema.
+    pub precision: Option<u8> = .None,
+    pub values: Vec<Value> = [],
+}
+
+pub struct Batch {
+    pub columns: Vec<Column> = [],
+    pub rows: u64 = 0,
+    pub changed: u64 = 0,
+}
+
+priv struct Parser {
+    priv tokens: Vec<Token>,
+    priv at: u64 = 0,
+    priv nodes: Vec<Expr> = [],
+    priv queries: Vec<Query> = [],
+    priv subqueries: Vec<Vec<Subquery>> = [],
+    priv params: u64 = 0,
+    priv depth: u64 = 0,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Kind { Literal, Column, Star, Param, Unary, Binary, Call, Cast, Case }
+
+priv struct Expr {
+    priv kind: Kind,
+    priv height: u64 = 1,
+    priv scale: Option<u8> = .None,
+    priv precision: Option<u8> = .None,
+    priv name: str = "",
+    priv qualifier: str = "",
+    priv value: Value = .Null,
+    priv args: Vec<u64> = [],
+    priv distinct: bool = false,
+    // FILTER is the final child so the usual depth, column and binding
+    // walks also visit its predicate. call_arity excludes that child.
+    priv filtered: bool = false,
+    priv window: Option<Window> = .None,
+    priv members: Option<Box<Membership>> = .None,
+    priv probe: Option<Box<Probe>> = .None,
+}
+
+priv fn call_arity(expr: Expr) -> u64 {
+    if expr.filtered { expr.args.len() - 1 } else { expr.args.len() }
+}
+
+priv struct Window {
+    priv partition: Vec<u64> = [],
+    priv order: Vec<Sort> = [],
+    priv frame: Option<WindowFrame> = .None,
+}
+
+@derive(Copy, Eq)
+priv enum RowBound { UnboundedPreceding, Preceding(u64), Current, Following(u64), UnboundedFollowing }
+
+@derive(Copy, Eq)
+priv enum FrameUnit { Rows, Range, Groups }
+
+@derive(Copy)
+priv struct WindowFrame {
+    priv unit: FrameUnit,
+    priv start: RowBound,
+    priv end: RowBound,
+}
+
+/// Only finite offsets refer to expression nodes.
+priv fn frame_offsets(window: Window) -> Vec<u64> {
+    let offsets: Vec<u64> = []
+    if window.frame is .Some(frame) {
+        for bound in [frame.start, frame.end] {
+            if bound is .Preceding(id) | .Following(id) { offsets.push(id) }
+        }
+    }
+    offsets
+}
+
+@derive(Copy)
+priv struct Sort {
+    priv id: u64,
+    priv desc: bool = false,
+    priv nulls_first: bool = false,
+}
+
+priv struct Query {
+    priv receiver: Option<Subquery> = .None,
+    priv subqueries: Vec<Subquery> = [],
+    priv items: Vec<Item> = [],
+    priv distinct: bool = false,
+    priv sources: Vec<Source> = [],
+    priv filter: Option<u64> = .None,
+    priv groups: Vec<u64> = [],
+    priv group_all: bool = false,
+    priv having: Option<u64> = .None,
+    priv order: Vec<Sort> = [],
+    priv limit: Option<u64> = .None,
+    priv offset: u64 = 0,
+    priv ctes: Vec<Cte> = [],
+    priv compound: Option<SetOperation> = .None,
+}
+
+@derive(Copy, Eq)
+priv enum SetKind { Union, Intersect, Except }
+
+@derive(Copy)
+priv struct SetOperation {
+    priv kind: SetKind,
+    priv all: bool,
+    priv right: u64,
+}
+
+priv fn set_name(kind: SetKind) -> str {
+    match kind {
+        .Union => "UNION",
+        .Intersect => "INTERSECT",
+        .Except => "EXCEPT",
+    }
+}
+
+priv struct Cte {
+    priv name: str,
+    priv query: u64,
+    priv columns: Vec<str> = [],
+}
+
+priv struct Item {
+    priv id: u64,
+    priv alias: str = "",
+}
+
+@derive(Copy, Eq, Show)
+priv enum Join { Cross, Inner, Left, Right, Full, Semi, Anti }
+
+priv struct Source {
+    priv values: Vec<Vec<u64>> = [],
+    priv name: str = "",
+    priv alias: str = "",
+    priv columns: Vec<str> = [],
+    priv args: Vec<u64> = [],
+    priv query: Option<u64> = .None,
+    priv join: Join = .Cross,
+    priv on: Option<u64> = .None,
+    priv using: Vec<str> = [],
+    priv function: bool = false,
+}
+
+pub struct Options {
+    /// Maximum rows per sort run. Zero keeps all sort keys in memory.
+    pub sort_rows: u64 = 0,
+    /// Maximum resident row count per hash join index or match vector.
+    /// Zero keeps join state in memory. Inputs and results remain resident.
+    pub join_rows: u64 = 0,
+    /// Maximum filtered rows per sort run for GROUP BY and DISTINCT aggregates.
+    /// Zero keeps grouping in memory. Larger inputs use scratch space for
+    /// 24 bytes per input row plus one byte per row per DISTINCT reduction.
+    /// Input and result batches, merge buffers, and one group's accumulators
+    /// (including strings and quantile samples) remain resident.
+    pub group_rows: u64 = 0,
+    /// Existing directory for external sorts, hash joins and grouping.
+    pub scratch: str = "",
+}

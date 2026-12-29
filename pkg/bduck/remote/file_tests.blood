@@ -1,0 +1,165 @@
+namespace bduck.remote
+
+priv const OBJECT_URL: str = "https://example.test/orders.parquet?version=5"
+priv const TAG: str = "\"release-5\""
+
+// Stub routes match URLs, so select the next response before forwarding each
+// request. The underlying stub still owns body chunking and handle lifetimes.
+priv layer Replies(move replies: Vec<http.StubReply>): http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        http.ClientStubCtrl.set_default_reply(replies.get_cloned(http.ClientStubCtrl.request_count()))
+        http.Client.open(req)?
+    }
+    ..
+}
+
+priv fn reply(file: [u8], start: u64, len: u64) -> http.StubReply fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Range", "bytes $start-${start + len - 1}/${file.len()}")?
+    headers.set("ETag", TAG)?
+    headers.set("Content-Length", "$len")?
+    .Ok { status: 206, headers: move headers, body: file[start..start + len].to_vec() }
+}
+
+test "opening a signed URL reads only framing and footer, then projects selected chunks into SQL" {
+    let writer = parquet.Writer.new([
+        parquet.Field { name: "unused", column_type: .Binary },
+        parquet.Field { name: "amount", column_type: .Int64, nullable: true },
+    ], parquet.Writer.Options { dictionary: false })?
+    let file: Vec<u8> = []
+    for v in [1i64, 9i64] {
+        writer.write_row_group([
+            parquet.Column { values: .Binary([[1u8], [2u8]]) },
+            parquet.Column { values: .Int64([v, 0]), valid: .Some([true, false]) },
+        ], mut file)?
+    }
+    writer.finish(mut file)?
+    let footer = std.bytes.load_u32_le(file, file.len() - 8).to_u64()
+    let meta = parquet.read_metadata_slice(file)?
+    let .Some(cm) = meta.row_groups[1].columns[1].meta_data else { assert false }
+    let at = cm.data_page_offset.to_u64()
+    let len = cm.total_compressed_size.to_u64()
+    let replies: Vec<http.StubReply> = [
+        reply(file, 0, 4)?,
+        reply(file, file.len() - 8, 8)?,
+        reply(file, file.len() - 8 - footer, footer)?,
+        reply(file, at, len)?,
+        .Ok { status: 412 },
+    ]
+    provide { http.Client.Stub(http.ClientStubConfig { chunk_size: 3 }), Replies(move replies), std.sys.MemFs } {
+        let remote = File.open(OBJECT_URL)?
+        assert remote.metadata().row_groups.len() == 2
+        let column = parquet.find_column(remote.metadata(), "amount")?
+        let empty = remote.read([], [column])?
+        assert empty.rows == 0
+        assert empty.columns[0].name == "amount"
+        assert remote.read([1], [])?.rows == 2
+        let bad_group = try {
+            let _ = remote.read([0, 2], [column])?
+            false
+        } catch {
+            bduck.Error.Bind => true,
+            _ => ?,
+        }
+        assert bad_group
+        assert http.ClientStubCtrl.request_count() == 3
+        let batch = remote.read([1], [column])?
+        assert batch.rows == 2
+        assert batch.columns[0].values[0] is .Int(x) && x == 9
+        assert batch.columns[0].values[1] is .Null
+        let db = bduck.Database.memory()
+        db.register("orders", batch.to_arrow()?)?
+        let result = db.query("SELECT sum(amount) FROM orders")?
+        assert result.columns[0].values[0] is .Int(x) && x == 9
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 4
+        for i in 0..requests.len() {
+            assert requests[i].url == OBJECT_URL
+            assert requests[i].method == .Get
+            assert requests[i].headers.get("Accept-Encoding") == .Some("identity")
+            if i == 0 { assert !requests[i].headers.contains("If-Match") }
+            else { assert requests[i].headers.get("If-Match") == .Some(TAG) }
+        }
+        assert requests[0].headers.get("Range") == .Some("bytes=0-3")
+        assert requests[3].headers.get("Range") == .Some("bytes=$at-${at + len - 1}")
+        assert requests[3].max_response_bytes == len
+        let changed = try {
+            let _ = remote.read([0], [column])?
+            false
+        } catch {
+            Error.Changed => true,
+            _ => ?,
+        }
+        assert changed
+        assert http.ClientStubCtrl.request_count() == 5
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+priv fn check_rejection(move reply: http.StubReply, expected: Error) {
+    provide { http.Client.Stub(http.ClientStubConfig { default_reply: .Some(move reply) }) } {
+        let entity = Entity { size: 100, etag: TAG }
+        assert (try read_range(entity, OBJECT_URL, 0, 4)) is .Err(e) && e == expected
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "range requests reject mismatched versions, byte positions, sizes and encodings" {
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Range", "bytes 0-3/100")?
+    headers.set("ETag", TAG)?
+    let body = std.bytes.of_str("PAR1")
+    check_rejection(.Ok { status: 200, headers: headers.clone(), body: body.clone() }, .Status(200))
+    check_rejection(.Ok { status: 412 }, .Changed)
+    check_rejection(.Ok { status: 206, headers: headers.clone(), body: std.bytes.of_str("PAR") }, .InvalidLength)
+    check_rejection(.Ok { status: 206, headers: headers.clone(), body: std.bytes.of_str("PAR12") }, .InvalidLength)
+    for (name, raw, error) in [
+        ("Content-Range", "bytes 0-3/101", Error.Changed),
+        ("Content-Range", "bytes 0-3/*", Error.InvalidRange),
+        ("Content-Range", "bytes 1-4/100", Error.InvalidRange),
+        ("Content-Range", "bytes 0-3/18446744073709551616", Error.InvalidRange),
+        ("Content-Length", "5", Error.InvalidLength),
+        ("Content-Encoding", "gzip", Error.Encoded),
+        ("ETag", "\"release-6\"", Error.Changed),
+    ] {
+        let changed = headers.clone()
+        changed.set(name, raw)?
+        check_rejection(.Ok { status: 206, headers: move changed, body: body.clone() }, error)
+    }
+    headers.append("Content-Range", "bytes 0-3/100")?
+    check_rejection(.Ok { status: 206, headers: move headers, body: move body }, .InvalidHeader)
+}
+
+test "a remote file requires a strong ETag before any subsequent request" {
+    for tag in ["", "W/\"abc\"", "*", "\"a\", \"b\""] {
+        let headers = http.ClientHeaders.new()
+        headers.set("Content-Range", "bytes 0-3/100")?
+        if !tag.is_empty() { headers.set("ETag", tag)? }
+        let reply = http.StubReply.Ok { status: 206, headers: move headers, body: std.bytes.of_str("PAR1") }
+        provide { http.Client.Stub(http.ClientStubConfig { default_reply: .Some(move reply) }) } {
+            assert (try fetch(OBJECT_URL, 0, 4, .None)) is .Err(.MissingValidator)
+            assert http.ClientStubCtrl.request_count() == 1
+            assert http.ClientStubCtrl.open_body_count() == 0
+        }
+    }
+}
+
+test "invalid URLs and out of bounds ranges cause no HTTP requests" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        for url in ["s3://bucket/file", "file:///private", "https://user@example.test/path", "https://example.test/path#id"] {
+            let rejected = try {
+                let _ = File.open(url)?
+                false
+            } catch {
+                Error.InvalidUrl => true,
+                _ => ?,
+            }
+            assert rejected
+        }
+        let entity = Entity { size: 100, etag: TAG }
+        assert (try read_range(entity, OBJECT_URL, 90, std.u64.MAX)) is .Err(.InvalidRange)
+        assert (try read_range(entity, OBJECT_URL, std.u64.MAX, 4)) is .Err(.InvalidRange)
+        assert read_range(entity, OBJECT_URL, 100, 0)?.is_empty()
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}

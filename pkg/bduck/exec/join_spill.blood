@@ -1,0 +1,73 @@
+namespace bduck
+
+// Disk hash table layout: N partition heads, N chain links (u64, one
+// based, zero = end), then the match flags needed by outer/semi joins.
+// A row's link lives at its own build ordinal, so a skewed partition
+// never needs to fit in memory. The input batches remain the key store.
+priv fn partition_offset(encoded: JoinValue, n: u64) -> u64 {
+    (encoded.hash() % n) * 8
+}
+
+priv fn read_link(fd: std.os.Fd, at: u64, n: u64) -> Option<u64> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let raw = std.sys.Fs.read_exact_at(fd, at, 8)?
+    let link = std.bytes.load_u64_le(raw, 0)
+    if link == 0 { return .None }
+    if link > n { fail Error.Io("Invalid hash join scratch link") }
+    .Some(link - 1)
+}
+
+priv fn write_link(fd: std.os.Fd, at: u64, row: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(row + 1)
+    let _ = std.sys.Fs.write_at(fd, at, bytes)?
+}
+
+priv fn build_partitions(fd: std.os.Fd, keys: [JoinKey], build: Batch, build_left: bool, left_flags: u64, right_flags: u64)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let n = build.rows
+    if n > std.sys.MAX_FILE_LEN / 16 || left_flags > std.sys.MAX_FILE_LEN - n * 16
+        || right_flags > std.sys.MAX_FILE_LEN - n * 16 - left_flags {
+        fail Error.Limit("Hash join exceeds the scratch file size limit")
+    }
+    // The newly created file reads as zeros after extension.
+    std.sys.Fs.truncate(fd, n * 16 + left_flags + right_flags)?
+    for reverse in 0..n {
+        let row = n - 1 - reverse
+        let .Some(encoded) = join_key(keys, build, if build_left { .Left } else { .Right }, row)? else { continue }
+        let at = partition_offset(encoded, n)
+        if read_link(fd, at, n)? is .Some(next) {
+            write_link(fd, (n + row) * 8, next)?
+        }
+        write_link(fd, at, row)?
+    }
+}
+
+priv fn next_link(fd: std.os.Fd, n: u64, row: u64) -> Option<u64> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let next = read_link(fd, (n + row) * 8, n)?
+    if next is .Some(id) && id <= row { fail Error.Io("Non-increasing hash join scratch link") }
+    next
+}
+
+priv struct MatchFlags {
+    priv offset: u64,
+    priv count: u64,
+    priv bits: Vec<bool> = [],
+}
+
+priv fn matched(flags: MatchFlags, row: u64, disk: Option<view std.os.Fd>) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if disk is .Some(fd) {
+        let byte = std.sys.Fs.read_exact_at(fd, flags.offset + row, 1)?
+        return byte[0] != 0
+    }
+    flags.bits[row]
+}
+
+priv fn mark_match(mut flags: MatchFlags, row: u64, disk: Option<view std.os.Fd>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if disk is .Some(fd) {
+        let _ = std.sys.Fs.write_at(fd, flags.offset + row, [1u8])?
+    } else {
+        flags.bits[row] = true
+    }
+}

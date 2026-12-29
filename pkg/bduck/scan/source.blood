@@ -1,0 +1,182 @@
+namespace bduck
+
+priv struct Sequence {
+    priv start: i64,
+    priv step: i64,
+    priv count: u64,
+    priv name: str,
+    priv qualifier: str,
+}
+
+priv fn sequence(nodes: [Expr], source: Source, params: [Value]) -> Sequence fails { Error } {
+    if source.args.is_empty() || source.args.len() > 3 || source.columns.len() > 1 {
+        fail .Bind("Expected one to three arguments and one output column for ${source.name}")
+    }
+    let args: Vec<i64> = []
+    let unit = Batch { rows: 1 }
+    let empty = false
+    for id in source.args {
+        let value = eval(nodes, id, unit, 0, params)?
+        if value is .Null { empty = true; args.push(1); continue }
+        let .Int(n) = value else { fail .Bind("Expected integer range arguments") }
+        args.push(n)
+    }
+    let start: i64 = if args.len() == 1 { 0 } else { args[0] }
+    let stop = if args.len() == 1 { args[0] } else { args[1] }
+    let step: i64 = if args.len() == 3 { args[2] } else { 1 }
+    if step == 0 { fail .Invalid("Range step cannot be zero") }
+    let count: u64 = 0
+    if !empty && ((step > 0 && start <= stop) || (step < 0 && start >= stop)) {
+        let lo = std.num.min(start, stop)
+        let hi = std.num.max(start, stop)
+        let distance = if lo < 0 && hi >= 0 { lo.unsigned_abs() + hi.to_u64() } else { (hi - lo).to_u64() }
+        let stride = step.unsigned_abs()
+        count = distance / stride
+        if source.name == "generate_series" || distance % stride != 0 {
+            count = count.checked_add(1) ?? fail .Limit("Range too large")
+        }
+    }
+    if count > std.i64.MAX.to_u64() { fail .Limit("Range too large") }
+    let name = if source.columns.is_empty() { source.name.clone() } else { source.columns[0].clone() }
+    let qualifier = if source.alias.is_empty() { source.name.clone() } else { source.alias.clone() }
+    Sequence { start, step, count, name: move name, qualifier: move qualifier }
+}
+
+priv fn sequence_batch(seq: Sequence) -> Batch fails { Error } {
+    let _ = check_batch_size(seq.count, 1)?
+    let values: Vec<Value> = Vec.with_capacity(seq.count)
+    let n = seq.start
+    for i in 0..seq.count {
+        if i > 0 { n += seq.step }
+        values.push(.Int(n))
+    }
+    let column = Column { name: seq.name.clone(), qualifier: seq.qualifier.clone(), ty: .Int, values: move values }
+    Batch { rows: seq.count, columns: [move column] }
+}
+
+priv struct Scan {
+    priv names: Vec<str> = [],
+    priv filters: Vec<ScanFilter> = [],
+    priv all: bool = false,
+}
+
+priv fn collect_names(nodes: [Expr], id: u64, mut scan: Scan) {
+    let e: view Expr = nodes[id]
+    if e.kind == .Star || e.window.is_some() { scan.all = true; return }
+    if e.kind == .Column { scan.names.push(e.name.clone()); return }
+    if e.kind == .Call && e.name == "count" && call_arity(e) == 1 && nodes[e.args[0]].kind == .Star {
+        if e.filtered { collect_names(nodes, e.args[1], mut scan) }
+        return
+    }
+    for arg in e.args { collect_names(nodes, arg, mut scan) }
+}
+
+priv fn collect_filters(nodes: [Expr], id: u64, params: [Value], mut scan: Scan) fails { Error } {
+    let e: view Expr = nodes[id]
+    if e.kind != .Binary { return }
+    if e.name == "and" {
+        for child in e.args { collect_filters(nodes, child, params, mut scan)? }
+        return
+    }
+    let left: view Expr = nodes[e.args[0]]
+    let right: view Expr = nodes[e.args[1]]
+    if left.kind == .Column && (right.kind is .Literal | .Param) {
+        let value = eval(nodes, e.args[1], Batch { rows: 1 }, 0, params)?
+        scan.filters.push(ScanFilter { name: left.name.clone(), op: e.name.clone(), value: move value })
+    }
+}
+
+priv enum Scanned { Input(Batch), Projected(Batch) }
+
+priv fn check_checkpoint(path: str) needs { std.sys.Fs } fails { Error } {
+    for suffix in [".wal", ".wal.checkpoint", ".wal.recovery"] {
+        let exists = std.sys.Fs.exists("$path$suffix") catch { e => fail .Io("$e") }
+        if exists { fail .Unsupported("DuckDB WAL sidecar found at '$path$suffix'. Use a closed checkpoint or a new export path") }
+    }
+}
+
+priv fn checkpoint_bytes(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    check_checkpoint(path)?
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CATALOG_BYTES) catch { e => fail .Io("$e") }
+    check_checkpoint(path)?
+    data
+}
+
+priv fn csv_option(nodes: [Expr], source: Source, params: [Value]) -> bool fails { Error } {
+    if source.args.len() == 1 { return false }
+    let option: view Expr = nodes[source.args[1]]
+    if option.kind == .Binary && option.name == "=" {
+        let name: view Expr = nodes[option.args[0]]
+        if name.kind == .Column && name.name == "all_varchar" && name.qualifier.is_empty() {
+            let value = eval(nodes, option.args[1], Batch { rows: 1 }, 0, params)?
+            if value is .Bool(enabled) { return enabled }
+        }
+    }
+    fail .Unsupported("Expected all_varchar = true or false")
+}
+
+priv fn projected_names(names: [str]) -> std.BTreeSet<str> {
+    let selected = std.BTreeSet.new<str>()
+    for name in names { let _ = selected.insert(std.text.ascii_lower_str(name)) }
+    selected
+}
+
+// Preserve name ambiguity across inputs by requesting every matching name
+// from every source. Only a single input can receive WHERE statistics.
+priv fn scan_plan(nodes: [Expr], q: Query, source: Source, params: [Value]) -> Scan fails { Error } {
+    let scan = Scan {}
+    if !source.columns.is_empty() { return Scan { all: true } }
+    for item in q.items { collect_names(nodes, item.id, mut scan) }
+    for id in q.groups { collect_names(nodes, id, mut scan) }
+    if q.having is .Some(id) { collect_names(nodes, id, mut scan) }
+    for term in q.order { collect_names(nodes, term.id, mut scan) }
+    for relation in q.sources {
+        if relation.on is .Some(id) { collect_names(nodes, id, mut scan) }
+        for name in relation.using { scan.names.push(name.clone()) }
+    }
+    if q.filter is .Some(id) {
+        collect_names(nodes, id, mut scan)
+        if q.sources.len() == 1 { collect_filters(nodes, id, params, mut scan)? }
+    }
+    if scan.all { scan.names.clear() }
+    scan
+}
+
+priv fn scan_path(nodes: [Expr], source: Source, params: [Value]) -> str fails { Error } {
+    let csv_scan = source.name == "read_csv" || source.name == "read_csv_auto"
+    let table = source.name == "read_duckdb"
+    if table && source.args.len() != 2 { fail .Bind("Expected read_duckdb(path, table_name)") }
+    if !table && source.args.len() != 1 && !(csv_scan && source.args.len() == 2) {
+        fail .Bind("Expected one file path for ${source.name}")
+    }
+    let arg = eval(nodes, source.args[0], Batch { rows: 1 }, 0, params)?
+    let .Text(path) = move arg else { fail .Bind("Expected a text path") }
+    move path
+}
+
+priv fn scan_file(nodes: [Expr], q: Query, source: Source, params: [Value], options: Options) -> Scanned needs { std.sys.Fs } fails { Error } {
+    let table = source.name == "read_duckdb"
+    let metadata = source.name == "duckdb_file_columns"
+    let path = scan_path(nodes, source, params)?
+    if source.name == "delta_scan" { return .Input(read_delta(path)?) }
+    if source.name == "iceberg_scan" { return .Input(read_iceberg(path)?) }
+    if source.name == "read_parquet" || source.name == "parquet_scan" {
+        return scan_parquet_file(path, nodes, q, source, params, options)?
+    }
+    if table || metadata {
+        let data = checkpoint_bytes(path)?
+        if metadata { return .Input(duckdb_file_columns(data)?) }
+        let name = eval(nodes, source.args[1], Batch { rows: 1 }, 0, params)?
+        let .Text(relation) = name else { fail .Bind("Expected a table name") }
+        return .Input(scan_duckdb(data, relation, scan_plan(nodes, q, source, params)?)?)
+    }
+    let bytes = std.sys.Fs.read(path) catch { e => fail .Io("$e") }
+    match source.name {
+        "read_csv" | "read_csv_auto" => {
+            let scan = scan_plan(nodes, q, source, params)?
+            .Input(read_csv(bytes, csv_option(nodes, source, params)?, scan.names)?)
+        },
+        "read_arrow" => .Input(read_arrow(bytes, scan_plan(nodes, q, source, params)?.names)?),
+        _ => fail .Unsupported("Unknown scan function '${source.name}'"),
+    }
+}

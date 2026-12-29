@@ -1,0 +1,278 @@
+namespace bduck
+
+priv fn push_expr_list(mut out: str, nodes: [Expr], args: [u64]) {
+    for i in 0..args.len() {
+        if i != 0 { out.push(", ") }
+        push_expr(mut out, nodes, args[i])
+    }
+}
+
+priv fn push_order(mut out: str, nodes: [Expr], order: [Sort]) {
+    out.push("ORDER BY ")
+    for i in 0..order.len() {
+        if i != 0 { out.push(", ") }
+        push_expr(mut out, nodes, order[i].id)
+        if order[i].desc { out.push(" DESC") }
+        if order[i].nulls_first { out.push(" NULLS FIRST") }
+    }
+}
+
+priv fn push_row_bound(mut out: str, nodes: [Expr], bound: RowBound) {
+    match bound {
+        .UnboundedPreceding => out.push("UNBOUNDED PRECEDING"),
+        .Current => out.push("CURRENT ROW"),
+        .UnboundedFollowing => out.push("UNBOUNDED FOLLOWING"),
+        .Preceding(id) => {
+            push_expr(mut out, nodes, id)
+            out.push(" PRECEDING")
+        },
+        .Following(id) => {
+            push_expr(mut out, nodes, id)
+            out.push(" FOLLOWING")
+        },
+    }
+}
+
+priv fn push_call(mut out: str, nodes: [Expr], e: Expr) {
+    if !e.qualifier.is_empty() {
+        if e.name == "in" {
+            push_expr(mut out, nodes, e.args[0])
+            out.push(" IN ")
+        } else if e.name == "exists" {
+            out.push("EXISTS ")
+        }
+        out.push("(${e.qualifier})")
+        return
+    }
+    if e.name == "between" && e.args.len() == 3 {
+        push_expr(mut out, nodes, e.args[0])
+        out.push(" BETWEEN ")
+        push_expr(mut out, nodes, e.args[1])
+        out.push(" AND ")
+        push_expr(mut out, nodes, e.args[2])
+        return
+    }
+    if e.name == "in" && e.args.len() > 1 {
+        push_expr(mut out, nodes, e.args[0])
+        out.push(" IN (")
+        push_expr_list(mut out, nodes, e.args[1..e.args.len()])
+    } else {
+        out.push(e.name)
+        out.push("(")
+        if e.distinct { out.push("DISTINCT ") }
+        push_expr_list(mut out, nodes, e.args[0..call_arity(e)])
+    }
+    out.push(")")
+    if e.filtered {
+        out.push(" FILTER (WHERE ")
+        push_expr(mut out, nodes, e.args[call_arity(e)])
+        out.push(")")
+    }
+    if e.window is .Some(w) {
+        out.push(" OVER (")
+        if !w.partition.is_empty() {
+            out.push("PARTITION BY ")
+            push_expr_list(mut out, nodes, w.partition)
+            if !w.order.is_empty() { out.push(" ") }
+        }
+        if !w.order.is_empty() { push_order(mut out, nodes, w.order) }
+        if w.frame is .Some(frame) {
+            if !w.order.is_empty() || !w.partition.is_empty() { out.push(" ") }
+            out.push(match frame.unit {
+                .Rows => "ROWS BETWEEN ",
+                .Range => "RANGE BETWEEN ",
+                .Groups => "GROUPS BETWEEN ",
+            })
+            push_row_bound(mut out, nodes, frame.start)
+            out.push(" AND ")
+            push_row_bound(mut out, nodes, frame.end)
+        }
+        out.push(")")
+    }
+}
+
+priv fn push_expr(mut out: str, nodes: [Expr], id: u64) {
+    let e: view Expr = nodes[id]
+    match e.kind {
+        .Literal => {
+            if e.value is .Text(_) {
+                out.push("'")
+                out.push(e.value.format().replace("'", "''"))
+                out.push("'")
+            } else {
+                out.push(e.value.format())
+            }
+        }
+        .Param => out.push("?"),
+        .Star | .Column => {
+            if !e.qualifier.is_empty() { out.push("${e.qualifier}.") }
+            if e.kind == .Star { out.push("*") } else { out.push(e.name) }
+        }
+        .Call => push_call(mut out, nodes, e),
+        .Cast => {
+            if e.qualifier == "try" { out.push("TRY_") }
+            out.push("CAST(")
+            push_expr(mut out, nodes, e.args[0])
+            out.push(" AS ${std.text.ascii_upper_str(e.name)}")
+            if e.precision is .Some(width) && e.scale is .Some(scale) {
+                out.push("($width,$scale)")
+            }
+            out.push(")")
+        }
+        .Unary => {
+            if e.name.starts_with("is ") {
+                push_expr(mut out, nodes, e.args[0])
+                out.push(" ${std.text.ascii_upper_str(e.name)}")
+            } else {
+                if e.name == "not" { out.push("NOT ") } else { out.push(e.name) }
+                push_expr(mut out, nodes, e.args[0])
+            }
+        }
+        .Binary => {
+            out.push("(")
+            push_expr(mut out, nodes, e.args[0])
+            out.push(" ${e.name} ")
+            push_expr(mut out, nodes, e.args[1])
+            out.push(")")
+        }
+        .Case => {
+            out.push("CASE")
+            let i: u64 = 0
+            if e.name == "simple" {
+                out.push(" ")
+                push_expr(mut out, nodes, e.args[0])
+                i += 1
+            }
+            while i + 1 < e.args.len() {
+                out.push(" WHEN ")
+                push_expr(mut out, nodes, e.args[i])
+                out.push(" THEN ")
+                push_expr(mut out, nodes, e.args[i + 1])
+                i += 2
+            }
+            out.push(" ELSE ")
+            push_expr(mut out, nodes, e.args[i])
+            out.push(" END")
+        }
+    }
+}
+
+priv fn expr_name(nodes: [Expr], id: u64) -> str {
+    if nodes[id].kind == .Column { return nodes[id].name.clone() }
+    let out = ""
+    push_expr(mut out, nodes, id)
+    out
+}
+
+priv fn push_source(mut out: str, nodes: [Expr], source: Source) {
+    if source.query is .Some(id) {
+        out.push("QUERY #$id")
+    } else if !source.values.is_empty() {
+        out.push("VALUES (${source.values.len()} rows)")
+    } else {
+        out.push(source.name)
+        if source.function {
+            out.push("(")
+            push_expr_list(mut out, nodes, source.args)
+            out.push(")")
+        }
+    }
+    if !source.alias.is_empty() { out.push(" AS ${source.alias}") }
+    if source.on is .Some(predicate) {
+        out.push(" ON ")
+        push_expr(mut out, nodes, predicate)
+    } else if !source.using.is_empty() {
+        out.push(" USING (")
+        out.push(std.text.join(source.using, ", "))
+        out.push(")")
+    }
+}
+
+priv fn push_plan(mut out: str, nodes: [Expr], q: Query) {
+    for cte in q.ctes { out.push("\n  CTE ${cte.name} = QUERY #${cte.query}") }
+    if q.sources.is_empty() { out.push("\n  SINGLE ROW") }
+    for i in 0..q.sources.len() {
+        if i == 0 {
+            out.push("\n  SCAN ")
+        } else {
+            let join: str = match q.sources[i].join {
+                .Inner => "INNER"
+                .Cross => "CROSS"
+                .Left => "LEFT"
+                .Right => "RIGHT"
+                .Full => "FULL"
+                .Semi => "SEMI"
+                .Anti => "ANTI"
+            }
+            out.push("\n  $join JOIN ")
+        }
+        push_source(mut out, nodes, q.sources[i])
+    }
+    if q.filter is .Some(predicate) {
+        out.push("\n  FILTER ")
+        push_expr(mut out, nodes, predicate)
+    }
+    if needs_grouping(nodes, q) {
+        out.push("\n  AGGREGATE")
+        if q.group_all {
+            out.push(" GROUP BY ALL")
+        } else if !q.groups.is_empty() {
+            out.push(" GROUP BY ")
+            push_expr_list(mut out, nodes, q.groups)
+        }
+    }
+    if q.having is .Some(predicate) {
+        out.push("\n  HAVING ")
+        push_expr(mut out, nodes, predicate)
+    }
+    for item in q.items {
+        if has_window(nodes, item.id) {
+            out.push("\n  WINDOW")
+            break
+        }
+    }
+    out.push("\n  PROJECTION ")
+    for i in 0..q.items.len() {
+        if i != 0 { out.push(", ") }
+        push_expr(mut out, nodes, q.items[i].id)
+        if !q.items[i].alias.is_empty() { out.push(" AS ${q.items[i].alias}") }
+    }
+    if q.distinct { out.push("\n  DISTINCT") }
+    if q.compound is .Some(op) {
+        out.push("\n  ${set_name(op.kind)}")
+        if op.all { out.push(" ALL") }
+        out.push(" QUERY #${op.right}")
+    }
+    if !q.order.is_empty() {
+        out.push("\n  ")
+        push_order(mut out, nodes, q.order)
+    }
+    if q.limit is .Some(n) { out.push("\n  LIMIT $n") }
+    if q.offset > 0 { out.push("\n  OFFSET ${q.offset}") }
+}
+
+// Children precede their consumers in the parser arena. Traverse backwards
+// across reachable query IDs, including deep set operations, without recursion.
+priv fn explain(p: Parser, id: u64) -> Batch {
+    let text = ""
+    let reached: Vec<bool> = Vec.filled(id + 1, false)
+    reached[id] = true
+    for offset in 0..=id {
+        let i = id - offset
+        if !reached[i] { continue }
+        let q: view Query = p.queries[i]
+        for cte in q.ctes { reached[cte.query] = true }
+        for subquery in q.subqueries { reached[subquery.query] = true }
+        for source in q.sources {
+            if source.query is .Some(child) { reached[child] = true }
+        }
+        if q.compound is .Some(op) { reached[op.right] = true }
+        if i != id { text.push("\n") }
+        text.push("QUERY #$i")
+        push_plan(mut text, p.nodes, q)
+    }
+    Batch { rows: 1, columns: [
+        Column { name: "explain_key", ty: .Text, values: [.Text("logical_plan")] },
+        Column { name: "explain_value", ty: .Text, values: [.Text(move text)] },
+    ] }
+}

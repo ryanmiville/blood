@@ -1,0 +1,121 @@
+namespace bduck
+
+priv fn compare_join_plans(sql: str, scratch: str) needs { std.sys.Fs } fails { Error } {
+    let db = Database.memory()
+    let expected = db.query(sql)?
+    db.options = Options { join_rows: 1, scratch: scratch.clone() }
+    let actual = db.query(sql)?
+    assert actual.rows == expected.rows
+    assert actual.columns.len() == expected.columns.len()
+    for i in 0..actual.columns.len() {
+        let a: view Column = actual.columns[i]
+        let b: view Column = expected.columns[i]
+        assert a.name == b.name
+        assert a.ty == b.ty
+        for j in 0..actual.rows {
+            assert compare(a.values[j], b.values[j])? is .Equal
+        }
+    }
+}
+
+test "disk partition chains preserve duplicate and null-safe joins in probe order" {
+    provide { std.sys.MemFs } {
+        let fixtures = """
+            WITH a(k,v) AS (VALUES (1,1),(1,2),(2,3),(NULL,4),(5,5)),
+                 b(k,v) AS (VALUES (1,3),(1,1),(2,2),(NULL,5),(4,0),(1,4))
+            SELECT * FROM
+            """
+        let kinds: Vec<str> = ["INNER", "LEFT", "RIGHT", "FULL", "SEMI", "ANTI"]
+        for kind in kinds {
+            compare_join_plans("$fixtures a $kind JOIN b ON a.k IS NOT DISTINCT FROM b.k AND a.v < b.v", "/")?
+            compare_join_plans("$fixtures b $kind JOIN a USING (k)", "/")?
+        }
+        compare_join_plans("$fixtures a JOIN b ON a.k=b.k AND a.v=b.v", "/")?
+        compare_join_plans("$fixtures a,b WHERE a.k=b.k AND a.v <> b.v", "/")?
+        compare_join_plans("SELECT * FROM range(7) a(i) JOIN range(8) b(j) ON i=j", "/")?
+        compare_join_plans("SELECT * FROM (VALUES (1.0),(2.0),(NULL)) a(i) FULL JOIN range(6) b(j) ON i=j", "/")?
+        assert std.sys.Fs.list("/")?.is_empty()
+    }
+}
+
+test "outer match flags can spill alone even when the build input is empty" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        db.options = Options { join_rows: 1 }
+        let sql = "SELECT * FROM range(5) a(i) LEFT JOIN range(0) b(j) ON i=j"
+        assert (try db.query(sql)) is .Err(.Limit(_))
+        compare_join_plans(sql, "/")?
+        compare_join_plans("SELECT * FROM range(1) a(i) RIGHT JOIN range(5) b(j) ON i=j", "/")?
+        compare_join_plans("SELECT * FROM range(5) a(i) ANTI JOIN range(1) b(j) ON i=j", "/")?
+        assert std.sys.Fs.list("/")?.is_empty()
+    }
+}
+
+test "a single integer join key coerces text before hashing on both sides" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        for sql in [
+            "SELECT k,v FROM (VALUES (1), (2), (NULL)) a(k) JOIN (VALUES ('01'), ('1'), (NULL), ('3')) b(v) ON k IS NOT DISTINCT FROM v ORDER BY v",
+            "SELECT k,v FROM (VALUES ('01'), ('1'), (NULL)) a(v) JOIN (VALUES (1), (2), (NULL), (4)) b(k) ON v IS NOT DISTINCT FROM k ORDER BY v",
+        ] {
+            let result = db.query(sql)?
+            assert result.rows == 3
+            assert result.columns[0].values[0] is .Int(1)
+            assert result.columns[0].values[1] is .Int(1)
+            assert result.columns[0].values[2] is .Null
+            compare_join_plans(sql, "/")?
+        }
+    }
+}
+
+test "a skewed hash partition can exceed the join budget without losing rows" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let sql = """
+            SELECT a.i,b.j FROM (SELECT range AS i,1 AS k FROM range(31)) a
+            JOIN (SELECT range AS j,1 AS k FROM range(19)) b USING(k)
+            """
+        db.options = Options { join_rows: 2, scratch: "/" }
+        let rows = db.query(sql)?
+        assert rows.rows == 589
+        for i in 0..rows.rows {
+            assert rows.columns[0].values[i] is .Int(x) && x == (i / 19).to_i64()
+            assert rows.columns[1].values[i] is .Int(y) && y == (i % 19).to_i64()
+        }
+        assert std.sys.Fs.list("/")?.is_empty()
+    }
+}
+
+test "forced SQL spills respect the threshold, preserve existing files and clean up after a failed residual" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let sql = "SELECT a.i FROM range(3) a(i) JOIN range(4) b(j) ON a.i=b.j"
+        db.options = Options { join_rows: 3 }
+        assert db.query(sql)?.rows == 3
+        db.options = Options { join_rows: 2 }
+        assert (try db.query(sql)) is .Err(.Limit(_))
+        assert (try db.query("SELECT * FROM range(3) a(i),range(4) b(j) WHERE i=j")) is .Err(.Limit(_))
+        db.options = Options { join_rows: 2, scratch: "/missing" }
+        assert (try db.query(sql)) is .Err(.Io(_))
+        let path = std.os.temp_name("/", "bduck", 0, 0)
+        std.sys.write_text(path, "keep")?
+        db.options = Options { join_rows: 2, scratch: "/" }
+        assert db.query(sql)?.rows == 3
+        let failure = try db.query("""
+            SELECT * FROM range(3) a(i)
+            JOIN (VALUES (0,'2'), (1,'bad'), (2,'3')) b(j,v) ON i=j AND CAST(v AS INT)>0
+            """)
+        assert failure is .Err(.Invalid(_))
+        assert std.sys.Fs.list("/")?.len() == 1
+        assert std.sys.Fs.read_text(path)? == "keep"
+    }
+}
+
+test "partition collisions are checked against original keys on the host filesystem" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("bduck-join")?
+        defer dir.close_quiet()
+        compare_join_plans("SELECT * FROM range(2101) a(i) FULL JOIN range(2000) b(j) ON i=j", dir.path())?
+        assert std.sys.Fs.list(dir.path())?.is_empty()
+    }
+}

@@ -225,6 +225,15 @@ pub fn Statistics.empty() -> Statistics {
     }
 }
 
+/// Temporal annotations on an integer leaf. Legacy TIME and TIMESTAMP
+/// annotations imply UTC unless the logical annotation overrides it.
+@derive(Copy, Eq, Show)
+pub enum Temporal {
+    Date,
+    Time { unit: TimeUnit, utc: bool },
+    Timestamp { unit: TimeUnit, utc: bool },
+}
+
 /// Parquet `SchemaElement`.
 @derive(Eq, Show)
 pub struct SchemaElement {
@@ -234,10 +243,15 @@ pub struct SchemaElement {
     pub name: str,
     pub num_children: Option<i32>,
     pub converted_type: Option<i32>,
+    /// DECIMAL from either annotation. Logical-only precision and scale are
+    /// reflected in the same fields as the legacy converted type.
+    pub is_decimal: bool = false,
+    pub temporal: Option<Temporal> = .None,
     pub scale: Option<i32>,
     pub precision: Option<i32>,
     pub field_id: Option<i32>,
     pub is_unsigned: bool,
+    pub is_utf8: bool = false,
     pub is_non_lex_bytes: bool,
 }
 
@@ -250,6 +264,8 @@ pub struct LeafColumn {
     pub repetition: RepetitionType,
     pub type_length: i32,
     pub is_unsigned: bool,
+    /// BYTE_ARRAY annotated as STRING or JSON.
+    pub is_utf8: bool = false,
     pub is_non_lex_bytes: bool,
     pub has_type_defined_order: bool,
 }
@@ -455,28 +471,135 @@ priv fn decode_int_type_is_unsigned(data: [u8], mut cur: ThriftCursor, depth: u6
     }
 }
 
-/// Decode `SchemaElement.logicalType`, returning `(is_unsigned_int, is_non_lex_bytes)`.
-priv fn decode_logical_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> (bool, bool) fails { Error } {
-    if depth > MAX_THRIFT_DEPTH {
-        fail .DepthLimit
-    }
-    let is_unsigned: bool = false
-    let is_non_lex: bool = false
+priv fn decode_decimal_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> (i32, i32) fails { Error } {
+    if depth > MAX_THRIFT_DEPTH { fail .DepthLimit }
+    let scale: Option<i32> = .None
+    let precision: Option<i32> = .None
     let last_id: i16 = 0
     loop {
         let fh = thrift_read_field_header(data, mut cur, mut last_id)?
         if fh.wire_type == CT_STOP {
-            return (is_unsigned, is_non_lex)
+            let .Some(s) = scale else { fail .InvalidThrift }
+            let .Some(p) = precision else { fail .InvalidThrift }
+            if s < 0 || p < 1 || s > p { fail .InvalidThrift }
+            return (s, p)
         }
-        if fh.field_id == 10 && fh.wire_type == CT_STRUCT {
-            is_unsigned = decode_int_type_is_unsigned(data, mut cur, depth + 1)?
-        } else if (fh.field_id == 5 || fh.field_id == 14 || fh.field_id == 15) && fh.wire_type == CT_STRUCT {
-            is_non_lex = true
-            thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
+        if fh.field_id == 1 && fh.wire_type == CT_I32 {
+            scale = .Some(thrift_read_i32(data, mut cur)?)
+        } else if fh.field_id == 2 && fh.wire_type == CT_I32 {
+            precision = .Some(thrift_read_i32(data, mut cur)?)
         } else {
             thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
         }
     }
+}
+
+priv fn decode_time_unit(data: [u8], mut cur: ThriftCursor, depth: u64) -> TimeUnit fails { Error } {
+    if depth > MAX_THRIFT_DEPTH { fail .DepthLimit }
+    let last: i16 = 0
+    let field = thrift_read_field_header(data, mut cur, mut last)?
+    if field.wire_type != CT_STRUCT { fail .InvalidThrift }
+    let unit: TimeUnit = match field.field_id {
+        1 => .Millis,
+        2 => .Micros,
+        3 => .Nanos,
+        _ => fail .UnsupportedSchema { msg: "unknown Parquet time unit" },
+    }
+    thrift_skip_field(data, mut cur, field.wire_type, depth + 1)?
+    if thrift_read_field_header(data, mut cur, mut last)?.wire_type != CT_STOP { fail .InvalidThrift }
+    unit
+}
+
+priv fn decode_temporal(data: [u8], mut cur: ThriftCursor, depth: u64, timestamp: bool) -> Temporal fails { Error } {
+    if depth > MAX_THRIFT_DEPTH { fail .DepthLimit }
+    let utc: Option<bool> = .None
+    let unit: Option<TimeUnit> = .None
+    let last: i16 = 0
+    loop {
+        let field = thrift_read_field_header(data, mut cur, mut last)?
+        if field.wire_type == CT_STOP {
+            let .Some(adjusted) = utc else { fail .InvalidThrift }
+            let .Some(resolution) = unit else { fail .InvalidThrift }
+            if timestamp { return .Timestamp { unit: resolution, utc: adjusted } }
+            return .Time { unit: resolution, utc: adjusted }
+        }
+        if field.field_id == 1 && (field.wire_type == CT_BOOL_TRUE || field.wire_type == CT_BOOL_FALSE) {
+            if utc.is_some() { fail .InvalidThrift }
+            utc = .Some(field.wire_type == CT_BOOL_TRUE)
+        } else if field.field_id == 2 && field.wire_type == CT_STRUCT {
+            if unit.is_some() { fail .InvalidThrift }
+            unit = .Some(decode_time_unit(data, mut cur, depth + 1)?)
+        } else {
+            thrift_skip_field(data, mut cur, field.wire_type, depth + 1)?
+        }
+    }
+}
+
+@derive(Copy)
+priv struct LogicalAnnotation {
+    priv unsigned: bool = false,
+    priv non_lex: bool = false,
+    priv utf8: bool = false,
+    priv decimal: Option<(i32, i32)> = .None,
+    priv temporal: Option<Temporal> = .None,
+}
+
+priv fn decode_logical_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> LogicalAnnotation fails { Error } {
+    if depth > MAX_THRIFT_DEPTH {
+        fail .DepthLimit
+    }
+    let annotation = LogicalAnnotation {}
+    let last_id: i16 = 0
+    let fh = thrift_read_field_header(data, mut cur, mut last_id)?
+    if fh.wire_type != CT_STRUCT { fail .InvalidThrift }
+    match fh.field_id {
+        10 => annotation.unsigned = decode_int_type_is_unsigned(data, mut cur, depth + 1)?,
+        5 => {
+            annotation.non_lex = true
+            annotation.decimal = .Some(decode_decimal_type(data, mut cur, depth + 1)?)
+        },
+        7 | 8 => annotation.temporal = .Some(decode_temporal(data, mut cur, depth + 1, fh.field_id == 8)?),
+        _ => {
+            if fh.field_id == 6 { annotation.temporal = .Some(.Date) }
+            annotation.non_lex = fh.field_id == 14 || fh.field_id == 15
+            annotation.utf8 = fh.field_id == 1 || fh.field_id == 12
+            thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
+        },
+    }
+    if thrift_read_field_header(data, mut cur, mut last_id)?.wire_type != CT_STOP { fail .InvalidThrift }
+    annotation
+}
+
+priv fn temporal_annotation(
+    converted: Option<i32>, logical: Option<LogicalAnnotation>, physical: Option<PhysicalType>,
+) -> Option<Temporal> fails { Error } {
+    let legacy: Option<Temporal> = match converted ?? -1 {
+        6 => .Some(.Date),
+        7 => .Some(.Time { unit: .Millis, utc: true }),
+        8 => .Some(.Time { unit: .Micros, utc: true }),
+        9 => .Some(.Timestamp { unit: .Millis, utc: true }),
+        10 => .Some(.Timestamp { unit: .Micros, utc: true }),
+        _ => .None,
+    }
+    let temporal = legacy
+    if logical is .Some(annotation) {
+        temporal = annotation.temporal
+        if temporal is .Some(t) {
+            let column: ColumnType = match t {
+                .Date => .Date,
+                .Time { unit, utc } => .Time { unit, utc },
+                .Timestamp { unit, utc } => .Timestamp { unit, utc },
+            }
+            if converted.is_some() && converted != column_type_converted(column) { fail .InvalidThrift }
+        } else if legacy.is_some() {
+            fail .InvalidThrift
+        }
+    }
+    if temporal is .Some(t) {
+        let expected: PhysicalType = if t is .Date | .Time { unit: .Millis, .. } { .Int32 } else { .Int64 }
+        if physical != .Some(expected) { fail .InvalidThrift }
+    }
+    temporal
 }
 
 /// Decode `ColumnOrder` union, returning `true` iff it is `TYPE_ORDER` (`TypeDefinedOrder`).
@@ -512,17 +635,46 @@ priv fn decode_schema_element(data: [u8], mut cur: ThriftCursor, depth: u64) -> 
     let has_name: bool = false
     let num_children: Option<i32> = .None
     let converted_type: Option<i32> = .None
+    let logical: Option<LogicalAnnotation> = .None
     let scale: Option<i32> = .None
     let precision: Option<i32> = .None
     let field_id: Option<i32> = .None
     let is_unsigned: bool = false
     let is_non_lex_bytes: bool = false
+    let is_utf8 = false
     let last_id: i16 = 0
     loop {
         let fh = thrift_read_field_header(data, mut cur, mut last_id)?
         if fh.wire_type == CT_STOP {
             if !has_name {
                 fail .InvalidThrift
+            }
+            let temporal = temporal_annotation(converted_type, logical, phys_type)?
+            let logical_decimal: Option<(i32, i32)> = if logical is .Some(annotation) { annotation.decimal } else { .None }
+            let is_decimal = converted_type == .Some(5) || logical_decimal.is_some()
+            if logical_decimal is .Some((s, p)) {
+                if converted_type.is_some() && converted_type != .Some(5) { fail .InvalidThrift }
+                if scale.is_some() && scale != .Some(s) { fail .InvalidThrift }
+                if precision.is_some() && precision != .Some(p) { fail .InvalidThrift }
+                scale = .Some(s)
+                precision = .Some(p)
+            }
+            if is_decimal {
+                if logical.is_some() && logical_decimal.is_none() { fail .InvalidThrift }
+                let .Some(p) = precision else { fail .InvalidThrift }
+                let .Some(s) = scale else { fail .InvalidThrift }
+                if p < 1 || s < 0 || s > p || is_utf8 || is_unsigned { fail .InvalidThrift }
+                let valid = match phys_type {
+                    .Some(.Int32) => p <= 9,
+                    .Some(.Int64) => p <= 18,
+                    .Some(.FixedLenByteArray) => {
+                        let width = type_length ?? 0
+                        width > 0 && decimal_precision_fits_bytes(p.to_u32(), width.to_u32())
+                    },
+                    .Some(.ByteArray) => true,
+                    _ => false,
+                }
+                if !valid { fail .InvalidThrift }
             }
             return SchemaElement {
                 phys_type: phys_type,
@@ -531,10 +683,13 @@ priv fn decode_schema_element(data: [u8], mut cur: ThriftCursor, depth: u64) -> 
                 name: move name,
                 num_children: num_children,
                 converted_type: converted_type,
+                is_decimal,
+                temporal,
                 scale: scale,
                 precision: precision,
                 field_id: field_id,
                 is_unsigned: is_unsigned,
+                is_utf8: is_utf8,
                 is_non_lex_bytes: is_non_lex_bytes,
             }
         }
@@ -552,6 +707,7 @@ priv fn decode_schema_element(data: [u8], mut cur: ThriftCursor, depth: u64) -> 
         } else if fh.field_id == 6 && fh.wire_type == CT_I32 {
             let ct: i32 = thrift_read_i32(data, mut cur)?
             converted_type = .Some(ct)
+            if ct == 0 || ct == 19 { is_utf8 = true }
             // ConvertedType: UINT_8=11, UINT_16=12, UINT_32=13, UINT_64=14; DECIMAL=5, INTERVAL=21.
             if ct >= 11 && ct <= 14 {
                 is_unsigned = true
@@ -566,13 +722,12 @@ priv fn decode_schema_element(data: [u8], mut cur: ThriftCursor, depth: u64) -> 
         } else if fh.field_id == 9 && fh.wire_type == CT_I32 {
             field_id = .Some(thrift_read_i32(data, mut cur)?)
         } else if fh.field_id == 10 && fh.wire_type == CT_STRUCT {
-            let (lt_unsigned, lt_non_lex) = decode_logical_type(data, mut cur, depth + 1)?
-            if lt_unsigned {
-                is_unsigned = true
-            }
-            if lt_non_lex {
-                is_non_lex_bytes = true
-            }
+            if logical.is_some() { fail .InvalidThrift }
+            let annotation = decode_logical_type(data, mut cur, depth + 1)?
+            if annotation.utf8 { is_utf8 = true }
+            if annotation.unsigned { is_unsigned = true }
+            if annotation.non_lex { is_non_lex_bytes = true }
+            logical = .Some(annotation)
         } else {
             thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
         }
@@ -808,6 +963,7 @@ priv fn build_leaves(schema: Vec<SchemaElement>, col_orders: Vec<bool>) -> Vec<L
             repetition: rep,
             type_length: tlen,
             is_unsigned: schema[i].is_unsigned,
+            is_utf8: pt == .ByteArray && schema[i].is_utf8,
             is_non_lex_bytes: schema[i].is_non_lex_bytes,
             has_type_defined_order: has_tdo,
         })

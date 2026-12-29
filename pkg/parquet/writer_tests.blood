@@ -533,6 +533,65 @@ test "writer normalizes float signed zero, skips NaN, and keeps dict keys bit-ex
     assert(!st2.has_min_value && !st2.has_max_value)
 }
 
+test "legacy and logical temporal annotations preserve UTC semantics and units" {
+    let bytes: Vec<u8> = []
+    let last: i16 = 0
+    thrift_write_i32_field(mut bytes, 1, mut last, physical_type_code(.Int64))
+    thrift_write_str_field(mut bytes, 4, mut last, "event")
+    thrift_write_i32_field(mut bytes, 6, mut last, 10)
+    let legacy = bytes.clone()
+    legacy.push_byte(CT_STOP)
+    let cursor = ThriftCursor.new(0, legacy.len())
+    let field = decode_schema_element(legacy, mut cursor, 1)?
+    assert field.temporal == .Some(.Timestamp { unit: .Micros, utc: true })
+    let conflict = bytes.clone()
+    let conflict_last = last
+    encode_logical_type_field(mut conflict, mut conflict_last, .Time { unit: .Micros, utc: false })
+    conflict.push_byte(CT_STOP)
+    cursor = ThriftCursor.new(0, conflict.len())
+    assert (try decode_schema_element(conflict, mut cursor, 1)) is .Err(.InvalidThrift)
+    encode_logical_type_field(mut bytes, mut last, .Timestamp { unit: .Micros, utc: false })
+    bytes.push_byte(CT_STOP)
+    cursor = ThriftCursor.new(0, bytes.len())
+    let local = decode_schema_element(bytes, mut cursor, 1)?
+    assert local.temporal == .Some(.Timestamp { unit: .Micros, utc: false })
+}
+
+test "logical-only decimal annotations supply precision and scale" {
+    let bytes: Vec<u8> = []
+    let last: i16 = 0
+    thrift_write_i32_field(mut bytes, 1, mut last, physical_type_code(.Int64))
+    thrift_write_str_field(mut bytes, 4, mut last, "amount")
+    encode_logical_type_field(mut bytes, mut last, .Decimal64 { precision: 18, scale: 3 })
+    bytes.push_byte(CT_STOP)
+    let cursor = ThriftCursor.new(0, bytes.len())
+    let field = decode_schema_element(bytes, mut cursor, 1)?
+    assert field.is_decimal
+    assert field.scale == .Some(3)
+    assert field.precision == .Some(18)
+}
+
+test "converted decimal annotations work alone and conflicting annotations fail" {
+    let bytes: Vec<u8> = []
+    let last: i16 = 0
+    thrift_write_i32_field(mut bytes, 1, mut last, physical_type_code(.Int32))
+    thrift_write_str_field(mut bytes, 4, mut last, "amount")
+    thrift_write_i32_field(mut bytes, 6, mut last, 5)
+    thrift_write_i32_field(mut bytes, 7, mut last, 2)
+    thrift_write_i32_field(mut bytes, 8, mut last, 9)
+    let legacy = bytes.clone()
+    legacy.push_byte(CT_STOP)
+    let cursor = ThriftCursor.new(0, legacy.len())
+    let field = decode_schema_element(legacy, mut cursor, 1)?
+    assert field.is_decimal
+    assert field.scale == .Some(2)
+    assert field.precision == .Some(9)
+    encode_logical_type_field(mut bytes, mut last, .Decimal32 { precision: 9, scale: 3 })
+    bytes.push_byte(CT_STOP)
+    cursor = ThriftCursor.new(0, bytes.len())
+    assert (try decode_schema_element(bytes, mut cursor, 1)) is .Err(.InvalidThrift)
+}
+
 test "writer orders DecimalFixed as signed big-endian and respects max_statistics_bytes" {
     let schema: Vec<Field> = [
         Field { name: "dec", column_type: .DecimalFixed { len: 2, precision: 4, scale: 2 } },

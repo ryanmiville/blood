@@ -1,0 +1,108 @@
+namespace bduck.remote
+
+/// These errors omit URLs, headers and response bodies.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidUrl,
+    Transport,
+    Status(u16),
+    InvalidHeader,
+    InvalidRange,
+    InvalidLength,
+    Encoded,
+    MissingValidator,
+    Changed,
+}
+
+/// A trusted object URL and its verified Parquet footer, pinned by strong ETag.
+pub struct File {
+    priv url: str,
+    priv entity: Entity,
+    priv meta: parquet.FileMetaData,
+}
+
+priv struct Entity {
+    priv size: u64,
+    priv etag: str,
+}
+
+/// Read the header, trailer and footer only. Supply a trusted HTTP(S) URL and
+/// a Client that sends requests directly to that origin without redirects.
+pub fn File.open(url: str) -> File needs { http.Client } fails { Error, parquet.Error } {
+    let _ = http.parse_url(url) ?? fail Error.InvalidUrl
+    if url.contains("#") { fail Error.InvalidUrl }
+    let (entity, header) = fetch(url, 0, 4, .None)?
+    let meta = parquet.read_metadata_with(entity.size) { at, len =>
+        if at == 0 && len == 4 { header.clone() }
+        else { read_range(entity, url, at, len)? }
+    }?
+    File { url: url.clone(), entity: move entity, meta: move meta }
+}
+
+/// Use the footer to look up columns and prune groups before requesting data.
+pub fn File.metadata(file: File) -> view parquet.FileMetaData { file.meta }
+
+/// Request the specified zero-based row groups and leaf columns in order.
+/// An empty group list returns the projected schema without any data reads.
+/// An empty column list preserves the row count without fetching any pages.
+pub fn File.read(file: File, groups: [u64], columns: [u64])
+    -> bduck.Batch needs { http.Client } fails { Error, bduck.Error, parquet.Error } {
+    bduck.Batch.read_parquet_with(file.entity.size, file.meta, groups, columns) { at, len =>
+        read_range(file.entity, file.url, at, len)?
+    }?
+}
+
+priv fn read_range(entity: Entity, url: str, at: u64, len: u64)
+    -> Vec<u8> needs { http.Client } fails { Error } {
+    if at > entity.size || len > entity.size - at { fail .InvalidRange }
+    if len == 0 { return [] }
+    let (_, data) = fetch(url, at, len, .Some(entity))?
+    move data
+}
+
+priv fn header(headers: http.ClientHeaders, name: str) -> Option<str> fails { Error } {
+    let result: Option<str> = .None
+    for entry in headers.entries() {
+        if !std.text.eq_ignore_ascii_case(entry.name, name) { continue }
+        if result.is_some() { fail .InvalidHeader }
+        let value = std.text.from_utf8_slice(std.bytes.trim_ascii(entry.value)) ?? fail .InvalidHeader
+        result = .Some(move value)
+    }
+    result
+}
+
+priv fn fetch(url: str, at: u64, len: u64, expected: Option<view Entity>)
+    -> (Entity, Vec<u8>) needs { http.Client } fails { Error } {
+    if len == 0 || len > parquet.MAX_PROJECTION_BYTES { fail .InvalidLength }
+    let end = at.checked_add(len - 1) ?? fail .InvalidRange
+    let options = http.RequestOptions {
+        headers: [("Range", "bytes=$at-$end"), ("Accept-Encoding", "identity")],
+        max_response_bytes: .Some(len),
+    }
+    if expected is .Some(entity) { options.headers.push(("If-Match", entity.etag.clone())) }
+    let response = http.Client.get(url, options) catch {
+        http.ClientError.Response { status: 412, .. } => fail .Changed,
+        http.ClientError.Response { kind: .BodyTooLarge, .. } => fail .InvalidLength,
+        _ => fail .Transport,
+    }
+    if response.status == 412 { fail .Changed }
+    if response.status != 206 { fail .Status(response.status) }
+    if response.body.len() != len { fail .InvalidLength }
+    if header(response.headers, "Content-Length")? is .Some(length) && length != "$len" { fail .InvalidLength }
+    if header(response.headers, "Content-Encoding")? is .Some(coding) && !std.text.eq_ignore_ascii_case(coding, "identity") {
+        fail .Encoded
+    }
+    let value = header(response.headers, "Content-Range")? ?? fail .InvalidRange
+    let range = std.text.ascii_lower_str(value)
+    let prefix = "bytes $at-$end/"
+    if !range.starts_with(prefix) { fail .InvalidRange }
+    let size = std.num.parse_u64(range[prefix.len()..]) ?? fail .InvalidRange
+    if size <= end || range != "$prefix$size" { fail .InvalidRange }
+    let etag = header(response.headers, "ETag")? ?? fail .MissingValidator
+    if expected is .Some(entity) {
+        if size != entity.size || etag != entity.etag { fail .Changed }
+    } else if !http.if_range_matches(etag, .None, .Some(etag.clone())) {
+        fail .MissingValidator
+    }
+    (Entity { size, etag: move etag }, move response.body)
+}

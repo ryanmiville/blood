@@ -1,0 +1,32 @@
+# bduck
+
+Run a SQL script with the [Blood columnar engine](../../pkg/bduck/). The CLI prints the last result.
+
+```sh
+blood build bduckcli.main -o target/bduck
+./target/bduck :memory: "SELECT 1, NULL"
+./target/bduck --header report.db "SELECT * FROM sales"
+./target/bduck --csv --header report.db < query.sql
+```
+
+Use `:memory:` for a private database that lasts for one invocation. A path ending in `.duckdb` opens a closed, supported DuckDB checkpoint read-only. Other paths open or create writable bduck databases. Omit the SQL argument to read a UTF-8 script of up to 128 MiB from standard input.
+
+Query a DuckDB checkpoint directly or scan it from another session. See the [storage limits](../../pkg/bduck/README.md#opening-databases).
+
+```sh
+./target/bduck reports.duckdb "SELECT count(*) FROM sales"
+./target/bduck --header :memory: "SELECT * FROM duckdb_file_columns('reports.duckdb')"
+./target/bduck report.db "CREATE TABLE sales AS FROM read_duckdb('reports.duckdb', 'sales')"
+./target/bduck report.db "COPY sales TO 'new-sales.duckdb'"
+./target/bduck report.db "EXPORT DATABASE 'snapshot.duckdb' (FORMAT DUCKDB)"
+```
+
+Use `--scratch DIR` with `--sort-rows N`, `--join-rows N` or `--group-rows N` to spill operator state to an existing private directory. Zero is the default and keeps that operator in memory. Input and result batches remain resident.
+
+The default output uses tabs between fields and a newline after each row. Text appears verbatim and SQL nulls appear as `NULL`. Use `--header` to print column names first. Use `--csv` for comma-separated output with quoting for commas, quotes and line breaks.
+
+The CLI exits with 0 on success, 1 for database or I/O errors and 2 for invalid arguments or SQL input bytes. Use `--help` for options and `--version` for the version.
+
+```sh
+blood test apps/bduck/
+```

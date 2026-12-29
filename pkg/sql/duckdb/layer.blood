@@ -1,0 +1,107 @@
+namespace sql.duckdb
+
+priv struct Connection {
+    priv db: bduck.Database,
+    priv generation: u64 = 0,
+}
+
+priv fn open(path: str) -> std.sync.Mutex<Connection> needs { std.sys.Fs } fails { sql.Error } {
+    let db = bduck.Database.open(path) catch { e => fail map_error(e) }
+    std.sync.Mutex.new(Connection { db })
+}
+
+priv fn check_scope(c: Connection, tx: sql.TxScope) fails { sql.Error } {
+    match tx {
+        .Auto => if c.db.in_transaction() { fail .Busy }
+        .In(id) => if !c.db.in_transaction() || id != c.generation { fail .Transaction }
+    }
+}
+
+priv fn run(c: std.sync.Mutex<Connection>, tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val]) -> sql.BatchOut needs { std.sys.Fs } fails { sql.Error } {
+    c.with { mut conn =>
+        check_scope(conn, tx)?
+        execute(mut conn.db, kind, s, params)?
+    }
+}
+
+priv fn run_batch(c: std.sync.Mutex<Connection>, tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> needs { std.sys.Fs } fails { sql.Error } {
+    c.with { mut conn =>
+        check_scope(conn, tx)?
+        let out: Vec<sql.BatchOut> = Vec.with_capacity(ops.len())
+        for op in ops { out.push(execute(mut conn.db, op.kind, op.sql, op.params)?) }
+        out
+    }
+}
+
+priv fn script(c: std.sync.Mutex<Connection>, s: str) needs { std.sys.Fs } fails { sql.Error } {
+    c.with { mut conn =>
+        check_scope(conn, .Auto)?
+        errdefer {
+            if conn.db.in_transaction() { conn.db.rollback() ?? () }
+        }
+        let _ = conn.db.query(s) catch { e => fail map_error(e) }
+        if conn.db.in_transaction() { fail sql.Error.Transaction }
+    }
+}
+
+priv fn begin(c: std.sync.Mutex<Connection>, mode: sql.TxMode) -> u64 fails { sql.Error } {
+    if mode is .ReadOnly { fail .Usage }
+    c.with { mut conn =>
+        check_scope(conn, .Auto)?
+        if conn.generation == std.u64.MAX { fail sql.Error.Transaction }
+        conn.db.begin() catch {
+            bduck.Error.Io => fail sql.Error.Connection
+            _ => fail sql.Error.Transaction
+        }
+        conn.generation += 1
+        conn.generation
+    }
+}
+
+priv fn commit(c: std.sync.Mutex<Connection>, id: u64) needs { std.sys.Fs } fails { sql.Error } {
+    c.with { mut conn =>
+        check_scope(conn, .In(id))?
+        conn.db.commit() catch { e => fail map_error(e) }
+    }
+}
+
+priv fn rollback(c: std.sync.Mutex<Connection>, id: u64) fails { sql.Error } {
+    c.with { mut conn =>
+        check_scope(conn, .In(id))?
+        conn.db.rollback() catch { _ => fail sql.Error.Transaction }
+    }
+}
+
+/// One isolated in-memory catalog per scope. File scans are disabled.
+pub layer Memory: sql.Db {
+    let c: std.sync.Mutex<Connection> = std.sync.Mutex.new(Connection { db: bduck.Database.memory() })
+
+    fn dialect() -> sql.Dialect { .Duckdb }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        provide { std.sys.Fs.Empty } { run(c, tx, kind, s, params)? }
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        provide { std.sys.Fs.Empty } { run_batch(c, tx, ops)? }
+    }
+    fn exec_script(s: str) fails { sql.Error } { provide { std.sys.Fs.Empty } { script(c, s)? } }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { begin(c, mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { provide { std.sys.Fs.Empty } { commit(c, tx_id)? } }
+    fn rollback(tx_id: u64) fails { sql.Error } { rollback(c, tx_id)? }
+}
+
+/// Opens a bduck catalog at `path`. Each scope owns one serialized connection.
+pub layer Open(path: str): sql.Db needs { std.sys.Fs } fails { sql.Error } {
+    let c: std.sync.Mutex<Connection> = open(path)?
+
+    fn dialect() -> sql.Dialect { .Duckdb }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        run(c, tx, kind, s, params)?
+    }
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        run_batch(c, tx, ops)?
+    }
+    fn exec_script(s: str) fails { sql.Error } { script(c, s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { begin(c, mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { commit(c, tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { rollback(c, tx_id)? }
+}

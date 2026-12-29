@@ -1,0 +1,129 @@
+namespace bduck
+
+priv fn optimizer_input(name: str, count: u64) -> Batch {
+    let ids: Vec<Value> = Vec.with_capacity(count)
+    for i in 0..count { ids.push(.Int(i.to_i64())) }
+    Batch { rows: count, columns: [Column { name: "id", qualifier: name.clone(), ty: .Int, values: move ids }] }
+}
+
+priv fn filtered_joins(sql: str, move inputs: Vec<Batch>, params: [Value]) -> Batch needs { std.sys.Fs } fails { Error } {
+    let p = Parser { tokens: tokenize(sql)? }
+    let id = parse_expr(mut p)?
+    assert p.at == p.tokens.len()
+    let count = p.nodes.len()
+    let q = Query { filter: .Some(id) }
+    let result = optimized_joins(mut p.nodes, mut q, move inputs, params)?
+    assert p.nodes.len() == count
+    for row in 0..result.rows {
+        assert truth(eval(p.nodes, id, result, row, params)?)?
+    }
+    result
+}
+
+test "WHERE hash edges connect out-of-order tables whose product exceeds the batch limit" {
+    provide { std.sys.MemFs } {
+        let a = optimizer_input("a", 5000)
+        let b = optimizer_input("b", 5000)
+        let c = optimizer_input("c", 5000)
+        assert (try join_batches([], Source { join: .Cross }, a, b, [])) is .Err(.Limit)
+        let result = filtered_joins("c.id = a.id and b.id = c.id", [move a, move b, move c], [])?
+        assert result.rows == 5000
+        assert result.columns[0].qualifier == "a"
+        assert result.columns[1].qualifier == "b"
+        assert result.columns[2].qualifier == "c"
+    }
+}
+
+test "single-source filters reduce a large product before combining disconnected inputs" {
+    provide { std.sys.MemFs } {
+        let a = optimizer_input("a", 5000)
+        let b = optimizer_input("b", 5000)
+        b.columns[0].name = "x"
+        let result = filtered_joins("id >= ? and id < 5 and (x = 33 or x = 42)", [move a, move b], [.Int(2)])?
+        assert result.rows == 6
+        assert result.columns[0].name == "id"
+        assert result.columns[1].name == "x"
+    }
+}
+
+test "a residual across three inputs runs once both join edges are available" {
+    provide { std.sys.MemFs } {
+        let a = optimizer_input("a", 5)
+        let b = optimizer_input("b", 4)
+        let c = optimizer_input("c", 3)
+        let result = filtered_joins("b.id = c.id and c.id = a.id and a.id + b.id > c.id and b.id != 2",
+            [move a, move b, move c], [])?
+        assert result.rows == 1
+        assert result.columns[0].values[0] is .Int(1)
+        assert result.columns[1].values[0] is .Int(1)
+        assert result.columns[2].values[0] is .Int(1)
+    }
+}
+
+test "binding rejects ambiguous or unknown names even if a local filter removes every row" {
+    provide { std.sys.MemFs } {
+        let a = optimizer_input("a", 0)
+        let b = optimizer_input("b", 5)
+        assert (try filtered_joins("a.id < 0 and id > 1", [a.clone(), b.clone()], [])) is .Err(.Bind)
+        assert (try filtered_joins("a.id < 0 and c.id > 1", [a.clone(), b.clone()], [])) is .Err(.Bind)
+        let result = filtered_joins("a.id = b.id and b.id > 1", [move a, move b], [])?
+        assert result.rows == 0
+        assert result.columns.len() == 2
+    }
+}
+
+test "SQL comma and CROSS joins restore star order after filtering a bridge table" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let rows = db.query_params("""
+            SELECT * FROM range(5000) AS a(i), range(5000) AS b(j)
+            CROSS JOIN (VALUES (4, 14), (9, 19)) AS c(u, v)
+            WHERE c.u = a.i AND b.j = c.v AND c.v > ?
+        """, [.Int(15)])?
+        assert rows.rows == 1
+        assert rows.columns.len() == 4
+        assert rows.columns[0].name == "i"
+        assert rows.columns[1].name == "j"
+        assert rows.columns[2].name == "u"
+        assert rows.columns[3].name == "v"
+        assert rows.columns[0].values[0] is .Int(9)
+        assert rows.columns[1].values[0] is .Int(19)
+        assert rows.columns[2].values[0] is .Int(9)
+        assert rows.columns[3].values[0] is .Int(19)
+    }
+}
+
+test "disjunctive filters prune each input but still verify the original pairs" {
+    provide { std.sys.MemFs } {
+        let a = optimizer_input("a", 5000)
+        let b = optimizer_input("b", 5000)
+        let result = filtered_joins("(a.id = 7 and b.id = 42) or (13 = a.id and b.id = 9)", [move a, move b], [])?
+        assert result.rows == 2
+        assert result.columns[0].values[0] is .Int(7)
+        assert result.columns[1].values[0] is .Int(42)
+        assert result.columns[0].values[1] is .Int(13)
+        assert result.columns[1].values[1] is .Int(9)
+    }
+}
+
+test "a disjunction only constrains a source if every branch does" {
+    provide { std.sys.MemFs } {
+        let a = optimizer_input("a", 5)
+        let b = optimizer_input("b", 6)
+        let result = filtered_joins("(a.id = 1 and b.id = 2) or (a.id = 3 and b.id > 3)", [move a, move b], [])?
+        assert result.rows == 3
+    }
+}
+
+test "pushed equalities preserve NULLs and guarded type conversions" {
+    provide { std.sys.MemFs } {
+        let a = optimizer_input("a", 2)
+        let b = Batch { rows: 3, columns: [
+            Column { name: "tag", ty: .Text, values: [.Text("invalid"), .Text("kept"), .Null] },
+        ] }
+        let sql = "(a.id = 3 and tag = 42) or (a.id = 1 and (tag = 'kept' or tag is null))"
+        let result = filtered_joins(sql, [move a, move b], [])?
+        assert result.rows == 2
+        assert result.columns[1].values[1] is .Null
+    }
+}

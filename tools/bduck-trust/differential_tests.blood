@@ -1,0 +1,42 @@
+namespace bduck_trust
+
+test "a seed and case number reproduce each query family independently" {
+    for i in 0..36 {
+        let query = sql(sample(61, i))
+        assert query == sql(sample(61, i))
+        assert query.ends_with(";")
+        if i % 3 == 2 { assert query.starts_with("WITH t(id, k, v) AS (VALUES ") }
+        else { assert query.starts_with("SELECT ") }
+    }
+    assert sql(sample(61, 0)) != sql(sample(62, 0))
+    assert sql(sample(61, 1)).contains("NULL")
+}
+
+test "set operations exercise both duplicate-preserving and distinct forms" {
+    assert sql(sample(1, 26)).contains(" INTERSECT SELECT ")
+    assert sql(sample(1, 29)).contains(" INTERSECT ALL SELECT ")
+    assert sql(sample(1, 32)).contains(" EXCEPT SELECT ")
+    assert sql(sample(1, 35)).contains(" EXCEPT ALL SELECT ")
+}
+
+test "the first differing line is located by byte offset even inside a Unicode character" {
+    let mismatch = Difference.Rows { expected: "1\né\n", actual: "1\nê\n" }
+    assert evidence(mismatch) == "first difference at byte 3, line 2\nDuckDB: \"é\"\nbduck: \"ê\""
+}
+
+test "reduction retains the same rejection or a row mismatch" {
+    let rejection = Difference.Rejection("invalid type")
+    let rows = Difference.Rows { expected: "1\n", actual: "2\n" }
+    assert same_failure(rejection, rejection)
+    assert !same_failure(rejection, .Rejection("invalid column"))
+    assert !same_failure(rejection, rows)
+    assert !same_failure(rows, rejection)
+    assert same_failure(rows, rows)
+}
+
+test "differential options are scoped and replay selects a single case" {
+    validate(cli.parse<Options>(["--group", "differential", "--seed", "7", "--case", "0"])?)?
+    assert (try validate(cli.parse<Options>(["--seed", "7"])?)).is_err()
+    assert (try validate(cli.parse<Options>(["--group", "differential", "--cases", "0"])?)).is_err()
+    assert (try validate(cli.parse<Options>(["--group", "differential", "--cases", "5", "--case", "1"])?)).is_err()
+}

@@ -36,11 +36,18 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 
 ## Databases
 
+- `bduck` (early): columnar SQL with a subset of DuckDB syntax for CSV, Parquet and Arrow
+- `bduck.cabi` (early): in-memory `bduck` sessions for C and WebAssembly
+- `bduck.compat` (early): native DuckDB C API subset for in-memory `bduck`
+- `bduck.remote` (early): reads selected Parquet row groups and columns over HTTP(S)
 - `bsqlite`, `bsqlite.cabi`: reads and writes SQLite 3 files, also from C and WebAssembly
 - `kv`: an embedded key-value store
 - `pg`: a PostgreSQL client
 - `redis` (early): a Redis client
-- `sql`, `sql.sqlite`, `sql.pg`: one interface for SQL databases, on `bsqlite` or `pg`
+- `sql`: SQL interface for `bsqlite`, `pg` and `bduck`
+- `sql.sqlite`: `sql.Db` adapter for `bsqlite`
+- `sql.pg`: `sql.Db` adapter for PostgreSQL
+- `sql.duckdb` (early): `sql.Db` adapter for `bduck`
 
 ## Networking
 

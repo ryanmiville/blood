@@ -1,0 +1,491 @@
+namespace bduck
+
+priv fn sample_table(n: i64) -> Batch {
+    Batch {
+        rows: 2,
+        columns: [
+            Column { name: "id", ty: .Int, values: [.Int(n), .Null] },
+            Column { name: "label", ty: .Text, values: [.Null, .Text("Montréal 🦆")] },
+        ],
+    }
+}
+
+test "transaction states protect the original snapshot across edits and drops" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        assert (try db.commit()) is .Err(.Invalid)
+        assert (try db.rollback()) is .Err(.Invalid)
+        put_table(mut db, "data", .Some(sample_table(1)))?
+        db.begin()?
+        assert db.in_transaction()
+        assert (try db.begin()) is .Err(.Invalid)
+        put_table(mut db, "extra", .Some(sample_table(2)))?
+        put_table(mut db, "data", .None)?
+        assert !db.tables.contains("data")
+        db.rollback()?
+        assert !db.in_transaction()
+        assert db.tables.contains("data")
+        assert !db.tables.contains("extra")
+        db.begin()?
+        put_table(mut db, "data", .None)?
+        db.commit()?
+        assert db.tables.is_empty()
+    }
+}
+
+test "native catalog reopens Arrow tables and keeps uncommitted changes private" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bduck")?
+        defer dir.close_quiet()
+        let path = dir.join("store.bduck")?
+        let db = Database.open(path)?
+        assert Database.open(path)?.tables.is_empty()
+        db.begin()?
+        put_table(mut db, "cities", .Some(sample_table(std.i64.MAX)))?
+        let empty = Batch { columns: [Column { name: "x", ty: .Real }] }
+        put_table(mut db, "empty", .Some(move empty))?
+        assert Database.open(path)?.tables.is_empty()
+        db.commit()?
+        let saved = Database.open(path)?
+        assert saved.tables.len() == 2
+        let cities = get_table(saved, "cities")?
+        assert cities.rows == 2
+        assert cities.columns[0].values[0] is .Int(id) && id == std.i64.MAX
+        assert cities.columns[0].values[1] is .Null
+        assert cities.columns[1].values[1] is .Text(s) && s == "Montréal 🦆"
+        assert get_table(saved, "empty")?.columns[0].ty == .Real
+        db.begin()?
+        put_table(mut db, "cities", .None)?
+        db.rollback()?
+        assert Database.open(path)?.tables.contains("cities")
+        put_table(mut db, "cities", .None)?
+        assert !Database.open(path)?.tables.contains("cities")
+    }
+}
+
+test "stale commits preserve both the winning file and the losing transaction" {
+    provide { std.sys.MemFs } {
+        let path = "/store"
+        let first = Database.open(path)?
+        put_table(mut first, "t", .Some(sample_table(1)))?
+        let second = Database.open(path)?
+        second.begin()?
+        put_table(mut second, "t", .Some(sample_table(2)))?
+        put_table(mut first, "t", .Some(sample_table(3)))?
+        let latest = std.sys.Fs.read(path)?
+        assert (try second.commit()) is .Err(.Io)
+        assert second.in_transaction()
+        assert get_table(second, "t")?.columns[0].values[0] is .Int(2)
+        second.rollback()?
+        assert get_table(second, "t")?.columns[0].values[0] is .Int(1)
+        assert (try put_table(mut second, "t", .None)) is .Err(.Io)
+        assert second.tables.contains("t")
+        assert (try put_table(mut second, "new", .Some(sample_table(4)))) is .Err(.Io)
+        assert !second.tables.contains("new")
+        assert std.sys.Fs.read(path)? == latest
+        assert get_table(Database.open(path)?, "t")?.columns[0].values[0] is .Int(3)
+    }
+}
+
+test "storage rejects malformed tables before mutating the catalog" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let duplicate = sample_table(1)
+        duplicate.columns[1].name = "ID"
+        assert (try put_table(mut db, "bad", .Some(move duplicate))) is .Err(.Bind)
+        let invalid = sample_table(2)
+        invalid.rows = 1
+        assert (try put_table(mut db, "bad", .Some(move invalid))) is .Err(.Invalid)
+        assert (try put_table(mut db, "bad", .Some(Batch {}))) is .Err(.Invalid)
+        assert db.tables.is_empty()
+    }
+}
+
+test "catalog refuses foreign files and detects damage before publishing" {
+    provide { std.sys.MemFs } {
+        let path = "/store"
+        let db = Database.open(path)?
+        put_table(mut db, "t", .Some(sample_table(1)))?
+        db.checkpoint()?
+        let bytes = std.sys.Fs.read(path)?
+        for n in 0..bytes.len() {
+            assert (try decode_catalog(path, bytes.slice(0, n))).is_err()
+        }
+        let damaged = bytes.clone()
+        damaged[damaged.len() / 2] ^= 1
+        assert (try decode_catalog(path, move damaged)) is .Err(.Invalid)
+        let future = bytes.clone()
+        future[CATALOG_MAGIC.len()] = CATALOG_VERSION + 1
+        assert (try decode_catalog(path, move future)) is .Err(.Unsupported)
+        let foreign = std.bytes.of_str("01234567DUCK")
+        std.sys.Fs.write("/foreign", foreign)?
+        let files = std.sys.Fs.list("/")?.len()
+        assert (try Database.open("/foreign")) is .Err(.Invalid)
+        assert std.sys.Fs.list("/")?.len() == files
+        std.sys.Fs.write(path, foreign)?
+        assert (try Database.open(path)) is .Err(.Invalid)
+        assert (try put_table(mut db, "t", .Some(sample_table(2)))) is .Err(.Invalid)
+        assert get_table(db, "t")?.columns[0].values[0] is .Int(1)
+        assert std.sys.Fs.read(path)? == foreign
+    }
+}
+
+priv layer DenyCatalogRename: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(_from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, to.display_safe())
+    }
+
+    ..
+}
+
+test "failed checkpoint leaves the complete journal and releases the writer lock" {
+    provide { std.sys.MemFs } {
+        let path = "/store"
+        let db = Database.open(path)?
+        put_table(mut db, "t", .Some(sample_table(1)))?
+        put_table(mut db, "t", .Some(sample_table(2)))?
+        let before = std.sys.Fs.read(path)?
+        let files = std.sys.Fs.list("/")?.len()
+        provide { DenyCatalogRename } {
+            assert (try db.checkpoint()) is .Err(.Io)
+        }
+        assert std.sys.Fs.list("/")?.len() == files
+        assert std.sys.Fs.read(path)? == before
+        db.checkpoint()?
+        assert std.sys.Fs.read(path)?.len() < before.len()
+        assert get_table(Database.open(path)?, "t")?.columns[0].values[0] is .Int(2)
+    }
+}
+
+test "catalog rejects duplicate tables and trailing bytes even after recomputing checksums" {
+    let db = Database.memory()
+    provide { std.sys.MemFs } { put_table(mut db, "t", .Some(sample_table(1)))? }
+    let (checkpoint, _) = encode_record(db, .Checkpoint, std.crypto.sha256(CATALOG_MAGIC))?
+    let start = CATALOG_MAGIC.len() + 1
+    let end = checkpoint.len() - DIGEST_SIZE
+    let count = start + RECORD_HEADER
+    for n in 1..=2 {
+        let bytes = checkpoint.slice(0, end)
+        bytes[count] = n.to_u8()
+        bytes.push_bytes(checkpoint[count + 1..end])
+        let size = bytes.len() - count
+        std.bytes.store_u32_le(mut bytes.items, start + 32, size.to_u32())
+        let crc = std.hash.crc32c(bytes[start..start + 36])
+        std.bytes.store_u32_le(mut bytes.items, start + 36, crc)
+        let checksum = std.crypto.sha256(bytes[start..bytes.len()])
+        bytes.push_bytes(checksum)
+        assert (try decode_catalog("test", move bytes)) is .Err(.Invalid)
+    }
+}
+
+test "catalog accounts for expanded text and value slots across tables" {
+    let ipc = encode_arrow(sample_table(1))?
+    let used = 4 * std.mem.size_of<Value>() + "Montréal 🦆".len()
+    let remaining = used * 2 - 1
+    let (_, charge) = inspect_arrow(ipc)?
+    charge_catalog(mut remaining, charge)?
+    assert remaining == used - 1
+    assert (try charge_catalog(mut remaining, charge)) is .Err(.Limit)
+}
+
+priv layer TornCatalogWrite: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let _ = std.sys.Fs.write_at(fd, at, bytes[0..bytes.len() - 1])?
+        fail std.sys.io(.Denied, "interrupted append")
+    }
+
+    // Simulate a process that cannot finish cleanup after a partial write.
+    fn truncate(_fd: std.os.Fd, _len: u64) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, "interrupted repair")
+    }
+
+    ..
+}
+
+test "an interrupted multi-table commit stays invisible and can be retried after recovery" {
+    provide { std.sys.MemFs } {
+        let path = "/store"
+        let db = Database.open(path)?
+        put_table(mut db, "old", .Some(sample_table(1)))?
+        let before = std.sys.Fs.read(path)?
+        db.begin()?
+        put_table(mut db, "old", .None)?
+        put_table(mut db, "new", .Some(sample_table(2)))?
+        put_table(mut db, "new", .Some(sample_table(3)))?
+        provide { TornCatalogWrite } {
+            assert (try db.commit()) is .Err(.Io)
+        }
+        let torn = std.sys.Fs.read(path)?
+        assert torn.len() > before.len()
+        assert db.in_transaction()
+        let recovered = Database.open(path)?
+        assert recovered.tables.contains("old")
+        assert !recovered.tables.contains("new")
+        assert std.sys.Fs.read(path)? == torn
+        db.commit()?
+        let latest = Database.open(path)?
+        assert !latest.tables.contains("old")
+        assert get_table(latest, "new")?.columns[0].values[0] is .Int(3)
+        assert (try recovered.checkpoint()) is .Err(.Io)
+    }
+}
+
+test "a shorter commit after reopening removes the entire torn tail" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/store")?
+        put_table(mut db, "original", .Some(sample_table(1)))?
+        provide { TornCatalogWrite } {
+            assert (try put_table(mut db, "new", .Some(sample_table(2)))) is .Err(.Io)
+        }
+        assert !db.tables.contains("new")
+        let torn = std.sys.Fs.read("/store")?
+        let next = Database.open("/store")?
+        put_table(mut next, "original", .None)?
+        let saved = std.sys.Fs.read("/store")?
+        assert saved.len() < torn.len()
+        assert recover(saved)?.end == saved.len()
+        assert Database.open("/store")?.tables.is_empty()
+    }
+}
+
+test "hard link aliases cannot bypass writer coordination" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/store")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("/store"), std.path.OsPath.from_str("/alias"))?
+        let other = Database.open("/alias")?
+        assert (try put_table(mut db, "t", .Some(sample_table(1)))) is .Err(.Io)
+        assert (try other.checkpoint()) is .Err(.Io)
+        assert Database.open("/store")?.tables.is_empty()
+        std.sys.Fs.remove("/alias")?
+        put_table(mut db, "t", .Some(sample_table(2)))?
+        assert Database.open("/store")?.tables.contains("t")
+    }
+}
+
+test "only a truncated final record is discarded during journal recovery" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/store")?
+        put_table(mut db, "kept", .Some(sample_table(1)))?
+        let before = std.sys.Fs.read("/store")?
+        let base = recover(before)?
+        put_table(mut db, "added", .Some(sample_table(2)))?
+        let bytes = std.sys.Fs.read("/store")?
+        assert std.bytes.starts_with(bytes, before)
+        for n in before.len()..bytes.len() {
+            let recovered = recover(bytes[0..n])?
+            assert recovered.end == before.len()
+            assert std.bytes.eq(recovered.checksum, base.checksum)
+        }
+        let complete = recover(bytes)?
+        assert complete.end == bytes.len()
+        assert complete.entries.get("kept")? == base.entries.get("kept")?
+        let offsets: Vec<u64> = [before.len(), before.len() + 32, before.len() + RECORD_HEADER, bytes.len() - 1]
+        for at in offsets {
+            let damaged = bytes.clone()
+            damaged[at] ^= 1
+            assert (try recover(damaged)) is .Err(.Invalid)
+        }
+    }
+}
+
+test "checkpoint compacts committed versions and rejects active or bound sessions" {
+    provide { std.sys.MemFs } {
+        let memory = Database.memory()
+        assert (try memory.checkpoint()) is .Err(.Unsupported)
+        let db = Database.open("/store")?
+        let _ = db.query("CREATE TABLE t (id INT); INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)")?
+        let original = std.sys.Fs.read("/store")?
+        assert (try db.query_params("CHECKPOINT", [])) is .Err(.Unsupported)
+        assert (try db.query("CHECKPOINT extra")) is .Err(.Syntax)
+        db.begin()?
+        assert (try db.query("CHECKPOINT")) is .Err(.Invalid)
+        db.rollback()?
+        assert std.sys.Fs.read("/store")? == original
+        let _ = db.query("CHECKPOINT;")?
+        assert std.sys.Fs.read("/store")?.len() < original.len()
+        let reopened = Database.open("/store")?
+        assert get_table(reopened, "t")?.rows == 2
+        put_table(mut db, "t", .None)?
+        assert Database.open("/store")?.tables.is_empty()
+    }
+}
+
+test "stored table reads stay on the verified snapshot after another handle checkpoints" {
+    provide { std.sys.MemFs } {
+        let first = Database.open("/store")?
+        put_table(mut first, "cities", .Some(sample_table(1)))?
+        let old = Database.open("/store")?
+        assert old.tables.get("cities")?.data is .Stored
+        put_table(mut first, "cities", .Some(sample_table(3)))?
+        first.checkpoint()?
+        let result = old.query("SELECT id FROM cities WHERE label IS NULL")?
+        assert result.rows == 1
+        assert result.columns[0].values[0] is .Int(1)
+        let selected = get_table(old, "cities", Scan { names: ["LABEL"] })?
+        assert selected.rows == 2
+        assert selected.columns.len() == 1
+        assert selected.columns[0].values[1] is .Text(s) && s == "Montréal 🦆"
+        assert old.tables.get("cities")?.data is .Stored
+        assert (try old.query("DELETE FROM cities")) is .Err(.Io)
+        assert old.tables.get("cities")?.data is .Stored
+        assert get_table(Database.open("/store")?, "cities")?.columns[0].values[0] is .Int(3)
+    }
+}
+
+test "a write loads only its target and rollback restores the original spans" {
+    provide { std.sys.MemFs } {
+        let first = Database.open("/store")?
+        first.begin()?
+        put_table(mut first, "a", .Some(sample_table(1)))?
+        put_table(mut first, "b", .Some(sample_table(2)))?
+        first.commit()?
+        let db = Database.open("/store")?
+        let _ = db.query("BEGIN; UPDATE a SET id = 5 WHERE id = 1")?
+        assert db.tables.get("a")?.data is .Loaded
+        assert db.tables.get("b")?.data is .Stored
+        assert get_table(db, "a", Scan { names: ["id"] })?.columns[0].values[0] is .Int(5)
+        db.rollback()?
+        assert db.tables.get("a")?.data is .Stored
+        let _ = db.query("UPDATE a SET id = 6 WHERE id = 1; CHECKPOINT")?
+        let reopened = Database.open("/store")?
+        assert get_table(reopened, "a")?.columns[0].values[0] is .Int(6)
+        assert get_table(reopened, "b")?.columns[0].values[0] is .Int(2)
+        assert db.tables.get("b")?.data is .Stored
+    }
+}
+
+@derive(Copy)
+priv enum SyncFailure { Ordered, Stable, Directory, ShortMarker, AfterMarker }
+
+priv layer CatalogFault(fault: SyncFailure): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if (how is .Stable && fault is .Stable) || (how is .Ordered && fault is .Ordered) {
+            fail std.sys.io(.Denied, "injected sync failure")
+        }
+        std.sys.Fs.sync(fd, how)?
+    }
+
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if fault is .Directory { fail std.sys.io(.Denied, dir.display_safe()) }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if bytes.len() == DIGEST_SIZE && fault is .ShortMarker {
+            return std.sys.Fs.write_at(fd, at, bytes[0..DIGEST_SIZE - 1])?
+        }
+        let n = std.sys.Fs.write_at(fd, at, bytes)?
+        if bytes.len() == DIGEST_SIZE && fault is .AfterMarker {
+            fail std.sys.io(.Denied, "injected late write failure")
+        }
+        n
+    }
+
+    ..
+}
+
+test "catalog creation syncs the file before linking and the directory afterward" {
+    provide { std.sys.MemFs } {
+        provide { CatalogFault(.Stable) } {
+            assert (try Database.open("/data")) is .Err(.Io)
+            assert !std.sys.Fs.exists("/data")?
+            // Plain COPY still uses no-clobber publication without database sync.
+            publish_file("/export", b"first", .Create)?
+            assert (try publish_file("/export", b"second", .Create)).is_err()
+        }
+        assert std.sys.Fs.read_text("/export")? == "first"
+        provide { CatalogFault(.Directory) } {
+            assert (try Database.open("/data")) is .Err(.Io(message)) && message.contains("uncertain")
+        }
+        assert std.sys.Fs.stat("/data")?.nlink == 1
+        assert Database.open("/data")?.tables.is_empty()
+        assert std.sys.Fs.list("/")?.len() == 2
+    }
+}
+
+test "a body sync failure or incomplete marker leaves a retryable transaction" {
+    let cases: Vec<SyncFailure> = [.Ordered, .ShortMarker]
+    for fault in cases {
+        provide { std.sys.MemFs } {
+            let db = Database.open("/data")?
+            let before = std.sys.Fs.read("/data")?
+            db.begin()?
+            put_table(mut db, "t", .Some(sample_table(1)))?
+            provide { CatalogFault(fault) } {
+                assert (try db.commit()) is .Err(.Io)
+            }
+            assert db.in_transaction()
+            assert std.sys.Fs.read("/data")? == before
+            assert Database.open("/data")?.tables.is_empty()
+            db.commit()?
+            assert Database.open("/data")?.tables.contains("t")
+        }
+    }
+}
+
+test "an uncertain publication ends the transaction and blocks retries until reopen" {
+    let cases: Vec<SyncFailure> = [.Stable, .AfterMarker]
+    for fault in cases {
+        provide { std.sys.MemFs } {
+            let db = Database.open("/data")?
+            db.begin()?
+            put_table(mut db, "t", .Some(sample_table(1)))?
+            provide { CatalogFault(fault) } {
+                assert (try db.commit()) is .Err(.Io(message)) && message.contains("uncertain")
+            }
+            assert !db.in_transaction()
+            assert (try db.rollback()) is .Err(.Invalid)
+            assert (try db.begin()) is .Err(.Io)
+            assert (try db.checkpoint()) is .Err(.Io)
+            assert (try put_table(mut db, "t", .None)) is .Err(.Io)
+            assert db.tables.contains("t")
+            let next = Database.open("/data")?
+            assert next.tables.contains("t")
+            put_table(mut next, "t", .None)?
+            assert Database.open("/data")?.tables.is_empty()
+        }
+    }
+}
+
+test "uncertain autocommit keeps the published table visible in the original snapshot" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/data")?
+        provide { CatalogFault(.Stable) } {
+            assert (try put_table(mut db, "t", .Some(sample_table(1)))) is .Err(.Io)
+        }
+        assert db.tables.contains("t")
+        assert Database.open("/data")?.tables.contains("t")
+        assert (try put_table(mut db, "t", .None)) is .Err(.Io)
+    }
+}
+
+test "a checkpoint distinguishes failed staging sync from a published rename" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/data")?
+        put_table(mut db, "t", .Some(sample_table(1)))?
+        let before = std.sys.Fs.read("/data")?
+        provide { CatalogFault(.Stable) } {
+            assert (try db.checkpoint()) is .Err(.Io)
+        }
+        assert std.sys.Fs.read("/data")? == before
+        provide { CatalogFault(.Directory) } {
+            assert (try db.checkpoint()) is .Err(.Io(message)) && message.contains("uncertain")
+        }
+        assert std.sys.Fs.read("/data")? != before
+        assert (try db.begin()) is .Err(.Io)
+        let next = Database.open("/data")?
+        assert next.tables.contains("t")
+        next.checkpoint()?
+        put_table(mut next, "t", .None)?
+    }
+}
+
+test "an identical replacement file invalidates the original writer" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/data")?
+        let bytes = std.sys.Fs.read("/data")?
+        std.sys.Fs.write_atomic("/data", bytes)?
+        assert (try put_table(mut db, "t", .Some(sample_table(1)))) is .Err(.Io)
+        assert Database.open("/data")?.tables.is_empty()
+    }
+}

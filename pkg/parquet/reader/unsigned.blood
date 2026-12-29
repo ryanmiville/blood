@@ -44,7 +44,6 @@ priv fn scan_unsigned_chunk(
     let result = UnsignedResult { count: 0, nulls: 0, sum: I128.zero(), min: std.u64.MAX, max: 0 }
     let pt = leaf.phys_type
     if pt != .Int32 && pt != .Int64 { fail .InvalidPage }
-    let narrow = pt == .Int32
     let selected = op is .Filter { .. } || op is .SelectedSum
     let scan = ChunkScan {}
     let base: u64 = 0
@@ -55,24 +54,9 @@ priv fn scan_unsigned_chunk(
             continue
         }
         let body = chunk[b0..b1]
-        let dict_len = scan.dict_len ?? 0
         let page = prepare_data_page(hdr, body, codec, leaf.repetition == .Optional, mut sc)?
         let pay = page_payload(page, body, sc.page_buf.view_of())
-        let dict = page.encoding == .PlainDictionary || page.encoding == .RleDictionary
-        let delta = page.encoding == .DeltaBinaryPacked
-        if page.non_null > 0 {
-            if dict {
-                if dict_len == 0 { fail .InvalidDictionary }
-                decode_dict_codes(pay, page.non_null, mut sc.codes)?
-            } else if delta {
-                decode_delta_binary_packed_i64(pay, page.non_null, narrow, mut sc.delta_vals)?
-            } else if page.encoding == .Plain {
-                let width: u64 = if narrow { 4 } else { 8 }
-                if page.non_null > pay.len() / width { fail .Truncated }
-            } else {
-                fail .UnsupportedEncoding { code: encoding_code(page.encoding) }
-            }
-        }
+        let src = prepare_values(page, pay, leaf, scan.dict_len, mut sc.codes, mut sc.delta_vals)?
 
         // Only present rows consume a value, including those filtered out earlier.
         let i: u64 = 0
@@ -83,17 +67,7 @@ priv fn scan_unsigned_chunk(
                 result.nulls += 1
                 continue
             }
-            let x: u64 = if dict {
-                let code = sc.codes[i].to_u64()
-                if code >= dict_len { fail .InvalidDictionary }
-                if narrow { sc.dict_i32[code].to_u32().to_u64() } else { sc.dict_i64[code].to_u64() }
-            } else if delta {
-                if narrow { sc.delta_vals[i].to_u32().to_u64() } else { sc.delta_vals[i].to_u64() }
-            } else if narrow {
-                std.bytes.load_u32_le(pay, i * 4).to_u64()
-            } else {
-                std.bytes.load_u64_le(pay, i * 8)
-            }
+            let x = numeric_bits(pt, src, pay, sc, i)?
             i += 1
             if selected && !bitset_test(sc.sel_bits, row) { continue }
             result.count += 1

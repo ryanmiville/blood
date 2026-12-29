@@ -1,0 +1,598 @@
+namespace bduck
+
+@derive(Copy)
+priv enum Scalar {
+    Conditional,
+    Extremum,
+    NullIf,
+    Concat,
+    Text(Type),
+    Numeric(Type),
+    Calendar(Type),
+}
+
+priv fn scalar_signature(name: str, count: u64) -> Scalar fails { Error } {
+    let one = count == 1
+    let two = count == 2
+    let three = count == 3
+    match name {
+        "if" if three => .Conditional
+        "ifnull" if two => .Conditional
+        "coalesce" if count > 0 => .Conditional
+        "greatest" | "least" if count > 0 => .Extremum
+        "nullif" if two => .NullIf
+        "concat" if count > 0 => .Concat
+        "concat_ws" if count >= 2 => .Concat
+        "length" | "len" | "char_length" | "character_length" | "strlen" | "octet_length" |
+        "ascii" | "unicode" if one => .Text(.Int)
+        "position" | "strpos" | "instr" if two => .Text(.Int)
+        "starts_with" | "prefix" | "ends_with" | "suffix" | "contains" if two => .Text(.Bool)
+        "lower" | "upper" | "reverse" | "chr" if one => .Text(.Text)
+        "trim" | "ltrim" | "rtrim" if one || two => .Text(.Text)
+        "left" | "right" | "repeat" if two => .Text(.Text)
+        "substr" | "substring" if two || three => .Text(.Text)
+        "replace" | "split_part" if three => .Text(.Text)
+        "pi" if count == 0 => .Numeric(.Real)
+        "abs" | "ceil" | "ceiling" | "floor" | "trunc" if one => .Numeric(.Null)
+        "round" if one || two => .Numeric(.Null)
+        "round_even" | "roundbankers" if two => .Numeric(.Null)
+        "sign" if one => .Numeric(.Int)
+        "signbit" | "isfinite" | "isinf" | "isnan" if one => .Numeric(.Bool)
+        "sqrt" | "cbrt" | "exp" | "ln" | "log" | "log10" | "log2" | "sin" | "cos" | "tan" |
+        "asin" | "acos" | "atan" | "degrees" | "radians" if one => .Numeric(.Real)
+        "pow" | "power" | "atan2" if two => .Numeric(.Real)
+        "year" | "quarter" | "month" | "day" | "dayofmonth" | "dayofyear" | "dayofweek" | "dow" |
+        "isodow" | "week" | "weekofyear" | "isoyear" | "doy" | "weekday" | "yearweek" |
+        "decade" | "century" | "millennium" | "era" if one => .Calendar(.Int)
+        "epoch" | "julian" if one => .Calendar(.Real)
+        "last_day" | "dayname" | "monthname" if one => .Calendar(.Text)
+        "date_part" | "datepart" if two => .Calendar(.Int)
+        "date_trunc" | "datetrunc" if two => .Calendar(.Text)
+        "date_diff" | "datediff" if three => .Calendar(.Int)
+        "make_date" if three => .Calendar(.Text)
+        _ => fail .Bind("unknown function or invalid argument count for $name($count arguments)")
+    }
+}
+
+priv fn scalar_type(name: str, args: [Type], places: i64 = 0) -> Type fails { Error } {
+    match scalar_signature(name, args.len())? {
+        .Conditional | .Extremum => {
+            let ty = Type.Null
+            let start: u64 = if name == "if" { 1 } else { 0 }
+            for i in start..args.len() { ty = common_type(ty, args[i]) }
+            ty
+        }
+        .NullIf => args[0]
+        .Concat => .Text
+        .Text(ty) | .Calendar(ty) => ty
+        .Numeric(ty) => {
+            for arg in args { let _ = numeric_type(name, arg)? }
+            if ty != Type.Null { return ty }
+            if args[0] is .Decimal(scale) {
+                if name == "abs" { return args[0] }
+                if args.len() == 2 && !(args[1] is .Int | .Null) { fail .Bind("$name requires integer precision") }
+                return .Decimal(std.num.clamp(places, 0, scale.to_i64()).to_u8())
+            }
+            if args[0] == Type.Int { .Int } else { .Real }
+        }
+    }
+}
+
+// A decimal's result scale must be known before scanning the first row.
+priv fn round_places(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> Option<i64> fails { Error } {
+    if references_column(nodes, id) { fail .Bind("DECIMAL rounding requires constant precision") }
+    let value = eval(nodes, id, input, 0, params)?
+    if value is .Null { return .None }
+    let n = scalar_integer(value)?
+    if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() { fail .Invalid("round precision out of range") }
+    .Some(n)
+}
+
+priv fn scalar_call_type(nodes: [Expr], expr: Expr, args: [Type], input: Batch, params: [Value]) -> Type fails { Error } {
+    if args.len() == 2 && args[0] is .Decimal &&
+        (expr.name == "round" || expr.name == "round_even" || expr.name == "roundbankers") {
+        let .Some(n) = round_places(nodes, expr.args[1], input, params)? else {
+            if args[1] is .Null { return .Null }
+            fail .Bind("DECIMAL rounding precision cannot be NULL")
+        }
+        return scalar_type(expr.name, args, n)?
+    }
+    if args.len() == 2 && (expr.name == "date_part" || expr.name == "datepart") {
+        let field = nodes[expr.args[0]]
+        if field.kind != .Literal { return .Real }
+        let unit = std.text.ascii_lower_str(field.value.format())
+        if unit == "epoch" || unit == "julian" { return .Real }
+    }
+    scalar_type(expr.name, args)?
+}
+
+priv fn scalar_precision(nodes: [Expr], expr: Expr, input: Batch, params: [Value]) -> Option<u8> fails { Error } {
+    if expr.args.is_empty() { return .None }
+    match expr.name {
+        "abs" | "ceil" | "ceiling" | "floor" | "trunc" | "nullif" => expr_precision(nodes, expr.args[0], input, params)?
+        "round" | "round_even" | "roundbankers" => {
+            let .Some(n) = expr_precision(nodes, expr.args[0], input, params)? else { return .None }
+            if expr.args.len() != 2 || infer(nodes, expr.args[0], input, params)? != Type.Decimal(0) { return .Some(n) }
+            let .Some(places) = round_places(nodes, expr.args[1], input, params)? else { return .None }
+            if places < 0 && places >= -n.to_i64() {
+                return .Some(std.num.min(n + 1, 38))
+            }
+            .Some(n)
+        }
+        _ => .None
+    }
+}
+
+priv fn scalar(name: str, args: [Value]) -> Value fails { Error } {
+    let signature = scalar_signature(name, args.len())?
+    match signature {
+        .Conditional => fail .Bind("$name requires conditional evaluation")
+        .NullIf => {
+            if args[0] is .Null || args[1] is .Null { return args[0].clone() }
+            if compare(args[0], args[1])? is .Equal { return .Null }
+            args[0].clone()
+        }
+        .Extremum => extremum(name, args)?
+        .Concat => concatenate(name, args)
+        .Text(_) | .Numeric(_) | .Calendar(_) => {
+            for arg in args { if arg is .Null { return .Null } }
+            if signature is .Text { return text_scalar(name, args)? }
+            if signature is .Calendar { return calendar_scalar(name, args)? }
+            numeric_scalar(name, args)?
+        }
+    }
+}
+
+priv fn extremum(name: str, args: [Value]) -> Value fails { Error } {
+    let ty = Type.Null
+    let chosen = Value.Null
+    for arg in args {
+        if arg is .Null { continue }
+        ty = common_type(ty, type_of(arg))
+        if chosen is .Null {
+            chosen = arg.clone()
+        } else {
+            let order = compare(arg, chosen)?
+            if (name == "greatest" && order is .Greater) || (name == "least" && order is .Less) {
+                chosen = arg.clone()
+            }
+        }
+    }
+    cast(chosen, ty)?
+}
+
+priv fn concatenate(name: str, args: [Value]) -> Value {
+    let separated = name == "concat_ws"
+    if separated && args[0] is .Null { return .Null }
+    let separator = if separated { args[0].format() } else { "" }
+    let out = ""
+    let first = true
+    for i in (if separated { 1u64 } else { 0u64 })..args.len() {
+        if args[i] is .Null { continue }
+        if !first { out.push(separator) }
+        out.push(args[i].format())
+        first = false
+    }
+    .Text(out)
+}
+
+priv fn scalar_integer(value: Value) -> i64 fails { Error } {
+    let .Int(n) = cast(value, .Int)? else { fail .Invalid("expected an integer") }
+    n
+}
+
+priv fn scalar_real(value: Value) -> f64 fails { Error } {
+    let .Real(n) = cast(value, .Real)? else { fail .Invalid("expected a number") }
+    n
+}
+
+priv fn text_scalar(name: str, args: [Value]) -> Value fails { Error } {
+    if name == "chr" {
+        let n = scalar_integer(args[0])?
+        if n < 0 || n > 1114111 { fail .Invalid("invalid Unicode code point") }
+        let .Some(c) = std.text.Char.check(n.to_u32()) else { fail .Invalid("invalid Unicode code point") }
+        let out = ""
+        std.text.push_char(mut out, c)
+        return .Text(out)
+    }
+    let text = args[0].format()
+    match name {
+        "length" | "len" | "char_length" | "character_length" => .Int(std.text.char_count(text).to_i64()),
+        "strlen" | "octet_length" => .Int(text.len().to_i64()),
+        "lower" => .Text(std.text.lower(text)),
+        "upper" => .Text(std.text.upper(text).replace("ß", "ẞ")),
+        "ascii" | "unicode" => {
+            if text.is_empty() { return .Int(if name == "ascii" { 0 } else { -1 }) }
+            .Int(std.text.decode_char(text, 0).c.to_i64())
+        },
+        "reverse" => {
+            let out = ""
+            let end = text.len()
+            while end > 0 {
+                let start = std.text.prev_grapheme(text, end)
+                out.push(text[start..end])
+                end = start
+            }
+            .Text(out)
+        },
+        "trim" | "ltrim" | "rtrim" => {
+            // DuckDB's default set is Unicode space separators (Zs).
+            let cut = if args.len() == 2 { args[1].format() } else { "                　" }
+            .Text(trim_text(name, text, cut))
+        },
+        "starts_with" | "prefix" => .Bool(text.starts_with(args[1].format())),
+        "ends_with" | "suffix" => .Bool(text.ends_with(args[1].format())),
+        "contains" => .Bool(text.contains(args[1].format())),
+        "position" | "strpos" | "instr" => {
+            let at = text.find(args[1].format()) catch { std.NotFound => return .Int(0) }
+            .Int(std.text.char_count(text[0..at]).to_i64() + 1)
+        },
+        "replace" => .Text(text.replace(args[1].format(), args[2].format())),
+        "repeat" => {
+            let n = scalar_integer(args[1])?
+            if n <= 0 || text.is_empty() { return .Text("") }
+            if n.to_u64() > 16777216 / text.len() { fail .Limit("repeat exceeds 16 MiB") }
+            .Text(std.text.repeat(text, n.to_u64()))
+        },
+        "split_part" => {
+            let separator = args[1].format()
+            let index = scalar_integer(args[2])?
+            if index == 0 { return .Text("") }
+            if separator.is_empty() {
+                let size = std.text.char_count(text).to_i64()
+                let offset = if index < 0 { size + index } else { index - 1 }
+                if offset < 0 || offset >= size { return .Text("") }
+                return .Text(slice_text("substring", text, [args[0].clone(), .Int(index), .Int(1)])?)
+            }
+            let parts = text.split(separator)
+            let offset = if index < 0 { parts.len().to_i64() + index } else { index - 1 }
+            if offset < 0 || offset >= parts.len().to_i64() { return .Text("") }
+            .Text(parts[offset.to_u64()].clone())
+        },
+        "left" | "right" | "substr" | "substring" => .Text(slice_text(name, text, args)?),
+        _ => fail .Unsupported("unknown text function $name"),
+    }
+}
+
+priv fn trim_text(name: str, text: str, cut: str) -> str {
+    if name == "trim" { return std.text.trim_matches(text, cut) }
+    let start = 0u64
+    let end = text.len()
+    if name == "ltrim" {
+        while start < end {
+            let next = start + std.text.decode_char(text, start).len
+            if !cut.contains(text[start..next]) { break }
+            start = next
+        }
+    } else {
+        while end > 0 {
+            let previous = std.text.char_start_before(text, end)
+            if !cut.contains(text[previous..end]) { break }
+            end = previous
+        }
+    }
+    text[start..end].clone()
+}
+
+priv fn slice_text(name: str, text: str, args: [Value]) -> str fails { Error } {
+    let size = std.text.char_count(text).to_i64()
+    let index = scalar_integer(args[1])?
+    let start = 0i64
+    let end = size
+    if name == "left" {
+        end = if index < 0 { size + index } else { index }
+    } else if name == "right" {
+        start = if index < 0 { 0 - std.num.max(index, 0 - size) } else { size - index }
+    } else {
+        start = if index < 0 { size + index } else { index - 1 }
+        if args.len() == 3 {
+            let length = scalar_integer(args[2])?
+            end = start.checked_add(length) ?? (if length < 0 { std.i64.MIN } else { std.i64.MAX })
+            if length < 0 {
+                let previous = start
+                start = end
+                end = previous
+            }
+        }
+    }
+    start = std.num.clamp(start, 0, size)
+    end = std.num.clamp(end, start, size)
+    let offset = 0u64
+    for _ in 0..start.to_u64() { offset += std.text.decode_char(text, offset).len }
+    let limit = offset
+    for _ in start.to_u64()..end.to_u64() { limit += std.text.decode_char(text, limit).len }
+    text[offset..limit].clone()
+}
+
+priv fn round_integer(value: i64, places: i64, even: bool) -> i64 fails { Error } {
+    if places >= 0 { return value }
+    if places < -19 { return 0 }
+    let magnitude = if value < 0 { (-(value + 1)).to_u64() + 1 } else { value.to_u64() }
+    let scale = 1u64
+    for _ in 0..(-places).to_u64() { scale *= 10 }
+    let whole = magnitude / scale
+    let remainder = magnitude % scale
+    let half = scale / 2
+    if remainder > half || (remainder == half && (!even || whole % 2 != 0)) { whole += 1 }
+    let rounded = whole * scale
+    if value < 0 && rounded == std.i64.MAX.to_u64() + 1 { return std.i64.MIN }
+    if rounded > std.i64.MAX.to_u64() { fail .Invalid("integer overflow in round") }
+    if value < 0 { -rounded.to_i64() } else { rounded.to_i64() }
+}
+
+priv fn round_real(value: f64, places: i64, even: bool) -> f64 {
+    if !value.is_finite() || places > 308 { return value }
+    if places < -308 { return 0.0 }
+    let scale = std.f64.pow(10.0, places.to_f64())
+    let scaled = value * scale
+    if !scaled.is_finite() { return value }
+    let rounded = if even { scaled.round_ties_even() } else { scaled.round() }
+    rounded / scale
+}
+
+priv fn round_decimal(x: decimal.Decimal, places: i64, mode: decimal.Rounding) -> decimal.Decimal fails { Error } {
+    if places >= x.scale().to_i64() { return x }
+    if places >= 0 { return x.round_dp_with(places.to_u8(), mode) ?? fail .Invalid("DECIMAL rounding overflow") }
+    // Shift the decimal point without touching the mantissa. Round once,
+    // then restore the discarded powers of ten with checked arithmetic.
+    if places < -29 { return decimal.Decimal.ZERO }
+    let digits = x.scale().to_i64() - places
+    if digits > 29 { return decimal.Decimal.ZERO }
+    let whole = if digits == 29 {
+        // The 96-bit mantissa has at most 29 digits, but scale 29 cannot
+        // be represented. Compare against the exact midpoint at scale 28.
+        let shifted = decimal_from_mantissa(x.abs(), 28)?
+        let order = shifted.cmp(decimal.Decimal.from_i64(5))
+        if order is .Less || (order is .Equal && mode is .HalfEven) { return decimal.Decimal.ZERO }
+        if x.is_negative() { decimal.Decimal.NEG_ONE } else { decimal.Decimal.ONE }
+    } else {
+        let shifted = decimal_from_mantissa(x, digits.to_u8())?
+        shifted.round_dp_with(0, mode) ?? fail .Invalid("DECIMAL rounding overflow")
+    }
+    if whole.is_zero() { return whole }
+    if places == -29 { fail .Invalid("DECIMAL rounding overflow") }
+    let factor = decimal.Decimal.ONE.rescale_exact((-places).to_u8()) ?? fail .Invalid("DECIMAL rounding overflow")
+    whole.checked_mul(decimal_from_mantissa(factor, 0)?) ?? fail .Invalid("DECIMAL rounding overflow")
+}
+
+priv fn numeric_scalar(name: str, args: [Value]) -> Value fails { Error } {
+    if name == "pi" { return .Real(std.f64.PI) }
+    if name == "round" || name == "round_even" || name == "roundbankers" {
+        let places = if args.len() == 2 { scalar_integer(args[1])? } else { 0i64 }
+        if args[0] is .Int(n) { return .Int(round_integer(n, places, name != "round")?) }
+        if args[0] is .Decimal(x) {
+            let mode: decimal.Rounding = if name == "round" { .HalfAwayFromZero } else { .HalfEven }
+            return .Decimal(round_decimal(x, places, mode)?)
+        }
+        return .Real(round_real(scalar_real(args[0])?, places, name != "round"))
+    }
+    if args[0] is .Decimal(x) {
+        match name {
+            "abs" => return .Decimal(x.abs())
+            "ceil" | "ceiling" => return .Decimal(x.ceil() ?? fail .Invalid("DECIMAL ceiling overflow"))
+            "floor" => return .Decimal(x.floor() ?? fail .Invalid("DECIMAL floor overflow"))
+            "trunc" => return .Decimal(x.trunc())
+            "sign" => return .Int(if x.is_zero() { 0 } else if x.is_negative() { -1 } else { 1 })
+            "signbit" => return .Bool(x.is_negative())
+            "isfinite" => return .Bool(true)
+            "isinf" | "isnan" => return .Bool(false)
+            _ => {}
+        }
+    }
+    if args[0] is .Int(n) {
+        if name == "abs" {
+            if n == std.i64.MIN { fail .Invalid("integer overflow in abs") }
+            return .Int(n.abs())
+        }
+        if name == "ceil" || name == "ceiling" || name == "floor" || name == "trunc" { return .Int(n) }
+    }
+    let x = scalar_real(args[0])?
+    match name {
+        "abs" => .Real(x.abs()),
+        "ceil" | "ceiling" => .Real(x.ceil()),
+        "floor" => .Real(x.floor()),
+        "trunc" => .Real(x.trunc()),
+        "sign" => .Int(if x > 0.0 { 1 } else if x < 0.0 { -1 } else { 0 }),
+        "signbit" => .Bool((x.to_bits() & std.f64.SIGN) != 0),
+        "isfinite" => .Bool(x.is_finite()),
+        "isinf" => .Bool(x.is_infinite()),
+        "isnan" => .Bool(x.is_nan()),
+        "sqrt" => {
+            if x < 0.0 { fail .Invalid("sqrt requires a nonnegative number") }
+            .Real(x.sqrt())
+        },
+        "cbrt" => .Real(x.cbrt()),
+        "exp" => .Real(x.exp()),
+        "ln" | "log" | "log10" | "log2" => {
+            if x <= 0.0 { fail .Invalid("$name requires a positive number") }
+            if name == "ln" { .Real(x.ln()) }
+            else if name == "log2" { .Real(x.log2()) }
+            else { .Real(x.log10()) }
+        },
+        "pow" | "power" => .Real(x.pow(scalar_real(args[1])?)),
+        "sin" => .Real(x.sin()),
+        "cos" => .Real(x.cos()),
+        "tan" => .Real(x.tan()),
+        "asin" | "acos" => {
+            if x.abs() > 1.0 { fail .Invalid("$name requires a number between -1 and 1") }
+            if name == "asin" { .Real(x.asin()) } else { .Real(x.acos()) }
+        },
+        "atan" => .Real(x.atan()),
+        "atan2" => .Real(x.atan2(scalar_real(args[1])?)),
+        "degrees" => .Real(x * (180.0 / std.f64.PI)),
+        "radians" => .Real(x * (std.f64.PI / 180.0)),
+        _ => fail .Unsupported("unknown numeric function $name"),
+    }
+}
+
+priv fn calendar_date(value: Value) -> std.time.Date fails { Error } {
+    let text = value.format().trim()
+    let era = text.find(" (BC)") ?? text.len()
+    let end = std.num.min(text[0..era].find(" ") ?? era, text.find("T") ?? era)
+    let date = text[0..end].clone()
+    let separator = if era < text.len() { era + 5 } else { end }
+    if separator < text.len() {
+        let time = text[separator + 1..text.len()].trim()
+        let stamp = "1970-01-01T$time"
+        if time.len() == 5 { stamp.push(":00") }
+        if !time.ends_with("Z") && !time.contains("+") && !time.contains("-") { stamp.push("Z") }
+        let _ = std.time.parse_rfc3339(stamp) catch { std.Malformed => fail .Invalid("invalid date '$text'") }
+    }
+    if era == text.len() && date.len() == 10 && !date.contains("/") {
+        return std.time.parse_date(date) catch { std.Malformed => fail .Invalid("invalid date '$text'") }
+    }
+    let fields = date.split(if date.contains("/") { "/" } else { "-" })
+    if fields.len() != 3 || fields[0].len() > 7 || fields[1].len() > 2 || fields[2].len() > 2 {
+        fail .Invalid("invalid date '$text'")
+    }
+    let year = std.num.parse_u64(fields[0]) ?? fail .Invalid("invalid date '$text'")
+    let month = std.num.parse_u64(fields[1]) ?? fail .Invalid("invalid date '$text'")
+    let day = std.num.parse_u64(fields[2]) ?? fail .Invalid("invalid date '$text'")
+    if era < text.len() {
+        if year == 0 || end != era { fail .Invalid("invalid date '$text'") }
+        return checked_date(1 - year.to_i64(), month.to_i64(), day.to_i64())?
+    }
+    checked_date(year.to_i64(), month.to_i64(), day.to_i64())?
+}
+
+priv fn checked_date(year: i64, month: i64, day: i64) -> std.time.Date fails { Error } {
+    if year < -5877641 || year > 5881580 || month < 1 || month > 12 || day < 1 || day > 31 {
+        fail .Invalid("invalid date components")
+    }
+    let date = std.time.date(year.to_i32(), std.time.Month(month.to_u8()), std.time.Day(day.to_u8())) catch {
+        std.Malformed => fail .Invalid("invalid date components"),
+    }
+    // DuckDB's signed day count reserves both endpoints for infinity.
+    let days = std.time.days_from_civil(date)
+    if days <= -2147483647 || days >= 2147483647 { fail .Invalid("date outside supported range") }
+    date
+}
+
+priv fn format_calendar_date(date: std.time.Date) -> str {
+    if date.year > 0 { return std.time.format_date(date) }
+    let bc = std.time.Date { year: 1 - date.year, month: date.month, day: date.day }
+    "${std.time.format_date(bc)} (BC)"
+}
+
+priv fn monday(date: std.time.Date) -> std.time.Date {
+    let days = std.time.days_from_civil(date)
+    let offset = (days + 3).rem_floor(7)
+    std.time.add_days(date, -offset)
+}
+
+priv fn date_unit(name: str) -> str {
+    match name {
+        "years" | "y" => "year"
+        "quarters" => "quarter"
+        "months" | "mon" => "month"
+        "weeks" | "w" | "weekofyear" => "week"
+        "days" | "d" | "dayofmonth" => "day"
+        "weekday" | "dayofweek" => "dow"
+        "dayofyear" => "doy"
+        "hours" | "h" => "hour"
+        "minutes" | "m" => "minute"
+        "seconds" | "s" => "second"
+        "milliseconds" | "ms" => "millisecond"
+        "microseconds" | "us" => "microsecond"
+        _ => name.clone()
+    }
+}
+
+priv fn date_part(unit: str, date: std.time.Date) -> i64 fails { Error } {
+    let year = date.year.to_i64()
+    let month = date.month.to_i64()
+    let day = date.day.to_i64()
+    let days = std.time.days_from_civil(date)
+    match unit {
+        "year" => year,
+        "decade" => year / 10,
+        "century" => if year > 0 { (year + 99) / 100 } else { (year - 100) / 100 },
+        "millennium" => if year > 0 { (year + 999) / 1000 } else { (year - 1000) / 1000 },
+        "era" => if year > 0 { 1 } else { 0 },
+        "month" => month,
+        "quarter" => (month - 1) / 3 + 1,
+        "day" => day,
+        "dow" => (days + 4).rem_floor(7),
+        "isodow" => (days + 3).rem_floor(7) + 1,
+        "doy" => {
+            let january = std.time.Date { year: date.year, month: std.time.Month(1), day: std.time.Day(1) }
+            days - std.time.days_from_civil(january) + 1
+        },
+        "week" | "yearweek" | "isoyear" => {
+            // ISO weeks belong to the year containing their Thursday.
+            let thursday = std.time.add_days(monday(date), 3)
+            if unit == "isoyear" { return thursday.year.to_i64() }
+            let january = std.time.Date { year: thursday.year, month: std.time.Month(1), day: std.time.Day(1) }
+            let week = (std.time.days_from_civil(thursday) - std.time.days_from_civil(january)) / 7 + 1
+            if unit == "yearweek" {
+                let iso_year = thursday.year.to_i64()
+                if iso_year > 0 { iso_year * 100 + week } else { iso_year * 100 - week }
+            } else { week }
+        },
+        "epoch" => days * 86400,
+        "julian" => days + 2440588,
+        "hour" | "minute" | "second" | "millisecond" | "microsecond" => 0,
+        _ => fail .Unsupported("unknown date part '$unit'"),
+    }
+}
+
+priv fn truncate_date(unit: str, date: std.time.Date) -> std.time.Date fails { Error } {
+    let month = date.month.to_i64()
+    let year = date.year
+    let start = match unit {
+        "decade" | "century" | "millennium" => {
+            let width: i32 = if unit == "decade" { 10 } else if unit == "century" { 100 } else { 1000 }
+            year = year / width * width
+            1i64
+        },
+        "year" => 1i64,
+        "quarter" => (month - 1) / 3 * 3 + 1,
+        "month" => month,
+        "week" => return monday(date),
+        "day" | "hour" | "minute" | "second" | "millisecond" | "microsecond" => return date,
+        _ => fail .Unsupported("unknown date unit '$unit'"),
+    }
+    std.time.Date { year, month: std.time.Month(start.to_u8()), day: std.time.Day(1) }
+}
+
+priv fn date_difference(unit: str, start: std.time.Date, end: std.time.Date) -> i64 fails { Error } {
+    let years = end.year.to_i64() - start.year.to_i64()
+    let days = std.time.days_from_civil(end) - std.time.days_from_civil(start)
+    match unit {
+        "year" => years,
+        "decade" | "century" | "millennium" => date_part(unit, end)? - date_part(unit, start)?,
+        "quarter" => years * 4 + date_part("quarter", end)? - date_part("quarter", start)?,
+        "month" => years * 12 + end.month.to_i64() - start.month.to_i64(),
+        "week" => days / 7,
+        "day" => days,
+        "hour" => days * 24,
+        "minute" => days * 1440,
+        "second" => days * 86400,
+        "millisecond" => days * 86400000,
+        "microsecond" => days.checked_mul(86400000000) ?? fail .Invalid("date difference overflow"),
+        _ => fail .Unsupported("unknown date unit '$unit'"),
+    }
+}
+
+priv fn calendar_scalar(name: str, args: [Value]) -> Value fails { Error } {
+    if name == "make_date" {
+        let date = checked_date(scalar_integer(args[0])?, scalar_integer(args[1])?, scalar_integer(args[2])?)?
+        return .Text(format_calendar_date(date))
+    }
+    let unit = date_unit(if args.len() > 1 { std.text.ascii_lower_str(args[0].format()) } else { name.clone() })
+    let date = calendar_date(args[if args.len() > 1 { 1 } else { 0 }])?
+    match name {
+        "date_trunc" | "datetrunc" => .Text("${format_calendar_date(truncate_date(unit, date)?)} 00:00:00"),
+        "date_diff" | "datediff" => .Int(date_difference(unit, date, calendar_date(args[2])?)?),
+        "last_day" => {
+            let day = std.time.days_in_month(date.year, date.month)
+            .Text(format_calendar_date(std.time.Date { year: date.year, month: date.month, day: std.time.Day(day) }))
+        },
+        "dayname" => .Text(std.time.weekday_long(std.time.weekday(date))),
+        "monthname" => .Text(std.time.month_long(date.month)),
+        _ => {
+            let part = date_part(unit, date)?
+            if unit == "epoch" || unit == "julian" { .Real(part.to_f64()) } else { .Int(part) }
+        },
+    }
+}

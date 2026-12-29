@@ -1,6 +1,6 @@
 # sql
 
-`sql` is Blood's interface for SQL databases. You write a query once, decode the rows into your own structs, and run it on SQLite or PostgreSQL by choosing which database layer to provide.
+`sql` is Blood's interface for SQL databases. Choose a database layer for SQLite, PostgreSQL or `bduck`, bind query parameters and decode rows into your own structs.
 
 ```blood
 @derive(sql.Row)
@@ -22,14 +22,14 @@ Strings, numbers and other values written as `$name` or `${expr}` inside `sql"..
 
 ## Add it
 
-`sql` holds the interface. The adapters are separate packages: `sql.sqlite` for SQLite and `sql.pg` for PostgreSQL.
+Add `sql` and the adapter for your database. For SQLite, run these commands.
 
 ```sh
 blood pkg add sql
 blood pkg add sql.sqlite
 ```
 
-Use `sql.pg` instead of `sql.sqlite` for PostgreSQL. These packages ask for capabilities such as the clock and file access, so each command changes nothing at first and prints the `Dep` and `Grant` lines they need. Paste the first command's lines into `package.blood` (in a workspace, `grants` go in `workspace.blood`), run the second and paste its lines too, then run `blood pkg lock`. [Packages](../../docs/guide/packages.md) explains capabilities and grants.
+For PostgreSQL, use `sql.pg` as the adapter. For `bduck`, use `sql.duckdb`. These packages ask for capabilities such as the clock and file access, so each command changes nothing at first and prints the `Dep` and `Grant` lines they need. Paste the first command's lines into `package.blood` (in a workspace, `grants` go in `workspace.blood`), run the second and paste its lines too, then run `blood pkg lock`. [Packages](../../docs/guide/packages.md) explains capabilities and grants.
 
 ## Pick a database
 
@@ -48,6 +48,8 @@ pub fn count_items() -> i64 needs { sql.Db } fails { sql.Error } {
 | `sql.sqlite.OpenBytes(move image, options)` | In-memory, loaded from serialized SQLite bytes (`[]` for empty) |
 | `sql.sqlite.Open(path, options)` | A SQLite file |
 | `sql.pg.Open(config)`, `sql.pg.Pooled(pool)` | A PostgreSQL connection pool |
+| `sql.duckdb.Memory` | A fresh in-memory `bduck` database |
+| `sql.duckdb.Open(path)` | A writable `bduck` database or a read-only `.duckdb` checkpoint |
 | `sql.Recorder(dialect)` | A test double that records every call |
 
 A single `sql.sqlite.Open`, `sql.sqlite.OpenBytes`, `sql.sqlite.Memory`, or `sql.sqlite.MemoryWith` layer can be shared across scoped `fork` tasks instead of opening one per task; see [sql.sqlite](sqlite/README.md#transactions-and-pooling) for writer serialization and WAL reader pooling.
@@ -94,7 +96,7 @@ let total = sql.tx_write(|mut tx: sql.Tx| -> i64 {
 })?
 ```
 
-The transaction commits when the block returns and rolls back when it fails. `sql.tx` starts a deferred transaction, `sql.tx_write` takes the write lock up front on SQLite, and `sql.tx_with(mode, ...)` takes any `sql.TxMode`. To call your existing `needs { sql.Db }` functions inside the transaction, wrap them in `provide { sql.InTx(tx.id()) } { ... }`. Nested transactions there become savepoints, and `sql.exec_script` fails with `Usage`.
+The transaction commits when the block returns and rolls back when it fails. `sql.tx` starts a deferred transaction, `sql.tx_write` takes the write lock up front on SQLite, and `sql.tx_with(mode, ...)` takes a `sql.TxMode` supported by the adapter. To call your existing `needs { sql.Db }` functions inside the transaction, wrap them in `provide { sql.InTx(tx.id()) } { ... }`. Nested transactions there require savepoints, and `sql.exec_script` fails with `Usage`.
 
 `sql.tx_retry` and `sql.tx_retry_write` take the total number of attempts. They run the block again, with no delay, when the database reports `Busy` or `Timeout`.
 
@@ -169,7 +171,7 @@ let applied = sql.migrate(migrations)?
 
 ## Batches and middleware
 
-`sql.batch()` queues several queries and runs them in order with one call to the database layer. You must run or discard a batch; the compiler rejects code that drops one. On SQLite a batch isn't atomic, so if one query fails, earlier writes stay. Use `b.run_in(tx)` inside a transaction when it must be all or nothing.
+`sql.batch()` queues several queries and runs them in order with one call to the database layer. You must run or discard a batch; the compiler rejects code that drops one. On SQLite and `bduck`, earlier writes stay committed if a later query fails in autocommit mode. Use `b.run_in(tx)` inside a transaction when it must be all or nothing.
 
 ```blood
 let id: i64 = 1
@@ -194,7 +196,8 @@ Layers you can stack on any database:
 - `sql.pg` uses Blood's cryptography and TLS, which are early pre-alpha and unaudited. Don't use them in production. See [sql.pg](pg/README.md).
 - `sql.sqlite.Open` can lose the last few commits if the machine loses power. To flush every commit, run `sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")` after opening. It is slower.
 - `sql.sqlite` groups and joins with a fixed hash key, so crafted data can make queries slow. Take care with values from untrusted users.
-- Adapters exist for SQLite and PostgreSQL only. `Mysql` and `Duckdb` are dialects that queries can render for, with no adapter. `sql.migrate` can't apply migrations on MySQL.
+- `sql.duckdb` uses the `Duckdb` dialect and runs the subset of DuckDB SQL that `bduck` supports. Savepoints, read-only transactions and `sql.migrate` are unsupported. See [sql.duckdb](duckdb/README.md).
+- Query builders can render the `Mysql` dialect. There is no MySQL adapter, and `sql.migrate` can't apply migrations on MySQL.
 - `sql.frag` and `sql.unsafe_raw` paste text into SQL. Never pass user input to them.
 - Migrations only go forward, and only one migrator may run at a time. Versions must be positive and ascending. A new version lower than one already applied fails with `Usage`, and so does a script with its own `BEGIN`, `COMMIT` or other transaction statement.
 - Run a nested `sql.tx`, `sql.tx_write` or `sql.tx_retry` inside `provide { sql.InTx(tx.id()) }`, from a separate `needs { sql.Db }` function, not directly in that block. Without `InTx` it starts a second transaction. SQLite then fails with `Busy`, and PostgreSQL runs it on another connection.
@@ -225,5 +228,6 @@ Layers you can stack on any database:
 
 - [sql.sqlite](sqlite/README.md): SQLite layers, pooling and options
 - [sql.pg](pg/README.md): PostgreSQL pool and configuration
+- [sql.duckdb](duckdb/README.md): `bduck` layers and transaction limits
 - [bsqlite](../bsqlite/README.md): the SQLite engine under `sql.sqlite`
 - [Packages](../../docs/guide/packages.md): adding dependencies and capabilities

@@ -1,0 +1,205 @@
+namespace bduck
+
+priv struct Relation {
+    priv name: str,
+    priv table: Batch,
+}
+
+priv fn run_query(db: Database, mut p: Parser, id: u64, params: [Value]) -> Batch needs { std.sys.Fs } fails { Error } {
+    let scope: Vec<Relation> = []
+    execute_query(db, mut p, id, params, mut scope, 0)?
+}
+
+priv fn read_source(db: Database, mut p: Parser, q: Query, source: Source, params: [Value], mut scope: Vec<Relation>, depth: u64)
+    -> Scanned needs { std.sys.Fs } fails { Error } {
+    let name = std.text.ascii_lower_str(source.name)
+    let batch = if source.query is .Some(id) {
+        execute_query(db, mut p, id, params, mut scope, depth + 1)?
+    } else if !source.values.is_empty() {
+        values_batch(p.nodes, source.values, params)?
+    } else if source.function {
+        match name {
+            "range" | "generate_series" => sequence_batch(sequence(p.nodes, source, params)?)?,
+            "read_csv" | "read_csv_auto" | "read_arrow" | "read_parquet" | "parquet_scan" |
+            "duckdb_file_columns" | "read_duckdb" | "delta_scan" | "iceberg_scan" =>
+                match move scan_file(p.nodes, q, source, params, db.options)? {
+                    .Input(input) => move input,
+                    .Projected(result) => return .Projected(move result),
+                },
+            _ => fail .Unsupported("Unknown table function '$name'"),
+        }
+    } else {
+        let found: Option<u64> = .None
+        for i in 0..scope.len() {
+            if scope[i].name == name { found = .Some(i) }
+        }
+        if found is .Some(i) { scope[i].table.clone() }
+        else { get_table(db, name, scan_plan(p.nodes, q, source, params)?)? }
+    }
+    let qualifier = if source.alias.is_empty() { name.clone() } else { source.alias.clone() }
+    qualify(mut batch, qualifier, source.columns)?
+    .Input(move batch)
+}
+
+priv fn uses_alias(nodes: [Expr], id: u64, items: [Item]) -> bool {
+    let expr: view Expr = nodes[id]
+    if expr.kind == .Column {
+        if !expr.qualifier.is_empty() { return false }
+        for item in items {
+            if !item.alias.is_empty() && std.text.eq_ignore_ascii_case(expr.name, item.alias) { return true }
+        }
+        return false
+    }
+    for child in expr.args {
+        if uses_alias(nodes, child, items) { return true }
+    }
+    false
+}
+
+// Compute keys that are absent from the SELECT list alongside the visible
+// columns. They participate in ordering only and are discarded after LIMIT.
+priv fn add_sort_keys(nodes: [Expr], mut q: Query) -> u64 fails { Error } {
+    if q.compound.is_some() || q.group_all { return 0 }
+    let width = q.items.len()
+    for item in q.items {
+        if nodes[item.id].kind == .Star { return 0 }
+    }
+    for term in q.order {
+        let id = term.id
+        if order_position(nodes, id, width)?.is_some() || nodes[id].kind == .Literal { continue }
+        if uses_alias(nodes, id, q.items) { continue }
+        let found = for item in q.items {
+            if same_expr(nodes, id, item.id) { break true }
+        } else { false }
+        if !found { q.items.push(Item { id }) }
+    }
+    q.items.len() - width
+}
+
+priv fn resolve_order(mut nodes: Vec<Expr>, mut q: Query) {
+    for j in 0..q.order.len() {
+        let term = q.order[j]
+        let id = term.id
+        if nodes[id].kind == .Literal { continue }
+        for i in 0..q.items.len() {
+            if same_expr(nodes, id, q.items[i].id) {
+                q.order[j].id = nodes.len()
+                nodes.push(Expr { kind: .Column, args: [i] })
+                break
+            }
+        }
+    }
+}
+
+priv fn needs_grouping(nodes: [Expr], q: Query) -> bool {
+    if q.group_all || !q.groups.is_empty() || q.having.is_some() { return true }
+    for item in q.items {
+        if aggregate_call(nodes, item.id) { return true }
+    }
+    false
+}
+
+// Keyed vector plans own an unbounded integer index. Global reductions
+// need only one accumulator, and DISTINCT already uses the generic path.
+priv fn allow_vectors(q: Query, options: Options) -> bool {
+    options.group_rows == 0 || (q.groups.is_empty() && !q.group_all)
+}
+
+priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value], mut scope: Vec<Relation>, depth: u64)
+    -> Batch needs { std.sys.Fs } fails { Error } {
+    // A bare star contributes no values to EXISTS. Drop it before scan
+    // planning so only filter, join and correlation columns are loaded.
+    let exists_only = q.receiver is .Some(receiver) && receiver.kind == .Exists
+        && q.compound.is_none() && q.order.is_empty() && q.offset == 0
+    if exists_only && !q.sources.is_empty() && q.items.len() == 1 && q.items[0].alias.is_empty()
+        && p.nodes[q.items[0].id].kind == .Star && p.nodes[q.items[0].id].qualifier.is_empty()
+        && !needs_grouping(p.nodes, q) {
+        q.items.clear()
+    }
+    if allow_vectors(q, db.options) && vector_query(p.nodes, q, params)? is .Some(batch) {
+        resolve_order(mut p.nodes, mut q)
+        return move batch
+    }
+    let input = Batch { rows: 1 }
+    let optimize = q.sources.len() > 1 && q.filter.is_some()
+    for source in q.sources {
+        if source.join != .Cross { optimize = false }
+    }
+    let inputs: Vec<Batch> = []
+    for i in 0..q.sources.len() {
+        let scanned = read_source(db, mut p, q, q.sources[i], params, mut scope, depth)?
+        let batch = match move scanned {
+            .Input(data) => move data,
+            .Projected(result) => {
+                resolve_order(mut p.nodes, mut q)
+                return move result
+            },
+        }
+        if optimize { inputs.push(move batch) }
+        else if i == 0 { input = move batch }
+        else { input = join_batches(p.nodes, q.sources[i], input, batch, params, db.options)? }
+    }
+    if q.receiver is .Some(receiver) && !optimize {
+        prepare_correlation(mut p.nodes, mut q, receiver, input, params)?
+    }
+    let selected: Vec<u64> = []
+    if optimize {
+        input = optimized_joins(mut p.nodes, mut q, move inputs, params, db.options)?
+    } else if q.filter is .Some(id) {
+        bind_expr(mut p.nodes, id, input)?
+        selected = select_rows(p.nodes, id, input, params)?
+    }
+    q.items = expand_stars(mut p.nodes, q.items, input)?
+    resolve_order(mut p.nodes, mut q)
+    // Hash aggregation visits the selected source rows directly. Sorting
+    // spilled runs and the other operators still require a dense input.
+    let filtered = !optimize && q.filter.is_some()
+    let rows = if filtered { selected.len() } else { input.rows }
+    let grouped = needs_grouping(p.nodes, q)
+    if grouped && (db.options.group_rows == 0 || rows <= db.options.group_rows) {
+        let selection: Option<[u64]> = if filtered { .Some(selected.view_of()) } else { .None }
+        return aggregate(mut p.nodes, q, input, params, selection)?
+    }
+    if filtered { input = take_rows(input, selected) }
+    if grouped { return spill_groups(mut p.nodes, q, input, params, db.options)? }
+    // EXISTS binds the select list but need not evaluate it. Correlated
+    // probes still need their key columns, and set operations need the rows.
+    if exists_only && q.receiver is .Some(receiver) && p.nodes[receiver.node].probe.is_none() {
+        let windowed = for item in q.items {
+            if has_window(p.nodes, item.id) { break true }
+        } else { false }
+        if !windowed {
+            for item in q.items { let _ = infer(p.nodes, item.id, input, params)? }
+            return Batch { rows: std.num.min(input.rows, 1u64) }
+        }
+    }
+    windows(mut p.nodes, q.items, mut input, params)?
+    for item in q.items { bind_expr(mut p.nodes, item.id, input)? }
+    project(p.nodes, q.items, input, params)?
+}
+
+priv fn execute_query(db: Database, mut p: Parser, id: u64, params: [Value], mut scope: Vec<Relation>, depth: u64)
+    -> Batch needs { std.sys.Fs } fails { Error } {
+    if depth >= MAX_EXPR_DEPTH { fail .Limit("Query nesting depth exceeded") }
+    let q = p.queries[id].clone()
+    let before = scope.len()
+    for cte in q.ctes {
+        let table = execute_query(db, mut p, cte.query, params, mut scope, depth + 1)?
+        qualify(mut table, cte.name, cte.columns)?
+        scope.push(Relation { name: std.text.ascii_lower_str(cte.name), table: move table })
+    }
+    lower_subqueries(db, mut p, mut q, params, mut scope, depth)?
+    let hidden = add_sort_keys(p.nodes, mut q)?
+    let result = execute_select(db, mut p, mut q, params, mut scope, depth)?
+    if q.distinct { result = distinct_rows(result, hidden) }
+    if q.compound is .Some(op) {
+        let other = execute_query(db, mut p, op.right, params, mut scope, depth + 1)?
+        result = combine_batches(move result, move other, op)?
+    }
+    while scope.len() > before { let _ = scope.pop() ?? fail .Invalid("Missing CTE") }
+    if q.order.is_empty() && q.limit.is_none() && q.offset == 0 { return move result }
+    let sorted = order_batch(p.nodes, q, result, params, db.options)?
+    let width = sorted.columns.len() - hidden
+    sorted.columns.truncate(width)
+    sorted
+}

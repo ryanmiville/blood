@@ -1,0 +1,126 @@
+namespace bduck
+
+// DuckDB v2.0.1 storage/compression/{dict_fsst,fsst.cpp} and the FSST
+// 20190218 wire format. Symbols are byte sequences, not UTF-8 boundaries.
+priv fn fsst_offsets(table: [u8]) -> Vec<u64> fails { Error } {
+    if table.len() < 17 || table[0] != 1 || std.bytes.load_u32_le(table, 4) != 20190218 || table[8] != 0 {
+        fail .Invalid("Invalid DuckDB FSST symbol table")
+    }
+    let count = table[1].to_u64()
+    let offsets: Vec<u64> = [17]
+    let end: u64 = 17
+    // The histogram is indexed by length minus one. Code assignment puts
+    // the two- through eight-byte symbols first, followed by single bytes.
+    let order: [u64; 8] = [2, 3, 4, 5, 6, 7, 8, 1]
+    for len in order {
+        let n = table[8 + len].to_u64()
+        if offsets.len() + n > count + 1 || n * len > table.len() - end {
+            fail .Invalid("Invalid DuckDB FSST symbol lengths")
+        }
+        for _ in 0..n {
+            end += len
+            offsets.push(end)
+        }
+    }
+    if offsets.len() != count + 1 { fail .Invalid("Invalid DuckDB FSST symbol count") }
+    offsets
+}
+
+priv fn push_fsst_text(encoded: [u8], table: [u8], offsets: [u64], mut decoded: std.bytes.Bytes,
+    mut remaining: u64, mut out: Vec<Value>) fails { Error } {
+    decoded.clear()
+    let at: u64 = 0
+    while at < encoded.len() {
+        let code = encoded[at].to_u64()
+        at += 1
+        if code == 255 {
+            if at == encoded.len() { fail .Invalid("Truncated DuckDB FSST escape") }
+            if decoded.len() == remaining { fail .Limit("DuckDB text exceeds materialization limit") }
+            decoded.push_byte(encoded[at])
+            at += 1
+        } else {
+            if code + 1 >= offsets.len() { fail .Invalid("Unknown DuckDB FSST symbol") }
+            let symbol = table[offsets[code]..offsets[code + 1]]
+            if symbol.len() > remaining - decoded.len() { fail .Limit("DuckDB text exceeds materialization limit") }
+            decoded.push_bytes(symbol)
+        }
+    }
+    push_duckdb_text(decoded, mut remaining, mut out)?
+}
+
+/// Standalone FSST stores lengths first and strings backwards from dict_end.
+/// Older segments may survive a checkpoint upgrade to storage version 69.
+priv fn standalone_fsst(data: [u8], rows: u64, size: u64, end: u64, mut remaining: u64, mut out: Vec<Value>) fails { Error } {
+    let _ = check_batch_size(rows, 1)?
+    if data.len() < 16 || end > data.len() { fail .Invalid("Truncated DuckDB FSST header") }
+    let width = std.bytes.load_u32_le(data, 8).to_u64()
+    let start = std.bytes.load_u32_le(data, 12).to_u64()
+    if width > 32 || start != 16 + ((rows + 31) / 32) * width * 4 || start > end || size > end - start {
+        fail .Invalid("Invalid DuckDB FSST segment layout")
+    }
+    let table = data[start..end - size]
+    // A segment with only empty strings or NULLs can have a zeroed table.
+    if width == 0 && size == 0 && table.len() >= 17 && std.bytes.load_u64_le(table, 0) == 0 {
+        for byte in table {
+            if byte != 0 { fail .Invalid("Invalid DuckDB FSST empty table") }
+        }
+        for _ in 0..rows { out.push(.Text("")) }
+        return
+    }
+    let symbols = fsst_offsets(table)?
+    let first = start + symbols[symbols.len() - 1]
+    // A full block can have a gap before the strings and a zero size field.
+    if size != 0 && end - first != size { fail .Invalid("Invalid DuckDB FSST dictionary size") }
+    let stop = end
+    let decoded = std.bytes.Bytes.new()
+    for row in 0..rows {
+        let len = packed_field(data[16..start], width, row)?
+        if len > stop - first { fail .Invalid("Invalid DuckDB FSST string length") }
+        push_fsst_text(data[stop - len..stop], table, symbols, mut decoded, mut remaining, mut out)?
+        stop -= len
+    }
+    if size != 0 && stop != first { fail .Invalid("Unused DuckDB FSST dictionary bytes") }
+}
+
+/// DICT_FSST mode 0 stores raw strings, mode 1 stores compressed dictionary
+/// entries, and mode 2 omits the indices and stores one entry per row.
+priv fn dictionary_text(data: [u8], rows: u64, size: u64, count: u64, mut remaining: u64, mut out: Vec<Value>) fails { Error } {
+    let _ = check_batch_size(rows, 1)?
+    if data.len() < 16 { fail .Invalid("Truncated DuckDB dictionary header") }
+    let mode = data[8]
+    let lengths_width = data[9].to_u64()
+    let indices_width = data[10].to_u64()
+    let table_size = std.bytes.load_u32_le(data, 12).to_u64()
+    if mode > 2 || data[11] != 0 || count == 0 || count > rows + 1 || size > data.len() - 16
+        || lengths_width > 32 || indices_width > 32 || (lengths_width == 0 && (mode != 0 || count > 2))
+        || (mode != 2 && count > (1u64 << indices_width))
+        || (mode == 0 && table_size != 0) || (mode == 2 && (count != rows + 1 || indices_width != 0)) {
+        fail .Invalid("Invalid DuckDB dictionary header")
+    }
+    let table_start = 16 + ((size + 7) / 8) * 8
+    let start = table_start + ((table_size + 7) / 8) * 8
+    let stop = start + ((((count + 31) / 32) * lengths_width * 4 + 7) / 8) * 8
+    if stop > data.len() || ((rows + 31) / 32) * indices_width * 4 > data.len() - stop {
+        fail .Invalid("Truncated DuckDB dictionary")
+    }
+    let table = data[table_start..table_start + table_size]
+    let symbols: Vec<u64> = if mode == 0 { [] } else { fsst_offsets(table)? }
+    if mode != 0 && symbols[symbols.len() - 1] != table_size { fail .Invalid("Invalid DuckDB FSST table size") }
+    let offsets: Vec<u64> = [16]
+    let end: u64 = 16
+    for i in 0..count {
+        end += packed_field(data[start..stop], lengths_width, i)?
+        if end > 16 + size || (i == 0 && end != 16) { fail .Invalid("Invalid DuckDB dictionary entry") }
+        offsets.push(end)
+    }
+    if end != 16 + size { fail .Invalid("Unused DuckDB dictionary bytes") }
+    let decoded = std.bytes.Bytes.new()
+    for i in 0..rows {
+        let index = if mode == 2 { i + 1 } else { packed_field(data[stop..data.len()], indices_width, i)? }
+        if index >= count { fail .Invalid("Invalid DuckDB dictionary index") }
+        if index == 0 { out.push(.Null); continue }
+        let text = data[offsets[index]..offsets[index + 1]]
+        if mode == 0 { push_duckdb_text(text, mut remaining, mut out)? }
+        else { push_fsst_text(text, table, symbols, mut decoded, mut remaining, mut out)? }
+    }
+}
