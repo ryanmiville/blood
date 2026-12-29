@@ -1,5 +1,7 @@
 # bduck-trust
 
+See the [measured CLI results](results.md) for timings, file sizes and the effect of reading a shared DuckDB checkpoint.
+
 This standalone Blood project compares the bduck CLI with an installed DuckDB CLI. It uses the Blood standard library and runs both executables directly. The commands below build the harness outside the compiler workspace using the installed Blood toolchain and its sealed standard library.
 
 ```sh
