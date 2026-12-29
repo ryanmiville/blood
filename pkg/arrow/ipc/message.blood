@@ -2189,6 +2189,7 @@ pub fn decode_batch_layout_ipc(
     let node_idx: u64 = 0u64
     let buf_idx: u64 = 0u64
     let spans: Vec<ColumnSpan> = Vec.with_capacity(schema.fields.len())
+    let binary_bytes: u64 = 0
 
     for i in 0u64..schema.fields.len() {
         let f: view Field = schema.fields[i]
@@ -2213,14 +2214,15 @@ pub fn decode_batch_layout_ipc(
                 let (n_off, n_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body_len)?
                 let (o_off, o_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body_len)?
                 let (d_off, d_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body_len)?
-                let nc: u64 = validate_layout_nulls(ipc_bytes, body_start + n_off, n_len, len, declared_nulls, f.nullable)?
+                let nulls = validate_layout_nulls(ipc_bytes, body_start + n_off, n_len, len, declared_nulls, f.nullable)?
                 let off_slice: [u8] = ipc_bytes[body_start + o_off..body_start + o_off + o_len]
                 let data_slice: [u8] = ipc_bytes[body_start + d_off..body_start + d_off + d_len]
-                validate_binary_buffers(bkind, off_slice, data_slice, 0u64, len)?
+                let values = BinaryView.from_parts(bkind, off_slice, data_slice, nulls, 0, len)?
+                binary_bytes = checked_add_u64(binary_bytes, total_bytes_len_view(values))?
                 spans.push(ColumnSpan {
                     null_start: body_start + n_off,
                     null_len: n_len,
-                    null_count: nc,
+                    null_count: nulls.null_count(),
                     buf1_start: body_start + o_off,
                     buf1_len: o_len,
                     buf2_start: body_start + d_off,
@@ -2244,11 +2246,11 @@ pub fn decode_batch_layout_ipc(
                     .Some(bw) => checked_mul_u64(len, bw)?
                 }
                 if v_len < need { fail .InvalidBuffer }
-                let nc: u64 = validate_layout_nulls(ipc_bytes, body_start + n_off, n_len, len, declared_nulls, f.nullable)?
+                let nulls = validate_layout_nulls(ipc_bytes, body_start + n_off, n_len, len, declared_nulls, f.nullable)?
                 spans.push(ColumnSpan {
                     null_start: body_start + n_off,
                     null_len: n_len,
-                    null_count: nc,
+                    null_count: nulls.null_count(),
                     buf1_start: body_start + v_off,
                     buf1_len: v_len,
                     buf2_start: body_start,
@@ -2260,7 +2262,9 @@ pub fn decode_batch_layout_ipc(
     if node_idx != node_count || buf_idx != buf_count {
         fail Error.InvalidBatch
     }
-    BatchLayout.from_parts(schema.clone(), move spans, num_rows)?
+    let layout = BatchLayout.from_parts(schema.clone(), move spans, num_rows)?
+    layout.binary_bytes = .Some(binary_bytes)
+    layout
 }
 
 priv fn validate_layout_nulls(
@@ -2270,15 +2274,14 @@ priv fn validate_layout_nulls(
     num_rows: u64,
     declared_nulls: i64,
     nullable: bool
-) -> u64 fails { Error } {
+) -> NullView from { ipc_bytes } fails { Error } {
     if n_len == 0u64 {
         if declared_nulls > 0i64 { fail Error.InvalidBatch }
-        return 0u64
+        return NullView.none(ipc_bytes, num_rows)
     }
-    if n_len < bit_ceil_bytes(num_rows) { fail Error.InvalidBuffer }
-    let valid: u64 = count_set_bits(ipc_bytes[start..start + n_len], 0u64, num_rows)
-    let nc: u64 = num_rows - valid
+    let nulls = NullView.from_slice(ipc_bytes[start..start + n_len], 0, num_rows)?
+    let nc = nulls.null_count()
     if declared_nulls != -1i64 && nc != declared_nulls.to_u64() { fail Error.InvalidBatch }
     if !nullable && nc > 0u64 { fail Error.NullabilityViolation }
-    nc
+    nulls
 }

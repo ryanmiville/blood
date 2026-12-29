@@ -60,6 +60,9 @@ No capabilities required, no FFI (`caps: []`).
   `primitive_view`, `bool_view`, and `binary_view` (there is no `fixed_size_binary_view` or
   `null_view` — `FixedSizeBinary` and `Null` columns are exposed via `column_span`). Compressed or
   nested/dictionary batches use owned `next_batch` / `read_batch`.
+  `binary_payload_bytes()` reports the byte count of non-null variable-width
+  strings and binary values in the validated IPC batch. Layouts built with
+  `from_parts` return `None` because they have no source buffers.
 - **IPC layout validation:** Non-empty `Buffer` descriptors may not overlap within a record
   or dictionary batch; zero-length descriptors may share offsets. Owned and zero-copy readers
   reject overlapping non-empty ranges with `Error.InvalidBuffer`, even if a larger data limit

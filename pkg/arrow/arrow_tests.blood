@@ -1425,6 +1425,7 @@ test "BatchLayout.from_parts, RecordBatch constructors, and column views reject 
     let bin_sch = Schema.new([Field.new("s", .Binary, true)])
     let bin_span = make_span(0, 0, 0, 12, 12, 2)
     let lay_u8 = BatchLayout.from_parts(utf8_sch.clone(), [bin_span], 2)?
+    assert lay_u8.binary_payload_bytes().is_none()
     let off_mono = make_le_bytes([0, 2, 1], .I32)
     off_mono.push_bytes(['a', 'b'])
     assert (try lay_u8.binary_view(off_mono.view_of(), 0)) is .Err(.InvalidOffset)
@@ -1619,6 +1620,56 @@ test "IPC stream and file round-trip eight-column batch across alignments and co
     assert sum_i32(fbs[0].column(0))? == .Some(25)
 }
 
+test "IPC layout counts variable payloads across all four binary kinds, slices and nulls" {
+    let kinds: [BinaryKind; 4] = [.Utf8, .LargeUtf8, .Binary, .LargeBinary]
+    let fields: Vec<Field> = []
+    let columns: Vec<Array> = []
+    for i in 0..kinds.len() {
+        let kind = kinds[i]
+        let width: OffsetWidth = if binary_kind_is_large(kind) { .I64 } else { .I32 }
+        let offsets = make_le_bytes([0, 1, 3, 9, 12, 13], width)
+        let nulls = NullBuffer.from_buffer(Buffer.from_slice([0b11011]), 0, 5)?
+        let values = BinaryArray.from_parts(kind, Buffer.from_bytes(move offsets), Buffer.from_slice("péHIDDEN猫x"), move nulls, 0, 5)?
+        fields.push(Field.new("payload_$i", values.data_type(), true))
+        columns.push(Array.Binary(move values).into_slice(1, 3)?)
+    }
+    fields.push(Field.new("plain", .Utf8, false))
+    columns.push(Array.from_strs(["", "🦆", "hé"])?)
+    fields.push(Field.new("missing", .Utf8, true))
+    columns.push(Array.from_str_options([.None, .None, .None])?)
+    fields.push(Field.new("ids", .Int64, false))
+    columns.push(Array.from_i64s([1, 2, 3]))
+    let schema = Schema.new(move fields)
+    let rows = RecordBatch.new(schema.clone(), move columns)?
+    let empty = RecordBatch.new_empty(schema.clone())?
+    let bytes = write_file(schema, [move rows, move empty])?
+    let reader = FileReader.new(bytes)?
+    let layout = reader.read_batch_layout(bytes, 0)?
+    assert layout.binary_payload_bytes() == .Some(27)
+    for i in 0..kinds.len() {
+        let view = layout.binary_view(bytes, i)?
+        assert !view.is_valid(1)
+        assert total_bytes_len_view(view) == 5
+    }
+    assert reader.read_batch_layout(bytes, 1)?.binary_payload_bytes() == .Some(0)
+}
+
+test "IPC payload count belongs to the validated bytes and never bypasses validation of new buffers" {
+    let schema = Schema.new([Field.new("s", .Utf8, false)])
+    let batch = RecordBatch.new(schema.clone(), [Array.from_strs(["ab", "é"])?])?
+    let bytes = write_file(schema, [move batch])?.into_vec()
+    let reader = FileReader.new(bytes)?
+    let layout = reader.read_batch_layout(bytes, 0)?
+    assert layout.binary_payload_bytes() == .Some(4)
+    let span = layout.column_span(0)
+    bytes[span.buf2_start] = 0xff
+    assert (try layout.binary_view(bytes, 0)) is .Err(.InvalidUtf8)
+    assert (try reader.read_batch_layout(bytes, 0)) is .Err(.InvalidUtf8)
+    bytes[span.buf2_start] = 'a'
+    bytes[span.buf1_start + 4] = 5
+    assert (try reader.read_batch_layout(bytes, 0)) is .Err(.InvalidOffset)
+}
+
 test "IPC stream round-trips zero-copy sliced batches, zero-row omitted lengths, and rebased binary buffers" {
     let ib = PrimitiveBuilder.with_capacity<i64>(20)
     let bb = BooleanBuilder.with_capacity(20)
@@ -1657,6 +1708,7 @@ test "IPC stream round-trips zero-copy sliced batches, zero-row omitted lengths,
     let sv = lay.binary_view(wire.view_of(), 2)?
     assert sv.len() == 11
     assert total_bytes_len_view(sv) == 27
+    assert lay.binary_payload_bytes() == .Some(27)
     let z_sch = Schema.new([
         Field.new("x", .Int64, true),
         Field.new("lst", .List { item: Box.new(Field.new("item", .Int32, true)) }, true),
