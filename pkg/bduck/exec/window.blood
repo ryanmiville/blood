@@ -170,6 +170,43 @@ priv fn frame_span(
     FrameSpan { start, end: std.num.max(start, end) }
 }
 
+@derive(Copy, Eq)
+priv struct FrameParts {
+    priv before: FrameSpan,
+    priv current: FrameSpan,
+    priv after: FrameSpan,
+}
+
+// Clip the excluded peer group to the frame. TIES keeps the current row
+// only when it originally belonged to the frame.
+priv fn frame_parts(span: FrameSpan, peers: Peers, position: u64, exclusion: Exclusion) -> FrameParts {
+    let single = exclusion == .CurrentRow
+    let start = if single { position } else { peers.start }
+    let end = if single { position + 1 } else { peers.end }
+    let left = std.num.clamp(start, span.start, span.end)
+    let right = std.num.clamp(end, span.start, span.end)
+    let keep = exclusion == .Ties && position >= span.start && position < span.end
+    FrameParts {
+        before: FrameSpan { start: span.start, end: left },
+        current: if keep { FrameSpan { start: position, end: position + 1 } }
+            else { FrameSpan { start: left, end: left } },
+        after: FrameSpan { start: right, end: span.end },
+    }
+}
+
+priv fn excluded_target(expr: Expr, parts: FrameParts, offset: i64) -> Option<u64> {
+    if offset <= 0 { return .None }
+    let remaining = offset.to_u64()
+    let last: Option<u64> = .None
+    for part in [parts.before, parts.current, parts.after] {
+        if part.start == part.end { continue }
+        if expr.name == "last_value" { last = .Some(part.end - 1) }
+        else if remaining <= part.end - part.start { return .Some(part.start + remaining - 1) }
+        else { remaining -= part.end - part.start }
+    }
+    last
+}
+
 priv fn window_target(expr: Expr, position: u64, size: u64, span: FrameSpan, offset: i64) -> Option<u64> {
     if expr.name == "first_value" || expr.name == "last_value" {
         if span.start == span.end { return .None }
@@ -197,7 +234,7 @@ priv struct Peers {
 }
 
 priv fn window_value(
-    expr: Expr, spec: Window, peers: Peers, position: u64, rows: [WindowRow],
+    expr: Expr, spec: Window, exclusion: Exclusion, peers: Peers, position: u64, rows: [WindowRow],
     nodes: [Expr], input: Batch, params: [Value],
 ) -> Value fails { Error } {
     let size = rows.len()
@@ -211,16 +248,74 @@ priv fn window_value(
         "ntile" => window_tile(position, size, eval(nodes, expr.args[0], input, row, params)?)?,
         _ => {
             let .Some(offset) = window_offset(expr, nodes, input, row, params)? else { return .Null }
-            let span = if expr.name == "lead" || expr.name == "lag" {
-                FrameSpan { start: 0, end: size }
-            } else { frame_span(spec, position, peers, rows, nodes, input, params)? }
-            if window_target(expr, position, size, span, offset) is .Some(target) {
-                return eval(nodes, expr.args[0], input, rows[target].source, params)?
+            if expr.name == "lead" || expr.name == "lag" {
+                let span = FrameSpan { start: 0, end: size }
+                if window_target(expr, position, size, span, offset) is .Some(target) {
+                    return eval(nodes, expr.args[0], input, rows[target].source, params)?
+                }
+                if expr.args.len() == 3 { return eval(nodes, expr.args[2], input, row, params)? }
+                return .Null
             }
-            if expr.args.len() == 3 { return eval(nodes, expr.args[2], input, row, params)? }
-            .Null
+            let span = frame_span(spec, position, peers, rows, nodes, input, params)?
+            let target = if exclusion == .NoOthers { window_target(expr, position, size, span, offset) }
+                else { excluded_target(expr, frame_parts(span, peers, position, exclusion), offset) }
+            let .Some(index) = target else { return .Null }
+            eval(nodes, expr.args[0], input, rows[index].source, params)?
         },
     }
+}
+
+@derive(Copy)
+priv struct FrameTotals {
+    priv count: i64 = 0,
+    priv sum: decimal.Decimal = decimal.Decimal.ZERO,
+}
+
+// Prefix differences give constant-time counts and exact integer sums for
+// each piece of an excluded frame. The wider total avoids intermediate BIGINT
+// overflow when an excluded row would have overflowed the full partition.
+priv fn window_totals(
+    agg: Aggregate, rows: [WindowRow], nodes: [Expr], input: Batch, params: [Value],
+) -> Vec<FrameTotals> fails { Error } {
+    if agg.distinct || !(agg.kind == .Count || (agg.kind == .Sum && agg.ty == .Int)) { return [] }
+    let totals: Vec<FrameTotals> = Vec.with_capacity(rows.len() + 1)
+    let total = FrameTotals {}
+    totals.push(total)
+    for row in rows {
+        let one = Accumulator {}
+        accumulate(mut one, agg, nodes, input, row.source, params)?
+        total.count += one.count
+        if one.value is .Int(term) {
+            total.sum = total.sum.checked_add(decimal.Decimal.from_i64(term)) ?? fail .Invalid("Integer sum overflow")
+        }
+        totals.push(total)
+    }
+    totals
+}
+
+priv fn excluded_total(agg: Aggregate, parts: FrameParts, totals: [FrameTotals]) -> Value fails { Error } {
+    let total = FrameTotals {}
+    for part in [parts.before, parts.current, parts.after] {
+        if part.start == part.end { continue }
+        total.count += totals[part.end].count - totals[part.start].count
+        if agg.kind == .Sum {
+            let delta = totals[part.end].sum.checked_sub(totals[part.start].sum) ?? fail .Invalid("Integer sum overflow")
+            total.sum = total.sum.checked_add(delta) ?? fail .Invalid("Integer sum overflow")
+        }
+    }
+    if agg.kind == .Count { return .Int(total.count) }
+    if total.count == 0 { return .Null }
+    .Int(total.sum.to_i64_trunc() ?? fail .Invalid("Integer sum overflow"))
+}
+
+priv fn excluded_aggregate(
+    agg: Aggregate, parts: FrameParts, rows: [WindowRow], nodes: [Expr], input: Batch, params: [Value],
+) -> Value fails { Error } {
+    let state = Accumulator {}
+    for part in [parts.before, parts.current, parts.after] {
+        for j in part.start..part.end { accumulate(mut state, agg, nodes, input, rows[j].source, params)? }
+    }
+    finish_aggregate(state, agg)?
 }
 
 /// The default RANGE frame ends after the current peer group. With no ORDER BY
@@ -232,6 +327,12 @@ priv fn window_partition(
     let state = Accumulator {}
     let previous: Option<FrameSpan> = .None
     let value: Value = .Null
+    let exclusion: Exclusion = if spec.frame is .Some(frame) { frame.exclusion ?? .NoOthers } else { .NoOthers }
+    let totals: Vec<FrameTotals> = []
+    let last_parts: Option<FrameParts> = .None
+    if exclusion != .NoOthers && aggregate is .Some(agg) {
+        totals = window_totals(agg, rows, nodes, input, params)?
+    }
     let start: u64 = 0
     let dense_rank: u64 = 0
     // Only GROUPS needs random access to other peer groups. The final
@@ -255,6 +356,17 @@ priv fn window_partition(
         for i in start..end {
             if aggregate is .Some(agg) {
                 let span = frame_span(spec, i, peers, rows, nodes, input, params)?
+                if exclusion != .NoOthers {
+                    let parts = frame_parts(span, peers, i, exclusion)
+                    if last_parts != .Some(parts) {
+                        value = if totals.is_empty() {
+                            excluded_aggregate(agg, parts, rows, nodes, input, params)?
+                        } else { excluded_total(agg, parts, totals)? }
+                        last_parts = .Some(parts)
+                    }
+                    output.values[rows[i].source] = value.clone()
+                    continue
+                }
                 // Running frames reuse the accumulated prefix. A moving start
                 // or shrinking end requires a fresh state for this frame.
                 if previous != .Some(span) {
@@ -269,7 +381,7 @@ priv fn window_partition(
                 }
                 output.values[rows[i].source] = value.clone()
             } else {
-                let result = window_value(expr, spec, peers, i, rows, nodes, input, params)?
+                let result = window_value(expr, spec, exclusion, peers, i, rows, nodes, input, params)?
                 output.values[rows[i].source] = cast(result, output.ty)?
             }
         }

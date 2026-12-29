@@ -63,6 +63,20 @@ priv fn parse_row_bound(mut p: Parser) -> RowBound fails { Error } {
     .Following(offset)
 }
 
+priv fn parse_exclusion(mut p: Parser) -> Exclusion fails { Error } {
+    if eat(mut p, "current") {
+        expect(mut p, "row")?
+        return .CurrentRow
+    }
+    if eat(mut p, "group") { return .Group }
+    if eat(mut p, "ties") { return .Ties }
+    if eat(mut p, "no") {
+        expect(mut p, "others")?
+        return .NoOthers
+    }
+    fail .Syntax("Expected CURRENT ROW, GROUP, TIES or NO OTHERS after EXCLUDE")
+}
+
 priv fn parse_frame(mut p: Parser, unit: FrameUnit) -> WindowFrame fails { Error } {
     let between = eat(mut p, "between")
     let start = parse_row_bound(mut p)?
@@ -78,7 +92,8 @@ priv fn parse_frame(mut p: Parser, unit: FrameUnit) -> WindowFrame fails { Error
     if start is .Current && end is .Preceding {
         fail .Syntax("A CURRENT ROW frame cannot end at a PRECEDING row")
     }
-    WindowFrame { unit, start, end }
+    let exclusion: Option<Exclusion> = if eat(mut p, "exclude") { .Some(parse_exclusion(mut p)?) } else { .None }
+    WindowFrame { unit, start, end, exclusion }
 }
 
 priv fn parse_window(mut p: Parser) -> Window fails { Error } {
@@ -95,9 +110,6 @@ priv fn parse_window(mut p: Parser) -> Window fails { Error } {
     if eat(mut p, "rows") { w.frame = .Some(parse_frame(mut p, .Rows)?) }
     else if eat(mut p, "range") { w.frame = .Some(parse_frame(mut p, .Range)?) }
     else if eat(mut p, "groups") { w.frame = .Some(parse_frame(mut p, .Groups)?) }
-    if peek(p) == "exclude" {
-        fail .Unsupported("Window ${std.text.ascii_upper_str(peek(p))} clause")
-    }
     expect(mut p, ")")?
     w
 }
