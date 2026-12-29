@@ -20,6 +20,10 @@ priv fn check_vector_result(sql: str, params: [Value]) fails { Error } {
     } else {
         project(p.nodes, q.items, input, params)?
     }
+    check_vector_batch(got, expected)?
+}
+
+priv fn check_vector_batch(got: Batch, expected: Batch) fails { Error } {
     assert got.rows == expected.rows
     assert got.columns.len() == expected.columns.len()
     for i in 0..got.columns.len() {
@@ -30,6 +34,85 @@ priv fn check_vector_result(sql: str, params: [Value]) fails { Error } {
         assert actual.values.len() == got.rows
         for row in 0..got.rows {
             assert compare(actual.values[row], reference.values[row])? == .Equal
+        }
+    }
+}
+
+priv fn stored_scan(db: Database, sql: str, params: [Value] = []) -> Scanned fails { Error } {
+    let p = Parser { tokens: tokenize(sql)? }
+    let id = parse_query(mut p)?
+    let q = p.queries[id].clone()
+    let _ = add_sort_keys(p.nodes, mut q)?
+    let source: view Source = q.sources[0]
+    scan_table(db, p.nodes, q, source, std.text.ascii_lower_str(source.name), params)?
+}
+
+test "stored vectors project after column aliases and retain hidden ordering keys" {
+    provide { std.sys.MemFs } {
+        let first = Database.open("/journal")?
+        let _ = first.query("""
+            CREATE TABLE events AS
+            SELECT 'unused' AS label, x AS id, x % 17 AS bucket, NULL AS missing
+            FROM range(-2390, 2631) t(x)
+            """)?
+        let db = Database.open("/journal")?
+        assert first.tables.get("events")?.data is .Loaded
+        let grouped = """
+            SELECT e.k AS category, count(*), sum(e.i), min(e.i), max(e.i), avg(e.i)
+            FROM events e(label, i, k) WHERE e.i >= ? AND e.i % 3 <> 0
+            GROUP BY category ORDER BY sum(e.i) DESC LIMIT 9 OFFSET 1
+            """
+        let params: Vec<Value> = [.Int(-1700)]
+        assert stored_scan(db, grouped, params)? is .Projected
+        check_vector_batch(db.query_params(grouped, params)?, first.query_params(grouped, params)?)?
+        let projected = "SELECT bucket AS k FROM events WHERE id > 2050 ORDER BY id DESC LIMIT 10"
+        assert stored_scan(db, projected)? is .Projected
+        check_vector_batch(db.query(projected)?, first.query(projected)?)?
+        for sql in [
+            "SELECT i / 2 AS n FROM events e(label, i, k) WHERE k = 1 ORDER BY i LIMIT 5",
+            "SELECT k AS g, sum(i) FILTER (i > 0) FROM events e(label, i, k) GROUP BY g ORDER BY g",
+            "SELECT bucket, sum(id) AS total FROM events GROUP BY bucket HAVING total > 0 ORDER BY total",
+        ] {
+            assert stored_scan(db, sql)? is .Input
+            check_vector_batch(db.query(sql)?, first.query(sql)?)?
+        }
+        assert db.tables.get("events")?.data is .Stored
+        assert (try db.query("SELECT i FROM events e(i, i)")) is .Err(.Bind)
+        assert (try db.query("SELECT events.id FROM events AS e")) is .Err(.Bind)
+        assert db.query("WITH events AS (SELECT 92 AS id) SELECT id FROM events")?.columns[0].values[0] is .Int(92)
+        db.options.group_rows = 1
+        assert stored_scan(db, grouped, params)? is .Input
+    }
+}
+
+test "stored counts handle empty projections and decline nullable and filtered reductions" {
+    provide { std.sys.MemFs } {
+        let first = Database.open("/journal")?
+        let _ = first.query("""
+            CREATE TABLE events AS SELECT * FROM (VALUES (1, 9), (2, NULL), (3, 2)) t(id, maybe);
+            CREATE TABLE numbers AS SELECT i, 10 - i AS j FROM range(9) t(i);
+            CREATE TABLE empty_events AS SELECT range AS id FROM range(0)
+            """)?
+        let db = Database.open("/journal")?
+        for sql in [
+            "SELECT count(*) FROM events",
+            "SELECT count(*), count(1), sum(2) FROM events",
+            "SELECT count(*) FROM events WHERE id > 1",
+            "SELECT count(*) FROM empty_events",
+            "SELECT count(*), sum(id) FROM empty_events",
+        ] {
+            assert stored_scan(db, sql)? is .Projected
+            check_vector_batch(db.query(sql)?, first.query(sql)?)?
+        }
+        for sql in [
+            "SELECT count(*), count(maybe), sum(maybe) FROM events",
+            "SELECT count(*) FILTER (WHERE id > 1), sum(id) FROM events",
+            "SELECT count(*) FROM events WHERE maybe > 0",
+            "SELECT *, i + 1 AS n FROM numbers ORDER BY n DESC",
+            "SELECT i, sum(j) OVER (ORDER BY i) AS running FROM numbers ORDER BY i",
+        ] {
+            assert stored_scan(db, sql)? is .Input
+            check_vector_batch(db.query(sql)?, first.query(sql)?)?
         }
     }
 }

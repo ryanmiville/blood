@@ -191,6 +191,8 @@ priv fn plan_vectors(nodes: [Expr], q: Query, schema: Batch, params: [Value]) ->
     if !plan.grouped && !q.distinct && q.compound.is_none() && q.order.is_empty() && q.limit is .Some(limit) {
         plan.max_rows = .Some(if limit == 0 { 0 } else { q.offset.saturating_add(limit) })
     }
+    // Binding can replace aliases or attach projected slots. A declined
+    // plan must leave the original expressions intact for the fallback.
     let bound = nodes.to_vec()
     if q.filter is .Some(id) {
         bind_expr(mut bound, id, schema)?
@@ -298,6 +300,8 @@ priv fn consume_vector(mut plan: IntPlan, mut groups: IntGroups, mut batch: IntB
     let _ = check_batch_size(plan.result.rows, plan.outputs.len())?
     for i in 0..plan.outputs.len() {
         if plan.outputs[i].aggregate is .Some(agg) {
+            // COUNT(*) uses the group counts, including on a zero-column scan.
+            if agg.arg.is_none() { continue }
             let values = evaluate_vector(plan.outputs[i].program, batch.input, n, mut batch.left)?
             reduce_vector(agg.kind, values, batch.groups, plan.result.rows, mut plan.outputs[i].states)?
         } else if !plan.grouped {
@@ -309,6 +313,7 @@ priv fn consume_vector(mut plan: IntPlan, mut groups: IntGroups, mut batch: IntB
 
 priv fn finish_vectors(mut plan: IntPlan, groups: IntGroups) fails { Error } {
     for i in 0..plan.outputs.len() {
+        plan.result.columns[i].values.reserve(groups.counts.len())
         let output: view IntOutput = plan.outputs[i]
         if output.aggregate is .Some(agg) {
             for id in 0..groups.counts.len() {
@@ -488,17 +493,77 @@ pub fn query_parallel(sql: str, params: [Value], threads: u64) -> Batch needs { 
     sorted
 }
 
+// A multi-column star changes the positions of later SELECT items. The
+// general executor expands the star before resolving group and sort keys.
+priv fn supports_vector_scan(nodes: [Expr], q: Query) -> bool {
+    if q.sources.len() != 1 { return false }
+    if !q.order.is_empty() || !q.groups.is_empty() || q.group_all {
+        for item in q.items {
+            if nodes[item.id].kind == .Star { return false }
+        }
+    }
+    true
+}
+
+priv fn vector_lanes(columns: u64) -> u64 {
+    std.num.min(VECTOR_ROWS, arrow.DEFAULT_MAX_DECOMPRESSED_BYTES / std.mem.size_of<i64>() / std.num.max(columns, 1))
+}
+
+priv fn vector_inputs(columns: u64, lanes: u64) -> Vec<Vec<i64>> {
+    let inputs: Vec<Vec<i64>> = Vec.with_capacity(columns)
+    for _ in 0..columns { inputs.push(Vec.filled(lanes, 0)) }
+    inputs
+}
+
+/// Borrow the projected Arrow columns from a validated journal snapshot.
+/// Only the current vector is copied into writable lanes for compaction.
+priv fn vector_stored(
+    nodes: [Expr], q: Query, params: [Value], bytes: [u8], layout: arrow.BatchLayout, name: str, scan: Scan,
+) -> Option<Batch> fails { Error } {
+    if !supports_vector_scan(nodes, q) { return .None }
+    let source: view Source = q.sources[0]
+    let fields = arrow_columns(layout.schema(), 0)?
+    let qualifier = if source.alias.is_empty() { name.clone() } else { source.alias.clone() }
+    qualify(mut fields, qualifier, source.columns)?
+    let selected = projected_names(scan.names)
+    let schema = Batch {}
+    let columns: Vec<arrow.PrimitiveView> = []
+    for i in 0..fields.columns.len() {
+        let column: view Column = fields.columns[i]
+        if !scan.all && !selected.contains(std.text.ascii_lower_str(column.name)) { continue }
+        if !(layout.schema().fields[i].data_type is .Int64) { return .None }
+        let data = layout.primitive_view(bytes, i) catch { e => fail arrow_error(e) }
+        if data.null_count() != 0 { return .None }
+        columns.push(data)
+        schema.columns.push(column.to_owned())
+    }
+    // The general path owns binding errors, including aliases in expressions
+    // that the integer kernels cannot evaluate.
+    let candidate = plan_vectors(nodes, q, schema, params) ?? .None
+    let .Some(plan) = move candidate else { return .None }
+    let groups = initial_groups(mut plan)
+    let lanes = std.num.min(layout.num_rows(), vector_lanes(columns.len()))
+    if lanes == 0 && layout.num_rows() != 0 { return .None }
+    let batch = IntBatch { input: vector_inputs(columns.len(), lanes) }
+    let at: u64 = 0
+    while at < layout.num_rows() && !plan.full() {
+        let n = std.num.min(lanes, layout.num_rows() - at)
+        for i in 0..columns.len() {
+            for row in 0..n { batch.input[i][row] = columns[i].i64_at(at + row) }
+        }
+        run_vector(mut plan, mut groups, mut batch, n)?
+        at += n
+    }
+    if plan.grouped { finish_vectors(mut plan, groups)? }
+    .Some(move plan.result)
+}
+
 /// Project and decode one row group at a time. Optional fields can use the
 /// same kernels until a validity mask shows that a nullable plan is needed.
 priv fn vector_parquet(
     nodes: [Expr], q: Query, params: [Value], scan: ParquetPlan, read_group: (u64) -> Vec<parquet.Column> fails E,
 ) -> Option<Batch> fails { Error, E } {
-    if q.sources.len() != 1 || scan.indices.is_empty() { return .None }
-    if !q.order.is_empty() || !q.groups.is_empty() || q.group_all {
-        for item in q.items {
-            if nodes[item.id].kind == .Star { return .None }
-        }
-    }
+    if !supports_vector_scan(nodes, q) || scan.indices.is_empty() { return .None }
     for index in scan.indices {
         let leaf: view parquet.LeafColumn = scan.meta.leaves[index]
         if leaf.phys_type != .Int64 || leaf.is_unsigned { return .None }
@@ -507,7 +572,7 @@ priv fn vector_parquet(
     let groups = initial_groups(mut plan)
     // A wide schema need not allocate a full vector per column for a tiny
     // file. Bound scratch independently of the row group's decoded storage.
-    let lanes = std.num.min(VECTOR_ROWS, arrow.DEFAULT_MAX_DECOMPRESSED_BYTES / std.mem.size_of<i64>() / scan.indices.len())
+    let lanes = vector_lanes(scan.indices.len())
     if lanes == 0 { return .None }
     let batch = IntBatch { input: [] }
     for rg in 0..scan.meta.row_groups.len() {
@@ -526,7 +591,7 @@ priv fn vector_parquet(
         while at < rows && !plan.full() {
             let n = std.num.min(rows - at, lanes)
             if batch.input.is_empty() || batch.input[0].len() < n {
-                batch.input = Vec.filled(scan.indices.len(), Vec.filled(n, 0i64))
+                batch.input = vector_inputs(scan.indices.len(), n)
             }
             for i in 0..values.len() {
                 batch.input[i].items.copy_from_slice(0, values[i], at, n)
