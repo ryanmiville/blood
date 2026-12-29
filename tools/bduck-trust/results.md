@@ -75,3 +75,24 @@ bduck-trust --group tpch --scale 0.01 --check-only --spill-rows 17
 ```
 
 The [engine limits](../../pkg/bduck/README.md#execution-limits) apply to every result. These tests cover small datasets. They do not establish full SQL parity, full database compatibility or performance on out-of-memory workloads.
+
+## Follow-up measurements on native tables
+
+The [updated engine](https://github.com/ryanmiville/blood/commit/df10ef47755aa73774f1f9764dd1650c6b9fc00e) reduced time spent opening the writable database, checking for changes before a commit and aggregating stored integers. The comparison below uses two bduck builds on the same machine. The earlier build is the revision measured above. Each entry uses `blood profile --bin` with one warm-up and seven measured invocations. Time includes starting the CLI.
+
+| Workload | Earlier median | Updated median | Earlier peak RSS | Updated peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Open and run `SELECT 1` | 76.01 ms | 68.96 ms | 158.2 MiB | 158.2 MiB |
+| Open and commit one small table | 143.70 ms | 86.96 ms | 313.6 MiB | 158.5 MiB |
+| Open and group 600,000 integer rows | 37.24 ms | 8.38 ms | 56.3 MiB | 12.5 MiB |
+
+The first two measurements used the 162,743,417-byte native database at scale factor 0.1. Each build started the write test with its own copy. Each invocation ran `CREATE OR REPLACE TABLE probe AS SELECT 1 AS x`. The first open still reads and verifies the complete journal. The commit checks the file against that verified snapshot using a bounded buffer.
+
+For the integer query, create the table once in a new native file and run the second statement separately with each CLI.
+
+```sql
+CREATE TABLE numbers AS SELECT i AS id, i%37 AS k FROM range(600000) t(i);
+SELECT k, count(*), sum(id) FROM numbers WHERE id >= 1000 GROUP BY k ORDER BY k;
+```
+
+Both builds returned identical output. The profiler counted 179 allocations in the updated build, down from 203. Buffer copies increased from seven to nine. The vector planner binds a private copy of the expressions so unsupported plans can fall back to the original query. The updated release executable was 2,871,874 bytes.
