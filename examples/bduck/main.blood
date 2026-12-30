@@ -285,3 +285,28 @@ test "a MAP retains a stored NULL and distinguishes it from a missing key" {
         }
     }
 }
+
+test "match a sale to the latest price, then exchange JSON and nested Parquet" {
+    provide { std.sys.MemFs } {
+        let path = "/quotes.bduck"
+        let info = sql.duckdb.Json { value: std.json.Value.parse("{\"area\":\"West\",\"tags\":[\"sale\",\"new\"]}")? }
+        provide { sql.duckdb.Open(path) } {
+            sql.exec_script("""
+                CREATE TABLE orders(product INTEGER, placed INTEGER, info JSON);
+                CREATE TABLE prices(product INTEGER, effective INTEGER, cost INTEGER);
+                INSERT INTO prices VALUES (7, 1, 10), (7, 3, 12), (7, 8, 15)
+                """)?
+            assert sql"INSERT INTO orders VALUES (7,4,$info)".exec()? == 1
+        }
+        provide { sql.duckdb.Open(path) } {
+            assert sql"SELECT info FROM orders".scalar<sql.duckdb.Json>()?.value == info.value
+            assert sql"SELECT info ->> '$.area' FROM orders".scalar<str>()? == "West"
+            assert sql"SELECT cost FROM orders o ASOF JOIN prices p ON o.product=p.product AND o.placed>=p.effective".scalar<i32>()? == 12
+        }
+        let db = bduck.Database.open(path)?
+        let _ = db.query("COPY orders TO '/orders.json'; COPY (SELECT * FROM read_json('/orders.json')) TO '/orders.parquet'")?
+        let out = db.query("SELECT info.area, info.tags[2] FROM '/orders.parquet'")?
+        assert out.columns[0].values[0] is .Text("West")
+        assert out.columns[1].values[0] is .Text("new")
+    }
+}
