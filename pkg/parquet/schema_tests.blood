@@ -1,0 +1,160 @@
+namespace parquet
+
+/// Build a metadata-only footer with the physical schema supplied in preorder.
+priv struct TestNode {
+    priv name: str,
+    priv rep: i32 = 0,
+    priv children: i32 = 0,
+    priv logical: i16 = 0,
+    priv legacy: i32 = -1,
+}
+
+priv fn schema_fixture(nodes: [TestNode], roots: i32 = 1) -> FileMetaData fails { Error } {
+    let out: Vec<u8> = []
+    let last: i16 = 0
+    thrift_write_i32_field(mut out, 1, mut last, 1)
+    thrift_write_field_header(mut out, 2, mut last, CT_LIST)
+    thrift_write_list_header(mut out, CT_STRUCT, nodes.len() + 1)
+    encode_root_schema_element(mut out, roots)
+    for node in nodes {
+        let field: i16 = 0
+        if node.children == 0 { thrift_write_i32_field(mut out, 1, mut field, 1) }
+        if node.rep >= 0 { thrift_write_i32_field(mut out, 3, mut field, node.rep) }
+        thrift_write_str_field(mut out, 4, mut field, node.name)
+        if node.children != 0 { thrift_write_i32_field(mut out, 5, mut field, node.children) }
+        if node.legacy >= 0 { thrift_write_i32_field(mut out, 6, mut field, node.legacy) }
+        if node.logical > 0 { encode_empty_logical_type(mut out, mut field, node.logical) }
+        out.push_byte(CT_STOP)
+    }
+    thrift_write_i64_field(mut out, 3, mut last, 0)
+    thrift_write_field_header(mut out, 4, mut last, CT_LIST)
+    thrift_write_list_header(mut out, CT_STRUCT, 0)
+    out.push_byte(CT_STOP)
+    parse_file_metadata(out)?
+}
+
+test "Parquet LIST levels omit repeated wrappers and retain physical leaf indices" {
+    let meta = schema_fixture([
+        TestNode { name: "xs", rep: 1, children: 1, logical: 3 },
+        TestNode { name: "list", rep: 2, children: 1 },
+        TestNode { name: "element", rep: 1, children: 2 },
+        TestNode { name: "a" },
+        TestNode { name: "b", rep: 1, children: 1, logical: 3, legacy: 3 },
+        TestNode { name: "list", rep: 2, children: 1 },
+        TestNode { name: "element", rep: 1 },
+        TestNode { name: "a" },
+    ], 2)?
+    let outer = meta.fields[0]
+    assert outer.kind == .List && outer.definition == 1 && outer.repetition == 0
+    let item = outer.children[0]
+    assert item.kind == .Struct && item.schema_index == 3 && item.definition == 3 && item.repetition == 1
+    assert item.children[0].kind == .Scalar(0) && item.children[0].definition == 3
+    assert item.children[1].kind == .List && item.children[1].definition == 4
+    let inner = item.children[1].children[0]
+    assert inner.kind == .Scalar(1) && inner.definition == 6 && inner.repetition == 2
+    assert meta.leaves[1].schema_index == 7 && meta.leaves[1].nested
+    assert meta.leaves[2].schema_index == 8 && !meta.leaves[2].nested
+    assert find_field(meta, "xs")? == 0 && find_field(meta, "a")? == 1 && find_column(meta, "a")? == 2
+    assert (find_column(meta, "xs") ?? 99) == 99 && (find_field(meta, "b") ?? 99) == 99
+    let ambiguous = schema_fixture([TestNode { name: "x" }, TestNode { name: "x" }], 2)?
+    assert (find_field(ambiguous, "x") ?? 99) == 99 && (find_column(ambiguous, "x") ?? 99) == 99
+}
+
+test "legacy list encodings preserve required elements and named one-child tuples" {
+    let list = TestNode { name: "xs", children: 1, legacy: 3 }
+    let primitive = schema_fixture([list.clone(), TestNode { name: "item", rep: 2 }])?
+    assert primitive.fields[0].kind == .List
+    let element = primitive.fields[0].children[0]
+    assert element.kind == .Scalar(0) && element.definition == 1 && element.repetition == 1
+    for name in ["array", "xs_tuple"] {
+        let tuples = schema_fixture([
+            list.clone(), TestNode { name: name.clone(), rep: 2, children: 1 }, TestNode { name: "x", rep: 1 },
+        ])?
+        let tuple = tuples.fields[0].children[0]
+        assert tuple.kind == .Struct && tuple.definition == 1 && tuple.children[0].definition == 2
+    }
+    let groups = schema_fixture([
+        list.clone(), TestNode { name: "pair", rep: 2, children: 2 },
+        TestNode { name: "a" }, TestNode { name: "b" },
+    ])?
+    assert groups.fields[0].children[0].kind == .Struct && groups.leaves.len() == 2
+    let nested = schema_fixture([
+        move list, TestNode { name: "array", rep: 2, children: 1, legacy: 3 }, TestNode { name: "array", rep: 2 },
+    ])?
+    assert nested.fields[0].children[0].kind == .List
+    assert nested.fields[0].children[0].children[0].repetition == 2
+}
+
+test "MAP exposes physical leaves for skipping and preserves the next field index" {
+    for logical in [0i16, 2i16] {
+        let meta = schema_fixture([
+            TestNode { name: "m", rep: 1, children: 1, legacy: 1, logical },
+            TestNode { name: "key_value", rep: 2, children: 2, legacy: 2 },
+            TestNode { name: "key" }, TestNode { name: "value", rep: 1 }, TestNode { name: "id" },
+        ], 2)?
+        let map = meta.fields[0]
+        assert map.kind == .Map && map.children.len() == 2
+        assert map.children[0].definition == 2 && map.children[1].definition == 3
+        assert map.children[1].repetition == 1 && find_column(meta, "id")? == 2
+    }
+}
+
+priv fn invalid_nodes(nodes: [TestNode]) -> bool {
+    try { let _ = schema_fixture(nodes)?; false } catch { e => e is .InvalidThrift }
+}
+
+test "reject malformed annotations, shapes, repetition, and excessive nesting" {
+    let list = TestNode { name: "xs", children: 1, logical: 3 }
+    let item = TestNode { name: "item", rep: 2 }
+    assert invalid_nodes([TestNode { name: "x", logical: 3 }])
+    assert invalid_nodes([TestNode { name: "x", legacy: 1 }])
+    assert invalid_nodes([TestNode { name: "x", rep: -1 }])
+    assert invalid_nodes([TestNode { name: "x", children: -1 }])
+    assert invalid_nodes([TestNode { name: "x", children: 1, logical: 3, legacy: 1 }, item.clone()])
+    assert invalid_nodes([TestNode { name: "x", children: 1, logical: 3, rep: 2 }, item.clone()])
+    assert invalid_nodes([TestNode { name: "x", children: 1, logical: 2, legacy: 3 }, item.clone()])
+    assert invalid_nodes([TestNode { name: "x", children: 1, logical: 1 }, item.clone()])
+    assert invalid_nodes([list.clone()])
+    assert invalid_nodes([list.clone(), TestNode { name: "x", rep: 1 }])
+    assert invalid_nodes([list.clone(), item.clone(), TestNode { name: "orphan" }])
+    assert invalid_nodes([
+        TestNode { name: "m", children: 1, logical: 2 },
+        TestNode { name: "entries", rep: 2, children: 2 },
+        TestNode { name: "k", rep: 1 }, TestNode { name: "v" },
+    ])
+    let deep: Vec<TestNode> = []
+    for _ in 0..MAX_SCHEMA_DEPTH { deep.push(TestNode { name: "x", children: 1 }) }
+    deep.push(TestNode { name: "v" })
+    assert (try { let _ = schema_fixture(deep)?; false } catch { e => e is .DepthLimit })
+}
+
+test "validate full paths in every row group and block raw scans of one-level nested leaves" {
+    let file = encode([Field { name: "v", column_type: .Int32, nullable: true }],
+        [Column { values: .Int32([5]) }], Writer.Options {})?
+    let flat = read_metadata_slice(file)?
+    let nested = schema_fixture([TestNode { name: "s", children: 1 }, TestNode { name: "v", rep: 1 }])?
+    assert nested.fields[0].children[0].definition == 1 && nested.leaves[0].nested
+    let groups = flat.row_groups.clone()
+    let .Some(cm) = groups[0].columns[0].meta_data.clone() else { fail Error.InvalidThrift }
+    cm.path_in_schema = ["s", "v"]
+    groups[0].columns[0].meta_data = .Some(cm.clone())
+    let _ = read_schema(nested.schema, [true], groups)?
+    groups.push(flat.row_groups[0].clone())
+    assert (try { let _ = read_schema(nested.schema, [], groups)?; false } catch { e => e is .InvalidThrift })
+    cm.path_in_schema = ["other", "v"]
+    groups[1].columns[0].meta_data = .Some(move cm)
+    assert (try { let _ = read_schema(nested.schema, [], groups)?; false } catch { e => e is .InvalidThrift })
+    groups.truncate(1)
+    nested.row_groups = move groups
+    nested.num_rows = 1
+    let stats = Statistics.empty()
+    stats.null_count = .Some(1)
+    let pred = Predicate { col_index: 0, op: .Eq, value: .Int { v: 5 } }
+    assert stats_can_match(stats, 1, nested.leaves[0], pred)
+    assert (try { let _ = row_group_can_match(nested, 0, [pred])?; false } catch { e => e is .UnsupportedSchema { .. } })
+    let _ = resolve_chunk_loc(nested, 0, 0, file.len(), true)?
+    assert (try { let _ = resolve_chunk_loc(flat, 0, 0, file.len(), true)?; false } catch { e => e is .UnsupportedSchema { .. } })
+    assert (try { let _ = read_row_group_slice(file, nested, 0, [0])?; false } catch { e => e is .UnsupportedSchema { .. } })
+    assert (try { let _ = stats_column_slice(file, nested, 0)?; false } catch { e => e is .UnsupportedSchema { .. } })
+    assert (try { let _ = sum_column_slice(file, nested, 0)?; false } catch { e => e is .UnsupportedSchema { .. } })
+}

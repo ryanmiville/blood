@@ -1,0 +1,124 @@
+namespace bduck
+
+// DuckDB v2.0.1
+// COPY (SELECT i::INTEGER AS id, CASE i WHEN 0 THEN NULL WHEN 1 THEN [] WHEN 2 THEN [NULL]
+//   ELSE [{'amt': 12.34::DECIMAL(8,2), 'raw': from_hex('616263'), 'tags': ['abc', NULL]},
+//         NULL, {'amt': NULL, 'raw': NULL, 'tags': []}] END AS chain,
+//   CASE i WHEN 0 THEN NULL ELSE {'a': NULL::INTEGER, 'b': CASE WHEN i>1 THEN i+1 END} END AS pair,
+//   100+i AS tail FROM range(4) t(i)) TO 'nested.parquet' (FORMAT parquet, COMPRESSION snappy);
+priv fn nested_parquet_bytes() -> Vec<u8> fails { std.Malformed } {
+    let data = ""
+    data.push("UEFSMRUAFSwVMCwVCBUAFQYVBgAAFlQCAAAACAEAAAAAAQAAAAIAAAADAAAAFQAV4gEVPCwVDBUAFQYVBgAAcUAEAAAACAAEAWEA")
+    data.push("AABBiKgBAP4BAG4BAAzSBAAAFQAV6AEVQiwVDBUAFQYVBgAAdEAEAAAACAAEAWEAAABBiKgBAP4BAG4BABgDAAAAYWJjFQAV5gIV")
+    data.push("TCwVDhUAFQYVBgAAswEgQwAAAAgAQRYA9gEAHGEAAABBiFwR9kYAegEAGAMAAABhYmMVABWKARUYLBUIFQAVBhUGAABFGEEAAABB")
+    data.push("VAD2AQAVABWqARU6LBUIFQAVBhUGAABVGEEAAABBpAD2AQA8AwAAAAAAAAAEAAAAAAAAABUAFUwVRCwVCBUAFQYVBgAAJhwCAAAA")
+    data.push("CAFkAAkBAGUJB0AAZgAAAAAAAABnAAAAAAAAABUCGew1ABgNZHVja2RiX3NjaGVtYRUIABUCJQIYAmlkJSIANQIYBWNoYWluFQIV")
+    data.push("BgA1BBgEbGlzdBUCADUCGAdlbGVtZW50FQYAFQIlAhgDYW10JQoVBBUQLFwVBBUQAAAAFQwlAhgDcmF3ADUCGAR0YWdzFQIVBgA1")
+    data.push("BBgEbGlzdBUCABUMJQIYB2VsZW1lbnQlAAA1AhgEcGFpchUEABUCJQIYAWElIgAVBCUCGAFiJSQAFQQlAhgEdGFpbCUkABYIGRwZ")
+    data.push("fCYAHBUCGRUAGRgCaWQVAhYIFk4WUiYIPBgEAwAAABgEAAAAABYAKAQDAAAAGAQAAAAAEREAGRwVABUAFQIAAAAmABwVAhkVABlI")
+    data.push("BWNoYWluBGxpc3QHZWxlbWVudANhbXQVAhYMFoYCFmAmWjwYBNIEAAAYBNIEAAAWCigE0gQAABgE0gQAABERABkcFQAVABUCAAAA")
+    data.push("JgAcFQwZFQAZSAVjaGFpbgRsaXN0B2VsZW1lbnQDcmF3FQIWDBaMAhZmJroBPBgDYWJjGANhYmMWCigDYWJjGANhYmMREQAZHBUA")
+    data.push("FQAVAgAAACYAHBUMGRUAGWgFY2hhaW4EbGlzdAdlbGVtZW50BHRhZ3MEbGlzdAdlbGVtZW50FQIWDhaKAxZwJqACPBgDYWJjGANh")
+    data.push("YmMWDCgDYWJjGANhYmMREQAZHBUAFQAVAgAAACYAHBUCGRUAGSgEcGFpcgFhFQIWCBauARY8JpADPDYIABkcFQAVABUCAAAAJgAc")
+    data.push("FQQZFQAZKARwYWlyAWIVAhYIFs4BFl4mzAM8GAgEAAAAAAAAABgIAwAAAAAAAAAWBCgIBAAAAAAAAAAYCAMAAAAAAAAAEREAGRwV")
+    data.push("ABUAFQIAAAAmABwVBBkVABkYBHRhaWwVAhYIFm4WZiaqBDwYCGcAAAAAAAAAGAhkAAAAAAAAABYAKAhnAAAAAAAAABgIZAAAAAAA")
+    data.push("AAAREQAZHBUAFQAVAgAAABbUCxYIJggWiAUAKChEdWNrREIgdmVyc2lvbiB2Mi4wLjEgKGJ1aWxkIDhkNzgxMTRlOTApGXwcAAAc")
+    data.push("AAAcAAAcAAAcAAAcAAAcAAAALwMAAFBBUjE=")
+    std.enc.base64_decode_vec(data, .Standard)?
+}
+
+test "Parquet callback selects logical fields with duplicate groups and nested columns" {
+    let bytes = nested_parquet_bytes()?
+    let meta = parquet.read_metadata_slice(bytes)?
+    let out = Batch.read_parquet_with(bytes.len(), meta, [0, 0], [3, 1, 2, 1]) { at, len => bytes.slice(at, at + len) }?
+    assert out.rows == 8 && out.columns.len() == 4
+    assert out.columns[0].name == "tail" && out.columns[0].values[7] is .Int(103)
+    assert out.columns[2].values[0] is .Null
+    let .Struct(record) = out.columns[2].values[1] else { fail Error.Invalid("Expected a present STRUCT") }
+    assert record.values()[0] is .Null && record.values()[1] is .Null
+    for i in [1u64, 3] {
+        let column: view Column = out.columns[i]
+        let .List(list) = column.ty else { fail Error.Invalid("Expected a LIST type") }
+        let .Struct(ty) = list.element() else { fail Error.Invalid("Expected STRUCT elements") }
+        assert ty.fields()[0].ty == .Decimal(2) && ty.fields()[0].precision == .Some(8)
+        assert ty.fields()[1].ty == .Blob
+        assert column.values[0] is .Null
+        assert column.values[1] is .List(empty) && empty.values().is_empty()
+        assert column.values[2] is .List(single) && single.values()[0] is .Null
+        for row in [3u64, 7] {
+            let .List(values) = column.values[row] else { fail Error.Invalid("Expected populated LIST") }
+            let .Struct(first) = values.values()[0] else { fail Error.Invalid("Expected populated STRUCT") }
+            assert first.values()[0].format() == "12.34"
+            assert first.values()[1] is .Blob(raw) && raw == [97, 98, 99]
+            assert first.values()[2].format() == "[abc, NULL]"
+            assert values.values()[1] is .Null
+            assert values.values()[2] is .Struct(last) && last.values()[2].format() == "[]"
+        }
+    }
+    let _ = validate_batch(out)?
+}
+
+test "Parquet aliases and edited stars bind before pruning nested roots" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        std.sys.Fs.write("/nested.parquet", nested_parquet_bytes()?)?
+        let source = "'/nested.parquet' AS t(i, c, p, n)"
+        let narrow = db.query("SELECT t.n FROM $source WHERE i=3")?
+        assert narrow.columns[0].name == "n" && narrow.columns[0].values[0] is .Int(103)
+        let _ = db.query("CREATE TEMP VIEW v AS SELECT * FROM read_parquet('/nested.parquet')")?
+        let partial = db.query("SELECT n FROM v t(i,c,p,n) WHERE n = 102")?
+        assert partial.columns[0].name == "n" && partial.columns[0].values[0] is .Int(102)
+        let out = db.query("SELECT p.* EXCLUDE (a), n FROM $source WHERE i = 3")?
+        assert out.rows == 1 && out.columns.len() == 2
+        assert out.columns[0].name == "b" && out.columns[0].values[0] is .Int(4)
+        assert out.columns[1].name == "n" && out.columns[1].values[0] is .Int(103)
+        let edit = db.query("SELECT * EXCLUDE (i, c) REPLACE (p.b AS p) FROM $source WHERE n > 102")?
+        assert edit.columns.len() == 2 && edit.columns[0].values[0] is .Int(4)
+        assert (try db.query("FROM '/nested.parquet' t(a,b,c,d,e)")) is .Err(.Bind)
+        let strings = db.query("SELECT chain FROM read_parquet('/nested.parquet', binary_as_string=true) WHERE id=3")?
+        let .List(items) = strings.columns[0].values[0] else { fail Error.Invalid("Expected a LIST") }
+        let .Struct(first) = items.values()[0] else { fail Error.Invalid("Expected a STRUCT") }
+        assert first.ty().fields()[1].ty == .Text && first.values()[1] is .Text("abc")
+
+        // A broken child page is only an error when its root is selected.
+        let bytes = nested_parquet_bytes()?
+        let meta = parquet.read_metadata_slice(bytes)?
+        let .Some(chunk) = meta.row_groups[0].columns[2].meta_data else { fail Error.Invalid("Missing chunk") }
+        bytes[chunk.data_page_offset.to_u64()] = 0
+        std.sys.Fs.write("/broken.parquet", bytes)?
+        let broken = "'/broken.parquet' AS t(i,c,p,n)"
+        assert (try db.query("SELECT c FROM $broken")) is .Err(.Invalid)
+        let tail = db.query("SELECT t.n FROM $broken ORDER BY n DESC LIMIT 1")?
+        assert tail.columns[0].values[0] is .Int(103)
+        let kept = db.query("SELECT * EXCLUDE (i, c) FROM $broken WHERE n = 103")?
+        assert kept.columns[0].name == "p" && kept.columns[1].values[0] is .Int(103)
+    }
+}
+
+test "Parquet vectors retain nested payloads and charge type, slot and byte storage once" {
+    let bytes = nested_parquet_bytes()?
+    let file = plan_parquet(bytes, ["chain", "tail"], [
+        ScanFilter { name: "chain", op: "=", value: .Int(0) },
+        ScanFilter { name: "tail", op: "=", value: .Int(103) },
+    ])?
+    assert file.indices == [1, 3]
+    assert file.preds.len() == 1 && file.preds[0].col_index == 6
+    let columns = parquet_columns(file)
+    assert columns[0] is .Field(1) && columns[1] is .Value(6)
+    let decoded = parquet.read_projected_slice(bytes, file.meta, 0, columns)?
+    let first = parquet_batch(file, mut decoded, 0, 3)?
+    assert first.columns[0].values[1].format() == "[]"
+    let last = parquet_batch(file, mut decoded, 3, 1)?
+    assert last.columns[1].values[0] is .Int(103)
+    let used = payload_bytes(last.columns[0].values[0])
+    assert used > 0
+    for budget in [used, used - 1] {
+        let data = parquet.read_projected_slice(bytes, file.meta, 0, columns)?
+        let result = empty_like(file.schema)
+        let remaining = budget
+        let attempt = try append_parquet_field(mut result.columns[0], mut data[0], std.iter.range(3, 4),
+            file.meta, file.meta.fields[1], mut remaining)
+        if budget == used { assert attempt is .Ok && remaining == 0 }
+        else { assert attempt is .Err(.Limit) }
+    }
+}

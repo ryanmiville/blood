@@ -243,6 +243,8 @@ pub struct SchemaElement {
     pub name: str,
     pub num_children: Option<i32>,
     pub converted_type: Option<i32>,
+    /// Logical type union tag, including MAP (2) and LIST (3).
+    pub logical_type: Option<i16> = .None,
     /// True only for a BYTE_ARRAY without either kind of type annotation.
     pub is_unannotated_binary: bool = false,
     /// DECIMAL from either annotation. Logical-only precision and scale are
@@ -268,10 +270,12 @@ pub fn SchemaElement.is_interval(field: SchemaElement) -> bool {
     field.converted_type == .Some(CONVERTED_INTERVAL)
 }
 
-/// Resolved flat leaf column descriptor.
+/// Resolved physical leaf column descriptor.
 @derive(Eq, Show)
 pub struct LeafColumn {
     pub col_index: u64,
+    pub schema_index: u64,
+    pub nested: bool = false,
     pub name: str,
     pub phys_type: PhysicalType,
     pub repetition: RepetitionType,
@@ -323,6 +327,7 @@ pub struct RowGroup {
 pub struct FileMetaData {
     pub version: i32,
     pub schema: Vec<SchemaElement>,
+    pub fields: Vec<ReadField> = [],
     pub leaves: Vec<LeafColumn>,
     pub num_rows: i64,
     pub row_groups: Vec<RowGroup>,
@@ -558,6 +563,7 @@ priv fn decode_temporal(data: [u8], mut cur: ThriftCursor, depth: u64, timestamp
 
 @derive(Copy)
 priv struct LogicalAnnotation {
+    priv tag: i16,
     priv integer: Option<IntegerAnnotation> = .None,
     priv non_lex: bool = false,
     priv utf8: bool = false,
@@ -569,9 +575,9 @@ priv fn decode_logical_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> Lo
     if depth > MAX_THRIFT_DEPTH {
         fail .DepthLimit
     }
-    let annotation = LogicalAnnotation {}
     let last_id: i16 = 0
     let fh = thrift_read_field_header(data, mut cur, mut last_id)?
+    let annotation = LogicalAnnotation { tag: fh.field_id }
     if fh.wire_type != CT_STRUCT { fail .InvalidThrift }
     match fh.field_id {
         10 => annotation.integer = .Some(decode_int_type(data, mut cur, depth + 1)?),
@@ -734,6 +740,7 @@ priv fn decode_schema_element(data: [u8], mut cur: ThriftCursor, depth: u64) -> 
                 name: move name,
                 num_children: num_children,
                 converted_type: converted_type,
+                logical_type: if logical is .Some(a) { .Some(a.tag) } else { .None },
                 is_unannotated_binary: phys_type == .Some(.ByteArray) && converted_type.is_none() && logical.is_none(),
                 is_decimal,
                 temporal,
@@ -747,15 +754,20 @@ priv fn decode_schema_element(data: [u8], mut cur: ThriftCursor, depth: u64) -> 
             }
         }
         if fh.field_id == 1 && fh.wire_type == CT_I32 {
+            if phys_type.is_some() { fail .InvalidThrift }
             phys_type = .Some(physical_type_from_i32(thrift_read_i32(data, mut cur)?)?)
         } else if fh.field_id == 2 && fh.wire_type == CT_I32 {
+            if type_length.is_some() { fail .InvalidThrift }
             type_length = .Some(thrift_read_i32(data, mut cur)?)
         } else if fh.field_id == 3 && fh.wire_type == CT_I32 {
+            if repetition.is_some() { fail .InvalidThrift }
             repetition = .Some(repetition_from_i32(thrift_read_i32(data, mut cur)?)?)
         } else if fh.field_id == 4 && fh.wire_type == CT_BINARY {
+            if has_name { fail .InvalidThrift }
             name = thrift_read_str(data, mut cur)?
             has_name = true
         } else if fh.field_id == 5 && fh.wire_type == CT_I32 {
+            if num_children.is_some() { fail .InvalidThrift }
             num_children = .Some(thrift_read_i32(data, mut cur)?)
         } else if fh.field_id == 6 && fh.wire_type == CT_I32 {
             if converted_type.is_some() { fail .InvalidThrift }
@@ -766,10 +778,13 @@ priv fn decode_schema_element(data: [u8], mut cur: ThriftCursor, depth: u64) -> 
                 is_non_lex_bytes = true
             }
         } else if fh.field_id == 7 && fh.wire_type == CT_I32 {
+            if scale.is_some() { fail .InvalidThrift }
             scale = .Some(thrift_read_i32(data, mut cur)?)
         } else if fh.field_id == 8 && fh.wire_type == CT_I32 {
+            if precision.is_some() { fail .InvalidThrift }
             precision = .Some(thrift_read_i32(data, mut cur)?)
         } else if fh.field_id == 9 && fh.wire_type == CT_I32 {
+            if field_id.is_some() { fail .InvalidThrift }
             field_id = .Some(thrift_read_i32(data, mut cur)?)
         } else if fh.field_id == 10 && fh.wire_type == CT_STRUCT {
             if logical.is_some() { fail .InvalidThrift }
@@ -777,6 +792,8 @@ priv fn decode_schema_element(data: [u8], mut cur: ThriftCursor, depth: u64) -> 
             if annotation.utf8 { is_utf8 = true }
             if annotation.non_lex { is_non_lex_bytes = true }
             logical = .Some(annotation)
+        } else if fh.field_id >= 1 && fh.field_id <= 10 {
+            fail .InvalidThrift
         } else {
             thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
         }
@@ -829,6 +846,7 @@ priv fn decode_column_metadata(data: [u8], mut cur: ThriftCursor, depth: u64) ->
             }
         }
         if fh.field_id == 1 && fh.wire_type == CT_I32 {
+            if has_type { fail .InvalidThrift }
             phys_type = physical_type_from_i32(thrift_read_i32(data, mut cur)?)?
             has_type = true
         } else if fh.field_id == 2 && fh.wire_type == CT_LIST {
@@ -910,6 +928,7 @@ priv fn decode_column_chunk(data: [u8], mut cur: ThriftCursor, depth: u64) -> Co
         } else if fh.field_id == 2 && fh.wire_type == CT_I64 {
             file_offset = thrift_read_i64(data, mut cur)?
         } else if fh.field_id == 3 && fh.wire_type == CT_STRUCT {
+            if meta_data.is_some() { fail .InvalidThrift }
             meta_data = .Some(decode_column_metadata(data, mut cur, depth + 1)?)
         } else {
             thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
@@ -972,52 +991,6 @@ priv fn decode_row_group(data: [u8], mut cur: ThriftCursor, depth: u64) -> RowGr
             thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
         }
     }
-}
-
-/// Build the flat leaf column list from the Parquet schema tree, rejecting nested/repeated schemas.
-priv fn build_leaves(schema: Vec<SchemaElement>, col_orders: Vec<bool>) -> Vec<LeafColumn> fails { Error } {
-    if schema.is_empty() {
-        fail .UnsupportedSchema { msg: "empty schema" }
-    }
-    let root_children: i32 = match schema[0].num_children {
-        .Some(c) => c,
-        .None => fail .UnsupportedSchema { msg: "root schema element missing num_children" },
-    }
-    if root_children < 0 || root_children.to_u64() + 1 != schema.len() {
-        fail .UnsupportedSchema { msg: "nested schemas are not supported" }
-    }
-    let orders_match: bool = col_orders.len() == root_children.to_u64()
-    let leaves: Vec<LeafColumn> = Vec.with_capacity(root_children.to_u64())
-    for i in 1..schema.len() {
-        let pt: PhysicalType = match schema[i].phys_type {
-            .Some(t) => t,
-            .None => fail .UnsupportedSchema { msg: "nested group column is not supported" },
-        }
-        let rep: RepetitionType = match schema[i].repetition {
-            .Some(r) => r,
-            .None => .Optional,
-        }
-        if rep == .Repeated {
-            fail .UnsupportedSchema { msg: "REPEATED columns are not supported" }
-        }
-        let tlen: i32 = match schema[i].type_length {
-            .Some(n) => n,
-            .None => 0,
-        }
-        let has_tdo: bool = if orders_match { col_orders[i - 1] } else { false }
-        leaves.push(LeafColumn {
-            col_index: i - 1,
-            name: schema[i].name.clone(),
-            phys_type: pt,
-            repetition: rep,
-            type_length: tlen,
-            is_unsigned: schema[i].is_unsigned,
-            is_utf8: pt == .ByteArray && schema[i].is_utf8,
-            is_non_lex_bytes: schema[i].is_non_lex_bytes,
-            has_type_defined_order: has_tdo,
-        })
-    }
-    leaves
 }
 
 /// Decode a `FileMetaData` Thrift struct from `footer_bytes`.
@@ -1123,15 +1096,11 @@ priv fn parse_file_metadata(footer_bytes: [u8]) -> FileMetaData fails { Error } 
     if !has_version || !has_num_rows || num_rows < 0 {
         fail .InvalidThrift
     }
-    let leaves = build_leaves(schema, col_orders)?
-    for i in 0..row_groups.len() {
-        if row_groups[i].columns.len() != leaves.len() {
-            fail .InvalidThrift
-        }
-    }
+    let (fields, leaves) = read_schema(schema, col_orders, row_groups)?
     FileMetaData {
         version: version,
         schema: move schema,
+        fields: move fields,
         leaves: move leaves,
         num_rows: num_rows,
         row_groups: move row_groups,
@@ -1140,14 +1109,28 @@ priv fn parse_file_metadata(footer_bytes: [u8]) -> FileMetaData fails { Error } 
     }
 }
 
-/// Find a leaf column index by exact column name.
-pub fn find_column(meta: FileMetaData, name: str) -> u64 fails { Error } {
-    for i in 0..meta.leaves.len() {
-        if meta.leaves[i].name == name {
-            return i
-        }
+/// Find a unique top-level field by exact name. Nested children do not
+/// participate in top-level name lookup.
+pub fn find_field(meta: FileMetaData, name: str) -> u64 fails { Error } {
+    let found: Option<u64> = .None
+    for i in 0..meta.fields.len() {
+        let index = meta.fields[i].schema_index
+        if index >= meta.schema.len() { fail .InvalidThrift }
+        if meta.schema[index].name != name { continue }
+        if found.is_some() { fail .InvalidQuery { msg: "ambiguous field name ${name}" } }
+        found = .Some(i)
     }
-    fail .ColumnNotFound { name: name.clone() }
+    found ?? fail .ColumnNotFound { name: name.clone() }
+}
+
+/// Find a flat physical column index by exact top-level name.
+pub fn find_column(meta: FileMetaData, name: str) -> u64 fails { Error } {
+    let index = find_field(meta, name)?
+    let .Scalar(column) = meta.fields[index].kind else {
+        fail .UnsupportedSchema { msg: "nested columns require a field projection" }
+    }
+    if column >= meta.leaves.len() || meta.leaves[column].nested { fail .InvalidThrift }
+    column
 }
 
 priv fn decode_data_page_v1(data: [u8], mut cur: ThriftCursor, depth: u64) -> DataPageHeader fails { Error } {

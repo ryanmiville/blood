@@ -1,0 +1,99 @@
+namespace parquet
+
+// One DELTA_BINARY_PACKED miniblock with lengths 0, 1, 2 and minimum
+// delta +1. A NULL between the first two entries has no length.
+priv fn delta_length_file(v2: bool, last: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    if !v2 { body.push_u32_le(2) }
+    body.push_bytes([3,13, 128,1,4,3,0, 2,0,0,0,0, 65])
+    body.push_bytes(last)
+    build_minimal_parquet("x", 6, 1, 0, 6, 4, body, body.len().to_i32(), v2, 2, 1, false, [], 0, 0, false, 0, 0).into_vec()
+}
+
+test "delta lengths preserve empty and NULL strings, masks, stats and byte predicates in V1 and V2" {
+    for v2 in [false, true] {
+        let file = delta_length_file(v2, [0xce,0xbb])
+        let meta = read_metadata_slice(file)?
+        meta.leaves[0].is_utf8 = true
+        let cols = read_projected_slice(file, meta, 0, [.Value(0), .Utf8ByteLength(0)])?
+        assert cols[0].valid == .Some([true,false,true,true]) && cols[0].valid == cols[1].valid
+        assert cols[0].values == .String(["","","A","λ"])
+        assert cols[1].values == .Int64([0,0,1,2])
+        let stats = stats_column_slice(file, meta, 0)?
+        assert stats.count == 3 && stats.nulls == 1 && stats.has_bytes
+        assert stats.min_bytes.is_empty() && stats.max_bytes == [0xce,0xbb]
+        let empty = Predicate { col_index: 0, op: .Eq, value: .Bytes { v: [] } }
+        assert filter_sum_slice(file, meta, [move empty], [])?.count == 1
+        let after = Predicate { col_index: 0, op: .Gt, value: .Bytes { v: [] } }
+        assert filter_sum_slice(file, meta, [move after], [])?.count == 2
+    }
+}
+
+test "delta length projections validate unselected bytes and charge all physical strings" {
+    let file = delta_length_file(false, [0,255])
+    let meta = read_metadata_slice(file)?
+    let binary = read_row_group_slice(file, meta, 0, [0])?
+    assert binary[0].values == .Binary([[],[],[65],[0,255]])
+    let slots = 4 * (std.mem.size_of<Vec<u8>>() + 1)
+    let budget = ProjectionBudget { remaining: slots + 3, block_rows: 2 }
+    let one = read_selected_with(file.len(), meta, 0, [.Value(0)], .Some([2u64]), mut budget,
+        { at, len => file.slice(at, at + len) })?
+    assert one[0].values == .Binary([[65]]) && budget.remaining == 0
+    assert budget.byte_totals == [0,3]
+    let short = ProjectionBudget { remaining: slots + 2 }
+    assert (try read_selected_with(file.len(), meta, 0, [.Value(0)], .Some([]), mut short,
+        { at, len => file.slice(at, at + len) })) is .Err(.SizeLimit)
+    meta.leaves[0].is_utf8 = true
+    let text = ProjectionBudget {}
+    assert (try read_selected_with(file.len(), meta, 0, [.Value(0)], .Some([2u64]), mut text,
+        { at, len => file.slice(at, at + len) })) is .Err(.InvalidPage)
+    assert (try read_projected_slice(file, meta, 0, [.Utf8ByteLength(0)])) is .Err(.InvalidPage)
+}
+
+test "delta lengths reject negative or oversized values, bad counts, wrapped deltas and misplaced bytes" {
+    let offsets: Vec<i64> = []
+    let malformed: Vec<Vec<u8>> = [
+        [128,1,4,2,0, 1,0,0,0,0],
+        [128,1,4,2,1, 0,0,0,0,0],
+        [128,1,4,2,128,128,128,128,16, 0,0,0,0,0],
+        [128,1,4,2,0, 128,128,128,128,16,0,0,0,0],
+        [128,1,4,2,0, 0,33,0,0,0],
+        [128,1,4,2,0, 0,1,0,0,0,0,0],
+        [128,1,4,1,0], [128,1,4,0,0],
+        [128,1,4,2,0, 2,0,0,0,0],
+        [128,1,4,2,0, 0,0,0,0,0,1],
+    ]
+    for raw in malformed {
+        assert (try decode_delta_offsets(raw, 2, mut offsets)).is_err() && offsets.is_empty()
+    }
+    assert (try decode_delta_offsets([], MAX_PAGE_VALUES + 1, mut offsets)) is .Err(.SizeLimit)
+    for invalid in [delta_length_file(false, [1]), delta_length_file(true, [1,2,3])] {
+        let meta = read_metadata_slice(invalid)?
+        assert (try read_row_group_slice(invalid, meta, 0, [0])).is_err()
+        assert (try stats_column_slice(invalid, meta, 0)).is_err()
+        let pred = Predicate { col_index: 0, op: .Eq, value: .Bytes { v: [65] } }
+        assert (try filter_sum_slice(invalid, meta, [move pred], [])).is_err()
+    }
+}
+
+test "all-null delta pages accept omitted streams or a complete empty header" {
+    for present in [true, false] {
+        let body: Vec<u8> = [6,0]
+        if present { body.push_bytes([128,16,8,0,0]) }
+        let file = build_minimal_parquet("x", 6, 1, 0, 6, 3, body, body.len().to_i32(), true, 2, 3, false, [], 0, 0, false, 0, 0)
+        let meta = read_metadata_slice(file)?
+        let cols = read_row_group_slice(file, meta, 0, [0])?
+        assert cols[0].valid == .Some([false,false,false])
+        assert stats_column_slice(file, meta, 0)?.nulls == 3
+    }
+    let offsets: Vec<i64> = []
+    assert (try decode_delta_offsets([128,16,8,0,0,1], 0, mut offsets)) is .Err(.InvalidDelta)
+    let dense: [u8] = [128,1,4,2,4, 3,0,0,0,0, 0,255]
+    let file = build_minimal_parquet("x", 6, 0, 0, 6, 2, dense, dense.len().to_i32(), false, 0, 0, false, [], 0, 0, false, 0, 0)
+    let meta = read_metadata_slice(file)?
+    let pred = Predicate { col_index: 0, op: .Eq, value: .Bytes { v: [0,255] } }
+    assert filter_sum_slice(file, meta, [move pred], [])?.count == 1
+    let wrong = build_minimal_parquet("x", 1, 0, 0, 6, 2, dense, dense.len().to_i32(), false, 0, 0, false, [], 0, 0, false, 0, 0)
+    let bad = read_metadata_slice(wrong)?
+    assert (try read_row_group_slice(wrong, bad, 0, [0])) is .Err(.UnsupportedEncoding)
+}

@@ -1,0 +1,178 @@
+/// Resolve the preorder Parquet schema to logical fields and physical leaves.
+namespace parquet
+
+priv const MAX_SCHEMA_DEPTH: u64 = 32
+
+/// Scalar carries the physical leaf index. MAP is recognized for projection
+/// pruning even when the reader cannot materialize it.
+@derive(Copy, Eq, Show)
+pub enum ReadKind {
+    Scalar(u64),
+    Struct,
+    List,
+    Map,
+}
+
+/// A node in the logical schema. Levels include ancestor contributions
+/// and the node's own nullability. The repeated LIST and MAP wrappers
+/// contribute one to each level of their children.
+@derive(Eq, Show)
+pub struct ReadField {
+    pub schema_index: u64,
+    pub kind: ReadKind,
+    pub children: Vec<ReadField> = [],
+    pub definition: u64,
+    pub repetition: u64,
+}
+
+priv struct SchemaReader {
+    priv next: u64 = 1,
+    priv path: Vec<u64> = [],
+    priv leaves: Vec<LeafColumn> = [],
+}
+
+/// LogicalType MAP/LIST use tags 2/3. ConvertedType MAP/MAP_KEY_VALUE/LIST
+/// use 1/2/3. A group cannot also carry a scalar annotation, or vice versa.
+priv fn schema_kind(node: SchemaElement, leaf: u64) -> ReadKind fails { Error } {
+    let legacy = node.converted_type
+    let tag = node.logical_type
+    if node.phys_type.is_some() {
+        if node.num_children.is_some() || legacy is .Some(1) | .Some(2) | .Some(3) ||
+            tag is .Some(2) | .Some(3) { fail .InvalidThrift }
+        return .Scalar(leaf)
+    }
+    if node.type_length.is_some() || (node.num_children ?? -1) < 0 { fail .InvalidThrift }
+    if tag.is_some() {
+        if tag == .Some(2) && (legacy.is_none() || legacy == .Some(1)) { return .Map }
+        if tag == .Some(3) && (legacy.is_none() || legacy == .Some(3)) { return .List }
+        fail .InvalidThrift
+    }
+    match legacy {
+        .None => .Struct,
+        .Some(1) | .Some(2) => .Map,
+        .Some(3) => .List,
+        _ => fail .InvalidThrift,
+    }
+}
+
+/// Compare each component, including physical wrappers. Keep only a stack
+/// of indices so a long ancestor name is never copied for each leaf.
+priv fn validate_leaf_path(
+    schema: [SchemaElement], groups: [RowGroup], leaf: u64, path: [u64], physical: PhysicalType,
+) fails { Error } {
+    for group in groups {
+        if leaf >= group.columns.len() { fail .InvalidThrift }
+        if group.columns[leaf].meta_data is .Some(cm) {
+            if cm.path_in_schema.len() != path.len() || cm.phys_type != physical { fail .InvalidThrift }
+            for i in 0..path.len() {
+                if schema[path[i]].name != cm.path_in_schema[i] { fail .InvalidThrift }
+            }
+        }
+    }
+}
+
+priv fn read_schema(
+    schema: [SchemaElement], orders: [bool], groups: [RowGroup],
+) -> (Vec<ReadField>, Vec<LeafColumn>) fails { Error } {
+    if schema.is_empty() { fail .UnsupportedSchema { msg: "empty schema" } }
+    if schema_kind(schema[0], 0)? != .Struct || schema[0].repetition == .Some(.Repeated) {
+        fail .InvalidThrift
+    }
+    let count = (schema[0].num_children ?? 0).to_u64()
+    if count >= schema.len() { fail .InvalidThrift }
+    let fields: Vec<ReadField> = Vec.with_capacity(count)
+    let reader = SchemaReader {}
+    for _ in 0..count {
+        fields.push(read_schema_field(schema, groups, mut reader, 0, 0)?)
+    }
+    if reader.next != schema.len() { fail .InvalidThrift }
+    for group in groups {
+        if group.columns.len() != reader.leaves.len() { fail .InvalidThrift }
+    }
+    if orders.len() == reader.leaves.len() {
+        for i in 0..orders.len() { reader.leaves[i].has_type_defined_order = orders[i] }
+    }
+    (move fields, move reader.leaves)
+}
+
+/// Older LIST encodings use a repeated primitive or group directly as
+/// the required element. See the LIST compatibility rules in LogicalTypes.md.
+priv fn list_wrapper(schema: [SchemaElement], parent: u64, child: u64) -> bool fails { Error } {
+    if schema[child].phys_type.is_some() || schema[child].num_children != .Some(1) { return false }
+    if child + 1 >= schema.len() { fail .InvalidThrift }
+    if schema[child + 1].repetition == .Some(.Repeated) || schema[child].name == "array" ||
+        schema[child].name == "${schema[parent].name}_tuple" { return false }
+    if schema_kind(schema[child], 0)? != .Struct { fail .InvalidThrift }
+    true
+}
+
+priv fn read_schema_field(
+    schema: [SchemaElement], groups: [RowGroup], mut reader: SchemaReader,
+    definition: u64, repetition: u64, element: bool = false, ancestors: u64 = 0,
+) -> ReadField fails { Error } {
+    let index = reader.next
+    if index >= schema.len() { fail .InvalidThrift }
+    if reader.path.len() >= MAX_SCHEMA_DEPTH || ancestors >= MAX_SCHEMA_DEPTH { fail .DepthLimit }
+    let .Some(rep) = schema[index].repetition else { fail .InvalidThrift }
+    // Unannotated REPEATED is a required list of required elements. Its
+    // implicit list node and the element share one physical schema entry.
+    if rep == .Repeated && !element {
+        if schema_kind(schema[index], 0)? is .List | .Map { fail .InvalidThrift }
+        let child = read_schema_field(schema, groups, mut reader, definition + 1, repetition + 1, true, ancestors + 1)?
+        return ReadField { schema_index: index, kind: .List, definition, repetition, children: [move child] }
+    }
+    reader.next += 1
+    let depth = reader.path.len()
+    reader.path.push(index)
+    defer { reader.path.truncate(depth) }
+    let level = if rep == .Optional { definition + 1 } else { definition }
+    let kind = schema_kind(schema[index], reader.leaves.len())?
+    let field = ReadField { schema_index: index, kind, definition: level, repetition }
+    if kind is .Scalar(leaf) {
+        let .Some(pt) = schema[index].phys_type else { fail .InvalidThrift }
+        validate_leaf_path(schema, groups, leaf, reader.path, pt)?
+        reader.leaves.push(LeafColumn {
+            col_index: leaf,
+            schema_index: index,
+            nested: depth > 0 || rep == .Repeated,
+            name: schema[index].name.clone(),
+            phys_type: pt,
+            repetition: rep,
+            type_length: schema[index].type_length ?? 0,
+            is_unsigned: schema[index].is_unsigned,
+            is_utf8: pt == .ByteArray && schema[index].is_utf8,
+            is_non_lex_bytes: schema[index].is_non_lex_bytes,
+            has_type_defined_order: false,
+        })
+        return field
+    }
+    let count = (schema[index].num_children ?? 0).to_u64()
+    if count == 0 || count > schema.len() - reader.next { fail .InvalidThrift }
+    if kind == .Struct {
+        for _ in 0..count {
+            field.children.push(read_schema_field(schema, groups, mut reader, level, repetition, false, ancestors + 1)?)
+        }
+        return field
+    }
+    let wrapper = reader.next
+    if count != 1 || schema[wrapper].repetition != .Some(.Repeated) { fail .InvalidThrift }
+    if kind == .List && !list_wrapper(schema, index, wrapper)? {
+        field.children.push(read_schema_field(schema, groups, mut reader, level + 1, repetition + 1, true, ancestors + 1)?)
+        return field
+    }
+    let width = (schema[wrapper].num_children ?? 0).to_u64()
+    if kind == .Map {
+        if schema_kind(schema[wrapper], 0)? != .Struct && schema[wrapper].converted_type != .Some(2) {
+            fail .InvalidThrift
+        }
+        if width < 1 || width > 2 || width > schema.len() - wrapper - 1 ||
+            schema[wrapper + 1].repetition != .Some(.Required) { fail .InvalidThrift }
+    }
+    reader.next += 1
+    reader.path.push(wrapper)
+    for _ in 0..width {
+        if reader.next >= schema.len() || schema[reader.next].repetition == .Some(.Repeated) { fail .InvalidThrift }
+        field.children.push(read_schema_field(schema, groups, mut reader, level + 1, repetition + 1, false, ancestors + 1)?)
+    }
+    field
+}

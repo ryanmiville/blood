@@ -14,11 +14,32 @@ a byte offset and length, and returns exactly that range as a `Vec<u8>`. A file-
 caller can use `{ at, len => std.sys.Fs.read_exact_at(fd, at, len)? }`. Each selected
 compressed chunk is read separately and limited to `MAX_PROJECTION_BYTES`.
 
-Use `parquet.read_projected_with(size, meta, rg_idx, projections, read)` to mix
-`.Value(index)` and `.Utf8ByteLength(index)` in the same ordered projection.
-The latter returns an `Int64` column of byte lengths for STRING or JSON, preserving
-the validity mask and checking UTF-8 without materializing strings. Repeated dictionary
-values count against the projection limit only for the output slots and validity mask.
+Use `parquet.read_projected_with(size, meta, rg_idx, projections, read)` or
+`parquet.read_projected_slice(file, meta, rg_idx, projections)` to mix scalar,
+LIST and STRUCT fields in any order, including duplicates.
+
+- `.Field(parquet.find_field(meta, name)?)` selects one top-level field in
+  `meta.fields`. The reader decodes every leaf of that field.
+- `.Value(parquet.find_column(meta, name)?)` selects a top-level scalar by its
+  physical index in `meta.leaves`. The row-group, statistics and filtering APIs
+  use these same physical indices. A field with several leaves shifts the
+  physical indices of later fields. Use `leaf.schema_index` to access its schema entry.
+- `.Utf8ByteLength(index)` takes the same physical index and returns an `Int64`
+  column of byte lengths for STRING or JSON, preserving the validity mask and
+  checking UTF-8 without materializing strings. Repeated dictionary values count
+  against the projection limit only for the output slots and validity mask.
+
+Both lookups require a unique, exact top-level name. To select a nested field
+and a scalar from the first row group, use the same lookup for both.
+
+```blood
+fn read_items(file: [u8]) -> Vec<parquet.Column> fails { parquet.Error } {
+    let meta = parquet.read_metadata_slice(file)?
+    let items = parquet.find_field(meta, "items")?
+    let id = parquet.find_field(meta, "id")?
+    parquet.read_projected_slice(file, meta, 0, [.Field(items), .Field(id)])?
+}
+```
 
 ```blood
 fn sum_price_for_region(file: [u8], region_id: i64) -> parquet.FilterSumResult fails { parquet.Error } {
@@ -50,10 +71,25 @@ Integer predicate literals are signed 64-bit values. For non-null unsigned value
 `has_uint` marks exact `min_uint` and `max_uint` bounds. The signed fields
 `min_int` and `max_int` are also available (`has_int`) when both bounds fit in `i64`.
 
-Projected vectors use the same `Column.Values` variants as the writer. Every optional
-column has a validity mask. STRING and JSON fields are checked for valid UTF-8 and returned as `String`.
+Every optional column has a validity mask. STRING and JSON fields are checked for valid UTF-8 and returned as `String`.
 Other byte arrays use `Binary`. Dates, times, timestamps and decimals retain their
 physical integer or byte representation without rescaling.
+
+### Nested vectors
+
+`Column.Values.List { offsets, elements }` stores one more offset than rows.
+Row `i` spans `offsets[i]..offsets[i + 1]` in `elements.view()`. Check
+`Column.valid` before using that range. The rows `NULL`, `[]`, `[NULL]` have
+offsets `[0, 0, 0, 1]`, parent validity `[false, true, true]` and a single
+invalid element. `Column.Values.Struct(children)` holds one column per field
+in schema order, each as long as the parent. A null struct masks all its child slots.
+
+The reader compares sibling validity and list boundaries at each shared ancestor.
+Nested projections require whole row groups without sparse selection or block byte
+tracking. The projection budget includes child slots, masks, offsets and byte payloads.
+Schema paths and logical field paths are each limited to 32 levels below the root.
+MAP fields can be skipped during projection, but reading their values fails.
+The flat writer rejects nested vectors.
 
 ## Writing
 
@@ -99,6 +135,7 @@ Writer capabilities and limits:
 
 - `thrift.blood` — `Error`, allocation bounds (`MAX_THRIFT_DEPTH`, `MAX_FOOTER_BYTES`, `MAX_PAGE_BYTES`, `MAX_RG_ROWS`, `MAX_PAGE_VALUES`, `MAX_LIST_LEN`), and TCompactProtocol cursor/decoder.
 - `meta.blood` — Parquet Thrift metadata types (`FileMetaData`, `RowGroup`, `ColumnChunk`, `PageHeader`, `Statistics`, `LeafColumn`) and footer/page-header parsers.
+- `schema.blood` and `reader/nested.blood` — logical fields, physical leaf paths and nested vector assembly from repetition and definition levels.
 - `snappy.blood` — pure-Blood raw Snappy block decompressor (with 22x expansion-ratio guard) and page codec dispatch reusing `std.compress.zstd` and `std.compress.gzip`.
 - `encoding.blood` — selection/null bitsets, RLE/Bit-Packed hybrid decoder, SWAR dictionary-code filter and sum kernels, and `DELTA_BINARY_PACKED` decoder.
 - `reader.blood` — pure byte-slice reader (`read_metadata_slice`, `sum_column_slice`, `stats_column_slice`, `filter_sum_slice`), dictionary pushdown, late materialization, and row-group pruning.
@@ -109,11 +146,11 @@ Writer capabilities and limits:
 | Area | Supported | Missing |
 |---|---|---|
 | Direction | Read (`[u8]` slices); see Writing above for `Writer` | Positioned file I/O (callers wrap `std.sys.Fs`) |
-| Pages | Flat Parquet V1 (`DataPage`) and V2 (`DataPageV2`) | Nested schemas, `REPEATED` columns, external `file_path` chunks |
+| Pages | V1 (`DataPage`) and V2 (`DataPageV2`) | External `file_path` chunks |
 | Metadata | Thrift TCompactProtocol footer and page headers, `FileMetaData.column_orders` | Bloom filters, Parquet `ColumnIndex` / `OffsetIndex` |
-| Repetition | `REQUIRED` and `OPTIONAL` (definition-level null bitmaps) | Repetition levels (`REPEATED`) |
+| Repetition | `REQUIRED`, `OPTIONAL`, `REPEATED`, LIST and STRUCT vectors | MAP values, projection of individual nested leaves |
 | Physical types | Projection over `BOOLEAN`, `INT32`, `INT64`, `FLOAT`, `DOUBLE`, `BYTE_ARRAY`, `FIXED_LEN_BYTE_ARRAY` (sums over `INT32`/`INT64` into `uint.I128`) | `INT96`, logical `DECIMAL` rescaling |
-| Encodings | `PLAIN`, `PLAIN_DICTIONARY`, `RLE_DICTIONARY`, `RLE` booleans, `RLE` and legacy `BIT_PACKED` def levels, `DELTA_BINARY_PACKED` (`INT32`/`INT64`) | `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT` |
+| Encodings | `PLAIN`, `PLAIN_DICTIONARY`, `RLE_DICTIONARY`, `RLE` booleans, `RLE` and legacy `BIT_PACKED` levels, `DELTA_BINARY_PACKED` (`INT32`/`INT64`), `DELTA_LENGTH_BYTE_ARRAY` | `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT` |
 | Compression | `UNCOMPRESSED`, `SNAPPY`, `ZSTD` (`std.compress.zstd`), `GZIP` (`std.compress.gzip`) | `LZ4`, `LZ4_RAW`, `BROTLI`, `LZO` |
 | Statistics pruning | Row-group min/max pruning (requires `TYPE_DEFINED_ORDER` and modern `min_value`/`max_value`; signed integers, finite `DOUBLE` excluding `!=`, and lexicographic `BYTE_ARRAY`; skips unsigned integers and `DECIMAL`/`INTERVAL`/`UUID`; NaN-safe; prunes empty/all-null row groups) plus exported `stats_can_match` helper | Automatic per-page statistics pruning, unsigned min/max pruning |
 | Integrity & security | Bounded Thrift nesting, footer/page/list/row-group size limits, expansion-ratio guard, duplicate-dictionary and signed-zero handling | Page CRC verification on read, modular encryption |

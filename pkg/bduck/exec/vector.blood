@@ -883,7 +883,7 @@ priv fn parallel_parquet(db: Database, nodes: [Expr], q: Query, params: [Value],
         fail .Unsupported("Expected an integer sequence, local Parquet file or temporary Parquet view")
     }
     with_parquet_file<IntPartition>(path, expected) { fd =>
-        let (file, size) = local_parquet(fd, path, source, strings) { _ => scan_plan(nodes, q, source, params)? }?
+        let (file, size) = local_parquet(fd, path, source, strings) { _ => parquet_scan_projection(nodes, q, source, params)? }?
         let .Some((plan, columns)) = plan_parquet_vectors(nodes, q, params, file)? else {
             fail .Unsupported("Expected an integer or fixed-point projection or reduction over Parquet")
         }
@@ -970,6 +970,9 @@ priv fn plan_parquet_vectors(nodes: [Expr], q: Query, params: [Value], scan: Par
     if !supports_vector_scan(nodes, q) || vector_lanes(scan.indices.len()) == 0 { return .None }
     let projection = parquet_columns(scan, true)
     for column in projection {
+        // A nested field can span several leaves, none of which supplies
+        // one scalar lane per row. Unselected roots do not affect this plan.
+        if column is .Field { return .None }
         if column is .Value(index) {
             let leaf: view parquet.LeafColumn = scan.meta.leaves[index]
             if !(leaf.phys_type is .Int32 | .Int64) || (leaf.phys_type == .Int64 && leaf.is_unsigned) { return .None }

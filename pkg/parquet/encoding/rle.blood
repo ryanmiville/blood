@@ -244,12 +244,12 @@ priv const RLE_UNCHECKED_GROW: u64 = 65_536
 /// Walk every chunk header needed for `count` values (`bit_width` in `1..=32`) without unpacking,
 /// rejecting RLE run values above `max_run_val` with `.InvalidRle`.
 @overflow(wrap)
-priv fn check_rle_chunks(src: [u8], bit_width: u64, count: u64, max_run_val: u32) fails { Error } {
+priv fn check_rle_chunks(src: [u8], bit_width: u64, count: u64, max_run_val: u32, exact: bool = false) fails { Error } {
     let byte_width: u64 = (bit_width + 7) / 8
     let pos: u64 = 0
     let done: u64 = 0
     while done < count {
-        match read_rle_chunk(src, mut pos, bit_width, byte_width, count - done)? {
+        match read_rle_chunk(src, mut pos, bit_width, byte_width, count - done, exact)? {
             .Run { take, val } => {
                 if val > max_run_val {
                     fail .InvalidRle
@@ -259,6 +259,7 @@ priv fn check_rle_chunks(src: [u8], bit_width: u64, count: u64, max_run_val: u32
             .BitPacked { groups } => { pos += groups * bit_width; done += groups * 8 }
         }
     }
+    if exact && pos != src.len() { fail .InvalidRle }
 }
 
 /// Resize `out` to `count`, reusing existing capacity.
@@ -321,6 +322,7 @@ priv fn read_rle_chunk(
     bit_width: u64,
     byte_width: u64,
     rem: u64,
+    exact: bool = false,
 ) -> RleChunk fails { Error } {
     let slen: u64 = src.len()
     let (hdr, next_pos) = read_uleb128(src, pos)?
@@ -328,6 +330,7 @@ priv fn read_rle_chunk(
     if (hdr & 1) == 0 {
         let run_len: u64 = hdr >> 1
         if run_len == 0 || byte_width > slen - pos { fail .InvalidRle }
+        if exact && run_len > rem { fail .InvalidRle }
         let val: u32 = load_le_bytes(src, pos, byte_width).to_u32()
         pos += byte_width
         let take: u64 = if run_len < rem { run_len } else { rem }
@@ -335,6 +338,10 @@ priv fn read_rle_chunk(
     } else {
         let groups: u64 = hdr >> 1
         if groups == 0 || groups > (slen - pos) / bit_width { fail .InvalidRle }
+        // DuckDB always writes 32 groups per packed block. The final
+        // block's unused lanes can contain arbitrary values. Ignore only
+        // those lanes, still requiring a complete block and exact EOF.
+        if exact && groups > (rem + 7) / 8 && groups != 32 { fail .InvalidRle }
         .BitPacked { groups }
     }
 }
@@ -419,6 +426,47 @@ priv fn decode_rle_u32_slice(
         }
     }
     pos
+}
+
+/// A framed nested level stream must end exactly at the requested count.
+/// Padding belongs to the last packed block, never a subsequent run.
+priv fn decode_levels(src: [u8], encoding: Encoding, maximum: u64, count: u64,
+    mut levels: Vec<u32>) fails { Error } {
+    errdefer levels.clear()
+    if count > MAX_PAGE_VALUES { fail .SizeLimit }
+    if maximum == 0 {
+        if !src.is_empty() { fail .InvalidPage }
+        let _ = decode_rle_u32(src, 0, count, mut levels)?
+        return
+    }
+    let width = bit_width_for_max(maximum.to_u32()).to_u64()
+    if encoding == .Rle {
+        check_rle_chunks(src, width, count, maximum.to_u32(), true)?
+        ensure_u32_len(mut levels, count)
+        let _ = decode_rle_u32_slice(src, width, count, mut levels)?
+    } else if encoding == .BitPacked {
+        // Parquet BIT_PACKED packs the high bit first, unlike the
+        // little-endian packed groups inside the RLE hybrid encoding.
+        if src.len() != (count * width + 7) / 8 { fail .InvalidPage }
+        ensure_u32_len(mut levels, count)
+        let mask = (1u64 << width) - 1
+        let pending: u64 = 0
+        let bits: u64 = 0
+        let pos: u64 = 0
+        for i in 0..count {
+            while bits < width {
+                pending = (pending << 8) | src[pos].to_u64()
+                bits += 8
+                pos += 1
+            }
+            bits -= width
+            levels[i] = ((pending >> bits) & mask).to_u32()
+            pending &= (1u64 << bits) - 1
+        }
+    } else { fail .UnsupportedEncoding { code: encoding_code(encoding) } }
+    for level in levels {
+        if level.to_u64() > maximum { fail .InvalidPage }
+    }
 }
 
 /// Inspect raw RLE/Bit-Packed definition levels (`max_def == 1`, `bit_width == 1`) in `def_bytes`.

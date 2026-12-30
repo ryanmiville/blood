@@ -114,6 +114,24 @@ test "sorted groups keep aggregate order across batches and propagate a consumer
     assert result is .Err(.Io)
 }
 
+test "sorted groups charge nested aggregate results to the output page" {
+    let list = ListType.new(.Text)?
+    let pair = StructType.new([StructField { name: "field", ty: .Int }])?
+    let input = Batch { rows: 2, columns: [
+        Column { name: "g", ty: .Int, values: [.Int(1), .Int(2)] },
+        Column { name: "x", ty: .List(list.clone()), values: [.List(ListValue.new(list, [.Text("x")])?), .Null] },
+        Column { name: "y", ty: .Struct(pair.clone()), values: [.Struct(StructValue.new(pair, [.Int(1)])?), .Null] },
+        Column { name: "ordinal", ty: .Int, values: [.Int(0), .Int(1)] },
+    ] }
+    let p = Parser { tokens: tokenize("SELECT g,first(x),last(y) GROUP BY g")? }
+    let id = parse_query(mut p)?
+    let plan = plan_groups(mut p.nodes, p.queries[id], input, [])?
+    let schema = group_schema(p.nodes, plan, input, [])?
+    let fold = GroupFold { grouped: move schema, keys: [0], distinct: .None }
+    fold_group_rows(mut fold, p.nodes, plan, [], input) { _, _ => fail Error.Invalid("Premature group emission") }?
+    assert fold.grouped.rows == 1 && fold.bytes == validate_batch(fold.grouped)?
+}
+
 test "sorted groups split wide text results before the row limit" {
     let input = Batch { rows: 2, columns: [
         Column { name: "g", ty: .Int, values: [.Int(1), .Int(2)] },

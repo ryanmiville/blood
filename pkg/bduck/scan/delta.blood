@@ -254,13 +254,14 @@ priv fn append_local_parquet(
     let ignored = std.BTreeSet.new<str>()
     if !partitions.is_empty() {
         if names.len() + partitions.len() != width { fail .Invalid("Invalid table partition columns") }
-        for leaf in plan.meta.leaves {
-            if partitions.contains(leaf.name) && !ignored.insert(leaf.name.clone()) {
-                fail .Invalid("Duplicate Parquet partition column '${leaf.name}'")
+        for field in plan.meta.fields {
+            let name: view str = plan.meta.schema[field.schema_index].name
+            if partitions.contains(name) && !ignored.insert(name.to_owned()) {
+                fail .Invalid("Duplicate Parquet partition column '$name'")
             }
         }
     }
-    if plan.schema.columns.len() + ignored.len() != plan.meta.leaves.len()
+    if plan.schema.columns.len() + ignored.len() != plan.meta.fields.len()
         || plan.schema.columns.len() + partitions.len() != width || (!ids.is_empty() && ids.len() != width)
         || (!physical.is_empty() && physical.len() != out.columns.len()) {
         fail .Invalid("Parquet column count mismatch for '$path'")
@@ -270,9 +271,10 @@ priv fn append_local_parquet(
         let expected: view Column = out.columns[i]
         if partitions.contains(expected.name) { continue }
         let actual: view Column = plan.schema.columns[slot]
-        let index = plan.indices[slot]
+        let logical: view parquet.ReadField = plan.meta.fields[plan.indices[slot]]
+        let .Scalar(index) = logical.kind else { fail .Unsupported("Nested Parquet data column '${actual.name}' in '$path'") }
         let leaf: view parquet.LeafColumn = plan.meta.leaves[index]
-        let field: view parquet.SchemaElement = plan.meta.schema[index + 1]
+        let field: view parquet.SchemaElement = plan.meta.schema[logical.schema_index]
         // Plain INT32 can carry a Delta byte or short. Explicit INTEGER
         // annotations must agree with the declared width. Applying the
         // narrower type here makes the decoder check every non-null value.

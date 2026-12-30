@@ -9,6 +9,7 @@ priv struct ScanFilter {
 priv struct ParquetPlan {
     priv meta: parquet.FileMetaData,
     priv schema: Batch,
+    // Top-level field positions, in SQL input order. Predicates use leaf positions.
     priv indices: Vec<u64>,
     priv preds: Vec<parquet.Predicate>,
 }
@@ -210,6 +211,7 @@ priv fn append_parquet(
             append_present(mut out, col.valid, rows) { i => Value.Blob(std.mem.take(mut xs[i])) }
             col.values = .Binary(move xs)
         }
+        .List | .Struct => fail .Invalid("Expected a scalar Parquet column")
     }
 }
 
@@ -224,27 +226,32 @@ priv fn parquet_projection(move meta: parquet.FileMetaData, names: [str], filter
     let schema = Batch {}
     let indices: Vec<u64> = []
     let preds: Vec<parquet.Predicate> = []
-    for leaf in meta.leaves {
+    for index in 0..meta.fields.len() {
+        let field: view parquet.ReadField = meta.fields[index]
         if !names.is_empty() {
-            let key = if leaf.col_index < aliases.len() { std.text.ascii_lower_str(aliases[leaf.col_index]) }
-                else { std.text.ascii_lower_str(leaf.name) }
+            let key = if index < aliases.len() { std.text.ascii_lower_str(aliases[index]) }
+                else { std.text.ascii_lower_str(meta.schema[field.schema_index].name) }
             if !selected.contains(key) { continue }
         }
-        let column = parquet_column(leaf, meta.schema[leaf.col_index + 1])?
-        if leaf.col_index < aliases.len() { column.name = aliases[leaf.col_index].clone() }
-        for filter in filters {
-            if !std.text.eq_ignore_ascii_case(filter.name, column.name) { continue }
-            if parquet_predicate(filter, leaf, column.ty) is .Some(pred) { preds.push(move pred) }
+        let column = parquet_field_column(meta, field)?
+        if index < aliases.len() { column.name = aliases[index].clone() }
+        if field.kind is .Scalar(leaf) {
+            for filter in filters {
+                if !std.text.eq_ignore_ascii_case(filter.name, column.name) { continue }
+                if parquet_predicate(filter, meta.leaves[leaf], column.ty) is .Some(pred) { preds.push(move pred) }
+            }
         }
         schema.columns.push(move column)
-        indices.push(leaf.col_index)
+        indices.push(index)
     }
     ParquetPlan { meta: move meta, schema: move schema, indices: move indices, preds: move preds }
 }
 
-/// Read selected row groups and leaf columns in the supplied order, including
+/// Read selected row groups and top-level fields in the supplied order, including
 /// duplicates. Pass metadata from the same file. The callback returns exactly
 /// the requested byte range. The combined result must fit the batch limit.
+/// LIST and STRUCT preserve child types and container nulls. Fields containing
+/// MAP can be omitted but cannot be selected.
 /// Integer annotations preserve signedness and width. Unsigned 64-bit
 /// columns return Value.UInt with all 64 bits, including the high bit.
 /// Unannotated BYTE_ARRAY columns preserve arbitrary bytes as Value.Blob.
@@ -259,14 +266,16 @@ pub fn Batch.read_parquet_with(
     read: (u64, u64) -> Vec<u8> fails E,
 ) -> Batch fails { Error, parquet.Error, E } {
     let schema = Batch {}
+    let requests: Vec<parquet.Projection> = []
     for index in columns {
-        if index >= meta.leaves.len() || index + 1 >= meta.schema.len() {
+        if index >= meta.fields.len() {
             fail Error.Bind("Parquet column $index is out of range")
         }
-        schema.columns.push(parquet_column(meta.leaves[index], meta.schema[index + 1])?)
+        schema.columns.push(parquet_field_column(meta, meta.fields[index])?)
+        requests.push(.Field(index))
     }
     collect_parquet(meta, groups, columns, move schema) { rg =>
-        parquet.read_row_group_with(size, meta, rg, columns, read)?
+        parquet.read_projected_with(size, meta, rg, requests, read)?
     }?
 }
 
@@ -281,10 +290,18 @@ priv fn matching_parquet_groups(plan: ParquetPlan) -> Vec<u64> fails { Error } {
 
 priv fn load_parquet(data: [u8], move plan: ParquetPlan) -> Batch fails { Error } {
     let groups = matching_parquet_groups(plan)?
+    let requests = parquet_columns(plan)
     let schema = std.mem.replace(mut plan.schema, Batch {})
     collect_parquet(plan.meta, groups, plan.indices, move schema) { rg =>
-        parquet.read_row_group_slice(data, plan.meta, rg, plan.indices) catch { e => fail Error.Invalid("Parquet: $e") }
+        parquet.read_projected_slice(data, plan.meta, rg, requests) catch { e => fail Error.Invalid("Parquet: $e") }
     }?
+}
+
+// The footer supplies names at their original positions, so an alias list
+// does not require reading every column.
+priv fn parquet_scan_projection(nodes: [Expr], q: Query, source: Source, params: [Value]) -> Scan fails { Error } {
+    let qualifier = if source.alias.is_empty() { source.name.clone() } else { source.alias.clone() }
+    scan_projection(nodes, q, params, qualifier)?
 }
 
 // Bind edited stars against all footer names, before converting or reading
@@ -296,10 +313,10 @@ priv fn parquet_scan_plan(
     let first = nodes.len()
     let expanded = ExpandedSelect {}
     let (file, size) = local_parquet(fd, path, source, binary_as_string) { meta =>
-        if q.sources.len() != 1 || !modified_stars(nodes, q) { scan_plan(nodes, q, source, params)? }
+        if q.sources.len() != 1 || !modified_stars(nodes, q) { parquet_scan_projection(nodes, q, source, params)? }
         else {
             let schema = Batch {}
-            for leaf in meta.leaves { schema.columns.push(Column { name: leaf.name.clone(), ty: .Null }) }
+            for field in meta.fields { schema.columns.push(parquet_star_column(meta, field)) }
             let qualifier = if source.alias.is_empty() { source.name.clone() } else { source.alias.clone() }
             qualify(mut schema, qualifier, source.columns)?
             let query = q.clone()
@@ -311,11 +328,11 @@ priv fn parquet_scan_plan(
             scan
         }
     }?
-    if first != nodes.len() && file.indices.len() != file.meta.leaves.len() {
-        let slots = Vec.filled(file.meta.leaves.len(), std.u64.MAX)
+    if first != nodes.len() && file.indices.len() != file.meta.fields.len() {
+        let slots = Vec.filled(file.meta.fields.len(), std.u64.MAX)
         for i in 0..file.indices.len() { slots[file.indices[i]] = i }
         for i in first..nodes.len() {
-            if nodes[i].kind != .Column { continue }
+            if nodes[i].kind != .Column || nodes[i].args.is_empty() { continue }
             let original = nodes[i].args[0]
             if slots[original] == std.u64.MAX { fail .Invalid("Missing projected Parquet column") }
             nodes[i].args[0] = slots[original]
@@ -341,11 +358,11 @@ priv fn local_parquet(fd: std.os.Fd, path: str, source: Source, binary_as_string
     // binary fields. The original physical schema and annotations stay intact.
     if binary_as_string {
         for leaf in mut meta.leaves {
-            if meta.schema[leaf.col_index + 1].is_unannotated_binary { leaf.is_utf8 = true }
+            if meta.schema[leaf.schema_index].is_unannotated_binary { leaf.is_utf8 = true }
         }
     }
     let qualifier = if source.alias.is_empty() { source.name.clone() } else { source.alias.clone() }
-    if source.columns.len() > meta.leaves.len() { fail Error.Bind("Too many aliases for '$qualifier'") }
+    if source.columns.len() > meta.fields.len() { fail Error.Bind("Too many aliases for '$qualifier'") }
     let scan = plan(meta)?
     let file = if !scan.all && scan.names.is_empty() {
         ParquetPlan { meta: move meta, schema: Batch {}, indices: [], preds: [] }
@@ -357,7 +374,11 @@ priv fn local_parquet(fd: std.os.Fd, path: str, source: Source, binary_as_string
 priv fn parquet_columns(file: ParquetPlan, lengths: bool = false) -> Vec<parquet.Projection> {
     let columns: Vec<parquet.Projection> = Vec.with_capacity(file.indices.len())
     for i in 0..file.indices.len() {
-        let index = file.indices[i]
+        let root = file.indices[i]
+        let .Scalar(index) = file.meta.fields[root].kind else {
+            columns.push(.Field(root))
+            continue
+        }
         let leaf: view parquet.LeafColumn = file.meta.leaves[index]
         if lengths && leaf.phys_type == .ByteArray && leaf.is_utf8 && file.schema.columns[i].ty == .Text {
             columns.push(.Utf8ByteLength(index))
@@ -386,27 +407,20 @@ priv fn read_local_rows(
 }
 
 // The decoder owns the row group. Only the current vector is expanded
-// into SQL values, with the same physical indices for every column.
+// into SQL values, with the same logical row range for every column.
 priv fn parquet_batch(file: ParquetPlan, mut cols: [parquet.Column], at: u64, n: u64, slots: [u64] = []) -> Batch fails { Error } {
     let input = empty_like(file.schema)
     input.rows = n
     let remaining = check_batch_size(n, input.columns.len())?
     for j in 0..cols.len() {
         let i = if slots.is_empty() { j } else { slots[j] }
-        let temporal = file.meta.schema[file.indices[i] + 1].temporal
+        let field: view parquet.ReadField = file.meta.fields[file.indices[i]]
         // A projected UTF-8 byte length is an integer slot in the execution batch.
         if input.columns[i].ty == .Text && cols[j].values is .Int64 {
             input.columns[i].ty = .Int
         }
         input.columns[i].values = Vec.with_capacity(n)
-        append_parquet(mut input.columns[i], mut cols[j], std.iter.range(at, at + n), temporal)?
-        if input.columns[i].ty is .Text | .Blob {
-            for value in input.columns[i].values {
-                let size = payload_bytes(value)
-                if size > remaining { fail .Limit("Parquet exceeds the materialization limit") }
-                remaining -= size
-            }
-        }
+        append_parquet_field(mut input.columns[i], mut cols[j], std.iter.range(at, at + n), file.meta, field, mut remaining)?
     }
     input
 }
@@ -495,22 +509,13 @@ priv fn collect_parquet(
         let rows = meta.row_groups[rg].num_rows.to_u64()
         out.rows = out.rows.checked_add(rows) catch { std.Overflow => fail Error.Limit("too many Parquet rows") }
     }
-    let limit = check_batch_size(out.rows, out.columns.len())?
-    let remaining = limit
+    let remaining = check_batch_size(out.rows, out.columns.len())?
     for rg in groups {
         let rows = meta.row_groups[rg].num_rows.to_u64()
         let cols = read_group(rg)?
         for i in 0..cols.len() {
-            let start = out.columns[i].values.len()
-            let temporal = meta.schema[columns[i] + 1].temporal
-            append_parquet(mut out.columns[i], mut cols[i], std.iter.range(0, rows), temporal)?
-            if out.columns[i].ty is .Text | .Blob {
-                for row in start..out.columns[i].values.len() {
-                    let size = payload_bytes(out.columns[i].values[row])
-                    if size > remaining { fail Error.Limit("Parquet exceeds the materialization limit") }
-                    remaining -= size
-                }
-            }
+            let field: view parquet.ReadField = meta.fields[columns[i]]
+            append_parquet_field(mut out.columns[i], mut cols[i], std.iter.range(0, rows), meta, field, mut remaining)?
         }
     }
     out

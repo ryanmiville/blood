@@ -38,7 +38,10 @@ priv fn read_source(db: Database, mut p: Parser, q: Query, source: Source, param
     } else if source.function {
         match name {
             "unnest" => return .Input(unnest_table(p.nodes, source, params)?),
-            "read_csv" | "read_csv_auto" | "read_arrow" | "read_parquet" | "parquet_scan" |
+            // Parquet binds aliases against the footer before projection.
+            // Applying them again here could rename a later surviving field.
+            "read_parquet" | "parquet_scan" => return scan_file(mut p.nodes, q, source, params, db.options)?,
+            "read_csv" | "read_csv_auto" | "read_arrow" |
             "duckdb_file_columns" | "read_duckdb" | "delta_scan" | "iceberg_scan" =>
                 match move scan_file(mut p.nodes, q, source, params, db.options)? {
                     .Input(input) => move input,
@@ -56,9 +59,10 @@ priv fn read_source(db: Database, mut p: Parser, q: Query, source: Source, param
             scope[i].referenced = true
             scan_loaded(scope[i].table, scan_plan(p.nodes, q, source, params)?)
         } else {
-            let scan = if db.parquet_views.get_view(name) is .Some(v) {
-                scan_parquet_file(v.path, mut p.nodes, q, source, params, db.options, .Some(v.stamp), v.binary_as_string)?
-            } else { scan_table(db, p.nodes, q, source, name, params)? }
+            if db.parquet_views.get_view(name) is .Some(v) {
+                return scan_parquet_file(v.path, mut p.nodes, q, source, params, db.options, .Some(v.stamp), v.binary_as_string)?
+            }
+            let scan = scan_table(db, p.nodes, q, source, name, params)?
             match move scan {
                 .Input(input) => move input,
                 .Expanded(input, items) => return .Expanded(move input, move items),

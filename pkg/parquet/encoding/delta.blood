@@ -21,13 +21,17 @@ priv fn check_delta_blocks(
     delta_count: u64,
     miniblocks_per_block: u64,
     vals_per_mini: u64,
-    max_bw: u64,
+    domain: DeltaDomain,
 ) fails { Error } {
+    // Writers using unwrapped INT32 deltas (including DuckDB 2.0.1)
+    // can emit delta - min_delta up to 2 * (2^32 - 1).
+    let max_bw: u64 = match domain { .Int32 => 33, .Int64 => 64, .Length => 32 }
     let slen: u64 = src.len()
     let pos: u64 = start
     let left: u64 = delta_count
     while left > 0 {
-        let (_, bw_off) = read_uleb128(src, pos)?
+        let (minimum, bw_off) = read_uleb128(src, pos)?
+        if domain == .Length && minimum > std.u32.MAX.to_u64() { fail .InvalidDelta }
         if miniblocks_per_block > slen - bw_off {
             fail .Truncated
         }
@@ -55,21 +59,55 @@ priv fn check_delta_blocks(
 /// Accepts `INT32` miniblock widths `0..=33` and `INT64` widths `0..=64`.
 /// Reconstructs `INT32` values modulo 2^32 even when writers compute unwrapped deltas.
 /// Clears `out` before decoding and on failure.
-@overflow(wrap)
 priv fn decode_delta_binary_packed_i64(
     src: [u8],
     expected_count: u64,
     is_i32: bool,
     mut out: Vec<i64>,
 ) fails { Error } {
+    let _ = decode_delta_block_stream(src, expected_count, if is_i32 { .Int32 } else { .Int64 }, mut out)?
+}
+
+/// DELTA_LENGTH_BYTE_ARRAY encodes the lengths of the physical (non-null)
+/// values before concatenating the bytes. Replace the lengths with checked
+/// absolute offsets so projection, predicates and stats share one decoder.
+priv fn decode_delta_offsets(src: [u8], count: u64, mut offsets: Vec<i64>) fails { Error } {
+    errdefer offsets.clear()
+    let start = decode_delta_block_stream(src, count, .Length, mut offsets)?
+    let pos = start
+    for i in 0..count {
+        let length = offsets[i]
+        if length < 0 { fail .InvalidDelta }
+        if length.to_u64() > src.len() - pos { fail .Truncated }
+        offsets[i] = pos.to_i64()
+        pos += length.to_u64()
+    }
+    if pos != src.len() { fail .InvalidDelta }
+    offsets.push(pos.to_i64())
+}
+
+@inline
+priv fn delta_bytes(src: [u8], offsets: [i64], i: u64) -> [u8] from { src } {
+    src[offsets[i].to_u64()..offsets[i + 1].to_u64()]
+}
+
+@derive(Copy, Eq)
+priv enum DeltaDomain { Int32, Int64, Length }
+
+/// Return the end of the final used miniblock including its padding.
+/// Byte lengths use signed 32-bit deltas and a wide accumulator so that
+/// integer wraparound cannot turn invalid lengths into valid offsets.
+@overflow(wrap)
+priv fn decode_delta_block_stream(
+    src: [u8], expected_count: u64, domain: DeltaDomain, mut out: Vec<i64>,
+) -> u64 fails { Error } {
+    let is_i32 = domain == .Int32
     out.clear()
     errdefer out.clear()
     if expected_count > MAX_PAGE_VALUES {
         fail .SizeLimit
     }
-    if expected_count == 0 {
-        return
-    }
+    if expected_count == 0 && (domain != .Length || src.is_empty()) { return 0 }
     let (block_size, p1) = read_uleb128(src, 0)?
     let (miniblocks_per_block, p2) = read_uleb128(src, p1)?
     let (total_count, p3) = read_uleb128(src, p2)?
@@ -90,11 +128,14 @@ priv fn decode_delta_binary_packed_i64(
     if total_count != expected_count {
         fail .InvalidDelta
     }
-    // Writers that compute INT32/UINT32 deltas in 64 bits without wrapping (such as DuckDB 2.0.1)
-    // can emit `delta - min_delta` up to 2 * (2^32 - 1) = 2^33 - 2, which needs 33 bits.
-    let max_bw: u64 = if is_i32 { 33 } else { 64 }
-    check_delta_blocks(src, p4, total_count - 1, miniblocks_per_block, vals_per_mini, max_bw)?
-    out.reserve(total_count)
+    // DuckDB emits an empty lengths header on all-null pages.
+    if total_count == 0 {
+        if first_zz != 0 { fail .InvalidDelta }
+        return p4
+    }
+    if domain == .Length && first_zz > std.u32.MAX.to_u64() { fail .InvalidDelta }
+    check_delta_blocks(src, p4, total_count - 1, miniblocks_per_block, vals_per_mini, domain)?
+    out.reserve(if domain == .Length { total_count + 1 } else { total_count })
     let cur_val: i64 = if is_i32 {
         zigzag_to_i64(first_zz).to_i32().to_i64()
     } else {
@@ -227,4 +268,5 @@ priv fn decode_delta_binary_packed_i64(
             m += 1
         }
     }
+    pos
 }

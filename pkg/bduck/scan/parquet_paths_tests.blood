@@ -1,0 +1,96 @@
+namespace bduck
+
+// DuckDB v2.0.1. The two children share names with scalar siblings but
+// have different values. A mistaken leaf index can return plausible data.
+// COPY (SELECT CASE WHEN i=3 THEN NULL ELSE {'id':i+20,'label':'x'} END AS pair,
+//              i::INTEGER AS id, repeat('a',i) AS label FROM range(1,5) t(i))
+// TO 'paths.parquet' (FORMAT parquet, COMPRESSION 'uncompressed');
+priv fn parquet_siblings() -> Vec<u8> fails { std.Malformed } {
+    let data = ""
+    data.push("UEFSMRUAFboBFboBLBUIFQAVBhUGAABBAAAAQYoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    data.push("AAAAAAAAAAAAAAAAAAAAAAAVAAAAAAAAABYAAAAAAAAAGAAAAAAAAAAVABWoARWoASwVCBUAFQYVBgAAQQAAAEGKAAAAAAAAAAAA")
+    data.push("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAHgBAAAAeAEAAAB4FQAVLBUs")
+    data.push("LBUIFQAVBhUGAAACAAAACAEBAAAAAgAAAAMAAAAEAAAAFQAVQBVALBUIFQAVBhUGAAACAAAACAEBAAAAYQIAAABhYQMAAABhYWEE")
+    data.push("AAAAYWFhYRUCGWw1ABgNZHVja2RiX3NjaGVtYRUGADUCGARwYWlyFQQAFQQlAhgCaWQlJAAVDCUCGAVsYWJlbCUAABUCJQIYAmlk")
+    data.push("JSIAFQwlAhgFbGFiZWwlAAAWCBkcGUwmABwVBBkVABkoBHBhaXICaWQVABYIFuABFuABJgg8GAgYAAAAAAAAABgIFQAAAAAAAAAW")
+    data.push("AigIGAAAAAAAAAAYCBUAAAAAAAAAEREAGRwVABUAFQIAAAAmABwVDBkVABkoBHBhaXIFbGFiZWwVABYIFs4BFs4BJugBPBgBeBgB")
+    data.push("eBYCKAF4GAF4EREAGRwVABUAFQIAAAAmABwVAhkVABkYAmlkFQAWCBZOFk4mtgM8GAQEAAAAGAQBAAAAFgAoBAQAAAAYBAEAAAAR")
+    data.push("EQAZHBUAFQAVAgAAACYAHBUMGRUAGRgFbGFiZWwVABYIFmIWYiaEBDwYBGFhYWEYAWEWACgEYWFhYRgBYRERABkcFQAVABUCAAAA")
+    data.push("Ft4EFggmCBbeBAAoKER1Y2tEQiB2ZXJzaW9uIHYyLjAuMSAoYnVpbGQgOGQ3ODExNGU5MCkZTBwAABwAABwAABwAAAC0AQAAUEFS")
+    data.push("MQ==")
+    std.enc.base64_decode_vec(data, .Standard)?
+}
+
+test "Parquet scalar vectors and sparse payloads address leaves after a STRUCT" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bduck-siblings")?
+        defer dir.close_quiet()
+        let path = "${dir.path()}/paths.parquet"
+        std.sys.Fs.write(path, parquet_siblings()?)?
+        let db = Database.memory()
+        let _ = db.query_params("CREATE TEMP VIEW rows_in AS SELECT * FROM read_parquet(?)", [.Text(path.clone())])?
+        let sql = "SELECT sum(id), sum(strlen(label)) FROM rows_in WHERE id<4"
+        let result = db.query_parallel(sql, [], 2)?
+        assert result.rows == 1 && result.columns.len() == 2
+        for column in result.columns {
+            assert column.values[0] is .HugeInt(n) && n == uint.I128.from_i64(6)
+        }
+        check_vector_batch(db.query(sql)?, result)?
+        let aliases = "SELECT sum(n),sum(strlen(s)) FROM rows_in f(p,n,s) WHERE n<4"
+        let renamed = db.query_parallel(aliases, [], 2)?
+        assert renamed.columns[0].values[0] is .HugeInt(a) && a == uint.I128.from_i64(6)
+        assert renamed.columns[1].values[0] is .HugeInt(b) && b == uint.I128.from_i64(6)
+        assert (try db.query_parallel("SELECT count(pair) FROM rows_in", [], 2)) is .Err(.Unsupported)
+        let top = db.query("SELECT id,label FROM rows_in ORDER BY id DESC LIMIT 1")?
+        assert top.columns[0].values[0] is .Int(4)
+        assert top.columns[1].values[0] is .Text("aaaa")
+    }
+}
+
+test "ordered limits, Arrow batches and join reductions preserve logical Parquet roots" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/paths.parquet", parquet_siblings()?)?
+        let db = Database.memory()
+        let top = db.query("SELECT * FROM '/paths.parquet' ORDER BY id DESC LIMIT 2")?
+        assert top.rows == 2 && top.columns.len() == 3
+        assert top.columns[0].values[0] is .Struct(s) && s.values()[0] is .Int(24)
+        assert top.columns[0].values[1] is .Null
+        assert top.columns[1].values[1] is .Int(3)
+        assert top.columns[2].values[1] is .Text("aaa")
+        let rows = db.query_batches("SELECT pair,id FROM '/paths.parquet' LIMIT 2 OFFSET 1", []) { batch =>
+            let out = Batch.from_arrow(batch)?
+            assert out.columns[0].values[0] is .Struct(s) && s.values()[0] is .Int(22)
+            assert out.columns[0].values[1] is .Null
+            assert out.columns[1].values[0] is .Int(2) && out.columns[1].values[1] is .Int(3)
+            true
+        }?
+        assert rows == 2
+        let _ = db.query("CREATE TABLE dim AS SELECT * FROM (VALUES (2),(3)) t(k)")?
+        let sql = "SELECT count(f.pair),sum(f.id) FROM '/paths.parquet' f JOIN dim d ON f.id=d.k"
+        let .Some(reduced) = joined_reduction(db, sql)? else { fail Error.Invalid("Expected streaming join") }
+        assert reduced.columns[0].values[0] is .Int(1)
+        assert reduced.columns[1].values[0] is .HugeInt(n) && n == uint.I128.from_i64(5)
+        let aliased = "SELECT sum(f.n) FROM '/paths.parquet' f(p,n,s) JOIN dim d ON f.n=d.k"
+        assert joined_reduction(db, aliased)? is .Some(got) &&
+            got.columns[0].values[0] is .HugeInt(total) && total == uint.I128.from_i64(5)
+        compare_group_paths("SELECT id%2,first(pair),last(pair) FROM '/paths.parquet' GROUP BY 1 ORDER BY 1 LIMIT 2", 1)?
+    }
+}
+
+test "local lake tables ignore partition copies by root name and reject nested data columns" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/paths.parquet", parquet_siblings()?)?
+        let table = Batch { columns: [
+            Column { name: "pair", ty: .Text }, Column { name: "id", ty: .Integer }, Column { name: "label", ty: .Text },
+        ] }
+        assert (try append_local_parquet(mut table, "/data", "paths.parquet", [1, 2, 3])) is .Err(.Unsupported)
+        let partitions = std.BTreeMap.new<str, Value>()
+        partitions.insert("pair", .Text("from log"))
+        append_local_parquet(mut table, "/data", "paths.parquet", [], .None, [], partitions)?
+        assert table.rows == 4
+        assert table.columns[0].values[2] is .Text("from log")
+        assert table.columns[1].values[2] is .Int(3)
+        assert table.columns[2].values[2] is .Text("aaa")
+    }
+}

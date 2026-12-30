@@ -1,13 +1,15 @@
-/// Projected, typed column vectors for flat row groups.
+/// Projected, typed column vectors for Parquet row groups.
 namespace parquet
 
 /// Maximum combined value slots, validity masks and decoded byte payloads in a projection.
 pub const MAX_PROJECTION_BYTES: u64 = 1_073_741_824
 
-/// Select a leaf by index, either as its original values or as the byte
-/// lengths of its UTF-8 strings. Lengths are signed 64-bit integers.
+/// Field selects a top-level field by index in FileMetaData.fields.
+/// Value and Utf8ByteLength select a top-level scalar by its physical
+/// leaf index. Lengths are signed 64-bit integers.
 @derive(Copy, Eq, Show)
 pub enum Projection {
+    Field(u64),
     Value(u64),
     Utf8ByteLength(u64),
 }
@@ -32,6 +34,9 @@ priv struct ColumnDecoder {
     priv budget: ProjectionBudget,
     priv valid: Vec<bool>,
     priv narrow: bool,
+    priv nested: Option<LevelSpec> = .None,
+    priv parents: Vec<Ancestor> = [],
+    priv previous: Option<u64> = .None,
     priv low: i64 = std.i64.MAX,
     priv high: i64 = std.i64.MIN,
 }
@@ -59,6 +64,17 @@ pub fn read_row_group_slice(
     }?
 }
 
+/// Decode top-level fields, including LIST and STRUCT, from one row
+/// group of an in-memory file. Only projected chunks are decoded.
+pub fn read_projected_slice(
+    file: [u8], meta: FileMetaData, rg_idx: u64, columns: [Projection],
+) -> Vec<Column> fails { Error } {
+    let budget = ProjectionBudget {}
+    project_columns(file.len(), meta, rg_idx, columns.len(), { i => columns[i] }, .None, mut budget) { d, leaf, start, len, sc =>
+        d.decode(file[start..start + len], leaf, mut sc, .None)?
+    }?
+}
+
 /// Like read_row_group_slice, but request only the selected compressed chunks
 /// from a random-access source. Each read must return exactly the requested
 /// byte range. No single read exceeds MAX_PROJECTION_BYTES.
@@ -74,6 +90,7 @@ pub fn read_row_group_with(
 /// every row. An empty selection still validates all pages, value bounds,
 /// dictionary references and UTF-8 and charges the full projection size.
 /// Share a fresh budget across calls for the same group. Discard it on error.
+/// Nested fields require all rows and a budget without block accounting.
 pub fn read_selected_with(
     file_len: u64, meta: FileMetaData, rg_idx: u64, columns: [Projection],
     selected: Option<[u64]>, mut budget: ProjectionBudget, read: (u64, u64) -> Vec<u8> fails E,
@@ -134,7 +151,22 @@ priv fn project_columns(
     budget.narrow_ranges.clear()
     for i in 0..count {
         let projection = select(i)
-        let ci = match projection { .Value(index) | .Utf8ByteLength(index) => index }
+        let ci = match projection {
+            .Value(index) | .Utf8ByteLength(index) => index,
+            .Field(index) => {
+                if index >= meta.fields.len() { fail Error.InvalidQuery { msg: "field index out of range" } }
+                let field: view ReadField = meta.fields[index]
+                let .Scalar(leaf) = field.kind else {
+                    if selected.is_some() || budget.block_rows > 0 {
+                        fail Error.InvalidQuery { msg: "Nested fields require a full row group" }
+                    }
+                    let (column, _) = read_nested(file_len, meta, rg_idx, field, [], mut budget, mut sc, decode)?
+                    out.push(move column)
+                    continue
+                }
+                leaf
+            },
+        }
         check_col_index(meta, ci)?
         let leaf: view LeafColumn = meta.leaves[ci]
         if projection is .Utf8ByteLength && (leaf.phys_type != .ByteArray || !leaf.is_utf8) {
@@ -142,8 +174,8 @@ priv fn project_columns(
         }
         let (codec, rows, start, len) = resolve_chunk_loc(meta, rg_idx, ci, file_len)?
         let limits = std.mem.replace(mut budget, ProjectionBudget { remaining: 0 })
-        let narrow = selected.is_some() && leaf.phys_type == .Int32 && ci + 1 < meta.schema.len() &&
-            meta.schema[ci + 1].integer_width is .Some(8) | .Some(16)
+        let narrow = selected.is_some() && leaf.phys_type == .Int32 && leaf.schema_index < meta.schema.len() &&
+            meta.schema[leaf.schema_index].integer_width is .Some(8) | .Some(16)
         let d = ColumnDecoder { codec, projection, rows, budget: move limits, valid: [], narrow }
         out.push(decode(mut d, leaf, start, len, mut sc)?)
         if d.low <= d.high { d.budget.narrow_ranges.push((i, d.low, d.high)) }
@@ -170,7 +202,9 @@ priv fn ColumnDecoder.decode(
         .FixedLenByteArray | .ByteArray => .Binary(d.read(chunk, leaf, mut sc, selected) { _, bytes => bytes.to_vec() }?),
         .Int96 => fail .UnsupportedType { code: physical_type_code(leaf.phys_type) },
     }
-    let mask: Option<Vec<bool>> = if leaf.repetition == .Optional { .Some(std.mem.take(mut d.valid)) } else { .None }
+    let mask: Option<Vec<bool>> = if leaf.repetition == .Optional || d.nested.is_some() {
+        .Some(std.mem.take(mut d.valid))
+    } else { .None }
     Column { values: move values, valid: move mask }
 }
 
@@ -193,8 +227,13 @@ priv fn prepare_values(
     mut delta: Vec<i64>,
 ) -> ValueSource fails { Error } {
     let n = page.non_null
-    if n == 0 { return .Plain }
     let pt = leaf.phys_type
+    if page.encoding == .DeltaLengthByteArray {
+        if pt != .ByteArray { fail .UnsupportedEncoding { code: encoding_code(page.encoding) } }
+        decode_delta_offsets(pay, n, mut delta)?
+        return .Delta
+    }
+    if n == 0 { return .Plain }
     if page.encoding == .Plain {
         let bytes = match pt {
             .Boolean => (n + 7) / 8,
@@ -264,6 +303,7 @@ priv fn value_bytes(
 ) -> ([u8], Option<u64>) from { pay, sc } fails { Error } {
     let fixed = leaf.phys_type == .FixedLenByteArray
     let width = leaf.type_length.to_u64()
+    if src is .Delta { return (delta_bytes(pay, sc.delta_vals, i), .None) }
     if src is .Dictionary { len } {
         let code = dictionary_index(sc, i, len)?
         if fixed {
@@ -324,12 +364,15 @@ priv fn ColumnDecoder.read<T>(
     let pt = leaf.phys_type
     if pt == .FixedLenByteArray && leaf.type_length <= 0 { fail .InvalidPage }
     let binary = pt == .ByteArray || pt == .FixedLenByteArray
-    let optional = leaf.repetition == .Optional
-    let slots = rows * std.mem.size_of<T>() + (if optional { rows } else { 0 })
+    let nested = d.nested.is_some()
+    let optional = if d.nested is .Some(spec) { spec.definition > 0 } else { leaf.repetition == .Optional }
+    // Empty LISTs have level entries but no child slots. Nested slots
+    // are charged individually when their parent shape is known.
+    let slots = if nested { 0 } else { rows * std.mem.size_of<T>() + (if optional { rows } else { 0 }) }
     if slots > d.budget.remaining { fail .SizeLimit }
     d.budget.remaining -= slots
     let wanted = if selected is .Some(ids) { ids.len() } else { rows }
-    let out: Vec<T> = Vec.with_capacity(capped_reserve(wanted))
+    let out: Vec<T> = Vec.with_capacity(if nested { 0 } else { capped_reserve(wanted) })
     let scan = ChunkScan {}
     let lengths = d.projection is .Utf8ByteLength
     let check_text = lengths || (selected.is_some() && leaf.is_utf8)
@@ -341,7 +384,7 @@ priv fn ColumnDecoder.read<T>(
         let base = seen
         seen += n
         let body = chunk[start..end]
-        let page = prepare_data_page(hdr, body, d.codec, optional, mut sc)?
+        let page = prepare_data_page(hdr, body, d.codec, optional, mut sc, d.nested)?
         let pay = page_payload(page, body, sc.page_buf.view_of())
         let skipped = selected is .Some(ids) && (out.len() == wanted || ids[out.len()] >= seen)
         // A skipped dictionary page still has to reference valid entries.
@@ -383,9 +426,11 @@ priv fn ColumnDecoder.read<T>(
         let pos: u64 = 0
         let i: u64 = 0
         for j in 0..n {
-            let retain = if selected is .Some(ids) { out.len() < wanted && ids[out.len()] == base + j } else { true }
+            let retain = if nested {
+                record_levels(mut d, sc.rep_levels[j].to_u64(), sc.def_levels[j].to_u64(), std.mem.size_of<T>())?
+            } else if selected is .Some(ids) { out.len() < wanted && ids[out.len()] == base + j } else { true }
             let present = page.all_valid || bitset_test(sc.def_bits, j)
-            if optional && retain { d.valid.push(present) }
+            if (optional || nested) && retain { d.valid.push(present) }
             if !present {
                 if retain { out.push(decode(0, b"")?) }
                 continue
@@ -406,6 +451,16 @@ priv fn ColumnDecoder.read<T>(
             }
             i += 1
         }
+    }
+    // A count that ends at an earlier page boundary would silently
+    // truncate a repeated row. Inspect trailing headers before accepting
+    // the assembled lists, including when the declared count is zero.
+    while nested && scan.pos < chunk.len() {
+        let (hdr, start) = parse_page_header(chunk, scan.pos)?
+        if hdr.page_type != .IndexPage && !(rows == 0 && hdr.page_type == .DictionaryPage) {
+            fail .InvalidPage
+        }
+        scan.pos = start + hdr.compressed_page_size.to_u64()
     }
     out
 }

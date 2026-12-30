@@ -182,6 +182,10 @@ priv fn apply_predicate_chunk(
         let body = chunk[b0..b1]
         let pp = prepare_data_page(hdr, body, codec, is_optional, mut sc)?
         let is_dict: bool = pp.encoding == .PlainDictionary || pp.encoding == .RleDictionary
+        let pay: [u8] = page_payload(pp, body, sc.page_buf.view_of())
+        if pp.encoding == .DeltaLengthByteArray && pt == .ByteArray {
+            decode_delta_offsets(pay, pp.non_null, mut sc.delta_vals)?
+        }
         // Fast path: all-null page, or dictionary equality where the target is absent.
         if pp.non_null == 0 || (is_dict && ds.eq_ready && ds.eq_impossible) {
             let sel_s: [u64] = sc.sel_bits.view_of_mut()
@@ -189,7 +193,6 @@ priv fn apply_predicate_chunk(
             row_pos += page_nv
             continue
         }
-        let pay: [u8] = page_payload(pp, body, sc.page_buf.view_of())
         if is_dict {
             let .Some(dict_len) = scan.dict_len else { fail .InvalidDictionary }
             let sel_s: [u64] = sc.sel_bits.view_of_mut()
@@ -266,6 +269,20 @@ priv fn apply_predicate_chunk(
                 }
             } else {
                 apply_pred_dict_direct(codes_s, pp, sc.def_bits, sc.dict_i32, sc.dict_i64, sc.dict_f64, sc.dict_str_data, sc.dict_str_off, pt, pred, row_pos, mut sel_s)
+            }
+            row_pos += page_nv
+            continue
+        }
+        if pp.encoding == .DeltaLengthByteArray && pt == .ByteArray {
+            let .Bytes { v } = pred.value else { fail .InvalidQuery { msg: "BYTE_ARRAY predicate requires string literal" } }
+            let offsets = sc.delta_vals.view_of()
+            let sel_s = sc.sel_bits.view_of_mut()
+            if pp.all_valid {
+                bitset_filter_dense(page_nv, row_pos, mut sel_s) { i => eval_cmp_bytes(delta_bytes(pay, offsets, i), pred.op, v) }
+            } else {
+                bitset_filter_nullable(page_nv, sc.def_bits, row_pos, mut sel_s) { i =>
+                    eval_cmp_bytes(delta_bytes(pay, offsets, i), pred.op, v)
+                }
             }
             row_pos += page_nv
             continue

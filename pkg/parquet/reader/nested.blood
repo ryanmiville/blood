@@ -1,0 +1,129 @@
+namespace parquet
+
+// Each physical leaf describes every ancestor on its path. Keep only
+// the parent masks and list boundaries, never an entire row group of
+// repetition and definition streams.
+@derive(Eq)
+priv struct Ancestor {
+    priv definition: u64,
+    priv repetition: u64,
+    priv list: bool,
+    priv valid: Vec<bool> = [],
+    priv offsets: Vec<u64> = [],
+}
+
+priv fn charge_projection(mut budget: ProjectionBudget, bytes: u64) fails { Error } {
+    if bytes > budget.remaining { fail .SizeLimit }
+    budget.remaining -= bytes
+}
+
+// One event can open slots at several depths. A repeated continuation
+// must belong to an existing element on both sides of the boundary,
+// including across a V1 page break. A null STRUCT keeps masked child
+// slots. A null or empty LIST has no child slot at all.
+priv fn record_levels(mut d: ColumnDecoder, rep: u64, def: u64, slot: u64) -> bool fails { Error } {
+    let .Some(max) = d.nested else { fail .InvalidPage }
+    if rep > max.repetition || def > max.definition || (d.previous.is_none() && rep != 0) { fail .InvalidPage }
+    let previous = d.previous ?? 0
+    d.previous = .Some(def)
+    for parent in mut d.parents {
+        if rep <= parent.repetition {
+            charge_projection(mut d.budget, 1)?
+            parent.valid.push(def >= parent.definition)
+            if parent.list {
+                charge_projection(mut d.budget, std.mem.size_of<u64>())?
+                let end = parent.offsets[parent.offsets.len() - 1]
+                parent.offsets.push(end)
+            }
+        }
+        if !parent.list { continue }
+        if rep > parent.repetition && (previous <= parent.definition || def <= parent.definition) {
+            fail .InvalidPage
+        }
+        if def <= parent.definition { return false }
+        if rep <= parent.repetition + 1 {
+            let last = parent.offsets.len() - 1
+            parent.offsets[last] += 1
+        }
+    }
+    charge_projection(mut d.budget, slot + 1)?
+    true
+}
+
+// A logical sibling need not have the same number of physical events.
+// Compare only the shared path after collapsing its descendants.
+priv fn verify_ancestors(expected: [Ancestor], actual: [Ancestor], mut budget: ProjectionBudget) fails { Error } {
+    if expected != actual { fail .InvalidPage }
+    for node in actual { budget.remaining += node.valid.len() + node.offsets.len() * std.mem.size_of<u64>() }
+}
+
+priv fn read_nested(
+    file_len: u64, meta: FileMetaData, rg: u64, field: ReadField, path: [Ancestor],
+    mut budget: ProjectionBudget, mut sc: QueryScratch,
+    decode: (mut ColumnDecoder, LeafColumn, u64, u64, mut QueryScratch) -> Column fails E,
+) -> (Column, Vec<Ancestor>) fails { Error, E } {
+    if path.len() >= MAX_SCHEMA_DEPTH { fail Error.DepthLimit }
+    if field.schema_index >= meta.schema.len() { fail Error.InvalidThrift }
+    let base: u64 = 0
+    let repeats: u64 = 0
+    if !path.is_empty() {
+        let parent: view Ancestor = path[path.len() - 1]
+        let step: u64 = if parent.list { 1 } else { 0 }
+        base = parent.definition + step
+        repeats = parent.repetition + step
+    }
+    if field.repetition != repeats || field.definition < base || field.definition > base + 1 {
+        fail Error.InvalidThrift
+    }
+    if field.kind is .Map { fail Error.UnsupportedSchema { msg: "MAP projection is not supported" } }
+    if field.kind is .Scalar(ci) {
+        if path.is_empty() || !field.children.is_empty() || ci >= meta.leaves.len() { fail Error.InvalidThrift }
+        let leaf: view LeafColumn = meta.leaves[ci]
+        if leaf.schema_index != field.schema_index || !leaf.nested { fail Error.InvalidThrift }
+        let (codec, rows, start, len) = resolve_chunk_loc(meta, rg, ci, file_len, true)?
+        let levels = LevelSpec { definition: field.definition, repetition: field.repetition }
+        let limits = std.mem.replace(mut budget, ProjectionBudget { remaining: 0 })
+        let d = ColumnDecoder {
+            codec, projection: .Value(ci), rows, budget: move limits, valid: [], narrow: false,
+            nested: .Some(levels), parents: path.to_vec(),
+        }
+        for parent in mut d.parents {
+            if parent.list {
+                charge_projection(mut d.budget, std.mem.size_of<u64>())?
+                parent.offsets.push(0)
+            }
+        }
+        let column = decode(mut d, leaf, start, len, mut sc)?
+        if d.parents[0].valid.len() != meta.row_groups[rg].num_rows.to_u64() { fail Error.InvalidPage }
+        budget = move d.budget
+        return (move column, move d.parents)
+    }
+    let list = field.kind is .List
+    let count = field.children.len()
+    if count == 0 || (list && count != 1) || count > meta.schema.len() { fail Error.InvalidThrift }
+    charge_projection(mut budget, count * std.mem.size_of<Column>())?
+    let branches = path.to_vec()
+    branches.push(Ancestor { definition: field.definition, repetition: field.repetition, list })
+    let parents: Vec<Ancestor> = []
+    let children: Vec<Column> = Vec.with_capacity(count)
+    for child in field.children {
+        let (column, shape) = read_nested(file_len, meta, rg, child, branches, mut budget, mut sc, decode)?
+        if children.is_empty() { parents = move shape }
+        else { verify_ancestors(parents, shape, mut budget)? }
+        children.push(move column)
+    }
+    let node = parents.pop() ?? fail Error.InvalidPage
+    let values: Column.Values = if list {
+        let elements = children.pop() ?? fail Error.InvalidPage
+        if node.offsets.len() != node.valid.len() + 1 || node.offsets[node.valid.len()] != elements.len() {
+            fail Error.InvalidPage
+        }
+        .List { offsets: move node.offsets, elements: Box.new(move elements) }
+    } else {
+        for child in children {
+            if child.len() != node.valid.len() { fail Error.InvalidPage }
+        }
+        .Struct(move children)
+    }
+    (Column { values: move values, valid: .Some(move node.valid) }, move parents)
+}

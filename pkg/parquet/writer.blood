@@ -103,6 +103,12 @@ pub struct Field {
 /// `Time(.Micros | .Nanos)`, `Timestamp`, and `Decimal64` take `Int64`; `Uint64` takes
 /// `Uint64`; `String` and `Json` take `String` or UTF-8-checked `Binary`; `Binary`, `Bson`,
 /// `FixedBinary`, `Uuid`, and `DecimalFixed` take `Binary`.
+///
+/// Readers also return LIST and STRUCT. LIST offsets start at zero and end
+/// at the element count. A null list and an empty list both have equal
+/// adjacent offsets, distinguished by the parent validity mask. STRUCT
+/// children retain one slot per parent, including null parents. Writers
+/// currently reject both nested variants.
 @derive(Eq, Show)
 pub enum Column.Values {
     Boolean(Vec<bool>),
@@ -114,6 +120,8 @@ pub enum Column.Values {
     Double(Vec<f64>),
     String(Vec<str>),
     Binary(Vec<Vec<u8>>),
+    List { offsets: Vec<u64>, elements: Box<Column> },
+    Struct(Vec<Column>),
 }
 
 /// One column's values and optional per-row validity mask for a single row group.
@@ -138,6 +146,8 @@ pub fn Column.len(col: Column) -> u64 {
         .Double(xs) => xs.len(),
         .String(xs) => xs.len(),
         .Binary(xs) => xs.len(),
+        .List { offsets, .. } => offsets.len().saturating_sub(1),
+        .Struct(children) => if children.is_empty() { 0 } else { children[0].len() },
     }
 }
 

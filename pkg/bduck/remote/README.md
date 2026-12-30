@@ -13,7 +13,7 @@ database. The URL can include a presigned query string.
 pub fn first_group_total(url: str) -> bduck.Batch
     needs { http.Client, std.sys.Fs } fails { bduck.remote.Error, bduck.Error, parquet.Error } {
     let file = bduck.remote.File.open(url)?
-    let amount = parquet.find_column(file.metadata(), "amount")?
+    let amount = parquet.find_field(file.metadata(), "amount")?
     let batch = file.read([0], [amount])?
     let db = bduck.Database.memory()
     db.register("orders", batch.to_arrow()?)?
@@ -21,8 +21,7 @@ pub fn first_group_total(url: str) -> bduck.Batch
 }
 ```
 
-Group and column indices start at zero. `read` preserves the supplied order and
-duplicates. An empty group list returns an empty batch with the projected schema.
+Group and field indices start at zero. Use `parquet.find_field` to select a top-level field. A LIST or STRUCT can span multiple physical columns. Use `parquet.find_column` only for the physical index of a scalar when applying statistics. `read` preserves the supplied order and duplicates. An empty group list returns an empty batch with the projected schema.
 An empty column list returns only the row count. Use `parquet.row_group_can_match`
 on the footer to skip impossible groups, then apply the exact filter to the data.
 SQL operates on the registered snapshot. Later SQL filters cannot reduce earlier downloads.

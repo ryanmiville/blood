@@ -1,0 +1,119 @@
+namespace parquet
+
+// The rows are NULL, [], [NULL], and a list of three structures whose
+// child lists are NULL, [], and [NULL, 7] respectively.
+test "nested definition events distinguish absent structures from absent and empty lists" {
+    let d = ColumnDecoder {
+        codec: .Uncompressed, projection: .Value(0), rows: 7, budget: ProjectionBudget {}, valid: [], narrow: false,
+        nested: .Some(LevelSpec { definition: 6, repetition: 2 }),
+        parents: [
+            Ancestor { definition: 1, repetition: 0, list: true, offsets: [0] },
+            Ancestor { definition: 3, repetition: 1, list: false },
+            Ancestor { definition: 4, repetition: 1, list: true, offsets: [0] },
+        ],
+    }
+    let reps = [0u64, 0, 0, 0, 1, 1, 2]
+    for i in 0..reps.len() { assert record_levels(mut d, reps[i], i, 4)? == (i >= 5) }
+    assert d.parents[0].valid == [false, true, true, true]
+    assert d.parents[0].offsets == [0, 0, 0, 1, 4]
+    assert d.parents[1].valid == [false, true, true, true]
+    assert d.parents[2].valid == [false, false, true, true]
+    assert d.parents[2].offsets == [0, 0, 0, 0, 2]
+    let sibling = d.parents.clone()
+    sibling[1].valid[0] = true
+    assert (try verify_ancestors(d.parents, sibling, mut d.budget)) is .Err(.InvalidPage)
+    sibling[1].valid[0] = false
+    sibling[0].offsets[3] = 2
+    assert (try verify_ancestors(d.parents, sibling, mut d.budget)) is .Err(.InvalidPage)
+}
+
+test "repeated primitives decode as lists with more events than rows and preserve projection order" {
+    let body: Vec<u8> = [2,0,0,0,3,2, 2,0,0,0,3,11]
+    for v in [10u32, 20, 30] { body.push_u32_le(v) }
+    let file = build_minimal_parquet("xs", 1, 2, 0, 0, 4, body, body.len().to_i32(), false, 0, 0, false, [], 0, 0, false, 0, 0).into_vec()
+    let meta = read_metadata_slice(file)?
+    // The single-page helper writes the event count in both row and
+    // value counters. Four events here describe only three rows.
+    assert (try read_projected_slice(file, meta, 0, [.Field(0)])) is .Err(.InvalidPage)
+    meta.row_groups[0].num_rows = 3
+    meta.num_rows = 3
+    let columns = read_projected_slice(file, meta, 0, [.Field(0), .Field(0)])?
+    assert columns.len() == 2 && columns[0] == columns[1]
+    assert columns[0].len() == 3 && columns[0].valid == .Some([true, true, true])
+    let .List { offsets, elements } = columns[0].values else { fail Error.InvalidPage }
+    assert offsets == [0, 2, 2, 3]
+    assert elements.view().values == .Int32([10, 20, 30])
+    let one = read_projected_with(file.len(), meta, 0, [.Field(0)]) { start, len => file.slice(start, start + len) }?
+    assert one[0] == columns[1]
+    assert (try read_projected_slice(file, meta, 0, [.Field(1)])) is .Err(.InvalidQuery)
+    let budget = ProjectionBudget { remaining: std.mem.size_of<Column>() + 8 }
+    assert (try read_selected_with(file.len(), meta, 0, [.Field(0)], .None, mut budget,
+        { at, n => file.slice(at, at + n) })) is .Err(.SizeLimit)
+    let limits = ProjectionBudget {}
+    assert (try read_selected_with(file.len(), meta, 0, [.Field(0)], .Some([0u64]), mut limits,
+        { _, _ => [] })) is .Err(.InvalidQuery)
+    let .Some(chunk) = meta.row_groups[0].columns[0].meta_data else { fail Error.InvalidPage }
+    let (_, start) = parse_page_header(file, chunk.data_page_offset.to_u64())?
+    // Invalid first continuation, continuation into an empty list, and
+    // continuation out of an empty list all retain three apparent rows.
+    for bits in [1u8, 4, 8] {
+        file[start + 5] = bits
+        assert (try read_projected_slice(file, meta, 0, [.Field(0)])) is .Err(.InvalidPage)
+    }
+}
+
+test "struct siblings must agree on absent rows even with different child validity" {
+    let meta = schema_fixture([
+        TestNode { name: "pair", rep: 1, children: 2 },
+        TestNode { name: "a", rep: 1 }, TestNode { name: "b", rep: 1 },
+    ])?
+    let file: Vec<u8> = [80,65,82,49]
+    let chunks: Vec<ColumnChunk> = []
+    let last_defs: u64 = 0
+    // NULL, {a: NULL, b: 7}, {a: 7, b: NULL}.
+    for (name, defs) in [("a", 36u8), ("b", 24u8)] {
+        let start = file.len()
+        encode_data_page_v1_header(mut file, 11, 11, .None, 3, .Plain, .None)
+        file.push_bytes([3,0,0,0,3])
+        last_defs = file.len()
+        file.push_bytes([defs,0,7,0,0,0])
+        let size = (file.len() - start).to_i64()
+        let column = ColumnMetaData {
+            phys_type: .Int32, encodings: [.Plain, .Rle], path_in_schema: ["pair", name.clone()],
+            codec: .Uncompressed, num_values: 3, total_uncompressed_size: size, total_compressed_size: size,
+            data_page_offset: start.to_i64(), index_page_offset: .None, dictionary_page_offset: .None, statistics: .None,
+        }
+        chunks.push(ColumnChunk { file_path: .None, file_offset: 0, meta_data: .Some(move column) })
+    }
+    meta.num_rows = 3
+    meta.row_groups.push(RowGroup {
+        columns: move chunks, total_byte_size: (file.len() - 4).to_i64(), num_rows: 3,
+        file_offset: .None, total_compressed_size: .None,
+    })
+    let columns = read_projected_slice(file, meta, 0, [.Field(0)])?
+    assert columns[0].valid == .Some([false, true, true])
+    let .Struct(children) = columns[0].values else { fail Error.InvalidPage }
+    assert children[0].valid == .Some([false, false, true]) && children[0].values == .Int32([0, 0, 7])
+    assert children[1].valid == .Some([false, true, false]) && children[1].values == .Int32([0, 7, 0])
+    file[last_defs] = 9
+    assert (try read_projected_slice(file, meta, 0, [.Field(0)])) is .Err(.InvalidPage)
+    file[last_defs] = 24
+    // An undeclared page must not be silently discarded at a chunk boundary.
+    let .Some(last) = meta.row_groups[0].columns[1].meta_data.clone() else { fail Error.InvalidPage }
+    let page = file.slice(last.data_page_offset.to_u64(), file.len())
+    file.push_bytes(page)
+    last.total_compressed_size += page.len().to_i64()
+    meta.row_groups[0].columns[1].meta_data = .Some(move last)
+    assert (try read_projected_slice(file, meta, 0, [.Field(0)])) is .Err(.InvalidPage)
+}
+
+test "writer rejects nested columns before emitting bytes" {
+    let w = Writer.new([Field { name: "s", column_type: .String }])?
+    let bytes: Vec<u8> = []
+    let scalar = Column { values: .String(["text"]) }
+    let record = Column { values: .Struct([scalar.clone()]) }
+    let list = Column { values: .List { offsets: [0, 1], elements: Box.new(move scalar) } }
+    assert (try w.write_row_group([move record], mut bytes)) is .Err(.InvalidData)
+    assert (try w.write_row_group([move list], mut bytes)) is .Err(.InvalidData)
+    assert bytes.is_empty() && w.num_rows() == 0
+}

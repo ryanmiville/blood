@@ -40,6 +40,8 @@ pub struct QueryScratch {
     priv dict_str_data: Vec<u8>,
     priv dict_str_off: Vec<u64>,
     priv codes: Vec<u32>,
+    priv rep_levels: Vec<u32>,
+    priv def_levels: Vec<u32>,
     priv def_bits: Vec<u64>,
     priv sel_bits: Vec<u64>,
     priv delta_vals: Vec<i64>,
@@ -56,6 +58,8 @@ pub fn QueryScratch.new() -> QueryScratch {
         dict_str_data: Vec.new(),
         dict_str_off: Vec.new(),
         codes: Vec.new(),
+        rep_levels: Vec.new(),
+        def_levels: Vec.new(),
         def_bits: Vec.new(),
         sel_bits: Vec.new(),
         delta_vals: Vec.new(),
@@ -137,6 +141,7 @@ priv fn resolve_chunk_loc(
     rg_idx: u64,
     col_idx: u64,
     file_len: u64,
+    nested: bool = false,
 ) -> (CompressionCodec, u64, u64, u64) fails { Error } {
     if rg_idx >= meta.row_groups.len() || col_idx >= meta.row_groups[rg_idx].columns.len() {
         fail .InvalidPage
@@ -151,12 +156,15 @@ priv fn resolve_chunk_loc(
     if col_idx >= meta.leaves.len() || cm.phys_type != meta.leaves[col_idx].phys_type {
         fail .InvalidPage
     }
+    if nested != meta.leaves[col_idx].nested {
+        fail .UnsupportedSchema { msg: "column nesting does not match the requested reader" }
+    }
     let rg_rows: u64 = meta.row_groups[rg_idx].num_rows.to_u64()
     let nvals: u64 = cm.num_values.to_u64()
     if rg_rows > MAX_RG_ROWS || nvals > MAX_RG_ROWS {
         fail .SizeLimit
     }
-    if nvals != rg_rows {
+    if nvals < rg_rows || (nvals != rg_rows && (!nested || rg_rows == 0)) {
         fail .InvalidPage
     }
     let (start, clen) = column_chunk_span(cm, file_len)?

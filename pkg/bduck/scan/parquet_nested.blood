@@ -1,0 +1,107 @@
+namespace bduck
+
+// A STRUCT star needs only the immediate field names. Delay type conversion
+// until the scan knows which top-level columns survive projection.
+priv fn parquet_star_column(meta: parquet.FileMetaData, field: parquet.ReadField) -> Column {
+    let column = Column { name: meta.schema[field.schema_index].name.clone(), ty: .Null }
+    if field.kind == .Struct {
+        let fields: Vec<StructField> = []
+        for child in field.children {
+            fields.push(StructField { name: meta.schema[child.schema_index].name.clone(), ty: .Null })
+        }
+        column.ty = .Struct(struct_type(move fields))
+    }
+    column
+}
+
+priv fn parquet_field_column(meta: parquet.FileMetaData, field: parquet.ReadField, depth: u64 = 0)
+    -> Column fails { Error } {
+    if depth > arrow.MAX_NESTING_DEPTH { fail .Limit("Parquet exceeds the nesting depth limit") }
+    if field.schema_index >= meta.schema.len() { fail .Invalid("Missing Parquet schema element") }
+    let schema: view parquet.SchemaElement = meta.schema[field.schema_index]
+    match field.kind {
+        .Scalar(index) => {
+            if index >= meta.leaves.len() { fail .Invalid("Missing Parquet leaf") }
+            parquet_column(meta.leaves[index], schema)?
+        }
+        .List => {
+            if field.children.len() != 1 { fail .Invalid("Expected one Parquet LIST child") }
+            let child = parquet_field_column(meta, field.children[0], depth + 1)?
+            Column { name: schema.name.clone(), ty: .List(ListType.new(child.ty, child.precision)?) }
+        }
+        .Struct => {
+            let fields: Vec<StructField> = Vec.with_capacity(field.children.len())
+            for child in field.children {
+                let column = parquet_field_column(meta, child, depth + 1)?
+                fields.push(StructField { name: move column.name, ty: move column.ty, precision: column.precision })
+            }
+            Column { name: schema.name.clone(), ty: .Struct(StructType.new(move fields)?) }
+        }
+        .Map => fail .Unsupported("Parquet MAP column '${schema.name}'")
+    }
+}
+
+// Child slots and the owned schema are charged before allocating a container.
+// Its descendants draw from the same batch budget, including variable bytes.
+priv fn append_parquet_field(
+    mut out: Column, mut col: parquet.Column, rows: std.Range, meta: parquet.FileMetaData, field: parquet.ReadField,
+    mut remaining: u64,
+) fails { Error } {
+    if rows.cur > rows.end || rows.end > col.len() { fail .Invalid("Invalid Parquet row range") }
+    if col.valid is .Some(mask) && rows.end > mask.len() { fail .Invalid("Invalid Parquet validity mask") }
+    match field.kind {
+        .Scalar => {
+            let first = out.values.len()
+            append_parquet(mut out, mut col, rows, meta.schema[field.schema_index].temporal)?
+            if out.ty is .Text | .Blob {
+                for i in first..out.values.len() {
+                    let bytes = payload_bytes(out.values[i])
+                    remaining = remaining.checked_sub(bytes) ?? fail .Limit("Parquet exceeds the materialization limit")
+                }
+            }
+        }
+        .List => {
+            let .List(list) = out.ty else { fail .Invalid("Expected a Parquet LIST type") }
+            let storage = std.mem.replace(mut col.values, .Int64([]))
+            let .List { offsets, elements } = move storage else { fail .Invalid("Expected Parquet LIST storage") }
+            let child = elements.take()
+            for row in rows.cur..rows.end {
+                if col.valid is .Some(mask) && !mask[row] { out.values.push(.Null); continue }
+                let start = offsets[row]
+                let end = offsets[row + 1]
+                if end < start || end > child.len() { fail Error.Invalid("Invalid Parquet LIST offsets") }
+                let charge = MAX_MATERIALIZED_BYTES - list_budget(list, end - start)?
+                remaining = remaining.checked_sub(charge) ?? fail Error.Limit("Parquet LIST exceeds the materialization limit")
+                let items = Column { name: "", ty: list.element().to_owned(), precision: list.precision(),
+                    values: Vec.with_capacity(end - start) }
+                append_parquet_field(mut items, mut child, std.iter.range(start, end), meta, field.children[0], mut remaining)?
+                out.values.push(.List(ListValue.new(list, move items.values)?))
+            }
+            elements.set(move child)
+            col.values = .List { offsets: move offsets, elements: move elements }
+        }
+        .Struct => {
+            let .Struct(record) = out.ty else { fail .Invalid("Expected a Parquet STRUCT type") }
+            let storage = std.mem.replace(mut col.values, .Int64([]))
+            let .Struct(children) = move storage else { fail .Invalid("Expected Parquet STRUCT storage") }
+            let fields = record.fields()
+            if children.len() != fields.len() { fail .Invalid("Wrong number of Parquet STRUCT children") }
+            let charge = MAX_MATERIALIZED_BYTES - struct_budget(record)?
+            for row in rows.cur..rows.end {
+                if col.valid is .Some(mask) && !mask[row] { out.values.push(.Null); continue }
+                remaining = remaining.checked_sub(charge) ?? fail Error.Limit("Parquet STRUCT exceeds the materialization limit")
+                let values: Vec<Value> = Vec.with_capacity(children.len())
+                for i in 0..children.len() {
+                    let member: view StructField = fields[i]
+                    // Append directly to this row's value buffer in declaration order.
+                    let part = Column { name: "", ty: member.ty.clone(), precision: member.precision, values: move values }
+                    append_parquet_field(mut part, mut children[i], std.iter.range(row, row + 1), meta, field.children[i], mut remaining)?
+                    values = move part.values
+                }
+                out.values.push(.Struct(StructValue.new(record, move values)?))
+            }
+            col.values = .Struct(move children)
+        }
+        .Map => fail .Unsupported("Parquet MAP column")
+    }
+}

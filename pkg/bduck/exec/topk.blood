@@ -174,7 +174,11 @@ priv fn topk_parquet(
     let slots: Vec<u64> = []
     let payload: Vec<parquet.Projection> = []
     let outputs: Vec<u64> = []
+    // Sparse positions and their byte budgets address scalar rows. A
+    // nested root needs the full row group to reconstruct parent offsets.
+    let scalar = true
     for i in 0..file.indices.len() {
+        if all[i] is .Field { scalar = false }
         if eager[i] || file.schema.columns[i].ty is .Temporal | .Decimal | .Interval {
             keys.push(all[i])
             slots.push(i)
@@ -188,7 +192,7 @@ priv fn topk_parquet(
         if !matched { continue }
         let rows = file.meta.row_groups[rg].num_rows.to_u64()
         // Never traverse a heap larger than the group to find its winners.
-        let sparse = !payload.is_empty() && keep < rows
+        let sparse = scalar && !payload.is_empty() && keep < rows
         let budget = parquet.ProjectionBudget { block_rows: if sparse { VECTOR_ROWS } else { 0 } }
         let requested: [parquet.Projection] = if sparse { keys.view_of() } else { all }
         let positions: [u64] = if sparse { slots.view_of() } else { [] }

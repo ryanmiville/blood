@@ -1,0 +1,178 @@
+namespace parquet
+
+priv fn level_page_v1(count: i32, length: u64, encoding: Encoding = .Rle) -> PageHeader {
+    PageHeader {
+        page_type: .DataPage, compressed_page_size: length.to_i32(), uncompressed_page_size: length.to_i32(),
+        crc: .None, data_v2: .None, dictionary: .None,
+        data_v1: .Some(DataPageHeader {
+            num_values: count, encoding: .Plain, rep_level_encoding: encoding, def_level_encoding: encoding,
+        }),
+    }
+}
+
+priv fn level_page_v2(length: u64, raw: u64, values: i32, rows: i32, nulls: i32,
+    reps: i32, defs: i32, compressed: bool = false) -> PageHeader {
+    PageHeader {
+        page_type: .DataPageV2, compressed_page_size: length.to_i32(), uncompressed_page_size: raw.to_i32(),
+        crc: .None, data_v1: .None, dictionary: .None,
+        data_v2: .Some(DataPageHeaderV2 {
+            num_values: values, num_rows: rows, num_nulls: nulls, encoding: .Plain,
+            rep_levels_byte_length: reps, def_levels_byte_length: defs, is_compressed: compressed,
+        }),
+    }
+}
+
+test "V1 nested levels allow continuation and delimit separate repetition and definition streams" {
+    let sc = QueryScratch.new()
+    let spec = LevelSpec { repetition: 1, definition: 3 }
+    let raw: [u8] = [2,0,0,0, 3,9, 3,0,0,0, 3,0xe3,0, 10,0,0,0,20,0,0,0]
+    let page = prepare_data_page(level_page_v1(4, raw.len()), raw, .Uncompressed, true, mut sc, .Some(spec))?
+    assert page.num_values == 4 && !page.all_valid && page.non_null == 2
+    assert sc.rep_levels == [1,0,0,1] && sc.def_levels == [3,0,2,3]
+    assert sc.def_bits[0] == 9 && page.val_start == 13 && page.val_len == 8
+    assert page_payload(page, raw, sc.page_buf).eq(raw[13..raw.len()])
+    // A V1 SNAPPY stream wraps the levels and the values together.
+    let compressed: Vec<u8> = [21, 80]
+    compressed.push_bytes(raw)
+    let header = level_page_v1(4, raw.len())
+    header.compressed_page_size = compressed.len().to_i32()
+    let decoded = prepare_data_page(header, compressed, .Snappy, true, mut sc, .Some(spec))?
+    assert decoded.in_page_buf && page_payload(decoded, compressed, sc.page_buf).eq(raw[13..raw.len()])
+    assert sc.rep_levels == [1,0,0,1] && sc.def_levels == [3,0,2,3]
+    let legacy: [u8] = [0x90, 0xa1, 0xd0, 10,0,0,0,20,0,0,0]
+    let packed = level_page_v1(4, legacy.len(), .BitPacked)
+    let deep = LevelSpec { repetition: 1, definition: 5 }
+    let old = prepare_data_page(packed, legacy, .Uncompressed, true, mut sc, .Some(deep))?
+    assert sc.rep_levels == [1,0,0,1] && sc.def_levels == [5,0,3,5]
+    assert old.val_start == 3 && old.val_len == 8 && old.non_null == 2
+}
+
+test "V1 nested levels reject short prefixes and crossed stream bounds" {
+    let sc = QueryScratch.new()
+    let spec = LevelSpec { repetition: 1, definition: 2 }
+    let bytes: [u8] = [2,0,0,0, 8,0, 2,0,0,0, 8,2]
+    for n in 0..bytes.len() {
+        let hdr = level_page_v1(4, n)
+        assert (try prepare_data_page(hdr, bytes[0..n], .Uncompressed, true, mut sc, .Some(spec))) is .Err(.Truncated)
+    }
+    let hdr = level_page_v1(4, bytes.len())
+    let page = prepare_data_page(hdr, bytes, .Uncompressed, true, mut sc, .Some(spec))?
+    assert page.all_valid && sc.def_bits[0] == 15
+    let bad: [u8] = [3,0,0,0, 8,0,0, 2,0,0,0, 8,2]
+    let hdr_bad = level_page_v1(4, bad.len())
+    assert (try prepare_data_page(hdr_bad, bad, .Uncompressed, true, mut sc, .Some(spec))) is .Err(.InvalidRle)
+    let packed = level_page_v1(4, 1, .BitPacked)
+    assert (try prepare_data_page(packed, bytes[0..1], .Uncompressed, true, mut sc, .Some(spec))) is .Err(.Truncated)
+    let unsupported = level_page_v1(4, bytes.len(), .Plain)
+    assert (try prepare_data_page(unsupported, bytes, .Uncompressed, true, mut sc, .Some(spec))) is .Err(.UnsupportedEncoding)
+}
+
+test "V2 leaves both level streams uncompressed and checks first row, totals and payload bounds" {
+    let sc = QueryScratch.new()
+    let spec = LevelSpec { repetition: 1, definition: 3 }
+    let values: [u8] = [10,0,0,0,20,0,0,0,30,0,0,0]
+    for compressed in [false, true] {
+        let body: Vec<u8> = [3,18, 3,0xcb,3]
+        if compressed { body.push_bytes([12,44]) }
+        body.push_bytes(values)
+        let hdr = level_page_v2(body.len(), 17, 5, 3, 2, 2, 3, compressed)
+        let page = prepare_data_page(hdr, body, .Snappy, true, mut sc, .Some(spec))?
+        assert page.num_values == 5 && !page.all_valid && page.non_null == 3
+        assert sc.rep_levels == [0,1,0,0,1] && sc.def_levels == [3,2,0,3,3] && sc.def_bits[0] == 25
+        assert page.in_page_buf == compressed && page.val_len == values.len()
+        assert page_payload(page, body, sc.page_buf).eq(values)
+        body[1] = 17
+        assert (try prepare_data_page(hdr, body, .Snappy, true, mut sc, .Some(spec))) is .Err(.InvalidPage)
+    }
+    let raw: [u8] = [3,18, 3,0xcb,3, 10,0,0,0,20,0,0,0,30,0,0,0]
+    for header in [
+        level_page_v2(17, 17, 5, 4, 2, 2, 3), level_page_v2(17, 17, 5, 3, 1, 2, 3),
+        level_page_v2(17, 4, 5, 3, 2, 2, 3, true), level_page_v2(17, 18, 5, 3, 2, 2, 16),
+        level_page_v2(17, 17, 5, 3, 2, 1, 4), level_page_v2(17, 17, 5, 3, 2, 3, 2),
+        level_page_v2(17, 17, 5, 3, 2, 0, 5), level_page_v2(17, 17, 5, 3, 2, 2, 0),
+        level_page_v2(17, 17, 5, 3, 2, 2, 4), level_page_v2(16, 17, 5, 3, 2, 2, 3),
+    ] {
+        assert (try prepare_data_page(header, raw, .Snappy, true, mut sc, .Some(spec))).is_err()
+    }
+}
+
+test "nested pages fill absent levels and all-null V2 can omit compressed values" {
+    let sc = QueryScratch.new()
+    let optional = LevelSpec { repetition: 1, definition: 3 }
+    let all_null = level_page_v2(4, 4, 3, 2, 3, 2, 2, true)
+    let raw: [u8] = [3,2, 6,2]
+    let page = prepare_data_page(all_null, raw, .Snappy, true, mut sc, .Some(optional))?
+    assert page.non_null == 0 && page.val_len == 0 && !page.in_page_buf && sc.def_bits[0] == 0
+    let required = LevelSpec { repetition: 0, definition: 0 }
+    let values: [u8] = [1,0,0,0,2,0,0,0]
+    for hdr in [level_page_v1(2, 8), level_page_v2(8, 8, 2, 2, 0, 0, 0)] {
+        let valid = prepare_data_page(hdr, values, .Uncompressed, false, mut sc, .Some(required))?
+        assert valid.all_valid && valid.non_null == 2 && valid.val_start == 0
+        assert sc.rep_levels == [0,0] && sc.def_levels == [0,0] && sc.def_bits[0] == 3
+    }
+    let unexpected = level_page_v2(4, 4, 3, 3, 0, 2, 2)
+    assert (try prepare_data_page(unexpected, raw, .Uncompressed, false, mut sc, .Some(required))) is .Err(.InvalidPage)
+}
+
+test "nested RLE accepts only the final group padding and validates literal and run levels" {
+    let levels: Vec<u32> = []
+    let mixed: [u8] = [4,2, 3,0x24,0]
+    decode_levels(mixed, .Rle, 2, 5, mut levels)?
+    assert levels == [2,2,0,1,2]
+    let invalid: Vec<Vec<u8>> = [
+        [0,1], [8,2], [6,3], [6,2,1], [6,2,2,1], [5,0,0,0,0], [3,0x34,0], [3,0],
+    ]
+    for raw in invalid {
+        assert (try decode_levels(raw, .Rle, 2, 3, mut levels)).is_err()
+        assert levels.is_empty()
+    }
+    let bad_legacy: [u8] = [0x1c]
+    assert (try decode_levels(bad_legacy, .BitPacked, 2, 3, mut levels)) is .Err(.InvalidPage)
+    assert (try decode_levels(mixed, .Rle, 2, MAX_PAGE_VALUES + 1, mut levels)) is .Err(.SizeLimit)
+}
+
+test "DuckDB padded level streams accept whole 256-entry blocks without hiding extra runs" {
+    let levels: Vec<u32> = []
+    let packed: Vec<u8> = [0x41, 0x8a]
+    for _ in 1..64 { packed.push(0) }
+    decode_levels(packed, .Rle, 2, 4, mut levels)?
+    assert levels == [2,2,0,2]
+    // A later block can retain non-zero scratch bytes from the previous
+    // block, including codes outside the declared level range.
+    packed[64] = 255
+    decode_levels(packed, .Rle, 2, 4, mut levels)?
+    assert levels == [2,2,0,2]
+    assert (try decode_levels(packed[0..64], .Rle, 2, 4, mut levels)) is .Err(.InvalidRle)
+    packed.push_bytes([2,0])
+    assert (try decode_levels(packed, .Rle, 2, 4, mut levels)) is .Err(.InvalidRle)
+}
+
+test "V1 accepts a row split across pages only when both sides have a repeated element" {
+    for (left, right) in [(3u8, 3u8), (1u8, 3u8), (3u8, 2u8)] {
+        let chunk: Vec<u8> = []
+        for (rep, def, base) in [(0u8, left, 10u32), (1u8, right, 30u32)] {
+            let length: i32 = if def == 3 { 20 } else { 16 }
+            encode_data_page_v1_header(mut chunk, length, length, .None, 2, .Plain, .None)
+            chunk.push_bytes([2,0,0,0,3,rep, 2,0,0,0,3,def])
+            if def & 1 != 0 { chunk.push_u32_le(base) }
+            if def & 2 != 0 { chunk.push_u32_le(base + 10) }
+        }
+        // Use the repeated INT32 footer with three rows and four events.
+        let file = build_minimal_parquet("xs", 1, 2, 0, 0, 3, chunk, chunk.len().to_i32(), false, 0, 0, false, [], 0, 0, false, 0, 0)
+        let meta = read_metadata_slice(file)?
+        let .Some(column) = meta.row_groups[0].columns[0].meta_data.clone() else { fail Error.InvalidPage }
+        column.num_values = 4
+        column.total_compressed_size = chunk.len().to_i64()
+        column.total_uncompressed_size = chunk.len().to_i64()
+        meta.row_groups[0].columns[0].meta_data = .Some(move column)
+        let result = try read_projected_with(file.len(), meta, 0, [.Field(0)], { _, _ => chunk.clone() })
+        if left != 3 || right != 3 {
+            assert result is .Err(.InvalidPage)
+        } else {
+            let .Ok(columns) = result else { assert false }
+            let .List { offsets, elements } = columns[0].values else { assert false }
+            assert elements.view().values == .Int32([10,20,30,40])
+            assert offsets == [0,1,3,4] && columns[0].valid == .Some([true,true,true])
+        }
+    }
+}
