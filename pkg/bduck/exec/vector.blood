@@ -19,10 +19,16 @@ priv struct IntProgram {
     priv ops: Vec<(IntOp, Type)> = [],
 }
 
-priv fn int_operand(nodes: [Expr], id: u64, params: [Value], projection: [parquet.Projection]) -> Option<IntOperand> fails { Error } {
+priv fn int_operand(nodes: [Expr], id: u64, params: [Value], projection: [parquet.Projection], only: Option<u64>)
+    -> Option<IntOperand> fails { Error } {
     let expr: view Expr = nodes[id]
     if expr.kind == .Column {
         let slot = expr.args[0]
+        // Group representatives supply exactly one column, in lane zero.
+        if only is .Some(key) {
+            if slot != key { return .None }
+            return .Some(.Input(0))
+        }
         if !projection.is_empty() && projection[slot] is .Utf8ByteLength { return .None }
         return .Some(.Input(slot))
     }
@@ -42,15 +48,16 @@ priv fn int_operand(nodes: [Expr], id: u64, params: [Value], projection: [parque
 
 priv fn int_program(
     nodes: [Expr], id: u64, schema: Batch, params: [Value], projection: [parquet.Projection],
+    only: Option<u64> = .None,
 ) -> Option<IntProgram> fails { Error } {
     let expr: view Expr = nodes[id]
-    if int_operand(nodes, id, params, projection)? is .Some(first) {
+    if int_operand(nodes, id, params, projection, only)? is .Some(first) {
         let ty = infer(nodes, id, schema, params)?
         if !integer_cell(ty) && !(ty is .Decimal && !projection.is_empty()) { return .None }
         return .Some(IntProgram { first, ty })
     }
     if !(expr.kind is .Binary | .Unary) { return .None }
-    let .Some(program) = int_program(nodes, expr.args[0], schema, params, projection)? else { return .None }
+    let .Some(program) = int_program(nodes, expr.args[0], schema, params, projection, only)? else { return .None }
     if expr.kind == .Unary {
         if expr.name == "-" {
             if program.ty is .Decimal && program.ops.is_empty() && program.first is .Scalar(n) {
@@ -64,7 +71,7 @@ priv fn int_program(
         else if expr.name != "+" { return .None }
         return .Some(move program)
     }
-    let .Some(rhs) = int_operand(nodes, expr.args[1], params, projection)? else { return .None }
+    let .Some(rhs) = int_operand(nodes, expr.args[1], params, projection, only)? else { return .None }
     let op: IntOp = match expr.name {
         "+" => .Add(rhs),
         "-" => .Subtract(rhs),
@@ -106,7 +113,7 @@ priv struct IntVector {
     priv valid: Option<[bool]> = .None,
 }
 
-priv fn IntVector.present(vector: IntVector, i: u64) -> bool {
+priv fn vector_present(vector: IntVector, i: u64) -> bool {
     if vector.valid is .Some(mask) { mask[i] } else { true }
 }
 
@@ -290,7 +297,7 @@ priv fn compact_vector(mut batch: IntBatch, rows: u64, predicates: [IntPredicate
                 kept = 0
                 for j in 0..candidates {
                     let i = batch.groups[j]
-                    if left.present(i) && right.present(i) {
+                    if vector_present(left, i) && vector_present(right, i) {
                         batch.groups[kept] = i
                         kept += 1
                     }
@@ -298,7 +305,7 @@ priv fn compact_vector(mut batch: IntBatch, rows: u64, predicates: [IntPredicate
             }
         } else {
             for i in 0..n {
-                if left.present(i) == predicate.invert {
+                if vector_present(left, i) == predicate.invert {
                     batch.groups[kept] = i
                     kept += 1
                 }
@@ -379,6 +386,7 @@ priv struct IntOutput {
 priv struct IntPlan {
     priv predicates: Vec<IntPredicate> = [],
     priv key: Option<IntProgram> = .None,
+    priv derived: Vec<DerivedKey> = [],
     priv outputs: Vec<IntOutput> = [],
     priv sums: Vec<VectorSum> = [],
     priv grouped: bool = false,
@@ -389,7 +397,7 @@ priv struct IntPlan {
 priv fn plan_vectors(
     nodes: [Expr], q: Query, schema: Batch, params: [Value], projection: [parquet.Projection] = [],
 ) -> Option<IntPlan> fails { Error } {
-    if q.having.is_some() || q.qualify.is_some() || q.groups.len() > 1 || modified_stars(nodes, q) { return .None }
+    if q.having.is_some() || q.qualify.is_some() || modified_stars(nodes, q) { return .None }
     if needs_group_order_binding(nodes, q) { return .None }
     for id in q.outer_keys { let _ = resolve_column(schema, nodes[id])? }
     for id in q.distinct_on { if nodes[id].kind == .Star { return .None } }
@@ -430,9 +438,14 @@ priv fn plan_vectors(
         Error.Bind(message) if q.receiver.is_some() => return .None
         error => fail move error
     }
-    if keys.len() > 1 { return .None }
+    let base: u64 = 0
+    if keys.len() > 1 {
+        let .Some((slot, programs)) = derived_keys(bound, keys, schema, params)? else { return .None }
+        base = slot
+        plan.derived = move programs
+    }
     if !keys.is_empty() {
-        plan.key = int_program(bound, keys[0], schema, params, projection)?
+        plan.key = int_program(bound, keys[base], schema, params, projection)?
         if plan.key.is_none() { return .None }
     }
     for item in items {
@@ -464,9 +477,13 @@ priv fn plan_vectors(
             }
             ty = agg.ty.clone()
             output.aggregate = .Some(move agg)
-        } else if keys.is_empty() || !same_expr(bound, id, keys[0]) {
-            return .None
-        } else { ty = infer(bound, id, schema, params)? }
+        } else {
+            let key = for i in 0..keys.len() {
+                if same_expr(bound, id, keys[i]) { break i }
+            } else { return .None }
+            if !plan.derived.is_empty() { plan.derived[key].outputs.push(plan.outputs.len()) }
+            ty = infer(bound, id, schema, params)?
+        }
         let precision: Option<u8> = if output.aggregate is .Some(agg) { agg.precision }
             else if ty is .Decimal { expr_precision(bound, id, schema, params)? } else { .None }
         plan.outputs.push(move output)
@@ -511,7 +528,7 @@ priv fn IntGroups.key(groups: IntGroups, id: u64) -> Option<i64> {
 
 priv fn index_vector(mut groups: IntGroups, keys: IntVector, mut ids: Vec<u64>) {
     for i in 0..keys.values.len() {
-        let id = if keys.present(i) { groups.intern(keys.values[i]) } else { groups.intern_null() }
+        let id = if vector_present(keys, i) { groups.intern(keys.values[i]) } else { groups.intern_null() }
         groups.counts[id] += 1
         ids[i] = id
     }
@@ -624,7 +641,7 @@ priv fn consume_vector(mut plan: IntPlan, mut groups: IntGroups, mut batch: IntB
         } else if !plan.grouped {
             let arg = evaluate_vector(plan.outputs[i].program, batch.input, batch.masks, n, mut batch.left)?
             for j in 0..n {
-                plan.result.columns[i].values.push(if arg.present(j) { vector_value(arg.values[j], plan.outputs[i].program.ty)? } else { .Null })
+                plan.result.columns[i].values.push(if vector_present(arg, j) { vector_value(arg.values[j], plan.outputs[i].program.ty)? } else { .Null })
             }
         }
     }
@@ -644,12 +661,15 @@ priv fn finish_vectors(mut plan: IntPlan, groups: IntGroups) fails { Error } {
                 }
                 plan.result.columns[i].values.push(finish_aggregate(state, agg)?)
             }
-        } else {
+        } else if plan.derived.is_empty() {
             for id in 0..groups.counts.len() {
                 let ty = plan.result.columns[i].ty
                 plan.result.columns[i].values.push(if groups.key(id) is .Some(key) { vector_value(key, ty)? } else { .Null })
             }
         }
+    }
+    if !plan.derived.is_empty() {
+        expand_group_keys(plan.derived, mut plan.result) { id => groups.key(id) }?
     }
 }
 
@@ -799,8 +819,9 @@ priv fn vector_query(nodes: [Expr], q: Query, params: [Value]) -> Option<Batch> 
 }
 
 /// Execute one integer SELECT over range, generate_series or repeat without a database.
-/// Supports projections, comparisons joined by AND, a single group key and
-/// COUNT, SUM, MIN, MAX or AVG. Other plans fail with Unsupported.
+/// Supports projections, comparisons joined by AND, COUNT, SUM, MIN, MAX
+/// or AVG. GROUP BY accepts one key, or a bare integer column together
+/// with integer expressions of that column. Other plans fail with Unsupported.
 /// At most `threads` workers reduce disjoint partitions. Integer totals
 /// remain exact across partitions. Projections run serially.
 pub fn query_parallel(sql: str, params: [Value], threads: u64) -> Batch needs { std.tasks.Tasks } fails { Error } {

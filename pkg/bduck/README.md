@@ -341,7 +341,7 @@ provide { std.sys.SystemFs, std.tasks.PoolTasks } {
 }
 ```
 
-Supported queries can combine comparisons, `IS NULL` and `IS NOT NULL` with `AND`, use one grouping key and compute `COUNT`, `SUM`, `AVG`, `MIN` and `MAX`. NULL keys form one group. Each aggregate skips its own NULL arguments, while `COUNT(*)` counts every matching row. Projections run serially.
+Supported queries can combine comparisons, `IS NULL` and `IS NOT NULL` with `AND` and compute `COUNT`, `SUM`, `AVG`, `MIN` and `MAX`. Group by one key, or group by an integer column and supported integer expressions of that column, as in `GROUP BY k, k - 1, k % 5`. The engine checks all grouping expressions for overflow, including ones absent from the output. NULL keys form one group. Each aggregate skips its own NULL arguments, while `COUNT(*)` counts every matching row. Projections run serially.
 
 Parquet vectors accept integer columns and `DECIMAL` columns stored as `INT32` or `INT64`. The engine retains exact coefficients for grouping and aggregation, including products such as `sum(price * quantity)` when each product has at most 18 digits of declared precision. Comparisons use the same scale on both sides. The engine can rescale a literal or parameter exactly. Wider decimals, other unsupported plans and requests to spill grouping return `Unsupported` from `query_parallel`. Use `query_params` for the full serial SQL subset.
 

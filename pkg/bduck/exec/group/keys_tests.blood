@@ -1,0 +1,81 @@
+namespace bduck
+
+test "integer group expressions preserve positions, aliases and checked intermediate values" {
+    for sql in [
+        "SELECT i,i-1,i-2,i-3,count(*) FROM range(-1050,1050) t(i) GROUP BY 1,2,3,4",
+        "SELECT i%3 AS k,i AS x,i*i AS square,count(*) FROM range(-70,70) t(i) GROUP BY k,x,square",
+        "SELECT i, i, count(*) FROM range(-70,70) t(i) GROUP BY i,i*0,i",
+        "SELECT count(*) FROM range(-70,70) t(i) GROUP BY i,i-1",
+        "SELECT i, i-i, sum(i) FROM range(0) t(i) GROUP BY ALL",
+    ] { check_vector_result(sql, [])? }
+    // Without a bare key these programs need not distinguish all inputs.
+    assert vector_result("SELECT count(*) FROM range(120) t(i) GROUP BY i%2,i%3", [])?.is_none()
+}
+
+test "derived Parquet groups merge nullable keys from multiple row groups in encounter order" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bduck-keys")?
+        defer dir.close_quiet()
+        let path = "${dir.path()}/keys.parquet"
+        std.sys.Fs.write(path, parallel_fixture()?)?
+        let db = Database.memory()
+        let _ = db.query_params("CREATE TEMP VIEW hits AS SELECT * FROM read_parquet(?)", [.Text(path.clone())])?
+        let _ = db.query("CREATE TABLE plain AS SELECT * FROM hits")?
+        let independent = "SELECT k,x,x%3 AS b,sum(k) FROM hits GROUP BY k,x,b ORDER BY k,x LIMIT 5"
+        let declined = try db.query_parallel(independent, [], 3)
+        assert declined is .Err(.Unsupported(_))
+        for sql in [
+            "SELECT k%2 AS b,k*3,k,count(*) AS n FROM hits GROUP BY b,2,k ORDER BY n DESC LIMIT 4",
+            "SELECT sum(k),x%3 AS b,x,x-x,count(*) FROM hits GROUP BY b,x,4 LIMIT 9",
+            "SELECT x AS a,x-x AS z,count(*) FROM hits GROUP BY a,z ORDER BY 3 DESC LIMIT 4",
+        ] {
+            let expected = db.query(sql.replace("hits", "plain"))?
+            check_vector_batch(db.query(sql)?, expected)?
+            check_vector_batch(db.query_parallel(sql, [], 3)?, expected)?
+            db.options = Options { group_rows: 1, scratch: dir.path().clone() }
+            check_vector_batch(db.query(sql)?, expected)?
+            db.options = Options {}
+        }
+    }
+}
+
+test "spilled integer keys retain aggregate inputs, casts and independent grouping columns" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            COPY (SELECT i, CASE WHEN i%4=0 THEN NULL ELSE i%13-5 END AS x FROM range(152) t(i))
+            TO '/keys.parquet'
+            """)?
+        for sql in [
+            "SELECT x, x*x AS square, count(DISTINCT i%3), sum(x*x) FROM '/keys.parquet' GROUP BY ALL ORDER BY 3 DESC LIMIT 5",
+            "SELECT x, x-1 AS y, first(i), last(i) FROM '/keys.parquet' GROUP BY x,y HAVING y>0 LIMIT 5",
+            "SELECT x, CAST(x AS INTEGER), count(*) FROM '/keys.parquet' GROUP BY 1,2 LIMIT 5",
+            "SELECT x, x+NULL, count(*) FROM '/keys.parquet' GROUP BY 1,2,NULL LIMIT 5",
+            "SELECT x, x+i, count(*) FROM '/keys.parquet' GROUP BY 1,2 LIMIT 5",
+            "SELECT x%2, x%3, count(*) FROM '/keys.parquet' GROUP BY 1,2 LIMIT 5",
+        ] { compare_group_paths(sql, 3)? }
+        assert std.sys.Fs.list("/")?.len() == 1
+    }
+}
+
+test "group key overflow survives projection, HAVING and LIMIT but excludes filtered rows" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("COPY (SELECT x FROM (VALUES (1),(1),(2147483647),(NULL)) t(x)) TO '/keys.parquet'")?
+        for size in [0u64, 1] {
+            db.options = Options { group_rows: size, scratch: "/" }
+            for clause in [
+                "GROUP BY x,x+1-1 ORDER BY x LIMIT 1",
+                "GROUP BY x,x+1-1 HAVING count(*)>1 LIMIT 2",
+                "GROUP BY x,x+1-1 LIMIT 0",
+                "GROUP BY x,CAST(x AS TINYINT) LIMIT 1",
+            ] {
+                let failed = try db.query("SELECT x,count(*) FROM '/keys.parquet' $clause")
+                assert failed is .Err(.Invalid(_))
+            }
+            let result = db.query("SELECT x,x+1-1,count(*) FROM '/keys.parquet' WHERE x<100 GROUP BY 1,2 LIMIT 3")?
+            assert result.rows == 1 && result.columns[1].values[0] is .Int(1) && result.columns[2].values[0] is .Int(2)
+            assert std.sys.Fs.list("/")?.len() == 1
+        }
+    }
+}

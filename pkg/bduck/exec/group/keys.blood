@@ -1,0 +1,54 @@
+namespace bduck
+
+priv struct DerivedKey {
+    priv program: IntProgram,
+    priv outputs: Vec<u64> = [],
+}
+
+// A bare integer column in GROUP BY distinguishes every unequal pair of
+// its values. Equal values (including two NULLs) determine identical values
+// for every pure integer program over that column and constants. Require
+// both directions: a computed key alone need not be injective.
+priv fn derived_keys(nodes: [Expr], keys: [u64], input: Batch, params: [Value])
+    -> Option<(u64, Vec<DerivedKey>)> fails { Error } {
+    if keys.len() < 2 { return .None }
+    let base = for i in 0..keys.len() {
+        if nodes[keys[i]].kind == .Column { break i }
+    } else { return .None }
+    let slot = nodes[keys[base]].args[0]
+    if !integer_cell(input.columns[slot].ty) { return .None }
+    let programs: Vec<DerivedKey> = Vec.with_capacity(keys.len())
+    for id in keys {
+        let .Some(program) = int_program(nodes, id, input, params, [], .Some(slot))? else { return .None }
+        programs.push(DerivedKey { program: move program })
+    }
+    .Some((base, move programs))
+}
+
+// Evaluate every key, even one absent from the SELECT list. This happens
+// after WHERE but before HAVING, ranking and LIMIT. Reusing the vector
+// evaluator preserves intermediate width checks and NULL propagation.
+priv fn expand_group_keys(keys: [DerivedKey], mut grouped: Batch, read: u64 -> Option<i64>) fails { Error } {
+    let n = std.num.min(grouped.rows, VECTOR_ROWS)
+    let input = [Vec.filled(n, 0i64)]
+    let masks = [Vec.filled(n, true)]
+    let scratch = IntScratch {}
+    let start: u64 = 0
+    while start < grouped.rows {
+        let rows = std.num.min(n, grouped.rows - start)
+        for i in 0..rows {
+            let value = read(start + i)
+            input[0][i] = value ?? 0
+            masks[0][i] = value.is_some()
+        }
+        for key in keys {
+            let values = evaluate_vector(key.program, input, masks, rows, mut scratch)?
+            for slot in key.outputs {
+                for i in 0..rows {
+                    grouped.columns[slot].values.push(if vector_present(values, i) { .Int(values.values[i]) } else { .Null })
+                }
+            }
+        }
+        start += rows
+    }
+}

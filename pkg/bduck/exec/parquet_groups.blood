@@ -50,10 +50,11 @@ priv fn GroupFields.reference(mut fields: GroupFields, mut nodes: Vec<Expr>, arg
     .Some(index)
 }
 
-priv fn group_fields(mut nodes: Vec<Expr>, mut plan: GroupPlan) -> GroupFields {
+priv fn group_fields(mut nodes: Vec<Expr>, mut plan: GroupPlan, base: Option<u64>) -> GroupFields {
     let fields = GroupFields {}
-    for id in plan.keys {
-        let slot = fields.slot(nodes, id)
+    for i in 0..plan.keys.len() {
+        if base is .Some(slot) && slot != i { continue }
+        let slot = fields.slot(nodes, plan.keys[i])
         fields.keys.push(slot)
     }
     for agg in mut plan.aggregates {
@@ -103,15 +104,23 @@ priv fn spill_group_inputs(
     if plan.keys.is_empty() || !sorted_aggregates(plan.aggregates) { return .None }
     let schema = group_schema(bound, plan, input, params)?
     let .Some(output) = group_output(bound, query, plan, schema, params)? else { return .None }
+    let base: Option<u64> = .None
+    let derived: Vec<DerivedKey> = []
+    if derived_keys(bound, plan.keys, input, params)? is .Some((slot, programs)) {
+        base = .Some(slot)
+        derived = move programs
+        for i in 0..derived.len() { derived[i].outputs.push(i) }
+    }
     // Joined slots include the right table and ON may still need raw keys.
     let columns = if join.is_none() { lower_lengths(mut bound, plan, file, q.filter) }
         else { parquet_columns(file) }
-    let fields = group_fields(mut bound, mut plan)
+    let fields = group_fields(mut bound, mut plan, base)
     // A bound source column has one physical type across all runs. Only
     // grouping columns may lead the sort, never an aggregate argument.
-    let prefix = for i in 0..plan.keys.len() {
-        let ty = schema.columns[i].ty
-        if bound[plan.keys[i]].kind == .Column && (integer_cell(ty) || ty is .UBigInt | .Text) {
+    let prefix = for i in 0..fields.keys.len() {
+        let key = base ?? i
+        let ty = schema.columns[key].ty
+        if bound[plan.keys[key]].kind == .Column && (integer_cell(ty) || ty is .UBigInt | .Text) {
             break Option.Some(fields.keys[i])
         }
     } else { Option.None }
@@ -126,7 +135,10 @@ priv fn spill_group_inputs(
             let rows = fields.rows(bound, q.filter, batch, params)?
             push_group_rows(mut runs, fd, move rows)?
         }?
-        let fold = GroupFold { grouped: empty_like(schema), keys: fields.keys.clone(), distinct: fields.distinct }
+        let fold = GroupFold {
+            grouped: empty_like(schema), keys: fields.keys.clone(), distinct: fields.distinct,
+            derived: std.mem.take(mut derived),
+        }
         visit_group_runs(move runs, fd) { input =>
             fold_group_rows(mut fold, bound, plan, params, input) { grouped, ordinals =>
                 emit_group_rows(mut output, grouped, ordinals, params)?
