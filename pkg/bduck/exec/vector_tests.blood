@@ -68,12 +68,14 @@ test "stored vectors project after column aliases and retain hidden ordering key
         let projected = "SELECT bucket AS k FROM events WHERE id > 2050 ORDER BY id DESC LIMIT 10"
         assert stored_scan(db, projected)? is .Projected
         check_vector_batch(db.query(projected)?, first.query(projected)?)?
+        let scalar = "SELECT i / 2 AS n FROM events e(label, i, k) WHERE k = 1 ORDER BY i LIMIT 5"
+        assert stored_scan(db, scalar)? is .Input
+        check_vector_batch(db.query(scalar)?, first.query(scalar)?)?
         for sql in [
-            "SELECT i / 2 AS n FROM events e(label, i, k) WHERE k = 1 ORDER BY i LIMIT 5",
             "SELECT k AS g, sum(i) FILTER (i > 0) FROM events e(label, i, k) GROUP BY g ORDER BY g",
             "SELECT bucket, sum(id) AS total FROM events GROUP BY bucket HAVING total > 0 ORDER BY total",
         ] {
-            assert stored_scan(db, sql)? is .Input
+            assert stored_scan(db, sql)? is .Projected
             check_vector_batch(db.query(sql)?, first.query(sql)?)?
         }
         assert db.tables.get("events")?.data is .Stored
@@ -85,7 +87,7 @@ test "stored vectors project after column aliases and retain hidden ordering key
     }
 }
 
-test "stored counts handle empty projections and decline nullable and filtered reductions" {
+test "stored counts handle empty projections, nullable inputs and filtered reductions" {
     provide { std.sys.MemFs } {
         let first = Database.open("/journal")?
         let _ = first.query("""
@@ -100,14 +102,14 @@ test "stored counts handle empty projections and decline nullable and filtered r
             "SELECT count(*) FROM events WHERE id > 1",
             "SELECT count(*) FROM empty_events",
             "SELECT count(*), sum(id) FROM empty_events",
+            "SELECT count(*), count(maybe), sum(maybe) FROM events",
+            "SELECT count(*) FILTER (WHERE id > 1), sum(id) FROM events",
+            "SELECT count(*) FROM events WHERE maybe > 0",
         ] {
             assert stored_scan(db, sql)? is .Projected
             check_vector_batch(db.query(sql)?, first.query(sql)?)?
         }
         for sql in [
-            "SELECT count(*), count(maybe), sum(maybe) FROM events",
-            "SELECT count(*) FILTER (WHERE id > 1), sum(id) FROM events",
-            "SELECT count(*) FROM events WHERE maybe > 0",
             "SELECT *, i + 1 AS n FROM numbers ORDER BY n DESC",
             "SELECT i, sum(j) OVER (ORDER BY i) AS running FROM numbers ORDER BY i",
         ] {

@@ -119,54 +119,95 @@ priv fn load_stored(bytes: [u8], stored: StoredLayout, names: [str], selection: 
         let batch = reader.read_batch(bytes, 0, .Some(.None)) catch { e => fail arrow_error(e) }
         return project_arrow(batch, names, selection)?
     }
+    let fields = arrow_columns(layout.schema(), 0)?
+    let (out, columns) = flat_projection(fields, names, names.is_empty())
+    let count = if selection is .Some(rows) { rows.len() } else { layout.num_rows() }
+    let views = flat_views(bytes, layout, columns)?
+    read_flat(mut out, views, 0, count, selection)?
+    move out
+}
+
+// Resolve physical slots once. The SQL names may include table aliases.
+priv fn flat_projection(fields: Batch, names: [str], all: bool) -> (Batch, Vec<u64>) {
     let selected = projected_names(names)
-    let out = Batch { rows: if selection is .Some(rows) { rows.len() } else { layout.num_rows() } }
-    for i in 0..layout.num_columns() {
+    let out = Batch {}
+    let slots: Vec<u64> = []
+    for i in 0..fields.columns.len() {
+        let column: view Column = fields.columns[i]
+        if !all && !selected.contains(std.text.ascii_lower_str(column.name)) { continue }
+        slots.push(i)
+        out.columns.push(column.to_owned())
+    }
+    (move out, move slots)
+}
+
+priv enum FlatView {
+    Null,
+    Bool(arrow.BoolView),
+    Binary(arrow.BinaryView),
+    Fixed(arrow.FixedSizeBinaryView),
+    Primitive(arrow.PrimitiveView, ArrowEncoding),
+}
+
+// Each view validates its full backing span, including the offsets of
+// every variable-length value. Borrow it once for the entire scan.
+priv fn flat_views(bytes: [u8], layout: arrow.BatchLayout, columns: [u64])
+    -> Vec<FlatView> from { bytes } fails { Error } {
+    let views: Vec<FlatView> = Vec.with_capacity(columns.len())
+    for c in 0..columns.len() {
+        let i = columns[c]
         let field: view arrow.Field = layout.schema().fields[i]
-        if !names.is_empty() && !selected.contains(std.text.ascii_lower_str(field.name)) { continue }
-        let (ty, precision) = arrow_field_type(field)?
-        let values: Vec<Value> = Vec.with_capacity(out.rows)
-        match ty {
-            .List | .Struct | .Map => fail .Invalid("Unexpected nested column in flat Arrow layout"),
+        let data: FlatView = match field.data_type {
+            .List | .FixedSizeList | .Struct | .Map => fail .Invalid("Unexpected nested column in flat Arrow layout"),
+            .Null => .Null,
+            .Boolean => .Bool(layout.bool_view(bytes, i) catch { e => fail arrow_error(e) }),
+            .Utf8 | .LargeUtf8 | .Binary => .Binary(layout.binary_view(bytes, i) catch { e => fail arrow_error(e) }),
+            .FixedSizeBinary =>
+                .Fixed(layout.fixed_size_binary_view(bytes, i) catch { e => fail arrow_error(e) }),
+            _ => .Primitive(layout.primitive_view(bytes, i) catch { e => fail arrow_error(e) }, temporal_encoding(field)),
+        }
+        views.push(move data)
+    }
+    move views
+}
+
+// The optional selection indexes physical rows in the original layout.
+// Reuse column buffers when a reduction consumes successive ranges.
+priv fn read_flat(mut out: Batch, views: [FlatView], start: u64, count: u64, selection: Option<[u64]>) fails { Error } {
+    out.rows = count
+    for c in 0..views.len() {
+        let ty = out.columns[c].ty
+        let values = std.mem.take(mut out.columns[c].values)
+        values.clear()
+        values.reserve(count)
+        match views[c] {
             .Null => for _ in 0..out.rows { values.push(.Null) },
-            .Bool => {
-                let bits = layout.bool_view(bytes, i) catch { e => fail arrow_error(e) }
+            .Bool(bits) => {
                 for pos in 0..out.rows {
-                    let row = if selection is .Some(rows) { rows[pos] } else { pos }
+                    let row = if selection is .Some(rows) { rows[start + pos] } else { start + pos }
                     values.push(if bits.is_valid(row) { Value.Bool(bits.value(row)) } else { Value.Null })
                 }
             },
-            .Text | .NoCaseText | .Blob => {
-                let data = layout.binary_view(bytes, i) catch { e => fail arrow_error(e) }
+            .Binary(data) => {
                 for pos in 0..out.rows {
-                    let row = if selection is .Some(rows) { rows[pos] } else { pos }
+                    let row = if selection is .Some(rows) { rows[start + pos] } else { start + pos }
                     if !data.is_valid(row) { values.push(.Null); continue }
                     if ty == .Blob { values.push(.Blob(data.bytes_at(row).to_vec())); continue }
                     let s = std.text.from_utf8_slice(data.bytes_at(row)) catch { e => fail .Invalid("Invalid stored UTF-8") }
                     values.push(.Text(move s))
                 }
             },
-            .HugeInt | .UHugeInt | .Interval => {
-                let data = layout.fixed_size_binary_view(bytes, i) catch { e => fail arrow_error(e) }
+            .Fixed(data) => {
                 for pos in 0..out.rows {
-                    let row = if selection is .Some(rows) { rows[pos] } else { pos }
-                    values.push(if data.nulls().is_valid(row) { arrow_fixed16(ty, data.bytes_at(row))? } else { Value.Null })
-                }
-            },
-            .Decimal(scale) if field.data_type is .FixedSizeBinary => {
-                let data = layout.fixed_size_binary_view(bytes, i) catch { e => fail arrow_error(e) }
-                for pos in 0..out.rows {
-                    let row = if selection is .Some(rows) { rows[pos] } else { pos }
+                    let row = if selection is .Some(rows) { rows[start + pos] } else { start + pos }
                     if !data.nulls().is_valid(row) { values.push(.Null); continue }
-                    values.push(.Decimal(compact_decimal(data.bytes_at(row), scale)?))
+                    if ty is .Decimal(scale) { values.push(.Decimal(compact_decimal(data.bytes_at(row), scale)?)) }
+                    else { values.push(arrow_fixed16(ty, data.bytes_at(row))?) }
                 }
             },
-            .TinyInt | .SmallInt | .Integer | .Int | .UTinyInt | .USmallInt | .UInteger | .UBigInt |
-                .Float | .Real | .Decimal | .Temporal => {
-                let data = layout.primitive_view(bytes, i) catch { e => fail arrow_error(e) }
-                let encoding = temporal_encoding(field)
+            .Primitive(data, encoding) => {
                 for pos in 0..out.rows {
-                    let row = if selection is .Some(rows) { rows[pos] } else { pos }
+                    let row = if selection is .Some(rows) { rows[start + pos] } else { start + pos }
                     if !data.is_valid(row) { values.push(.Null); continue }
                     if ty == .Float { values.push(.Real(data.f32_at(row).to_f64())) }
                     else if ty == .Real { values.push(.Real(data.f64_at(row))) }
@@ -179,7 +220,6 @@ priv fn load_stored(bytes: [u8], stored: StoredLayout, names: [str], selection: 
                 }
             },
         }
-        out.columns.push(Column { name: field.name.clone(), ty, precision, values: move values })
+        out.columns[c].values = move values
     }
-    out
 }

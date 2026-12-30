@@ -294,16 +294,20 @@ priv fn scan_table(
         let bytes = db.snapshot.view_of()[at..at + len]
         let fields = arrow_columns(layout.schema(), 0)?
         qualify(mut fields, qualifier, source.columns)?
-        if allow_vectors(q, db.options) && vector_stored(nodes, q, params, bytes, layout, fields, scan)? is .Some(result) {
+        let vectors = allow_vectors(q, db.options)
+        let (input, slots) = flat_projection(fields, scan.names, scan.all)
+        if vectors && vector_stored(nodes, q, params, bytes, layout, input, slots)? is .Some(result) {
             return .Projected(move result)
         }
+        let selection = StoredSelection {}
         if source.columns.is_empty() && q.receiver.is_none() && q.filter is .Some(id) {
-            let selection = StoredSelection {}
             let _ = prune_stored(nodes, id, params, fields, bytes, layout, mut selection)?
-            if selection.filtered {
-                return .Input(load_stored(bytes, stored, scan.names, .Some(selection.rows.view_of()))?)
-            }
         }
+        let rows: Option<[u64]> = if selection.filtered { .Some(selection.rows.view_of()) } else { .None }
+        if vectors && reduce_stored(nodes, q, params, bytes, layout, move input, slots, rows, db.options)? is .Some(result) {
+            return .Projected(move result)
+        }
+        if selection.filtered { return .Input(load_stored(bytes, stored, scan.names, rows)?) }
     }
     if !source.columns.is_empty() {
         scan.all = true

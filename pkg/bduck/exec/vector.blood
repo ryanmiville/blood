@@ -918,22 +918,17 @@ priv fn vector_inputs(columns: u64, lanes: u64) -> Vec<Vec<i64>> {
 /// Borrow the projected Arrow columns from a validated journal snapshot.
 /// Only the current vector is copied into writable lanes for compaction.
 priv fn vector_stored(
-    nodes: [Expr], q: Query, params: [Value], bytes: [u8], layout: arrow.BatchLayout, fields: Batch, scan: Scan,
+    nodes: [Expr], q: Query, params: [Value], bytes: [u8], layout: arrow.BatchLayout, schema: Batch, slots: [u64],
 ) -> Option<Batch> fails { Error } {
     if !supports_vector_scan(nodes, q) { return .None }
-    let selected = projected_names(scan.names)
-    let schema = Batch {}
     let columns: Vec<arrow.PrimitiveView> = []
-    for i in 0..fields.columns.len() {
-        let column: view Column = fields.columns[i]
-        if !scan.all && !selected.contains(std.text.ascii_lower_str(column.name)) { continue }
+    for i in slots {
         if !(layout.schema().fields[i].data_type is .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32) {
             return .None
         }
         let data = layout.primitive_view(bytes, i) catch { e => fail arrow_error(e) }
         if data.null_count() != 0 { return .None }
         columns.push(data)
-        schema.columns.push(column.to_owned())
     }
     // The general path owns binding errors, including aliases in expressions
     // that the integer kernels cannot evaluate.

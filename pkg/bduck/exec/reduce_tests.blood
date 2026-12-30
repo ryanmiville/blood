@@ -1,5 +1,35 @@
 namespace bduck
 
+test "stored reductions reuse vectors across pruned selections and a short last batch" {
+    provide { std.sys.MemFs } {
+        let original = Database.open("/sales")?
+        let _ = original.query("""
+            CREATE TABLE sales AS SELECT i AS id, (i%7)::INTEGER AS k,
+                CASE WHEN i%4=0 THEN 'west' ELSE 'east' END AS area,
+                CASE WHEN i%11=0 THEN NULL ELSE (i%501)::DECIMAL(10,2) END AS amount,
+                i%3=0 AS paid, (i%9)::DOUBLE AS rate, (i%5)::HUGEINT AS wide,
+                CASE WHEN i%2=0 THEN 'a'::BLOB ELSE 'b'::BLOB END AS payload
+            FROM range(8241) t(i)
+            """)?
+        let db = Database.open("/sales")?
+        for sql in [
+            "SELECT area, k, count(*), sum(amount), avg(amount), min(wide), max(rate) FROM sales GROUP BY ALL ORDER BY ALL",
+            "SELECT k, sum(amount) FILTER (WHERE paid), count(DISTINCT amount) FROM sales WHERE area='east' GROUP BY k ORDER BY k",
+            "SELECT k, count(DISTINCT area), sum(wide), count(*) FROM sales WHERE area='west' GROUP BY k ORDER BY k",
+            "SELECT payload, count(*), max(amount), min(id) FROM sales GROUP BY payload ORDER BY payload",
+            "SELECT sum(amount), count(*), avg(rate) FROM sales WHERE area='absent'",
+            "SELECT i, sum(a) AS total FROM sales s(unused,i,region,a) GROUP BY i HAVING total > 0 ORDER BY i",
+            "SELECT count(*) FILTER (WHERE id > 8000), count(DISTINCT k), sum(amount) FROM sales",
+        ] {
+            assert stored_scan(db, sql)? is .Projected
+            check_vector_batch(db.query(sql)?, original.query(sql)?)?
+        }
+        assert stored_scan(db, "SELECT list(id ORDER BY id) FROM sales")? is .Input
+        assert stored_scan(db, "SELECT sum(rowid) FROM sales")? is .Input
+        assert db.tables.get("sales")?.data is .Stored
+    }
+}
+
 priv fn reduction_file() -> Vec<u8> fails { parquet.Writer.Error } {
     let writer = parquet.Writer.new([
         parquet.Field { name: "amount", column_type: .Decimal64 { precision: 18, scale: 2 }, nullable: true },

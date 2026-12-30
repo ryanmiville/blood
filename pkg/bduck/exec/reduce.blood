@@ -249,7 +249,7 @@ priv fn group_scan(nodes: [Expr], plan: GroupPlan, input: Batch, params: [Value]
     scan
 }
 
-priv struct ParquetReduction {
+priv struct BoundReduction {
     priv bound: Vec<Expr>,
     priv query: Query,
     priv plan: GroupPlan,
@@ -258,7 +258,7 @@ priv struct ParquetReduction {
 // Bind once against the operator's logical schema, before lowering file
 // columns or feeding joined vectors into the same group accumulators.
 priv fn prepare_reduction(nodes: [Expr], q: Query, params: [Value], schema: Batch, allow_distinct: bool = true)
-    -> Option<ParquetReduction> fails { Error } {
+    -> Option<BoundReduction> fails { Error } {
     if needs_group_order_binding(nodes, q) || modified_stars(nodes, q) { return .None }
     if !needs_grouping(nodes, q) ||
         q.receiver.is_some() || !q.subqueries.is_empty() || q.qualify.is_some() || query_has_window(nodes, q) {
@@ -285,7 +285,29 @@ priv fn prepare_reduction(nodes: [Expr], q: Query, params: [Value], schema: Batc
         if agg.distinct && (!allow_distinct || agg.kind != .Count) { return .None }
         if agg.kind is .StringAgg | .Quantile | .List { return .None }
     }
-    .Some(ParquetReduction { bound: move bound, query: move query, plan: move plan })
+    .Some(BoundReduction { bound: move bound, query: move query, plan: move plan })
+}
+
+// Read only the projected fields of a flat native table. The accumulators
+// retain their state across vectors, including the final short vector.
+priv fn reduce_stored(
+    nodes: [Expr], q: Query, params: [Value], bytes: [u8], layout: arrow.BatchLayout,
+    move input: Batch, slots: [u64], selection: Option<[u64]>, options: Options,
+) -> Option<Batch> fails { Error } {
+    let candidate = prepare_reduction(nodes, q, params, input, options.group_rows == 0)?
+    let .Some(BoundReduction { bound, query, plan }) = move candidate else { return .None }
+    let scan = group_scan(bound, plan, input, params)?
+    let views = flat_views(bytes, layout, slots)?
+    let count = if selection is .Some(rows) { rows.len() } else { layout.num_rows() }
+    let start: u64 = 0
+    while start < count {
+        let n = std.num.min(VECTOR_ROWS, count - start)
+        read_flat(mut input, views, start, n, selection)?
+        consume_groups(mut scan, bound, plan, q.filter, input, params)?
+        start += n
+    }
+    let grouped = finish_groups(move scan, plan)?
+    .Some(project_groups(mut bound, plan, query, move grouped, params)?)
 }
 
 // A scan has one state per group, including a single implicit group for
@@ -297,7 +319,7 @@ priv fn reduce_parquet(
 ) -> Option<Batch> fails { Error, E } {
     if q.sources.len() != 1 || !allow_vectors(q, options) { return .None }
     let reduction = prepare_reduction(nodes, q, params, file.schema, options.group_rows == 0)?
-    let .Some(ParquetReduction { bound, query, plan }) = move reduction else { return .None }
+    let .Some(BoundReduction { bound, query, plan }) = move reduction else { return .None }
     let scan = group_scan(bound, plan, file.schema, params)?
     let columns = lower_lengths(mut bound, plan, file, q.filter)
     visit_parquet(file, { rg => read_group(rg, columns)? }) { input =>
