@@ -1,0 +1,149 @@
+namespace bduck
+
+@derive(Copy, Eq)
+priv enum ListLambda { Transform, Filter, Reduce }
+
+priv fn list_lambda(name: str) -> Option<ListLambda> {
+    match name {
+        "list_transform" | "array_transform" | "list_apply" | "array_apply" | "apply" => .Some(.Transform),
+        "list_filter" | "array_filter" | "filter" => .Some(.Filter),
+        "list_reduce" | "array_reduce" | "reduce" => .Some(.Reduce),
+        _ => .None,
+    }
+}
+
+priv struct LambdaPlan {
+    priv source: u64,
+    priv initial: Option<u64>,
+    priv body: u64,
+    priv frame: Batch,
+    priv ty: Type,
+    priv precision: Option<u8> = .None,
+}
+
+// DuckDB keeps argument labels in the output name. The scalar list
+// functions still take the argument values in their written order.
+priv fn lambda_argument(nodes: [Expr], id: u64) -> u64 {
+    if named_argument(nodes[id]) { nodes[id].args[0] } else { id }
+}
+
+priv fn lambda_slot(param: Expr, move ty: Type, precision: Option<u8> = .None) -> Column {
+    Column { name: "", qualifier: param.name.clone(), hidden: true, ty: move ty, precision, values: [.Null] }
+}
+
+// An anonymous hidden column cannot match a SQL identifier. Resolve from
+// the inside out after macro expansion, which can introduce nested scopes.
+priv fn lambda_index(input: Batch, name: str) -> u64 fails { Error } {
+    for i in 0..input.columns.len() {
+        let slot = input.columns.len() - 1 - i
+        let column: view Column = input.columns[slot]
+        if !column.hidden || !column.name.is_empty() { break }
+        if std.text.eq_ignore_ascii_case(column.qualifier, name) { return slot }
+    }
+    fail .Bind("Lambda variable '$name' outside its scope")
+}
+
+// Captures keep their existing column slots. The innermost lambda's
+// parameters occupy the last columns, including an optional BIGINT index.
+priv fn plan_list_lambda(call: ListLambda, nodes: [Expr], expr: Expr, input: Batch, params: [Value])
+    -> LambdaPlan fails { Error } {
+    let reduce = call == .Reduce
+    if expr.args.len() != 2 && !(reduce && expr.args.len() == 3) {
+        fail .Bind("Invalid number of arguments for '${expr.name}'")
+    }
+    let lambda: view Expr = nodes[lambda_argument(nodes, expr.args[1])]
+    if lambda.kind != .Lambda { fail .Bind("${expr.name} requires a lambda as its second argument") }
+    let n = lambda.args.len() - 1
+    let required: u64 = if reduce { 2 } else { 1 }
+    if n < required || n > required + 1 { fail .Bind("Invalid lambda parameter count for '${expr.name}'") }
+    let body = lambda.args[n]
+    let source = lambda_argument(nodes, expr.args[0])
+    let initial: Option<u64> = if expr.args.len() == 3 { .Some(lambda_argument(nodes, expr.args[2])) } else { .None }
+    let ty = infer(nodes, source, input, params)?
+    let (element, digits) = match ty {
+        .List(ty) => (ty.element().to_owned(), ty.precision()),
+        .Null => (Type.Null, Option.None<u8>),
+        _ => fail .Bind("${expr.name} requires a LIST or ARRAY"),
+    }
+    let frame = empty_like(input)
+    let base = frame.columns.len()
+    if reduce {
+        let (seed, precision) = if initial is .Some(id) { infer_info(nodes, id, input, params)? }
+            else { (element.clone(), digits) }
+        frame.columns.push(lambda_slot(nodes[lambda.args[0]], move seed, precision))
+    }
+    frame.columns.push(lambda_slot(nodes[lambda.args[required - 1]], element.clone(), digits))
+    if n > required { frame.columns.push(lambda_slot(nodes[lambda.args[required]], .Int)) }
+    let (result, precision) = infer_info(nodes, body, frame, params)?
+    if ty == .Null { return LambdaPlan { source, initial, body, frame: move frame, ty: .Null } }
+    if reduce {
+        let seed: view Column = frame.columns[base]
+        check_nested_mix(seed.ty, result)?
+        let (accumulator, width) = combined_type(seed.ty, seed.precision, result, precision)
+        frame.columns[base].ty = accumulator.clone()
+        frame.columns[base].precision = width
+        return LambdaPlan { source, initial, body, frame: move frame, ty: move accumulator, precision: width }
+    }
+    let list = if call == .Filter { ListType.new(element, digits)? } else { ListType.new(result, precision)? }
+    LambdaPlan { source, initial, body, frame: move frame, ty: .List(move list) }
+}
+
+priv fn eval_list_lambda(call: ListLambda, nodes: [Expr], expr: Expr, input: Batch, row: u64, params: [Value])
+    -> Value fails { Error } {
+    let plan = plan_list_lambda(call, nodes, expr, input, params)?
+    let value = eval(nodes, plan.source, input, row, params)?
+    if value is .Null { return .Null }
+    let .List(list) = move value else { fail .Invalid("Expected a list input") }
+    let data = list.data.take()
+    let base = input.columns.len()
+    let reduce = call == .Reduce
+    let slot = if reduce { base + 1 } else { base }
+    let indexed = plan.frame.columns.len() > slot + 1
+    let out = Value.Null
+    if reduce {
+        if plan.initial is .Some(id) {
+            let initial = eval(nodes, id, input, row, params)?
+            out = cast_result(initial, plan.ty, plan.precision)?
+        } else if data.values.is_empty() {
+            fail .Invalid("Cannot perform list_reduce on an empty input list")
+        }
+    } else if plan.ty is .List(ty) { out = .List(ListValue.new(ty, [])?) }
+    // Materialize one captured row per invocation, never one copy per
+    // element. A nested lambda inherits the enclosing frame's current row.
+    let captures = references_column(nodes, plan.body)
+    let remaining = check_batch_size(1, plan.frame.columns.len())?
+    for i in 0..base {
+        let column: view Column = input.columns[i]
+        if (captures || (column.hidden && column.name.is_empty())) && row < column.values.len() {
+            charge_element(mut remaining, column.values[row])?
+            plan.frame.columns[i].values.push(column.values[row].clone())
+        }
+    }
+    plan.frame.rows = 1
+    let index: i64 = 0
+    for element in move data.values {
+        index += 1
+        if reduce && index == 1 && plan.initial.is_none() {
+            out = cast_result(element, plan.ty, plan.precision)?
+            continue
+        }
+        let available = remaining
+        charge_element(mut available, element)?
+        if reduce {
+            charge_element(mut available, out)?
+            plan.frame.columns[base].values[0] = std.mem.replace(mut out, Value.Null)
+        }
+        plan.frame.columns[slot].values[0] = move element
+        if indexed { plan.frame.columns[slot + 1].values[0] = .Int(index) }
+        let result = project_value(nodes, plan.body, plan.frame, 0, params, mut available)?
+        if reduce { out = cast_result(result, plan.ty, plan.precision)? }
+        else {
+            let .List(output) = move out else { fail .Invalid("Expected a list result") }
+            if call == .Filter {
+                if truth(result)? { push_list_element(mut output, plan.frame.columns[slot].values[0].clone())? }
+            } else { push_list_element(mut output, move result)? }
+            out = .List(move output)
+        }
+    }
+    move out
+}

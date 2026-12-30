@@ -387,6 +387,7 @@ priv fn starts_subquery(p: Parser) -> bool {
 // The parser records the exact nodes to replace, so no SQL function name,
 // including a quoted one, can impersonate a subquery.
 priv fn parse_subquery(mut p: Parser, kind: Quantifier, move args: Vec<u64>, op: str = "") -> u64 fails { Error } {
+    if !p.lambda_names.is_empty() { fail .Bind("Subqueries in lambda expressions are not supported") }
     if p.subqueries.is_empty() { fail .Unsupported("Subqueries require a SELECT or VALUES context") }
     let level = p.subqueries.len() - 1
     let query = parse_query(mut p)?
@@ -407,10 +408,35 @@ priv fn parse_subquery(mut p: Parser, kind: Quantifier, move args: Vec<u64>, op:
     node
 }
 
+// Store declarations followed by the body in the expression arena. Only
+// local references become variables. Captures bind like any other column.
+priv fn parse_lambda(mut p: Parser) -> u64 fails { Error } {
+    let base = p.lambda_names.len()
+    defer p.lambda_names.truncate(base)
+    let args: Vec<u64> = []
+    loop {
+        let name = field_identifier(mut p, true)?
+        for i in base..p.lambda_names.len() {
+            if std.text.eq_ignore_ascii_case(p.lambda_names[i], name) { fail .Bind("Duplicate lambda parameter '$name'") }
+        }
+        if args.len() == 3 { fail .Bind("Expected at most three lambda parameters") }
+        p.lambda_names.push(name.clone())
+        args.push(append_expr(mut p, Expr { kind: .Variable, name: move name })?)
+        if !eat(mut p, ",") { break }
+    }
+    expect(mut p, ":")?
+    args.push(parse_expr(mut p)?)
+    append_expr(mut p, Expr { kind: .Lambda, args: move args })?
+}
+
 priv fn parse_atom(mut p: Parser) -> u64 fails { Error } {
     if p.at == p.tokens.len() { fail .Syntax("expected expression at end of SQL") }
     let kind = p.tokens[p.at].kind
     let word = peek(p)
+    if word == "lambda" && peek(p, 2) is ":" | "," {
+        p.at += 1
+        return parse_lambda(mut p)?
+    }
     if eat(mut p, "default") { return append_expr(mut p, Expr { kind: .Default })? }
     if eat(mut p, "{") { return parse_struct_pack(mut p, true)? }
     if word == "map" && peek(p, 1) == "{" {
@@ -543,6 +569,11 @@ priv fn parse_atom(mut p: Parser) -> u64 fails { Error } {
     }
     let name = identifier(mut p)?
     if eat(mut p, "(") { return parse_call(mut p, std.text.ascii_lower_str(name))? }
+    for local in p.lambda_names {
+        if std.text.eq_ignore_ascii_case(name, local) {
+            return append_expr(mut p, Expr { kind: .Variable, name: move name })?
+        }
+    }
     // A CHECK can name only local columns. In a path s.x, renaming s
     // should leave the field name x untouched.
     if p.track_columns { p.column_tokens.push(p.at - 1) }

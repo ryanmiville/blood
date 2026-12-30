@@ -20,6 +20,7 @@ priv fn column_index(input: Batch, qualifier: str, name: str) -> u64 fails { Err
 }
 
 priv fn resolve_column(input: Batch, expr: Expr) -> u64 fails { Error } {
+    if expr.kind == .Variable { return lambda_index(input, expr.name)? }
     if expr.args.is_empty() { return column_index(input, expr.qualifier, expr.name)? }
     let i = expr.args[0]
     if i >= input.columns.len() { fail .Bind("Column index $i is out of range") }
@@ -358,7 +359,8 @@ priv fn infer_info(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> (Ty
             if expr.value is .Int(n) && integer_fits(n, .Integer) { return (.Integer, .None) }
             (type_of(expr.value), expr.precision)
         },
-        .Column => {
+        .Lambda => fail .Bind("Expected a list function accepting a lambda"),
+        .Column | .Variable => {
             let col: view Column = input.columns[resolve_column(input, expr)?]
             (col.ty.clone(), col.precision)
         },
@@ -399,6 +401,10 @@ priv fn infer_info(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> (Ty
 
 priv fn call_info(nodes: [Expr], expr: Expr, input: Batch, params: [Value]) -> (Type, Option<u8>) fails { Error } {
     check_scalar_call(expr)?
+    if list_lambda(expr.name) is .Some(call) {
+        let plan = plan_list_lambda(call, nodes, expr, input, params)?
+        return (move plan.ty, plan.precision)
+    }
     if list_reducer(expr.name) is .Some(call) {
         let .Some(plan) = plan_list_reduction(call, nodes, expr, input, params)? else { return (.Null, .None) }
         return (move plan.agg.ty, plan.agg.precision)
@@ -948,6 +954,7 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
     let expr: view Expr = nodes[id]
     if expr.probe is .Some(probe) { return probe_value(probe.view(), nodes, expr, input, row, params)? }
     check_scalar_call(expr)?
+    if list_lambda(expr.name) is .Some(call) { return eval_list_lambda(call, nodes, expr, input, row, params)? }
     if expr.compiled_regex is .Some(compiled) {
         let source: view Expr = nodes[expr.args[0]]
         if source.kind == .Column {
@@ -1149,7 +1156,8 @@ priv fn eval(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value]) ->
     match expr.kind {
         .Default => fail .Bind("DEFAULT must be a complete INSERT value or UPDATE assignment"),
         .Literal => expr.value.clone(),
-        .Column => {
+        .Lambda => fail .Bind("Expected a list function accepting a lambda"),
+        .Column | .Variable => {
             let index = row_column(input, expr, row)?
             input.columns[index].values[row].clone()
         },

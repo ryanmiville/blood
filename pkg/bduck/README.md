@@ -173,6 +173,16 @@ let result = db.query_params("SELECT ?[2]", [.List(move point)])?
 
 Native tables retain list types and dimensions through checkpoint and reopen. Arrow exports use List and FixedSizeList. Imports also accept LargeList. Nested tables decode Arrow buffers during validation and read. Flat tables keep their existing layout. Native list defaults use a checked, single-cell Arrow stream capped at 64 MiB. Older readers reject tables with nested fields. Parquet export stores LIST and ARRAY as standard variable-length LIST. Array lengths in the schema are lost. DuckDB storage 69 preserves LIST and fixed ARRAY dimensions.
 
+Use `list_transform`, `list_filter` and `list_reduce` with a lambda to process a list or fixed array. An optional last parameter receives the one-based position. A lambda can read surrounding columns, bound parameters and outer lambda values. Its own parameters take precedence over unqualified outer names.
+
+```sql
+SELECT list_transform([10,20], lambda x,i: x+i),
+       list_filter([1,NULL,3], lambda x: x>1),
+       list_reduce([1,2,3], lambda acc,x: acc+x, 0);
+```
+
+These return `[11, 22]`, `[3]` and `6`. A NULL list yields NULL. Reducing an empty list requires an initial value. Subqueries inside a lambda, lambdas in `CHECK` constraints and the legacy arrow form are unsupported.
+
 ## Named structs
 
 A `STRUCT` combines named fields of different types in one value. The field order follows the declaration. SQL lookup ignores ASCII case. The field names retain their original spelling. A NULL struct and a struct whose fields are all NULL are distinct.
