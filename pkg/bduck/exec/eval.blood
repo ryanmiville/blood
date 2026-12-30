@@ -141,14 +141,14 @@ priv fn binary_type(op: str, left: Type, right: Type) -> Type fails { Error } {
     if bitwise_operator(op) { return bitwise_type(op, left, right)? }
     if op == "+" && (left is .List || right is .List) { return concat_list_type(left, right)? }
     if (op == "+" || op == "-") && (left is .Temporal || right is .Temporal) ||
-        is_arithmetic(op) && (left == .Interval || right == .Interval) {
+        is_arithmetic(op) && (left is .Interval || right is .Interval) {
         return date_operation_type(op, left, right)?
     }
     match op {
         "^" => scalar_type("pow", [left.clone(), right.clone()])?,
         "+" | "-" | "*" | "/" | "//" | "%" => {
             let ty = arithmetic_type(numeric_type(op, left)?, numeric_type(op, right)?)
-            if ty == .Float { return .Float }
+            if ty is .Float { return .Float }
             if op == "/" || (op == "//" && ty is .Decimal) { return .Real }
             if ty is .Null { return .Int }
             if op == "%" {
@@ -164,9 +164,9 @@ priv fn binary_type(op: str, left: Type, right: Type) -> Type fails { Error } {
             ty
         },
         "||" => {
-            if left == .Null || right == .Null { return .Null }
+            if left is .Null || right is .Null { return .Null }
             if left is .List || right is .List { return concat_list_type(left, right)? }
-            if left == .Blob && right == .Blob { .Blob } else { .Text }
+            if left is .Blob && right is .Blob { .Blob } else { .Text }
         },
         "like" | "ilike" => {
             if !(left is .Null | .Text) || !(right is .Null | .Text) { fail .Bind("LIKE requires text arguments") }
@@ -196,30 +196,30 @@ priv fn include_result(mut types: ResultTypes, nodes: [Expr], id: u64, ty: Type,
     // accumulated type is concrete even if both inputs were literals.
     types.number = if first && number { .Some(id) } else { .None }
     types.inputs += 1
-    if ty == .Null { return }
+    if ty is .Null { return }
     let expr: view Expr = nodes[id]
-    let literal = ty == .Text && (expr.kind is .Literal | .Param)
+    let literal = ty is .Text && (expr.kind is .Literal | .Param)
     if types.ty is .List || ty is .List {
         if types.ty is .List && literal { return }
-        if !(types.ty == .Text && types.flexible) { check_list_pair(types.ty, ty)? }
+        if !(types.ty is .Text && types.flexible) { check_list_pair(types.ty, ty)? }
         types.ty = common_type(types.ty, ty)
-    } else if types.ty == .Bool || ty == .Bool {
-        if types.ty == .Bool && literal { return }
-        if ty == .Bool && types.ty == .Text && types.flexible { types.ty = .Bool }
-        else if types.ty == .Null || integral_type(ty) { types.ty = ty.clone() }
+    } else if types.ty is .Bool || ty is .Bool {
+        if types.ty is .Bool && literal { return }
+        if ty is .Bool && types.ty is .Text && types.flexible { types.ty = .Bool }
+        else if types.ty is .Null || integral_type(ty) { types.ty = ty.clone() }
         else if !integral_type(types.ty) && types.ty != ty {
             fail .Bind("Combining BOOLEAN and other non-integer types requires an explicit cast")
         }
-    } else if types.ty == .Blob || ty == .Blob {
-        if types.ty == .Blob && literal { return }
+    } else if types.ty is .Blob || ty is .Blob {
+        if types.ty is .Blob && literal { return }
         // A single untyped string can adopt BLOB. A prior pair of
         // strings or a string and NULL has already resolved to VARCHAR.
-        if ty != .Blob || !(types.ty is .Null | .Blob || (types.ty == .Text && types.flexible && types.inputs == 2)) {
+        if !(ty is .Blob) || !(types.ty is .Null | .Blob || (types.ty is .Text && types.flexible && types.inputs == 2)) {
             fail .Bind("Combining BLOB and other types requires an explicit cast")
         }
         types.ty = .Blob
-    } else if types.ty == .Interval {
-        if !literal && ty != .Interval { fail .Bind("Combining INTERVAL with another type requires an explicit cast") }
+    } else if types.ty is .Interval {
+        if !literal && !(ty is .Interval) { fail .Bind("Combining INTERVAL with another type requires an explicit cast") }
     } else if types.ty is .Temporal(a) {
         if literal { return }
         let .Temporal(b) = ty else { fail .Bind("Temporal values require a compatible type or an explicit cast") }
@@ -230,11 +230,11 @@ priv fn include_result(mut types: ResultTypes, nodes: [Expr], id: u64, ty: Type,
         types.ty = ty.clone()
     } else if types.ty is .Decimal || ty is .Decimal {
         if types.ty is .Decimal && literal { return }
-        if types.ty == .Text && types.flexible {
+        if types.ty is .Text && types.flexible {
             types.ty = ty.clone()
             types.precision = precision
         } else {
-            if types.ty == .Text || ty == .Text { fail .Bind("Combining VARCHAR and DECIMAL results requires an explicit cast") }
+            if types.ty is .Text || ty is .Text { fail .Bind("Combining VARCHAR and DECIMAL results requires an explicit cast") }
             let (result, digits) = combined_type(types.ty, types.precision, ty, precision)
             types.ty = result
             types.precision = digits
@@ -246,11 +246,11 @@ priv fn include_result(mut types: ResultTypes, nodes: [Expr], id: u64, ty: Type,
         return
     } else if literal && (integral_type(types.ty) || types.ty is .Float | .Real) {
         return
-    } else if (integral_type(ty) || ty is .Float | .Real) && types.ty == .Text && types.flexible {
+    } else if (integral_type(ty) || ty is .Float | .Real) && types.ty is .Text && types.flexible {
         types.ty = ty.clone()
-    } else if (types.ty == .Text && ty is .Float | .Real) || (ty == .Text && types.ty is .Float | .Real) {
+    } else if (types.ty is .Text && ty is .Float | .Real) || (ty is .Text && types.ty is .Float | .Real) {
         fail .Bind("Combining VARCHAR and floating-point results requires an explicit cast")
-    } else if (types.ty == .Text && integral_type(ty)) || (ty == .Text && integral_type(types.ty)) {
+    } else if (types.ty is .Text && integral_type(ty)) || (ty is .Text && integral_type(types.ty)) {
         fail .Bind("Combining VARCHAR and integer results requires an explicit cast")
     } else {
         types.ty = common_type(types.ty, ty)
@@ -274,16 +274,16 @@ priv fn expr_precision(nodes: [Expr], id: u64, input: Batch, params: [Value] = [
 priv fn binary_info(op: str, nodes: [Expr], a: u64, b: u64, input: Batch, params: [Value], function: bool = false) -> (Type, Option<u8>) fails { Error } {
     let (left, lp) = infer_info(nodes, a, input, params)?
     let (right, rp) = infer_info(nodes, b, input, params)?
-    if bitwise_operator(op) && ((left == .Null && right == .Text && nodes[b].kind == .Literal) ||
-        (right == .Null && left == .Text && nodes[a].kind == .Literal)) {
+    if bitwise_operator(op) && ((left is .Null && right is .Text && nodes[b].kind == .Literal) ||
+        (right is .Null && left is .Text && nodes[a].kind == .Literal)) {
         return (.Int, .None)
     }
-    if (op == "<<" || op == ">>") && left == .Text && right == .Integer && nodes[a].kind == .Literal {
+    if (op == "<<" || op == ">>") && left is .Text && right is .Integer && nodes[a].kind == .Literal {
         fail .Bind("Ambiguous shift of a string literal. Cast the left operand to an integer")
     }
     if function {
-        if left == .Text && nodes[a].kind == .Literal { return (mod_literal_type(right)?, .None) }
-        if right == .Text && nodes[b].kind == .Literal { return (mod_literal_type(left)?, .None) }
+        if left is .Text && nodes[a].kind == .Literal { return (mod_literal_type(right)?, .None) }
+        if right is .Text && nodes[b].kind == .Literal { return (mod_literal_type(left)?, .None) }
     }
     if (left is .Temporal | .Interval | .Blob | .List || right is .Temporal | .Interval | .Blob | .List) &&
         (op == "<" || op == "<=" || op == ">" || op == ">=") {
@@ -291,24 +291,24 @@ priv fn binary_info(op: str, nodes: [Expr], a: u64, b: u64, input: Batch, params
         include_result(mut types, nodes, a, left, true, lp)?
         include_result(mut types, nodes, b, right, false, rp)?
     }
-    if (left == .Interval || right == .Interval) && is_arithmetic(op) { return (binary_type(op, left, right)?, .None) }
+    if (left is .Interval || right is .Interval) && is_arithmetic(op) { return (binary_type(op, left, right)?, .None) }
     if (left is .Decimal || right is .Decimal) && is_arithmetic(op) {
         return decimal_binary_info(op, nodes, a, b, left, right, lp, rp)?
     }
     // An INTEGER and an untyped string can also bind to DATE arithmetic.
-    if (op == "+" && left == .Integer && right == .Text && nodes[b].kind == .Literal) ||
-        ((op == "+" || op == "-") && right == .Integer && left == .Text && nodes[a].kind == .Literal) {
+    if (op == "+" && left is .Integer && right is .Text && nodes[b].kind == .Literal) ||
+        ((op == "+" || op == "-") && right is .Integer && left is .Text && nodes[a].kind == .Literal) {
         fail .Bind("Ambiguous '$op' with an INTEGER and a string literal. Cast the string explicitly")
     }
     if (op == "+" || op == "-" || op == "//") &&
-        ((left == .Null && right == .Text && nodes[b].kind == .Literal) ||
-         (right == .Null && left == .Text && nodes[a].kind == .Literal)) {
+        ((left is .Null && right is .Text && nodes[b].kind == .Literal) ||
+         (right is .Null && left is .Text && nodes[a].kind == .Literal)) {
         return (.Int, .None)
     }
-    if left == .Text && (integral_type(right) || right is .Float | .Real) && nodes[a].kind == .Literal {
+    if left is .Text && (integral_type(right) || right is .Float | .Real) && nodes[a].kind == .Literal {
         return (binary_type(op, right, right)?, .None)
     }
-    if right == .Text && (integral_type(left) || left is .Float | .Real) && nodes[b].kind == .Literal {
+    if right is .Text && (integral_type(left) || left is .Float | .Real) && nodes[b].kind == .Literal {
         return (binary_type(op, left, left)?, .None)
     }
     (expression_binary_type(op, nodes, a, b, left, right)?, .None)
