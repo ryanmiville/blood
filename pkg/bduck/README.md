@@ -219,6 +219,19 @@ WHERE items.label = 'new' RETURNING id, label;
 
 With `BY NAME`, supply every target key column. Only supplied columns are visible through `excluded`. The first candidate for each matching key participates. Updates with `RETURNING` or a key assignment receive fresh row IDs. Partial index predicates and `ON CONSTRAINT` are unsupported.
 
+Use `MERGE INTO` to apply the first applicable action per match, or to handle rows present on just one side. The source can be a table, a query or a `VALUES` clause. Use `ON` for a join condition or `USING (key)` for common key columns.
+
+```sql
+MERGE INTO items AS t
+USING (VALUES (1, 11, 'sent'), (1, 12, 'new')) AS s(tenant, id, label)
+ON t.tenant = s.tenant AND t.id = s.id
+WHEN MATCHED THEN UPDATE SET label = s.label
+WHEN NOT MATCHED THEN INSERT (tenant, id, label) VALUES (s.tenant, s.id, s.label)
+RETURNING merge_action, tenant, id, label;
+```
+
+`WHEN NOT MATCHED BY SOURCE` can update or delete target rows without a source match. `DO NOTHING` skips a row. Multiple source matches can depend on join order, so use a unique source key when the selected row matters. Different actions on the same target row and `THEN ERROR` are unsupported.
+
 Each write checks the entire proposed table before publication. A violation rejects the statement and leaves earlier changes in place. Duplicate keys raise `Error.UniqueViolation` and missing required values raise `Error.NotNullViolation`. Open and refresh validate stored rows in new or changed constrained tables. Each key check sorts a temporary row permutation. There is no persistent index. `CREATE TABLE AS` copies data without constraints.
 
 The journal tags constrained tables, including those with defaults. Readers that predate constraints reject journals containing any tagged entry. Readers that recognize keys reject tables with a default or check they cannot decode. After dropping all constrained tables, run `CHECKPOINT` to remove their history before using an older reader.

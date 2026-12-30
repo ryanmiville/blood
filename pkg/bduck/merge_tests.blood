@@ -1,0 +1,193 @@
+namespace bduck
+
+test "MERGE binds a VALUES source, conditions, defaults and RETURNING against one snapshot" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE items(id INT PRIMARY KEY, qty INT NOT NULL CHECK(qty>=0), label VARCHAR DEFAULT 'new');
+            INSERT INTO items VALUES(1,10,'old'),(2,20,'remove'),(3,30,'keep')
+            """)?
+        let result = db.query_params("""
+            MERGE INTO items AS t
+            USING (VALUES (1,?), (2,-1), (3,0), (4,40), (5,-5)) AS s(id,delta)
+            ON t.id=s.id
+            WHEN MATCHED AND s.delta < 0 THEN DELETE
+            WHEN MATCHED AND s.delta > 0 THEN UPDATE SET qty=t.qty+s.delta, label=CAST(t.qty AS VARCHAR)
+            WHEN NOT MATCHED AND s.delta >= ? THEN INSERT (qty,id) VALUES (s.delta, s.id)
+            RETURNING merge_action, t.*, qty+1 AS next
+            """, [.Int(5),.Int(0)])?
+        assert result.changed == 3 && result.rows == 3 && result.columns.len() == 5
+        assert result.columns[0].values[0] is .Text("DELETE") && result.columns[2].values[0] is .Int(20)
+        assert result.columns[0].values[1] is .Text("UPDATE") && result.columns[2].values[1] is .Int(15)
+        assert result.columns[3].values[1] is .Text("10") && result.columns[4].values[1] is .Int(16)
+        assert result.columns[0].values[2] is .Text("INSERT") && result.columns[3].values[2] is .Text("new")
+        let rows = db.query("SELECT rowid,id,qty FROM items ORDER BY id")?
+        assert rows.rows == 3
+        assert rows.columns[0].values[0] is .Int(3) && rows.columns[2].values[0] is .Int(15)
+        assert rows.columns[0].values[1] is .Int(2) && rows.columns[1].values[1] is .Int(3)
+        assert rows.columns[0].values[2] is .Int(4) && rows.columns[1].values[2] is .Int(4)
+    }
+}
+
+test "MERGE reads a table and filtered query, matches USING keys, and keeps unindexed update IDs" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE target(k INT, v INT DEFAULT 7);
+            INSERT INTO target VALUES(1,10),(2,20);
+            CREATE TABLE incoming AS SELECT * FROM (VALUES(1,11),(3,33)) AS t(k,v)
+            """)?
+        let first = db.query("""
+            MERGE INTO target t USING incoming s USING(k)
+            WHEN MATCHED THEN UPDATE SET v=s.v
+            WHEN NOT MATCHED THEN INSERT RETURNING merge_action,*
+            """)?
+        assert first.changed == 2 && first.rows == 2
+        let second = db.query("""
+            MERGE INTO target t USING (SELECT k, v+1 AS v FROM incoming WHERE k=1) s ON t.k=s.k
+            WHEN MATCHED THEN UPDATE BY NAME
+            """)?
+        assert second.changed == 1 && second.rows == 0
+        let rows = db.query("SELECT rowid,v FROM target ORDER BY k")?
+        assert rows.rows == 3
+        assert rows.columns[0].values[0] is .Int(0) && rows.columns[1].values[0] is .Int(12)
+        assert rows.columns[0].values[2] is .Int(2) && rows.columns[1].values[2] is .Int(33)
+    }
+}
+
+test "MERGE rejects failed writes and invalid references without consuming IDs" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE t(id INT PRIMARY KEY,v INT NOT NULL CHECK(v>=0)); INSERT INTO t VALUES (1,10),(2,20)")?
+        for sql in [
+            "MERGE INTO t USING (VALUES(1,42),(3,-1)) s(id,v) USING(id) WHEN MATCHED THEN UPDATE WHEN NOT MATCHED THEN INSERT",
+            "MERGE INTO t USING (VALUES(1,42),(3,30),(3,31)) s(id,v) USING(id) WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT",
+            "MERGE INTO t USING (VALUES(1)) s(id) USING(id) WHEN MATCHED THEN UPDATE SET v=NULL",
+            "MERGE INTO t USING (VALUES(1)) s(id) USING(id) WHEN MATCHED THEN UPDATE SET id=2",
+            "MERGE INTO t USING (VALUES(1)) s(id) USING(id) WHEN MATCHED THEN DELETE RETURNING CAST('bad' AS INT)",
+            "MERGE INTO t USING (VALUES(9)) s(id) USING(id) WHEN MATCHED THEN UPDATE SET v=missing",
+            "MERGE INTO t USING (VALUES(1)) s(id) USING(id) WHEN NOT MATCHED THEN INSERT VALUES(t.id,10)",
+            "MERGE INTO t USING (VALUES(1)) s(id) USING(id) WHEN MATCHED THEN DELETE WHEN MATCHED THEN DO NOTHING",
+            "MERGE INTO t USING (VALUES(1)) s(id) USING(id) WHEN MATCHED THEN DELETE RETURNING s.id",
+            "MERGE INTO t USING (VALUES(1,2)) s(id,v) USING(id) WHEN NOT MATCHED THEN INSERT(id,v)",
+            "MERGE INTO t USING (VALUES(1,2)) s(id,v) USING(id) WHEN NOT MATCHED THEN INSERT BY POSITION VALUES(s.id,s.v)",
+        ] {
+            assert (try db.query(sql)).is_err()
+        }
+        let _ = db.query("INSERT INTO t VALUES(3,30)")?
+        let rows = db.query("SELECT rowid,v FROM t ORDER BY id")?
+        assert rows.rows == 3
+        for i in 0..3 {
+            assert rows.columns[0].values[i] is .Int(id) && id == i.to_i64()
+            assert rows.columns[1].values[i] is .Int(v) && v == (i.to_i64()+1)*10
+        }
+    }
+}
+
+test "MERGE scopes missing sides separately and evaluates only the first applicable action" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE t(i INT PRIMARY KEY,v INT DEFAULT 7,label VARCHAR DEFAULT 'new');
+            INSERT INTO t VALUES(1,10,'old'),(2,20,'old')
+            """)?
+        let inserted = db.query("""
+            MERGE INTO t USING (VALUES (1,11),(3,33)) AS s(i,v) USING(i)
+            WHEN MATCHED THEN UPDATE BY NAME
+            WHEN NOT MATCHED BY TARGET THEN INSERT BY NAME RETURNING merge_action,*
+            """)?
+        assert inserted.rows == 2
+        assert inserted.columns[3].values[0] is .Text("old") && inserted.columns[3].values[1] is .Text("new")
+        let modified = db.query("""
+            MERGE INTO t USING (VALUES(1,2)) s(i,v) USING(i)
+            WHEN MATCHED AND s.v=0 THEN DO NOTHING
+            WHEN MATCHED THEN UPDATE SET v=DEFAULT
+            WHEN NOT MATCHED BY SOURCE AND t.i=2 THEN UPDATE SET v=rowid
+            WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING merge_action,*
+            """)?
+        assert modified.changed == 3
+        assert modified.columns[2].values[0] is .Int(7) && modified.columns[2].values[1] is .Int(1)
+        assert modified.columns[0].values[2] is .Text("DELETE") && modified.columns[1].values[2] is .Int(3)
+        let empty = db.query("""
+            MERGE INTO t USING (VALUES(1)) s(i) USING(i)
+            WHEN MATCHED THEN DO NOTHING WHEN NOT MATCHED THEN INSERT(i) VALUES(i)
+            RETURNING merge_action,*
+            """)?
+        assert empty.rows == 0 && empty.changed == 0 && empty.columns.len() == 4
+        assert (try db.query("MERGE INTO t USING (VALUES(1)) s(i) USING(i) WHEN NOT MATCHED BY SOURCE THEN UPDATE SET v=s.i")) is .Err(.Bind)
+    }
+}
+
+test "MERGE duplicate matches preserve the first hash probe result and delete each target once" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE t(i INT,v INT); INSERT INTO t VALUES(1,10),(2,20),(3,30)")?
+        let plain = db.query("""
+            MERGE INTO t USING (VALUES(1,11),(1,12)) s(i,v) USING(i)
+            WHEN MATCHED THEN UPDATE SET v=s.v RETURNING *
+            """)?
+        assert plain.rows == 2
+        assert plain.columns[1].values[0] is .Int(12) && plain.columns[1].values[1] is .Int(11)
+        let deleted = db.query("MERGE INTO t USING (VALUES(1),(1)) s(i) USING(i) WHEN MATCHED THEN DELETE RETURNING *")?
+        assert deleted.changed == 1 && deleted.columns[1].values[0] is .Int(12)
+        let _ = db.query("CREATE TABLE keyed(i INT PRIMARY KEY,v INT); INSERT INTO keyed VALUES(1,10)")?
+        let keys = db.query("""
+            MERGE INTO keyed k USING (VALUES(1,11),(1,12)) s(i,v) ON s.i=k.i
+            WHEN MATCHED THEN UPDATE SET v=s.v RETURNING *
+            """)?
+        assert keys.changed == 1 && keys.rows == 1 && keys.columns[1].values[0] is .Int(11)
+        let conflict = try db.query("""
+            MERGE INTO keyed k USING (VALUES(1,11),(1,12)) s(i,v) USING(i)
+            WHEN MATCHED AND s.v=11 THEN UPDATE SET v=s.v WHEN MATCHED THEN DELETE
+            """)
+        assert conflict is .Err(.Unsupported)
+        assert db.query("FROM keyed")?.rows == 1
+    }
+}
+
+test "MERGE self-reads use the pre-statement snapshot and transactional IDs survive rollback and reopen" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/merge.bduck")?
+        let _ = db.query("""
+            CREATE TABLE t(i INT PRIMARY KEY, n INT);
+            INSERT INTO t VALUES(1,10),(2,20),(3,30);
+            DELETE FROM t WHERE i=2;
+            BEGIN
+            """)?
+        let sql = """
+            MERGE INTO t dst USING (SELECT i+2 AS i, n FROM t) src
+            ON src.i=dst.i AND dst.rowid>=0
+            WHEN MATCHED THEN UPDATE SET n=src.n+dst.n
+            WHEN NOT MATCHED THEN INSERT VALUES(i,n)
+            """
+        assert db.query(sql)?.changed == 2
+        let staged = db.query("SELECT rowid,n FROM t ORDER BY i")?
+        assert staged.rows == 3 && staged.columns[1].values[1] is .Int(40)
+        assert staged.columns[0].values[1] is .Int(2)
+        assert staged.columns[0].values[2] is .Int(id) && id == LOCAL_ROW_ID.to_i64()
+        let _ = db.query("ROLLBACK")?
+        assert db.query("FROM t")?.rows == 2
+        assert db.query(sql)?.changed == 2
+        let reopened = Database.open("/merge.bduck")?
+        let persisted = reopened.query("SELECT rowid,n FROM t ORDER BY i")?
+        assert persisted.rows == 3 && persisted.columns[1].values[1] is .Int(40)
+        assert persisted.columns[0].values[2] is .Int(3) && persisted.columns[1].values[2] is .Int(30)
+    }
+}
+
+test "MERGE handles nullable joins, empty tables and non-equality matches" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE t(k INT,v INT DEFAULT 8)")?
+        let ins = db.query("""
+            MERGE INTO t USING (VALUES (1),(NULL)) s(k) ON t.k=s.k
+            WHEN NOT MATCHED THEN INSERT(k,v) VALUES(k,DEFAULT) RETURNING *
+            """)?
+        assert ins.rows == 2 && ins.columns[1].values[1] is .Int(8)
+        let extra = db.query("MERGE INTO t USING (VALUES(NULL,9)) s(k,v) USING(k) WHEN NOT MATCHED THEN INSERT")?
+        assert extra.changed == 1
+        let removed = db.query("MERGE INTO t USING (SELECT 7 AS n) s ON t.v>s.n WHEN MATCHED THEN DELETE RETURNING *")?
+        assert removed.changed == 3 && db.query("FROM t")?.rows == 0
+        assert (try db.query("MERGE INTO t USING (SELECT 1 AS k) s USING(k) WHEN MATCHED THEN ERROR 'stop'")) is .Err(.Unsupported)
+    }
+}

@@ -1,0 +1,289 @@
+namespace bduck
+
+@derive(Copy, Eq)
+priv enum MergeKind { Update, Delete, Insert, Nothing }
+
+@derive(Copy, Eq, Hash, Ord)
+priv enum MergeMatch { Both, TargetOnly, SourceOnly }
+
+priv struct MergeClause {
+    priv scope: MergeMatch,
+    priv kind: MergeKind,
+    priv change: Change,
+}
+
+// INSERT and whole-row UPDATE bind the source columns in physical order
+// unless BY NAME was requested. Only INSERT fills unspecified slots.
+priv fn merge_assignments(mut p: Parser, target: Batch, source: Batch, kind: MergeKind) -> Change fails { Error } {
+    let insert = kind == .Insert
+    let names: Vec<str> = if insert && eat(mut p, "(") { parse_names(mut p)? } else { [] }
+    let explicit_order = eat(mut p, "by")
+    let by_name = explicit_order && !eat(mut p, "position")
+    if by_name {
+        expect(mut p, "name")?
+        if !names.is_empty() { fail .Syntax("BY NAME conflicts with an explicit column list") }
+        for col in source.columns { names.push(col.name.clone()) }
+    }
+    let values: Vec<u64> = []
+    let defaults = insert && eat(mut p, "default")
+    if defaults {
+        expect(mut p, "values")?
+        if explicit_order || !names.is_empty() { fail .Syntax("DEFAULT VALUES requires the entire row") }
+    } else if insert && eat(mut p, "values") {
+        if explicit_order { fail .Syntax("A MERGE insert with VALUES cannot specify BY NAME or BY POSITION") }
+        expect(mut p, "(")?
+        values = parse_expr_list(mut p)?
+        expect(mut p, ")")?
+    } else {
+        if !by_name && !names.is_empty() { fail .Syntax("A MERGE insert column list requires VALUES") }
+        for i in 0..source.columns.len() {
+            values.push(append_expr(mut p, Expr { kind: .Column, args: [i] })?)
+        }
+    }
+    let slots = insert_slots(target, names)?
+    let width = if names.is_empty() { slots.len() } else { names.len() }
+    if !defaults && values.len() != width { fail .Bind("Expected $width columns but got ${values.len()}") }
+    let assignments = Vec.filled<Option<u64>>(slots.len(), .None)
+    let fallback = append_expr(mut p, Expr { kind: .Default })?
+    for i in 0..slots.len() {
+        if !defaults && slots[i] is .Some(slot) { assignments[i] = .Some(values[slot]) }
+        else if insert { assignments[i] = .Some(fallback) }
+    }
+    Change { assignments: move assignments, filter: .None, with_id: false }
+}
+
+priv fn parse_merge_clauses(mut p: Parser, target: Batch, source: Batch) -> Vec<MergeClause> fails { Error } {
+    let clauses: Vec<MergeClause> = []
+    let closed: Set<MergeMatch> = Set.new()
+    while eat(mut p, "when") {
+        let matched = !eat(mut p, "not")
+        expect(mut p, "matched")?
+        let scope = if matched { MergeMatch.Both }
+            else if !eat(mut p, "by") { MergeMatch.SourceOnly }
+            else if eat(mut p, "source") { MergeMatch.TargetOnly }
+            else {
+                expect(mut p, "target")?
+                MergeMatch.SourceOnly
+            }
+        if closed.contains(scope) { fail .Syntax("Unreachable MERGE clause after unconditional action") }
+        let filter: Option<u64> = if eat(mut p, "and") { .Some(parse_expr(mut p)?) } else { .None }
+        if filter.is_none() { let _ = closed.insert(scope) }
+        expect(mut p, "then")?
+        let kind = if scope != .SourceOnly && eat(mut p, "update") { MergeKind.Update }
+            else if scope != .SourceOnly && eat(mut p, "delete") { MergeKind.Delete }
+            else if scope == .SourceOnly && eat(mut p, "insert") { MergeKind.Insert }
+            else if eat(mut p, "do") {
+                expect(mut p, "nothing")?
+                MergeKind.Nothing
+            }
+            else if peek(p) == "error" { fail .Unsupported("MERGE THEN ERROR") }
+            else { fail .Syntax("Invalid MERGE action '${peek(p)}'") }
+        let change = if kind == .Update && peek(p) == "set" {
+            let set = parse_change(mut p, target, "update")?
+            if set.filter.is_some() { fail .Syntax("Use WHEN MATCHED AND before UPDATE") }
+            move set
+        } else if kind is .Update | .Insert {
+            if scope == .TargetOnly { fail .Bind("UPDATE without a matching source requires SET") }
+            merge_assignments(mut p, target, source, kind)?
+        } else { Change { assignments: [], filter: .None, with_id: false } }
+        change.filter = filter
+        if filter is .Some(id) && needs_rowid(p.nodes, id) { change.with_id = true }
+        clauses.push(MergeClause { scope, kind, change: move change })
+    }
+    if clauses.is_empty() { fail .Syntax("MERGE requires a WHEN clause") }
+    // DuckDB executes matched rows first, then target-only rows and
+    // finally inserts. The order within a category is the statement order.
+    clauses.sort_by_key { clause => clause.scope }
+    clauses
+}
+
+priv struct MergeInput {
+    priv batch: Batch,
+    priv positions: Vec<Value>,
+    priv width: u64,
+    priv hash_source: bool,
+}
+
+// Carry physical slots through the regular left join. The final private
+// column distinguishes an absent target even when all its cells are NULL.
+priv fn merge_input(db: Database, nodes: [Expr], join: Source, source: Batch, mut target: Batch, ids: RowIds,
+    clauses: [MergeClause], params: [Value]) -> MergeInput needs { std.sys.Fs } fails { Error } {
+    let unmatched = false
+    let with_id = false
+    if join.on is .Some(id) && needs_rowid(nodes, id) { with_id = true }
+    for clause in clauses {
+        if clause.scope == .TargetOnly { unmatched = true }
+        if clause.change.with_id { with_id = true }
+    }
+    let width = target.columns.len()
+    if with_id { append_rowid(mut target, ids)? }
+    if validate_batch(target)? + target.rows * std.mem.size_of<Value>() > MAX_MATERIALIZED_BYTES {
+        fail .Limit("MERGE target positions exceed the materialization limit")
+    }
+    let slots = Column { name: "", ty: .Int, hidden: true, qualified_only: true }
+    for i in 0..target.rows { slots.values.push(.Int(i.to_i64())) }
+    target.columns.push(move slots)
+    let input = join_batches(nodes, join, source, target, params, db.options)?
+    target.columns.truncate(width)
+    let column = input.columns.pop() ?? fail .Invalid("Missing MERGE position")
+    let positions = move column.values
+    if unmatched {
+        let seen = Vec.filled(target.rows, false)
+        for position in positions {
+            if position is .Int(slot) { seen[slot.to_u64()] = true }
+        }
+        for slot in 0..target.rows {
+            if !seen[slot] { positions.push(.Int(slot.to_i64())) }
+        }
+    }
+    let hash_source = source.rows <= target.rows && (!join.using.is_empty() ||
+        (join.on is .Some(id) && !required_keys(nodes, id, input, source.columns.len())?.is_empty()))
+    MergeInput { batch: move input, positions: move positions, width: source.columns.len(), hash_source }
+}
+
+// Match categories have different name scopes. A missing side cannot
+// supply a column, even in a clause that will process zero rows.
+priv fn merge_scope(input: MergeInput, clause: MergeClause, used: [bool], table: Batch, ids: RowIds)
+    -> (Vec<u64>, Batch) fails { Error } {
+    let eligible: Vec<u64> = []
+    if clause.scope == .TargetOnly {
+        let slots: Vec<u64> = []
+        for row in input.batch.rows..input.positions.len() {
+            if used[row] { continue }
+            let .Int(slot) = input.positions[row] else { fail .Invalid("Missing MERGE target") }
+            eligible.push(row)
+            slots.push(slot.to_u64())
+        }
+        let scope = take_rows(table, slots)
+        if clause.change.with_id { append_rowid(mut scope, ids, slots)? }
+        return (move eligible, move scope)
+    }
+    for row in 0..input.batch.rows {
+        if !used[row] && (clause.scope == .Both) == (input.positions[row] is .Int) { eligible.push(row) }
+    }
+    if clause.scope == .Both && input.hash_source {
+        // A DuckDB hash probe visits duplicate build rows newest first.
+        eligible.sort_by { a, b =>
+            let .Int(i) = input.positions[a] else { fail Error.Invalid("Missing MERGE target") }
+            let .Int(j) = input.positions[b] else { fail Error.Invalid("Missing MERGE target") }
+            if i == j { b.cmp(a) } else { i.cmp(j) }
+        }?
+    }
+    let scope = take_rows(input.batch, eligible)
+    if clause.scope == .SourceOnly { scope.columns.truncate(input.width) }
+    (move eligible, move scope)
+}
+
+priv fn merge_rows(db: Database, mut p: Parser, mut table: Batch, mut ids: RowIds,
+    params: [Value], defaults: [Value], constraints: [Constraint]) -> Batch needs { std.sys.Fs } fails { Error } {
+    expect(mut p, "using")?
+    let source = parse_source(mut p, .Left)?
+    let join = Source { join: .Left, on: source.on, using: std.mem.take(mut source.using) }
+    source.on = .None
+    source.join = .Cross
+    let alias = if source.alias.is_empty() { source.name.clone() } else { source.alias.clone() }
+    if !alias.is_empty() && std.text.eq_ignore_ascii_case(alias, table.columns[0].qualifier) {
+        fail .Bind("MERGE source and target require distinct aliases")
+    }
+    // Include even a bare table in the query arena for autocommit read validation.
+    let query = select_all(mut p, move source)?
+    query.wrapped = false
+    let id = append_query(mut p, move query)
+    let incoming = run_query(db, mut p, id, params)?
+    qualify(mut incoming, alias, [])?
+    let clauses = parse_merge_clauses(mut p, table, incoming)?
+    let returning = parse_returning(mut p)?
+    let output = empty_like(table)
+    output.columns.push(Column { name: "merge_action", ty: .Text, hidden: true })
+    let items = expand_stars(mut p.nodes, returning, output, params)?
+    let input = merge_input(db, p.nodes, join, incoming, mut table, ids, clauses, params)?
+    let indexed = for rule in constraints {
+        if rule.kind is .PrimaryKey | .Unique { break true }
+    } else { false }
+    let used = Vec.filled(input.positions.len(), false)
+    let touched = Vec.filled<Option<u64>>(table.rows, .None)
+    let removed = Vec.filled(table.rows, false)
+    let appended = empty_like(table)
+    let append_budget = MAX_MATERIALIZED_BYTES
+    let return_budget = MAX_MATERIALIZED_BYTES
+    let changed: u64 = 0
+    for index in 0..clauses.len() {
+        let clause: view MergeClause = clauses[index]
+        let (eligible, scope) = merge_scope(input, clause, used, table, ids)?
+        let selected = change_selection(p.nodes, clause.change, scope, params)?
+        let replace = clause.kind == .Update && ((indexed && !items.is_empty()) || assigns_key(clause.change, constraints))
+        let original: Vec<u64> = []
+        let destinations: Vec<u64> = []
+        let store: Vec<bool> = []
+        // In-place updates report every match but store the first.
+        // Deletes and replacements retire a physical position only once.
+        for i in selected {
+            let row = eligible[i]
+            used[row] = true
+            if clause.kind == .Nothing { continue }
+            if input.positions[row] is .Int(position) {
+                let slot = position.to_u64()
+                let first = touched[slot].is_none()
+                if !first {
+                    if touched[slot] != .Some(index) { fail .Unsupported("Multiple MERGE actions for the same target row") }
+                    if replace || clause.kind == .Delete { continue }
+                }
+                touched[slot] = .Some(index)
+                removed[slot] = replace || clause.kind == .Delete
+                destinations.push(slot)
+                store.push(first)
+            }
+            original.push(i)
+        }
+        let count = original.len()
+        changed += count
+        if count == 0 { continue }
+        let image = if clause.kind == .Insert {
+            let _ = check_batch_size(count, table.columns.len())?
+            let rows = empty_like(table)
+            rows.rows = count
+            for col in mut rows.columns { col.values = Vec.filled(count, .Null) }
+            move rows
+        } else { take_rows(table, destinations) }
+        if clause.kind is .Insert | .Update {
+            let rows: Vec<u64> = []
+            for i in 0..count { rows.push(i) }
+            apply_assignments(p.nodes, clause.change, take_rows(scope, original), rows, params, defaults, mut image)?
+        }
+        if replace || clause.kind == .Insert {
+            append_budget = append_budget.checked_sub(validate_batch(image)?) ?? fail .Limit("MERGE inserts exceed the materialization limit")
+            if items.is_empty() {
+                append_union(mut appended, move image)
+                continue
+            }
+            append_union(mut appended, image.clone())
+        } else if clause.kind == .Update {
+            for i in 0..count {
+                if !store[i] { continue }
+                for j in 0..table.columns.len() {
+                    table.columns[j].values[destinations[i]] = image.columns[j].values[i].clone()
+                }
+            }
+        }
+        if !items.is_empty() {
+            let action = if clause.kind == .Insert { "INSERT" } else if clause.kind == .Update { "UPDATE" } else { "DELETE" }
+            image.columns.push(Column { name: "merge_action", ty: .Text, hidden: true, values: Vec.filled(count, Value.Text(action)) })
+            return_budget = return_budget.checked_sub(validate_batch(image)?) ?? fail .Limit("MERGE RETURNING exceeds the materialization limit")
+            append_union(mut output, move image)
+        }
+    }
+    let kept: Vec<u64> = []
+    for row in 0..table.rows {
+        if !removed[row] { kept.push(row) }
+    }
+    if kept.len() != table.rows {
+        retain_ids(mut ids, table.rows, kept)?
+        table = take_rows(table, kept)
+    }
+    if validate_batch(table)? > append_budget { fail .Limit("MERGE result exceeds the materialization limit") }
+    append_ids(mut ids, table.rows, appended.rows, db.in_transaction())?
+    append_union(mut table, move appended)
+    let result = if items.is_empty() { Batch {} } else { project(p.nodes, items, output, params)? }
+    result.changed = changed
+    result
+}

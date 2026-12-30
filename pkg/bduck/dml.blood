@@ -31,7 +31,7 @@ priv fn mutate(mut db: Database, mut p: Parser, params: [Value]) -> Batch
         else { fail .Syntax("Expected IGNORE or REPLACE after INSERT OR") }
     } else { InsertMode.Plain }
     match command {
-        "insert" => expect(mut p, "into")?,
+        "insert" | "merge" => expect(mut p, "into")?,
         "delete" => expect(mut p, "from")?,
         "truncate" => { let _ = eat(mut p, "table") },
         "update" => (),
@@ -44,15 +44,18 @@ priv fn mutate(mut db: Database, mut p: Parser, params: [Value]) -> Batch
         require_wal_target(relation)?
         wal_base(db.snapshot, relation)?
     } else { (get_table(db, name)?, stored.ids.clone()) }
-    let defaults = if command == "insert" || command == "update" {
+    let defaults = if command == "insert" || command == "update" || command == "merge" {
         column_defaults(table, stored.constraints)?
     } else { [] }
-    let alias = if command != "truncate" && eat(mut p, "as") { identifier(mut p)? } else { name.clone() }
+    let alias = if command == "merge" && peek(p) != "using" { parse_alias(mut p)? }
+        else if command != "truncate" && eat(mut p, "as") { identifier(mut p)? } else { name.clone() }
     qualify(mut table, alias, [])?
     // Stage values and row IDs together so a failing expression or RETURNING
     // clause cannot consume an ID or leave a gap in the published table.
     let result = if command == "insert" {
         insert_rows(db, mut p, mut table, mut ids, params, defaults, stored.constraints, mode)?
+    } else if command == "merge" {
+        merge_rows(db, mut p, mut table, mut ids, params, defaults, stored.constraints)?
     } else if command == "truncate" {
         end_statement(p)?
         let count = table.rows
@@ -318,7 +321,9 @@ priv fn apply_assignments(nodes: [Expr], change: Change, original: Batch, rows: 
         let source = if text_type(ty) { infer(nodes, id, original, params)? } else { Type.Null }
         for j in 0..rows.len() {
             let value = eval(nodes, id, original, j, params)?
-            table.columns[i].values[rows[j]] = cast_result(value, ty, table.columns[i].precision, source)?
+            let cell = cast_result(value, ty, table.columns[i].precision, source)?
+            remaining = remaining.checked_sub(payload_bytes(cell)) ?? fail .Limit("Assignments exceed the materialization limit")
+            table.columns[i].values[rows[j]] = move cell
         }
     }
 }
