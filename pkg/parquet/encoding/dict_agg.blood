@@ -374,6 +374,7 @@ priv fn mark_rle_dict_seen(
 
 // Keep only the requested codes while checking every reference and
 // collecting the set used for statistics or narrow-integer validation.
+// An empty bitset requests validation without tracking referenced entries.
 // Positions are sorted physical rows in [base, base + count).
 @overflow(wrap)
 priv fn gather_dict_codes(
@@ -385,7 +386,7 @@ priv fn gather_dict_codes(
     let bit_width = read_rle_dict_width(payload, count)?
     if bit_width == 0 {
         if dict_len == 0 { fail .InvalidDictionary }
-        seen[0] |= 1u64
+        if !seen.is_empty() { seen[0] |= 1u64 }
         for _ in positions { codes.push(0) }
         return
     }
@@ -398,7 +399,7 @@ priv fn gather_dict_codes(
         let groups: u64 = match read_rle_dict_chunk(src, mut pos, bit_width, byte_width, count - done, dict_len)? {
             .Run { take, val } => {
                 let v: u64 = val.to_u64()
-                seen[v >> 6] |= 1u64 << (v & 63)
+                if !seen.is_empty() { seen[v >> 6] |= 1u64 << (v & 63) }
                 done += take
                 while codes.len() < positions.len() && positions[codes.len()] < base + done { codes.push(val) }
                 continue
@@ -412,7 +413,13 @@ priv fn gather_dict_codes(
         }
         let full_fit: u64 = (count - done) / 8
         let bulk: u64 = if groups < full_fit { groups } else { full_fit }
-        if bulk > 0 && bit_width == 8 {
+        let fits = (1u64 << bit_width) <= dict_len
+        if seen.is_empty() && (fits || bit_width == 4 || bit_width == 8 || bit_width == 16) {
+            let end = pos + bulk * bit_width
+            if !fits { check_dict_oob_simd(src[pos..end], bit_width, dict_len)? }
+            pos = end
+            done += bulk * 8
+        } else if bulk > 0 && bit_width == 8 {
             if dict_len == 0 { fail .InvalidDictionary }
             let nbytes: u64 = bulk * 8
             let ss: [u8] = src[pos..pos + nbytes]
@@ -480,7 +487,7 @@ priv fn gather_dict_codes(
                 for k in 0..8 {
                     let c: u64 = tmp[k].to_u64()
                     if c >= dict_len { fail .InvalidDictionary }
-                    seen[c >> 6] |= 1u64 << (c & 63)
+                    if !seen.is_empty() { seen[c >> 6] |= 1u64 << (c & 63) }
                 }
                 done += 8
             }
@@ -490,7 +497,7 @@ priv fn gather_dict_codes(
             for k in 0..(count - done) {
                 let c = tmp[k].to_u64()
                 if c >= dict_len { fail .InvalidDictionary }
-                seen[c >> 6] |= 1u64 << (c & 63)
+                if !seen.is_empty() { seen[c >> 6] |= 1u64 << (c & 63) }
             }
             done = count
         }

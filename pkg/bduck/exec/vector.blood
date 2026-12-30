@@ -994,12 +994,14 @@ priv fn parallel_parquet(db: Database, nodes: [Expr], q: Query, params: [Value],
         let groups = matching_parquet_groups(file)?
         if !allow_vectors(q, db.options) {
             parallel_group_runs(nodes, q, params, db.options, file, fd, size, groups, threads)?
+        } else if plan_parquet_top(nodes, q, params, file, db.options)? is .Some(prepared) {
+            // As in a serial scan, retain OFFSET + LIMIT candidates before
+            // an integer projection can materialize the entire input.
+            let winners = parallel_parquet_top(prepared, params, file, fd, size, groups, threads)?
+            project(prepared.bound, prepared.query.items, winners, params)?
         } else if plan_parquet_vectors(nodes, q, params, file)? is .Some((plan, columns)) {
             let input = VectorSource.Parquet { file, fd, size, columns, groups }
             finish_partition(scan_partitions(move plan, input, groups.len(), threads)?)?
-        } else if plan_parquet_top(nodes, q, params, file, db.options)? is .Some(prepared) {
-            let winners = parallel_parquet_top(prepared, params, file, fd, size, groups, threads)?
-            project(prepared.bound, prepared.query.items, winners, params)?
         } else {
             if file.indices.is_empty() { fail Error.Unsupported("Expected a projected column for parallel Parquet aggregation") }
             for index in file.indices {

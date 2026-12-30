@@ -598,6 +598,24 @@ All eight outputs matched DuckDB byte for byte. DuckDB took 0.45 s in
 one reference run. Full Q24 already used the filter during decoding and
 still reads and validates the remaining columns even in groups with no winners.
 
+### Dictionary validation and bounded integer projections
+
+Four alternating pairs against [cadc265f5](https://github.com/ryanmiville/blood/commit/cadc265f5)
+used the same full file and four workers. For columns that need no narrow
+integer range check, the reader now validates dictionary references without
+recording which entries appeared. Full Q24 tied once and improved three times.
+Median elapsed time went from 12.055 to 11.86 s. Median user CPU time fell
+from 27.31 to 26.505 s. Peak RSS varied from 353 to 373 MiB before and
+349 to 378 MiB after. Keeping the same filter and ordering but projecting
+`URL`, `EventTime` and all 27 INTEGER and BIGINT columns reduced the median
+from 3.555 to 3.37 s. All 16 outputs matched DuckDB 2.0.1 exactly.
+
+Selecting just those 27 integer columns with `ORDER BY WatchID LIMIT 10`
+previously hit the 512 MiB batch limit. Prioritizing the bounded sort over
+the parallel integer projection returned the same ten rows as DuckDB in
+1.42 s at 266 MiB peak RSS. DuckDB took 0.47 s at 640 MiB in the reference
+run. These are single runs. The batch limit is unchanged.
+
 ### Native CLI builds
 
 Three builds of [the same revision](https://github.com/ryanmiville/blood/commit/2c483f6e5) ran the 43 ClickBench queries on the first million rows of `typed0.parquet` with four threads and the explicit tie-breakers above. Each of six rounds used a different permutation of the three builds for each query. All 774 results matched the saved DuckDB output byte for byte. Time includes the macOS time wrapper, process startup and output. The table sums per-query medians. Q33 had the highest median peak RSS for each build.
