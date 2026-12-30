@@ -40,6 +40,9 @@ priv fn run_query_batches(
         if source.function && source.name == "read_duckdb" {
             return stream_checkpoint(mut p.nodes, q, params, consume)?
         }
+        if source.function && source.name == "read_arrow" {
+            if stream_arrow(mut p.nodes, q, params, consume)? is .Some(count) { return count }
+        }
         if parquet_source(db, p.nodes, source, params)? is .Some(files) {
             if single_parquet_file(files, p.nodes, q, source, params)? {
                 return stream_parquet(mut p.nodes, q, params, files.paths[0], files.expected, files.binary_as_string, consume)?
@@ -143,6 +146,31 @@ priv fn Projection.emit(
 ) -> bool fails { Error, E } {
     let .Some(out) = project_vector(mut plan, nodes, move input, params)? else { return true }
     consume(out)? && plan.sent < plan.limit
+}
+
+// A regular SELECT still applies OFFSET and LIMIT in execute_branch.
+// Retain the qualifying prefix so neither is applied twice.
+priv fn prefix_projection(nodes: [Expr], q: Query) -> bool {
+    q.receiver.is_none() && q.outer_keys.is_empty() && (q.filter.is_some() || q.limit.is_some()) && stream_projection(nodes, q)
+}
+
+priv fn bind_prefix(mut nodes: Vec<Expr>, q: Query, schema: Batch, params: [Value]) -> Projection fails { Error } {
+    let plan = bind_projection(mut nodes, q, schema, params)?
+    if plan.limit != 0 { plan.limit = plan.limit.saturating_add(plan.skip) }
+    plan.skip = 0
+    move plan
+}
+
+priv fn append_scan_page(mut out: Batch, move batch: Batch, mut remaining: u64, format: str) fails { Error } {
+    remaining = remaining.checked_sub(validate_batch(batch)?) ?? fail .Limit("$format exceeds the materialization limit")
+    append_union(mut out, move batch)
+}
+
+priv fn collect_prefix(mut plan: Projection, nodes: [Expr], move input: Batch, params: [Value],
+    mut out: Batch, mut remaining: u64, format: str) -> bool fails { Error } {
+    let result = project_vector(mut plan, nodes, move input, params)?
+    if move result is .Some(page) { append_scan_page(mut out, move page, mut remaining, format)? }
+    plan.sent < plan.limit
 }
 
 priv fn Projection.finish(plan: Projection, consume: (Batch) -> bool fails E) -> u64 fails { Error, E } {
@@ -331,4 +359,18 @@ priv fn stream_parquet_files(
 priv fn Projection.input_range(mut plan: Projection) -> (u64, u64) {
     if plan.filter.is_some() && plan.limit != 0 { return (0, std.u64.MAX) }
     (std.mem.replace(mut plan.skip, 0), plan.limit)
+}
+
+priv fn stream_arrow(mut nodes: Vec<Expr>, q: Query, params: [Value], consume: (Batch) -> bool fails E)
+    -> Option<u64> needs { std.sys.Fs } fails { Error, E } {
+    let source: view Source = q.sources[0]
+    let path = scan_path(nodes, source, params)?
+    let .Some((fd, file)) = open_arrow_file(path, nodes, q, source, params)? else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let plan = bind_projection(mut nodes, q, file.schema, params)?
+    if plan.limit == 0 { return .Some(plan.finish(consume)?) }
+    visit_arrow_vectors(fd, move file) { move page =>
+        plan.emit(nodes, move page, params) { batch => consume(batch)? }?
+    }?
+    .Some(plan.finish(consume)?)
 }

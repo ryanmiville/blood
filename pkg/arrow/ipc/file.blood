@@ -189,18 +189,28 @@ pub fn FileReader.new(src: [u8]) -> FileReader fails { Error } {
 
 pub fn FileReader.with_options(src: [u8], options: IpcReadOptions) -> FileReader fails { Error } {
     if src.len() < 18u64 { fail Error.UnexpectedEof }
-    if !check_magic_at(src, 0u64) || !check_magic_at(src, src.len() - 6u64) {
-        fail Error.InvalidMagic
-    }
-    let footer_len_pos: u64 = src.len() - 10u64
-    let footer_len_i: i32 = std.bytes.load_i32_le(src, footer_len_pos)
+    let end = src.len() - 10
+    let start = footer_position(src.len(), src[0..6], src[end..], options)?
+    let (reader, blocks) = open_file_index(src[start..end], start, options)?
+    let cache = FileDictionaryBudget {}
+    for block in blocks { reader.load_dictionary(src[0..start], block, mut cache)? }
+    move reader
+}
+
+priv fn footer_position(size: u64, magic: [u8], trailer: [u8], options: IpcReadOptions) -> u64 fails { Error } {
+    if size < 18 || magic.len() != 6 || trailer.len() != 10 { fail .UnexpectedEof }
+    if !check_magic_at(magic, 0) || !check_magic_at(trailer, 4) { fail .InvalidMagic }
+    let footer_len_i: i32 = std.bytes.load_i32_le(trailer, 0)
     if footer_len_i <= 0i32 { fail Error.InvalidHeader }
     let footer_len: u64 = footer_len_i.to_u64()
     if footer_len > options.max_message_bytes { fail Error.SizeLimit }
-    if footer_len > footer_len_pos - 8u64 { fail Error.UnexpectedEof }
+    if footer_len > size - 18 { fail Error.UnexpectedEof }
+    size - 10 - footer_len
+}
 
-    let footer_start: u64 = footer_len_pos - footer_len
-    let footer_tbl: FbTable = FbTable.root(src[footer_start..footer_len_pos])?
+priv fn open_file_index(footer: [u8], footer_start: u64, options: IpcReadOptions)
+    -> (FileReader, Vec<FileBlock>) fails { Error } {
+    let footer_tbl: FbTable = FbTable.root(footer)?
     let ver: i16 = footer_tbl.get_i16(4u64, 0i16)?
     if ver < 0i16 || ver > 4i16 { fail Error.UnsupportedType }
     let .Some(st) = footer_tbl.get_table(6u64)? else { fail Error.InvalidSchema }
@@ -211,7 +221,6 @@ pub fn FileReader.with_options(src: [u8], options: IpcReadOptions) -> FileReader
     let record_blocks: Vec<FileBlock> = parse_block_vec_into(footer_tbl, 10u64, footer_start, mut spans)?
     validate_non_overlapping_spans(.InvalidHeader, mut spans)?
 
-    let data_region: [u8] = src[0u64..footer_start]
     let reader = FileReader {
         schema: move schema,
         record_blocks: move record_blocks,
@@ -220,25 +229,55 @@ pub fn FileReader.with_options(src: [u8], options: IpcReadOptions) -> FileReader
         options,
         scratch: IpcDecompressScratch.new(),
     }
-    let dict_bytes = DictCacheBytes { metadata: 0, data: 0 }
-    let delta_work: u64 = 0u64
-    for i in 0u64..dict_blocks.len() {
-        let (msg, root) = parse_file_block_root(data_region, dict_blocks[i], FB_MSG_DICT_BATCH, options)?
-        let .Some(db) = root.get_table(8)? else { fail .InvalidBatch }
-        let body: [u8] = data_region[msg.body_start..msg.body_start + msg.body_len]
-        dict_bytes = apply_dictionary_batch_ipc_with(
-            reader.schema,
-            db,
-            body,
-            options,
-            mut reader.scratch,
-            mut reader.dicts,
-            .ForbidReplacement,
-            mut delta_work,
-            .Some(dict_bytes),
-        )?
-    }
+    (move reader, move dict_blocks)
+}
 
+@derive(Copy)
+priv struct FileDictionaryBudget {
+    priv bytes: DictCacheBytes = DictCacheBytes { metadata: 0, data: 0 }
+    priv work: u64 = 0
+}
+
+priv fn FileReader.load_dictionary(mut reader: FileReader, data: [u8], block: FileBlock, mut cache: FileDictionaryBudget)
+    fails { Error } {
+    let (msg, root) = parse_file_block_root(data, block, FB_MSG_DICT_BATCH, reader.options)?
+    let .Some(db) = root.get_table(8)? else { fail .InvalidBatch }
+    let body = data[msg.body_start..msg.body_start + msg.body_len]
+    cache.bytes = apply_dictionary_batch_ipc_with(
+        reader.schema, db, body, reader.options, mut reader.scratch, mut reader.dicts,
+        .ForbidReplacement, mut cache.work, .Some(cache.bytes),
+    )?
+}
+
+// Read exactly one validated footer span. Limit the wire allocation
+// independently of the decoder's decompression and metadata budgets.
+priv fn read_file_block(mut block: FileBlock, options: IpcReadOptions, max_bytes: u64,
+    read: (u64, u64) -> Vec<u8> fails E) -> Vec<u8> fails { Error, E } {
+    let len = checked_add_u64(block.meta_len, block.body_len)?
+    if len > max_bytes || block.meta_len > options.max_message_bytes.saturating_add(8) { fail .SizeLimit }
+    let data = read(block.offset, len)?
+    if data.len() != len { fail .UnexpectedEof }
+    block.offset = 0
+    move data
+}
+
+/// Open a stable random-access file using exact (offset, length) reads.
+/// Only the header, trailer, footer and dictionaries are read here.
+/// max_block_bytes bounds each encoded dictionary including its header.
+pub fn FileReader.open_ranges(size: u64, options: IpcReadOptions, max_block_bytes: u64,
+    read: (u64, u64) -> Vec<u8> fails E) -> FileReader fails { Error, E } {
+    if size < 18 { fail .UnexpectedEof }
+    let end = size - 10
+    let start = footer_position(size, read(0, 6)?, read(end, 10)?, options)?
+    let footer = read(start, end - start)?
+    if footer.len() != end - start { fail .UnexpectedEof }
+    let (reader, blocks) = open_file_index(footer, start, options)?
+    let cache = FileDictionaryBudget {}
+    for block in blocks {
+        let local = block
+        let data = read_file_block(mut local, options, max_block_bytes, read)?
+        reader.load_dictionary(data, local, mut cache)?
+    }
     move reader
 }
 
@@ -258,7 +297,13 @@ priv fn FileReader.read_batch_with_budget(
     if idx >= r.record_blocks.len() { fail .OutOfBounds }
     if src.len() < r.footer_start { fail .UnexpectedEof }
     let data_region: [u8] = src[0u64..r.footer_start]
-    let (msg, root) = parse_file_block_root(data_region, r.record_blocks[idx], FB_MSG_RECORD_BATCH, r.options)?
+    let block = r.record_blocks[idx]
+    r.decode_file_record(data_region, block, mut budget, required_compression)?
+}
+
+priv fn FileReader.decode_file_record(mut r: FileReader, data_region: [u8], block: FileBlock,
+    mut budget: RecordBudget, required_compression: Option<IpcCompression>) -> RecordBatch fails { Error } {
+    let (msg, root) = parse_file_block_root(data_region, block, FB_MSG_RECORD_BATCH, r.options)?
     let .Some(rb) = root.get_table(8)? else { fail .InvalidBatch }
     if required_compression is .Some(codec) && decode_body_compression(rb)? != codec { fail .UnsupportedCompression }
     let body: [u8] = data_region[msg.body_start..msg.body_start + msg.body_len]
@@ -271,6 +316,17 @@ priv fn FileReader.read_batch_with_budget(
         mut budget,
         .AlreadyValidated,
     )?
+}
+
+/// Decode one record from the same stable file used at open. Bound its
+/// encoded span before calling read, then enforce the per-record limits.
+pub fn FileReader.read_batch_range(mut r: FileReader, idx: u64, max_block_bytes: u64,
+    read: (u64, u64) -> Vec<u8> fails E) -> RecordBatch fails { Error, E } {
+    if idx >= r.record_blocks.len() { fail .OutOfBounds }
+    let block = r.record_blocks[idx]
+    let data = read_file_block(mut block, r.options, max_block_bytes, read)?
+    let budget = record_budget(r.options)
+    r.decode_file_record(data, block, mut budget, .None)?
 }
 
 /// Random-access owned decode of RecordBatch `idx`, enforcing per-batch data and metadata limits.

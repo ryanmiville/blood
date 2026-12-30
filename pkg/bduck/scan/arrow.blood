@@ -483,15 +483,17 @@ priv fn arrow_columns(schema: arrow.Schema, rows: u64) -> Batch fails { Error } 
 }
 
 priv fn append_arrow(mut out: Batch, batch: arrow.RecordBatch, mut remaining: u64, indices: [u64] = [],
-    selection: Option<[u64]> = .None) fails { Error } {
-    let count = if selection is .Some(ids) { ids.len() } else { batch.num_rows() }
+    selection: Option<[u64]> = .None, start: u64 = 0, limit: u64 = std.u64.MAX) fails { Error } {
+    let rows = if selection is .Some(ids) { ids.len() } else { batch.num_rows() }
+    if start > rows { fail .Invalid("Invalid Arrow row range") }
+    let count = std.num.min(rows - start, limit)
     for i in 0..out.columns.len() {
         let idx = if indices.is_empty() { i } else { indices[i] }
         let array = batch.column(idx)
         let ty = out.columns[i].ty.clone()
         let precision = out.columns[i].precision
         let encoding = temporal_encoding(batch.schema().fields[idx])
-        for pos in 0..count {
+        for pos in start..start + count {
             let row = if selection is .Some(ids) { ids[pos] } else { pos }
             if row >= batch.num_rows() { fail .Invalid("Invalid Arrow row selection") }
             out.columns[i].values.push(arrow_value(ty, precision, array, row, encoding, mut remaining)?)

@@ -1903,6 +1903,43 @@ test "IPC stream round-trips zero-copy sliced batches, zero-row omitted lengths,
     assert d2_wire.view_of().eq(clean_trim.view_of())
 }
 
+test "IPC file range reads share dictionary, compression, header and record validation" {
+    let schema = Schema.new([Field.new_dict("color", make_dict_type(.Int32, .Utf8), true, 7)])
+    let a = RecordBatch.new(schema.clone(), [make_str_dict([0,1], ["red","blue"])?])?
+    let b = RecordBatch.new(schema.clone(), [make_str_dict([1], ["red","blue"])?])?
+    for mode in [IpcCompression.None, .Lz4Frame, .Zstd] {
+        let bytes = write_file_with(schema, [a.clone(), b.clone()], IpcWriteOptions { compression: mode })?
+        let calls: u64 = 0
+        let file = FileReader.open_ranges(bytes.len(), IpcReadOptions {}, bytes.len()) { at, len =>
+            calls += 1
+            bytes.view_of()[at..at+len].to_vec()
+        }?
+        assert calls == 4 && file.num_batches() == 2 && file.schema() == schema
+        let second = file.read_batch_range(1, bytes.len()) { at, len =>
+            calls += 1
+            bytes.view_of()[at..at+len].to_vec()
+        }?
+        assert calls == 5
+        assert_dict_strs(second.column(0), [(0,"blue")])?
+        let too_big = try file.read_batch_range(0, 1) { _, _ => calls += 1; [] }
+        assert too_big is .Err(.SizeLimit) && calls == 5
+        let missing = try file.read_batch_range(2, bytes.len()) { _, _ => calls += 1; [] }
+        assert missing is .Err(.OutOfBounds) && calls == 5
+        let short = try file.read_batch_range(0, bytes.len()) { at, len => bytes.view_of()[at..at+len-1].to_vec() }
+        assert short is .Err(.UnexpectedEof)
+        let invalid = try file.read_batch_range(0, bytes.len()) { _, len => Vec.filled<u8>(len, 0) }
+        assert invalid is .Err(.InvalidBatch)
+        let truncated = try FileReader.open_ranges(bytes.len(), IpcReadOptions {}, bytes.len()) { at, len =>
+            bytes.view_of()[at..at+len-1].to_vec()
+        }
+        assert truncated is .Err(.UnexpectedEof)
+        let limited = try FileReader.open_ranges(bytes.len(), IpcReadOptions {}, 1) { at, len =>
+            bytes.view_of()[at..at+len].to_vec()
+        }
+        assert limited is .Err(.SizeLimit)
+    }
+}
+
 test "IPC file drains retain dictionary and record offsets across schema, batch and footer boundaries" {
     let schema = Schema.new([
         Field.new_dict("color", make_dict_type(.Int32, .Utf8), true, 7),

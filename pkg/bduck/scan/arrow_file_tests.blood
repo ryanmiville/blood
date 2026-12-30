@@ -1,0 +1,144 @@
+namespace bduck
+
+// Prevent a whole-file fallback from hiding behind correct SQL output.
+priv layer OnlyArrowRanges: std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        fail std.sys.io(.Invalid, path)
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if len > 64 * 1024 { fail std.sys.io(.Invalid, "oversized range") }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+test "Arrow file ranges project aliases and aggregate serially over filtered nullable batches" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE t AS SELECT i-4000 AS id, (i%13)::INTEGER AS k,
+              CASE WHEN i%5=0 THEN NULL ELSE (i-4000)::DECIMAL(12,2) END AS price FROM range(9100) t(i);
+            COPY t TO '/t.arrow'
+            """)?
+        for (select, suffix) in [
+            ("count(*),count(c),sum(a),min(a),max(a),sum(c)", "WHERE b>=2"),
+            ("b,sum(c),avg(c),min(a),count(*)", "WHERE a<4099 GROUP BY b ORDER BY b"),
+            ("count(*),sum(c),min(b)", "WHERE false"),
+            ("a,c", "WHERE b=2 LIMIT 203 OFFSET 182"),
+        ] {
+            let expected = db.query("SELECT $select FROM t x(a,b,c) $suffix")?
+            provide { OnlyArrowRanges } {
+                let actual = db.query("SELECT $select FROM read_arrow('/t.arrow') x(a,b,c) $suffix")?
+                check_vector_batch(actual, expected)?
+            }
+        }
+        provide { OnlyArrowRanges } {
+            let seen: u64 = 0
+            let sql = "SELECT f.id, f.k FROM read_arrow(?) f WHERE f.id%2=0 LIMIT 3100 OFFSET 1024"
+            let count = db.query_batches(sql, [.Text("/t.arrow")]) { page =>
+                assert page.num_rows() <= VECTOR_ROWS
+                let batch = Batch.from_arrow(page)?
+                assert batch.columns[1].ty == .Integer
+                for cell in batch.columns[0].values {
+                    assert cell is .Int(n) && n == (seen.to_i64()+1024)*2-4000
+                    seen += 1
+                }
+                true
+            }?
+            assert seen == 3100 && count == seen
+        }
+    }
+}
+
+priv layer FirstArrowRecord: std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if at > 1024 && len > 1024 { fail std.sys.io(.Invalid, "unexpected later record") }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+test "Arrow file cancellation, LIMIT and consumer errors stop before reading the next body" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("COPY (FROM range(8100)) TO '/n.arrow'")?
+        let sql = "FROM '/n.arrow'"
+        provide { OnlyArrowRanges, FirstArrowRecord } {
+            assert db.query_batches(sql, [], { _ => false })? == VECTOR_ROWS
+            assert db.query_batches("$sql LIMIT 10", [], { _ => true })? == 10
+            assert db.query("$sql LIMIT 1")?.rows == 1
+            let stopped = db.query_batches(sql, []) { _ => fail SinkFailure {} } catch {
+                SinkFailure => 0u64,
+                _ => ?,
+            }
+            assert stopped == 0
+            assert (try db.query("SELECT count(*) FROM '/n.arrow'")) is .Err(.Io)
+        }
+        let fd = std.sys.Fs.open("/n.arrow", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let end = std.sys.Fs.stat_fd(fd)?.len
+        let result = try db.query_batches(sql, []) { _ =>
+            let _ = std.sys.Fs.write_at(fd, end, "x") catch { e => fail Error.Invalid("$e") }
+            true
+        }
+        assert result is .Err(.Io)
+    }
+}
+
+test "late invalid Arrow dates stop scans and discard a staged COPY" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let schema = arrow.Schema.new([arrow.Field.new("d", .Date32, true)])
+        let batches: Vec<arrow.RecordBatch> = []
+        for day in [0i32, std.i32.MIN] {
+            let column = arrow.PrimitiveBuilder.new<i32>()
+            column.append(day)
+            batches.push(arrow.RecordBatch.new(schema.clone(), [column.finish_as(.Date32)?])?)
+        }
+        std.sys.Fs.write("/bad.arrow", arrow.write_file(schema, batches)?.into_vec())?
+        let seen: u64 = 0
+        let result = try db.query_batches("FROM '/bad.arrow'", []) { page =>
+            seen += page.num_rows()
+            true
+        }
+        assert result is .Err(.Invalid) && seen == 1
+        assert (try db.query("SELECT max(d) FROM '/bad.arrow'")) is .Err(.Invalid)
+        assert (try db.query("COPY (FROM '/bad.arrow') TO '/partial.arrow'")) is .Err(.Invalid)
+        assert std.sys.Fs.list("/")?.len() == 1 && std.sys.Fs.exists("/bad.arrow")?
+    }
+}
+
+test "large compressed Arrow records split into vectors and empty files bind before delivery" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let batch = db.query("SELECT i::BIGINT AS id, [i, NULL] AS xs FROM range(4157) t(i)")?.to_arrow()?
+        let file = arrow.write_file_with(batch.schema(), [batch.clone()], arrow.IpcWriteOptions { compression: .Zstd })?
+        std.sys.Fs.write("/z.arrow", file.into_vec())?
+        let seen: u64 = 0
+        let n = db.query_batches("FROM '/z.arrow'", []) { record =>
+            let values = Batch.from_arrow(record)?
+            assert values.rows > 0 && values.rows <= VECTOR_ROWS
+            for i in 0..values.rows {
+                assert values.columns[0].values[i] is .Int(x) && x == seen.to_i64()
+                assert values.columns[1].values[i] is .List(list) && list.values()[0] is .Int(x) && x == seen.to_i64()
+                seen += 1
+            }
+            true
+        }?
+        assert n == 4157 && seen == n
+        std.sys.Fs.write("/empty.arrow", arrow.write_file(batch.schema(), [])?.into_vec())?
+        let calls: u64 = 0
+        let empty = db.query_batches("SELECT id FROM '/empty.arrow'", []) { record =>
+            calls += 1
+            assert record.num_rows() == 0 && record.schema().fields[0].data_type == .Int64
+            true
+        }?
+        assert empty == 0 && calls == 1
+        assert (try db.query_batches("SELECT bad FROM '/empty.arrow' LIMIT 0", [], { _ => true })) is .Err(.Bind)
+        assert db.query("SELECT count(*) FROM '/empty.arrow'")?.columns[0].values[0] is .Int(0)
+        std.sys.Fs.write("/stream.arrow", arrow.write_stream(batch.schema(), [batch.clone()])?.into_vec())?
+        assert db.query_batches("SELECT id FROM '/stream.arrow'", [], { _ => true })? == 4157
+        assert db.query("SELECT max(id) FROM '/stream.arrow'")?.columns[0].values[0] is .Int(4156)
+        assert db.query("SELECT id FROM '/z.arrow' ORDER BY id DESC LIMIT 1")?.columns[0].values[0] is .Int(4156)
+    }
+}

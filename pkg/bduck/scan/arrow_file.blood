@@ -1,0 +1,94 @@
+namespace bduck
+
+// A file footer addresses individual records. IPC streams and plans that
+// need the collected input continue through read_arrow with its shared limits.
+priv struct ArrowScan {
+    priv reader: arrow.FileReader,
+    priv stamp: std.sys.Stat,
+    priv schema: Batch,
+    priv indices: Vec<u64>,
+}
+
+priv fn check_arrow_file(fd: std.os.Fd, stamp: std.sys.Stat) needs { std.sys.Fs } fails { Error } {
+    let current = std.sys.Fs.stat_fd(fd) catch { e => fail .Io("Arrow: $e") }
+    if current != stamp { fail .Io("Arrow file changed during scan") }
+}
+
+priv fn open_arrow_file(path: str, nodes: [Expr], q: Query, source: Source, params: [Value])
+    -> Option<(std.os.Fd, ArrowScan)> needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { e => fail .Io("Arrow: $e") }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let stamp = std.sys.Fs.stat_fd(fd) catch { e => fail .Io("Arrow: $e") }
+    if !(stamp.kind is .File) { fail .Io("Arrow input must be a regular file: '$path'") }
+    let prefix = std.sys.Fs.read_exact_at(fd, 0, std.num.min(6, stamp.len)) catch { e => fail .Io("Arrow: $e") }
+    if !prefix.view_of().starts_with("ARROW1") {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    let reader = arrow.FileReader.open_ranges(stamp.len, arrow.IpcReadOptions {}, MAX_MATERIALIZED_BYTES) { at, len =>
+        std.sys.Fs.read_exact_at(fd, at, len)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io("Reading Arrow file: $kind"),
+        e => fail arrow_error(e),
+    }
+    let scan = scan_plan(nodes, q, source, params)?
+    let indices = arrow_projection(reader.schema(), scan.names)
+    let schema = if scan.names.is_empty() { arrow_columns(reader.schema(), 0)? } else {
+        let fields = reader.schema().project(indices) catch { e => fail arrow_error(e) }
+        arrow_columns(fields, 0)?
+    }
+    qualify(mut schema, if source.alias.is_empty() { source.name } else { source.alias }, source.columns)?
+    check_arrow_file(fd, stamp)?
+    .Some((move fd, ArrowScan { reader: move reader, stamp, schema: move schema, indices: move indices }))
+}
+
+// Decode and validate one IPC record at a time. Keep its expansion budget
+// across SQL vectors, including repeated dictionary entries and nested values.
+priv fn visit_arrow_vectors(fd: std.os.Fd, move file: ArrowScan, consume: (move Batch) -> bool fails E)
+    needs { std.sys.Fs } fails { Error, E } {
+    for i in 0..file.reader.num_batches() {
+        let record = file.reader.read_batch_range(i, MAX_MATERIALIZED_BYTES) { at, len =>
+            std.sys.Fs.read_exact_at(fd, at, len)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail .Io("Reading Arrow record $i: $kind"),
+            e => fail arrow_error(e),
+        }
+        check_arrow_file(fd, file.stamp)?
+        let remaining = check_batch_size(record.num_rows(), file.schema.columns.len())?
+        let start: u64 = 0
+        while start < record.num_rows() {
+            let page = empty_like(file.schema)
+            page.rows = std.num.min(record.num_rows() - start, VECTOR_ROWS)
+            append_arrow(mut page, record, mut remaining, file.indices, .None, start, page.rows)?
+            start += page.rows
+            if !consume(move page)? { return }
+        }
+    }
+    check_arrow_file(fd, file.stamp)?
+}
+
+priv fn scan_arrow_file(path: str, mut nodes: Vec<Expr>, q: Query, source: Source, params: [Value], options: Options)
+    -> Option<Batch> needs { std.sys.Fs } fails { Error } {
+    let grouped = q.sources.len() == 1 && allow_vectors(q, options) && needs_grouping(nodes, q)
+    if !grouped && !prefix_projection(nodes, q) { return .None }
+    let .Some((fd, file)) = open_arrow_file(path, nodes, q, source, params)? else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    if !grouped {
+        let plan = bind_prefix(mut nodes, q, file.schema, params)?
+        let out = empty_like(plan.schema)
+        if plan.limit == 0 { return .Some(move out) }
+        let remaining = MAX_MATERIALIZED_BYTES
+        visit_arrow_vectors(fd, move file) { move page =>
+            collect_prefix(mut plan, nodes, move page, params, mut out, mut remaining, "Arrow")?
+        }?
+        return .Some(move out)
+    }
+    let candidate = prepare_reduction(nodes, q, params, file.schema, options.group_rows == 0)?
+    let .Some(reduction) = move candidate else { return .None }
+    let groups = group_scan(reduction.bound, reduction.plan, file.schema, params)?
+    visit_arrow_vectors(fd, move file) { move page =>
+        consume_groups(mut groups, reduction.bound, reduction.plan, reduction.query.filter, page, params)?
+        true
+    }?
+    .Some(project_reduction(move reduction, move groups, params)?)
+}

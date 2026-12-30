@@ -379,11 +379,6 @@ priv fn csv_input_rows(plan: Projection) -> u64 {
     plan.skip.saturating_add(plan.limit)
 }
 
-priv fn append_csv_page(mut out: Batch, move batch: Batch, mut remaining: u64) fails { Error } {
-    remaining = remaining.checked_sub(validate_batch(batch)?) ?? fail .Limit("CSV exceeds the materialization limit")
-    append_union(mut out, move batch)
-}
-
 priv fn scan_csv_file(path: str, mut nodes: Vec<Expr>, q: Query, source: Source, params: [Value], options: Options)
     -> Scanned needs { std.sys.Fs } fails { Error } {
     let (fd, file) = open_csv(path, nodes, q, source, params)?
@@ -403,24 +398,18 @@ priv fn scan_csv_file(path: str, mut nodes: Vec<Expr>, q: Query, source: Source,
         }
     }
     let remaining = MAX_MATERIALIZED_BYTES
-    if q.receiver.is_none() && q.outer_keys.is_empty() && (q.filter.is_some() || q.limit.is_some()) && stream_projection(nodes, q) {
-        let plan = bind_projection(mut nodes, q, file.layout.schema, params)?
-        // execute_branch still slices the result. Retain the qualifying
-        // prefix through OFFSET + LIMIT instead of skipping those rows twice.
-        if plan.limit != 0 { plan.limit = plan.limit.saturating_add(plan.skip) }
-        plan.skip = 0
+    if prefix_projection(nodes, q) {
+        let plan = bind_prefix(mut nodes, q, file.layout.schema, params)?
         let out = empty_like(plan.schema)
         let rows = csv_input_rows(plan)
         visit_csv_vectors(fd, move file, rows) { move batch =>
-            let result = project_vector(mut plan, nodes, move batch, params)?
-            if move result is .Some(page) { append_csv_page(mut out, move page, mut remaining)? }
-            plan.sent < plan.limit
+            collect_prefix(mut plan, nodes, move batch, params, mut out, mut remaining, "CSV")?
         }?
         return .Projected(move out)
     }
     let out = empty_like(file.layout.schema)
     visit_csv_vectors(fd, move file, std.u64.MAX) { move batch =>
-        append_csv_page(mut out, move batch, mut remaining)?
+        append_scan_page(mut out, move batch, mut remaining, "CSV")?
         true
     }?
     .Input(move out)
