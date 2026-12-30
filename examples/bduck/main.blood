@@ -84,6 +84,28 @@ test "unsigned order IDs survive typed inserts and an ordered aggregate" {
     }
 }
 
+test "apply a ledger migration once and recover an exact 38-digit payment" {
+    provide { std.sys.MemFs } {
+        let migrations = [sql.Migration {
+            version: 1, name: "ledger",
+            up: "CREATE TABLE ledger(id BIGINT PRIMARY KEY, amount DECIMAL(38,2) NOT NULL)",
+        }]
+        let payment = sql.duckdb.Decimal {
+            value: decimal.Decimal128.parse_exact("123456789012345678901234567890123456.70")?,
+        }
+        provide { sql.duckdb.Open("/ledger.bduck") } {
+            assert sql.migrate(migrations)? == 1
+            assert sql"INSERT INTO ledger VALUES (1, $payment)".exec()? == 1
+            assert (try sql"INSERT INTO ledger VALUES (1, 0)".exec()) is .Err(.UniqueViolation)
+        }
+        provide { sql.duckdb.Open("/ledger.bduck") } {
+            assert sql.migrate(migrations)? == 0
+            let stored = sql"SELECT amount FROM ledger WHERE id=1".scalar<sql.duckdb.Decimal>()?
+            assert stored.value.exact_eq(payment.value)
+        }
+    }
+}
+
 test "a timestamp one nanosecond before the epoch survives a SQL round trip" {
     provide { sql.duckdb.Memory } {
         let stamp = sql.duckdb.Temporal { value: bduck.Temporal.from_raw(.TimestampNs, -1)? }

@@ -16,14 +16,14 @@ blood build --frozen -o sales
 ./sales
 ```
 
-The program prints `West  2 orders  42 total`. The tests look up a name containing an apostrophe, bind a `sql.duckdb.HugeInt` sum larger than `i64.MAX` into another query and round-trip `1969-12-31 23:59:59.999999999` through a `TIMESTAMP_NS` column using `sql.duckdb.Temporal`. A fourth test deletes a sales row, checkpoints the database and reads the surviving row by its `rowid` into an `i16`. Row IDs are local to a table and can change when data are reorganized. The unsigned ID test binds `u64.MAX`, retrieves it with an ordered aggregate and widens the ID to `UHUGEINT` before adding one. See [main.blood](main.blood) for both database interfaces.
+The program prints `West  2 orders  42 total`. The tests look up a name containing an apostrophe, bind a `sql.duckdb.HugeInt` sum larger than `i64.MAX` into another query and round-trip `1969-12-31 23:59:59.999999999` through a `TIMESTAMP_NS` column using `sql.duckdb.Temporal`. A fourth test deletes a sales row, checkpoints the database and reads the surviving row by its `rowid` into an `i16`. Row IDs are local to a table and can change when data are reorganized. The unsigned ID test binds `u64.MAX`, retrieves it with an ordered aggregate and widens the ID to `UHUGEINT` before adding one. The ledger test applies a migration, binds an exact 38-digit amount, checks duplicate-key handling and reads the amount after reopening. See [main.blood](main.blood) for both database interfaces.
 
 ## Use your own project
 
 The example pins all dependencies to the revision below. For direct columnar queries, add the engine to an existing Blood project.
 
 ```sh
-rev=cc6d63641a2db825e3f98aa5da185ec494abb3d2
+rev=cc1570464d919056076a6805b838d7655e1e4ff5
 blood pkg add "github:ryanmiville/blood@$rev" --path pkg/bduck --name bduck --caps Fs,Scheduler
 ```
 
@@ -32,6 +32,12 @@ For typed rows, also add the two SQL packages from the same revision.
 ```sh
 blood pkg add "github:ryanmiville/blood@$rev" --path pkg/sql --name sql --caps Clock
 blood pkg add "github:ryanmiville/blood@$rev" --path pkg/sql/duckdb --name sql.duckdb --caps Clock,Fs,Scheduler
+```
+
+To construct exact decimal amounts, also add the decimal package.
+
+```sh
+blood pkg add "github:ryanmiville/blood@$rev" --path pkg/decimal --name decimal
 ```
 
 Commit the generated manifest and lockfile. See the [engine guide](../../pkg/bduck/README.md) for database formats and execution limits and the [SQL adapter](../../pkg/sql/duckdb/README.md) for transaction and type mapping details.
