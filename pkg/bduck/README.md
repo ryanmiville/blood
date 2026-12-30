@@ -119,7 +119,7 @@ COPY (SELECT id, amount FROM orders WHERE amount > 0)
 EXPORT DATABASE 'snapshot.duckdb' (FORMAT DUCKDB);
 ```
 
-`encode_duckdb(batch, table)` and `db.encode_duckdb()` produce the corresponding bytes in memory. Identical snapshots share a deterministic database ID. The writer supports BOOLEAN, signed and unsigned integers through 128 bits, FLOAT, DOUBLE, VARCHAR, the seven unzoned temporal types below and fixed decimals with explicit precision through 38. Untyped NULL columns become nullable VARCHAR. Identifiers may be up to 4,096 bytes and text values up to 4,095 bytes. Each table is limited to 256 columns. The snapshot shares one 256 KiB metadata block and a 256 MiB file limit.
+`encode_duckdb(batch, table)` and `db.encode_duckdb()` produce the corresponding bytes in memory. Identical snapshots share a deterministic database ID. The writer supports BOOLEAN, signed and unsigned integers through 128 bits, FLOAT, DOUBLE, VARCHAR, the seven unzoned temporal types below and fixed decimals with explicit precision through 38. Untyped NULL columns become nullable VARCHAR. Identifiers may be up to 4,096 bytes and text values up to 4,095 bytes. Each table is limited to 256 columns. Catalog metadata and table data share a 256 MiB file limit.
 
 ## Execution limits
 

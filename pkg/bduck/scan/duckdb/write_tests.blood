@@ -93,13 +93,20 @@ test "DuckDB export validates names, data, physical precision and text lengths" 
     assert (try encode_duckdb(batch, "invalid_name")) is .Err(.Invalid(_))
 }
 
-test "DuckDB export enforces the metadata budget" {
+test "DuckDB export links a large catalog across multiple metadata blocks" {
     let batch = Batch {}
-    for i in 0..64 {
-        let name = "${"x".repeat(4090)}$i"
+    for i in 0..256 {
+        let name = "${"x".repeat(4093)}$i"
         batch.columns.push(Column { name: move name, ty: .Int })
     }
+    let bytes = encode_duckdb(batch, "wide")?
+    assert bytes.len() == 12288 + 5 * DUCK_BLOCK
+    let result = read_duckdb(bytes, "wide")?
+    assert result.columns.len() == 256
+    for i in 0..256 { assert result.columns[i].name == batch.columns[i].name }
+    batch.columns.push(Column { name: "extra", ty: .Int })
     assert (try encode_duckdb(batch, "too_wide")) is .Err(.Limit(_))
+    assert (try duckdb_catalog(65536)) is .Err(.Limit(_))
 }
 
 test "database export writes one shared catalog and spans data blocks across tables" {
@@ -177,19 +184,63 @@ test "database export supports zero tables and shares the single-table byte enco
     }
 }
 
-test "database export enforces the shared metadata budget without mutating tables" {
+test "the DuckDB free list accounts for the block containing its own bitmap" {
     provide { std.sys.MemFs } {
         let db = Database.memory()
         for i in 0..61 {
             let _ = db.query("CREATE TABLE small_${i} (id BIGINT)")?
         }
         let bytes = db.encode_duckdb()?
+        assert bytes.len() == 12288 + DUCK_BLOCK
         assert duckdb_file_columns(bytes)?.rows == 61
         assert read_duckdb(bytes, "small_60")?.rows == 0
         let _ = db.query("CREATE TABLE one_more (id BIGINT)")?
-        assert (try db.encode_duckdb()) is .Err(.Limit(_))
+        let expanded = db.encode_duckdb()?
+        assert expanded.len() == 12288 + 2 * DUCK_BLOCK
+        assert duckdb_file_columns(expanded)?.rows == 62
+        assert read_duckdb(expanded, "one_more")?.rows == 0
+        // Two catalog pages fill block zero. The list starts on block
+        // one's first page, leaving only pages 1 through 63 available.
+        assert std.bytes.load_u64_le(expanded, 4120) == 1
+        let at = 12288 + DUCK_BLOCK + 16
+        assert std.bytes.load_u64_le(expanded, at + 16) == 2
+        assert std.bytes.load_u64_le(expanded, at + 24) == 0
+        assert std.bytes.load_u64_le(expanded, at + 32) == 0
+        assert std.bytes.load_u64_le(expanded, at + 40) == 1
+        assert std.bytes.load_u64_le(expanded, at + 48) == std.u64.MAX - 1
         assert db.tables.len() == 62
         let _ = db.query("DROP TABLE one_more")?
         assert db.encode_duckdb()? == bytes
+    }
+}
+
+test "DuckDB column pointers cross a block while the shared payload remains writable" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        // Each nonempty table takes a column page and a table page.
+        // Start the wide column chain on the final page of block zero.
+        for i in 0..31 { let _ = db.query("CREATE TABLE a$i AS SELECT $i AS i")? }
+        let _ = db.query("CREATE TABLE b (i BIGINT)")?
+        let wide = Batch { rows: 2 }
+        for i in 0..128 {
+            wide.columns.push(Column { name: "v$i", ty: .Int, values: [.Int(i.to_i64()), .Null] })
+        }
+        register_table(mut db, "c", move wide)?
+        let _ = db.query("CREATE TABLE d AS SELECT 'last' AS label")?
+        let bytes = db.encode_duckdb()?
+        assert bytes.len() == 12288 + 3 * DUCK_BLOCK
+        let columns = read_duckdb(bytes, "c")?.columns
+        for i in 0..128 {
+            assert columns[i].values[0] is .Int(n) && n == i.to_i64()
+            assert columns[i].values[1] is .Null
+        }
+        assert read_duckdb(bytes, "d")?.columns[0].values[0] is .Text("last")
+        let list = std.bytes.load_u64_le(bytes, 4120)
+        assert (list & 0x00ffffffffffffff) == 2
+        let at = 12288 + 2 * DUCK_BLOCK + 16 + (list >> 56) * (DUCK_PAGE_DATA + 8)
+        // One shared block, two references per column (data and validity).
+        assert std.bytes.load_u64_le(bytes, at + 8) == 1
+        assert std.bytes.load_u64_le(bytes, at + 16) == 1
+        assert std.bytes.load_u32_le(bytes, at + 24) == 320
     }
 }

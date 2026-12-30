@@ -1,9 +1,10 @@
 namespace bduck
 
-// Single-file storage version 69 (DuckDB v2.0.1). Block zero is a metadata
-// block, with 64 independently linked pages. Data blocks start at one.
+// Single-file storage version 69 (DuckDB v2.0.1). Each metadata block
+// holds 64 independently linked pages. Data blocks can lie between them.
 // File layout and field numbers follow the sources cited in read.blood.
 priv const DUCK_BLOCK: u64 = 262144
+priv const DUCK_MAX_BLOCKS: u64 = (MAX_CATALOG_BYTES - 12288) / DUCK_BLOCK
 priv const DUCK_PAGE_DATA: u64 = 4080
 priv const DUCK_METADATA_PAGES: u64 = 64
 priv const DUCK_GROUP_ROWS: u64 = 122880
@@ -11,7 +12,9 @@ priv const DUCK_GROUP_ROWS: u64 = 122880
 priv struct CheckpointWriter {
     priv bytes: Vec<u8>,
     priv pages: u64 = 0,
-    priv references: Vec<u32> = [],
+    priv metadata_blocks: Vec<u64> = [0],
+    priv references: Vec<u32> = [0],
+    priv payload_block: u64 = 0,
     priv used: u64 = DUCK_BLOCK,
 }
 
@@ -39,21 +42,46 @@ pub fn MetadataWriter.text(mut w: MetadataWriter, value: str) {
     w.bytes.push_str(value)
 }
 
-priv fn MetadataWriter.pointer(mut w: MetadataWriter, page: u64, offset: u64) {
-    w.property(100, (page + offset / DUCK_PAGE_DATA) << 56)
+priv fn MetadataWriter.pointer(mut w: MetadataWriter, id: u64, offset: u64) {
+    w.property(100, id)
     w.property(101, 8 + offset % DUCK_PAGE_DATA)
     w.end()
 }
 
+priv fn CheckpointWriter.allocate_block(mut db: CheckpointWriter) -> u64 fails { Error } {
+    let id = db.references.len()
+    if id >= DUCK_MAX_BLOCKS { fail .Limit("DuckDB export exceeds $MAX_CATALOG_BYTES bytes") }
+    let end = db.bytes.len() + DUCK_BLOCK
+    db.bytes.resize_u8(end, 0)
+    db.references.push(0)
+    id
+}
+
+// Reserve the complete chain before encoding any link. The high byte is
+// the page within its block, the low 56 bits the physical block number.
+priv fn CheckpointWriter.reserve_metadata(mut db: CheckpointWriter, size: u64) -> u64 fails { Error } {
+    let end = db.pages + (size + DUCK_PAGE_DATA - 1) / DUCK_PAGE_DATA
+    while end > db.metadata_blocks.len() * DUCK_METADATA_PAGES {
+        let block = db.allocate_block()?
+        db.metadata_blocks.push(block)
+    }
+    end
+}
+
+priv fn CheckpointWriter.page_id(db: CheckpointWriter, page: u64) -> u64 {
+    db.metadata_blocks[page / DUCK_METADATA_PAGES] | ((page % DUCK_METADATA_PAGES) << 56)
+}
+
 priv fn CheckpointWriter.metadata(mut db: CheckpointWriter, data: [u8]) -> u64 fails { Error } {
     let first = db.pages
+    let _ = db.reserve_metadata(data.len())?
     let offset: u64 = 0
     while offset < data.len() {
-        if db.pages == DUCK_METADATA_PAGES { fail .Limit("DuckDB export exceeds one metadata block") }
-        let at = 12288 + 8 + db.pages * (DUCK_PAGE_DATA + 8)
+        let block = db.metadata_blocks[db.pages / DUCK_METADATA_PAGES]
+        let at = 12288 + block * DUCK_BLOCK + 8 + (db.pages % DUCK_METADATA_PAGES) * (DUCK_PAGE_DATA + 8)
         db.pages += 1
         let n = std.num.min(DUCK_PAGE_DATA, data.len() - offset)
-        let next = if n == data.len() - offset { std.u64.MAX } else { db.pages << 56 }
+        let next = if n == data.len() - offset { std.u64.MAX } else { db.page_id(db.pages) }
         db.bytes.put_u64_le(at, next)
         db.bytes.copy_from_slice(at + 8, data, offset, n)
         offset += n
@@ -64,17 +92,14 @@ priv fn CheckpointWriter.metadata(mut db: CheckpointWriter, data: [u8]) -> u64 f
 priv fn CheckpointWriter.payload(mut db: CheckpointWriter, data: [u8]) -> (u64, u64) fails { Error } {
     if data.len() > DUCK_BLOCK - 8 { fail .Limit("DuckDB segment exceeds block size") }
     if data.len() > DUCK_BLOCK - db.used {
-        let end = db.bytes.len() + DUCK_BLOCK
-        if end > MAX_CATALOG_BYTES { fail .Limit("DuckDB export exceeds $MAX_CATALOG_BYTES bytes") }
-        db.bytes.resize_u8(end, 0)
-        db.references.push(0)
+        db.payload_block = db.allocate_block()?
         db.used = 8
     }
-    let block = db.references.len()
+    let block = db.payload_block
     let offset = db.used - 8
-    let at = db.bytes.len() - DUCK_BLOCK + db.used
+    let at = 12288 + block * DUCK_BLOCK + db.used
     db.bytes.copy_from_slice(at, data, 0, data.len())
-    db.references[block - 1] += 1
+    db.references[block] += 1
     db.used += ((data.len() + 7) / 8) * 8
     (block, offset)
 }
@@ -88,16 +113,25 @@ priv fn CheckpointWriter.free_list(mut db: CheckpointWriter) -> u64 fails { Erro
     let shared: u64 = 0
     for i in 0..db.references.len() {
         if db.references[i] > 1 {
-            list.push_u64_le(i + 1)
+            list.push_u64_le(i)
             list.push_u32_le(db.references[i])
             shared += 1
         }
     }
     list.put_u64_le(8, shared)
-    list.push_u64_le(1)
-    list.push_u64_le(0)
-    let used = db.pages + (list.len() + 8 + DUCK_PAGE_DATA - 1) / DUCK_PAGE_DATA
-    list.push_u64_le(if used < DUCK_METADATA_PAGES { std.u64.MAX << used } else { 0 })
+    // The free list occupies pages itself. Each new block contributes
+    // another (block id, free page bitmap) pair to the list.
+    let end = loop {
+        let blocks = db.metadata_blocks.len()
+        let pages = db.reserve_metadata(list.len() + 8 + 16 * blocks)?
+        if blocks == db.metadata_blocks.len() { break pages }
+    }
+    list.push_u64_le(db.metadata_blocks.len())
+    for i in 0..db.metadata_blocks.len() {
+        let used = end - i * DUCK_METADATA_PAGES
+        list.push_u64_le(db.metadata_blocks[i])
+        list.push_u64_le(if used < DUCK_METADATA_PAGES { std.u64.MAX << used } else { 0 })
+    }
     db.metadata(list)?
 }
 
@@ -110,7 +144,7 @@ priv fn CheckpointWriter.finish(move db: CheckpointWriter, move catalog: Metadat
     catalog.end()
     let root = db.metadata(catalog.bytes)?
     let free_list = db.free_list()?
-    let blocks = db.references.len() + 1
+    let blocks = db.references.len()
     for i in 0..blocks { seal_duckdb_block(mut db.bytes, 12288 + DUCK_BLOCK * i, DUCK_BLOCK) }
     db.bytes.copy_from_str(8, "DUCK", 0, 4)
     db.bytes.put_u64_le(12, 999)
@@ -120,8 +154,10 @@ priv fn CheckpointWriter.finish(move db: CheckpointWriter, move catalog: Metadat
     db.bytes.copy_from_slice(124, id, 0, 16)
     seal_duckdb_block(mut db.bytes, 0, 4096)
     db.bytes.put_u64_le(4104, 1)
-    db.bytes.put_u64_le(4112, root << 56)
-    db.bytes.put_u64_le(4120, free_list << 56)
+    let root_id = db.page_id(root)
+    let list_id = db.page_id(free_list)
+    db.bytes.put_u64_le(4112, root_id)
+    db.bytes.put_u64_le(4120, list_id)
     db.bytes.put_u64_le(4128, blocks)
     db.bytes.put_u64_le(8208, std.u64.MAX)
     db.bytes.put_u64_le(8216, std.u64.MAX)
@@ -206,7 +242,7 @@ priv fn MetadataWriter.catalog_entry(mut w: MetadataWriter, kind: u64, parts: [s
 priv fn duckdb_catalog(tables: u64) -> MetadataWriter fails { Error } {
     // Reserve at least one page per table, one for the catalog and one
     // for the free list. Larger chains are checked as they are written.
-    if tables > DUCK_METADATA_PAGES - 2 { fail .Limit("DuckDB export exceeds one metadata block") }
+    if tables > DUCK_MAX_BLOCKS * DUCK_METADATA_PAGES - 2 { fail .Limit("DuckDB export exceeds $MAX_CATALOG_BYTES bytes") }
     let w = MetadataWriter {}
     w.property(100, tables + 1)
     w.catalog_entry(2, ["main", ""])
@@ -225,17 +261,18 @@ priv fn MetadataWriter.add_table(mut w: MetadataWriter, mut db: CheckpointWriter
     w.text(table)
     w.field(201)
     w.property(100, batch.columns.len())
+    // Bound the buffered catalog by unused pages and unallocated blocks.
+    let blocks = db.metadata_blocks.len() + (DUCK_MAX_BLOCKS - db.references.len())
+    let capacity = DUCK_PAGE_DATA * (blocks * DUCK_METADATA_PAGES - db.pages)
     for column in batch.columns {
         w.column(column)?
-        if w.bytes.len() > DUCK_PAGE_DATA * (DUCK_METADATA_PAGES - db.pages) {
-            fail .Limit("DuckDB export exceeds one metadata block")
-        }
+        if w.bytes.len() > capacity { fail .Limit("DuckDB export exceeds $MAX_CATALOG_BYTES bytes") }
     }
     w.end()
     w.end()
     w.field(101)
     let table_page = db.table(batch)?
-    w.pointer(table_page, 0)
+    w.pointer(db.page_id(table_page), 0)
     w.property(102, batch.rows)
     w.property(103, 0)
     w.property(104, 0)
@@ -398,11 +435,15 @@ priv fn MetadataWriter.row_group(mut w: MetadataWriter, mut db: CheckpointWriter
     w.property(100, start)
     w.property(101, count)
     w.property(102, batch.columns.len())
+    let offsets: Vec<u64> = []
     for column in batch.columns {
-        w.pointer(db.pages, columns.bytes.len())
+        offsets.push(columns.bytes.len())
         columns.column_data(mut db, column, column.values[start..start + count])?
     }
-    let _ = db.metadata(columns.bytes)?
+    let first = db.metadata(columns.bytes)?
+    for offset in offsets {
+        w.pointer(db.page_id(first + offset / DUCK_PAGE_DATA), offset)
+    }
     w.property(103, 0)
     w.property(104, 0)
     w.end()
@@ -430,11 +471,11 @@ priv fn CheckpointWriter.table(mut db: CheckpointWriter, batch: Batch) -> u64 fa
 
 /// Encodes a fresh, unencrypted DuckDB v2.0 checkpoint with one main-schema
 /// table and uncompressed data. Untyped NULL columns become nullable VARCHAR.
-/// Preserves FLOAT, DOUBLE and signed and unsigned integer widths through 128 bits. Supports dates,
-/// times and timestamps at their original precision,
-/// explicit DECIMAL precision through 38, up to 256 columns,
-/// 4095-byte strings, 4096-byte names, one 256 KiB metadata block and
-/// 256 MiB of file data including headers. Identical checkpoints carry
+/// Preserves FLOAT, DOUBLE and signed and unsigned integer widths through
+/// 128 bits. Supports dates, times and timestamps at their original precision,
+/// explicit DECIMAL precision through 38, up to 256 columns, 4095-byte strings
+/// and 4096-byte names. The 256 MiB file limit includes headers, metadata
+/// and table data. Identical checkpoints carry
 /// the same database ID. Only publish to a new path without WAL files.
 pub fn encode_duckdb(batch: Batch, table: str) -> Vec<u8> fails { Error } {
     let db = CheckpointWriter.new()
@@ -452,8 +493,8 @@ priv fn check_duckdb_export(table: Table, name: str) fails { Error } {
 /// Encodes tables, including uncommitted edits, into a fresh DuckDB checkpoint
 /// in memory. Temporary views are omitted. Tables use bduck's column types and names.
 /// Constrained tables are rejected. Indexes are omitted. The limits of [[encode_duckdb]]
-/// apply per table, with one metadata block and file size limit shared by
-/// the entire snapshot. Only publish to a new path without WAL files.
+/// apply per table, with the file size limit shared by the entire snapshot.
+/// Only publish to a new path without WAL files.
 pub fn Database.encode_duckdb(db: Database) -> Vec<u8> fails { Error } {
     let catalog = duckdb_catalog(db.tables.len())?
     let writer = CheckpointWriter.new()
