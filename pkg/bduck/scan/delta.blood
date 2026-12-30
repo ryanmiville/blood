@@ -1,17 +1,22 @@
 namespace bduck
 
-// Table metadata supplies decoded relative paths. Check every component, including
-// intermediate directories, before opening the final file without following links.
-priv fn local_path(root: str, relative: str) -> str needs { std.sys.Fs } fails { Error } {
+priv fn local_components(relative: str) -> Vec<str> fails { Error } {
     if relative.contains("\\") || relative.contains(":") || relative.contains("\x00") {
         fail .Invalid("Unsafe local table path '$relative'")
     }
     let parts = relative.split("/")
+    for part in parts {
+        if part.is_empty() || part == "." || part == ".." { fail .Invalid("Unsafe local table path '$relative'") }
+    }
+    parts
+}
+
+// Validate all intermediate directories before opening the final file without following links.
+priv fn local_path(root: str, relative: str) -> str needs { std.sys.Fs } fails { Error } {
+    let parts = local_components(relative)?
     let path = root.clone()
     for i in 0..parts.len() {
-        let part = parts[i].clone()
-        if part.is_empty() || part == "." || part == ".." { fail .Invalid("Unsafe local table path '$relative'") }
-        path = std.path.join(path, part)
+        path = std.path.join(path, parts[i])
         if i + 1 < parts.len() {
             let stat = std.sys.Fs.stat(path) catch { e => fail .Io("$e") }
             if stat.kind != .Dir { fail .Invalid("Expected a directory at '$path'") }
@@ -341,14 +346,66 @@ priv fn delta_path(action: std.json.Value) -> str fails { Error } {
     if raw.contains("?") || raw.contains("#") { fail .Unsupported("Delta path with query or fragment") }
     let path = ""
     std.url.decode_segment(raw, mut path) catch { e => fail .Invalid("Invalid Delta path '$raw'") }
+    let _ = local_components(path)?
     move path
+}
+
+@derive(Copy, Eq)
+priv enum DeltaSource { Commit, Checkpoint }
+
+priv struct DeltaActions {
+    priv source: DeltaSource,
+    priv additions: Vec<(str, u64, std.json.Value)> = [],
+    priv touched: std.BTreeSet<str> = std.BTreeSet.new(),
+    priv metadata: bool = false,
+}
+
+priv fn delta_action(kind: str, action: std.json.Value, mut actions: DeltaActions, mut snapshot: DeltaSnapshot) fails { Error } {
+    delta_object(action)?
+    match kind {
+        "protocol" => delta_protocol(action, mut snapshot)?
+        "metaData" => {
+            if actions.metadata { fail .Invalid("Duplicate Delta metadata action") }
+            let next = delta_metadata(action)?
+            check_delta_evolution(snapshot.schema, next)?
+            snapshot.schema = move next
+            actions.metadata = true
+        }
+        "commitInfo" | "txn" => {}
+        "add" | "remove" => {
+            let path = delta_path(action)?
+            if !actions.touched.insert(path.clone()) { fail .Invalid("Conflicting Delta actions for '$path'") }
+            if delta_field(action, "dataChange")?.as_bool().is_none() { fail .Invalid("Invalid Delta dataChange flag") }
+            if kind == "add" {
+                let size = delta_field(action, "size")?.as_u64() ?? fail .Invalid("Missing Delta file size")
+                let partitions = delta_field(action, "partitionValues")?
+                if delta_field(action, "modificationTime")?.as_i64().is_none() { fail .Invalid("Invalid Delta file time") }
+                actions.additions.push((move path, size, move partitions))
+            } else {
+                // Checkpoint tombstones describe already absent files.
+                if actions.source == .Checkpoint { return }
+                if action.get_view("partitionValues") is .Some(parts) && !parts.is_null() {
+                    let _ = delta_partitions(snapshot.schema, parts)?
+                }
+                if snapshot.files.remove(path).is_none() { fail .Invalid("Delta removed unknown file '$path'") }
+            }
+        }
+        _ => fail .Unsupported("Delta action '$kind'")
+    }
+}
+
+priv fn finish_delta_actions(actions: DeltaActions, mut snapshot: DeltaSnapshot) fails { Error } {
+    if !snapshot.protocol || snapshot.schema.columns.is_empty() { fail .Invalid("Missing initial Delta protocol or metadata") }
+    // Actions within a commit are unordered. Metadata can follow the adds.
+    for (path, size, parts) in actions.additions {
+        let partitions = delta_partitions(snapshot.schema, parts)?
+        snapshot.files.insert(path.clone(), DeltaFile { size, width: snapshot.schema.columns.len(), partitions: move partitions })
+    }
 }
 
 priv fn delta_commit(bytes: [u8], mut snapshot: DeltaSnapshot) fails { Error } {
     if bytes.is_empty() { fail .Invalid("Empty Delta commit") }
-    let touched = std.BTreeSet.new<str>()
-    let additions: Vec<(str, u64, std.json.Value)> = []
-    let metadata = false
+    let actions = DeltaActions { source: .Commit }
     let start: u64 = 0
     while start < bytes.len() {
         let end = std.bytes.find_byte(bytes, start, bytes.len(), '\n')
@@ -357,42 +414,9 @@ priv fn delta_commit(bytes: [u8], mut snapshot: DeltaSnapshot) fails { Error } {
         let .Object { keys, values } = move line else { fail .Invalid("Invalid Delta action") }
         if keys.len() != 1 { fail .Invalid("Expected one action per Delta log line") }
         let action: view std.json.Value = values[0]
-        delta_object(action)?
-        match keys[0] {
-            "protocol" => delta_protocol(action, mut snapshot)?
-            "metaData" => {
-                if metadata { fail .Invalid("Duplicate Delta metadata action") }
-                let next = delta_metadata(action)?
-                check_delta_evolution(snapshot.schema, next)?
-                snapshot.schema = move next
-                metadata = true
-            }
-            "commitInfo" | "txn" => {}
-            "add" | "remove" => {
-                let path = delta_path(action)?
-                if !touched.insert(path.clone()) { fail .Invalid("Conflicting Delta actions for '$path'") }
-                if delta_field(action, "dataChange")?.as_bool().is_none() { fail .Invalid("Invalid Delta dataChange flag") }
-                if keys[0] == "add" {
-                    let size = delta_field(action, "size")?.as_u64() ?? fail .Invalid("Missing Delta file size")
-                    let partitions = delta_field(action, "partitionValues")?
-                    if delta_field(action, "modificationTime")?.as_i64().is_none() { fail .Invalid("Invalid Delta file time") }
-                    additions.push((move path, size, move partitions))
-                } else {
-                    if action.get_view("partitionValues") is .Some(parts) && !parts.is_null() {
-                        let _ = delta_partitions(snapshot.schema, parts)?
-                    }
-                    if snapshot.files.remove(path).is_none() { fail .Invalid("Delta removed unknown file '$path'") }
-                }
-            }
-            _ => fail .Unsupported("Delta action '${keys[0]}'")
-        }
+        delta_action(keys[0], action, mut actions, mut snapshot)?
     }
-    if !snapshot.protocol || snapshot.schema.columns.is_empty() { fail .Invalid("Missing initial Delta protocol or metadata") }
-    // Actions within a commit are unordered. Metadata can follow the adds.
-    for (path, size, parts) in additions {
-        let partitions = delta_partitions(snapshot.schema, parts)?
-        snapshot.files.insert(path.clone(), DeltaFile { size, width: snapshot.schema.columns.len(), partitions: move partitions })
-    }
+    finish_delta_actions(actions, mut snapshot)?
 }
 
 priv fn delta_version(option: Option<Value>) -> Option<u64> fails { Error } {
@@ -403,73 +427,25 @@ priv fn delta_version(option: Option<Value>) -> Option<u64> fails { Error } {
     .Some(version)
 }
 
-// The checkpoint is redundant only if every commit through its version
-// remains available. Never report an older head after log cleanup.
-priv fn delta_checkpoint_hint(log: str) -> u64 needs { std.sys.Fs } fails { Error } {
-    let path = std.path.join(log, "_last_checkpoint")
-    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CATALOG_BYTES) catch { e => fail .Io("$e") }
-    let hint = std.json.Value.parse_bytes(bytes) catch { e => fail .Invalid("Delta checkpoint marker: $e") }
-    delta_object(hint)?
-    if hint.get_view("v2Checkpoint").is_some() || hint.get_view("parts").is_some() {
-        fail .Unsupported("Delta V2 or multipart checkpoint")
-    }
-    if delta_field(hint, "size")?.as_u64().is_none() { fail .Invalid("Invalid Delta checkpoint size") }
-    delta_field(hint, "version")?.as_u64() ?? fail .Invalid("Invalid Delta checkpoint version")
-}
-
-priv fn delta_latest(log: str) -> u64 needs { std.sys.Fs } fails { Error } {
-    let entries = std.sys.Fs.list(log) catch { e => fail .Io("$e") }
-    let latest: u64 = 0
-    let count: u64 = 0
-    let checkpoint: Option<u64> = .None
-    for entry in entries {
-        let name = entry.name
-        if name.starts_with(".") && name.ends_with(".crc") { continue }
-        if name == "_last_checkpoint" {
-            checkpoint = .Some(std.num.max(checkpoint ?? 0, delta_checkpoint_hint(log)?))
-            continue
-        }
-        let classic = name.ends_with(".checkpoint.parquet")
-        if name == "_sidecars" || (name.contains(".checkpoint.") && !classic) {
-            fail .Unsupported("Delta V2 or multipart checkpoint")
-        }
-        if name == "_staged_commits" || name == "_commits" { fail .Unsupported("Delta staged commits") }
-        if !classic && !name.ends_with(".json") { continue }
-        let length: u64 = if classic { 20 + ".checkpoint.parquet".len() } else { 25 }
-        if name.len() != length || entry.kind != .File { fail .Unsupported("Unexpected Delta log file '$name'") }
-        for i in 0..20 {
-            if !std.text.is_ascii_digit(name.byte(i)) { fail .Invalid("Invalid Delta log version '$name'") }
-        }
-        let version = std.num.parse_u64(name[0..20]) ?? fail .Invalid("Invalid Delta log version")
-        if classic {
-            checkpoint = .Some(std.num.max(checkpoint ?? 0, version))
-            continue
-        }
-        latest = std.num.max(latest, version)
-        count += 1
-    }
-    if checkpoint is .Some(version) && (count == 0 || latest < version || latest != count - 1) {
-        fail .Unsupported("Delta checkpoint replay requires complete JSON history through version $version")
-    }
-    if count == 0 { fail .Invalid("Missing Delta transaction log") }
-    if latest != count - 1 { fail .Invalid("Gap in Delta log through version $latest") }
-    latest
-}
-
-/// Pin the last commit before replay. An explicit version needs only the
-/// canonical JSON prefix, even if later commits introduce unsupported features.
+/// Start from a complete JSON history or the newest usable classic checkpoint.
 priv fn read_delta(path: str, version: Option<u64> = .None) -> Batch needs { std.sys.Fs } fails { Error } {
     let log = local_path(path, "_delta_log")?
     let stat = std.sys.Fs.stat(log) catch { e => fail .Io("$e") }
     if stat.kind != .Dir { fail .Invalid("Delta log must be a directory") }
     let snapshot = DeltaSnapshot {}
-    let last = version ?? delta_latest(log)?
     let budget = MAX_CATALOG_BYTES
-    for i in 0..=last {
-        let name = ""
-        name.push_u64_pad_start(i, 20, std.text.Char(48))
-        name.push(".json")
-        let file = std.path.join(log, name)
+    let replay = delta_replay(log, version, mut budget)?
+    let first: u64 = 0
+    if replay.checkpoint is .Some(index) {
+        let file = delta_log_path(log, index, ".checkpoint.parquet")
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, budget) catch { e => fail .Io("$e") }
+        budget -= bytes.len()
+        let batch = delta_checkpoint_batch(bytes, replay.hint)?
+        delta_checkpoint_rows(batch, replay.hint, mut snapshot)?
+        first = index + 1
+    }
+    for i in first..=replay.last {
+        let file = delta_log_path(log, i, ".json")
         let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, budget) catch {
             std.sys.IoError { kind: .NotFound, .. } => fail .Invalid("Missing Delta log version $i"),
             e => fail .Io("$e"),

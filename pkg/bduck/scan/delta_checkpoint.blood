@@ -1,0 +1,177 @@
+namespace bduck
+
+@derive(Copy)
+priv struct DeltaHint {
+    priv version: u64,
+    priv rows: u64,
+    priv bytes: Option<u64>,
+    priv adds: Option<u64>,
+}
+
+priv struct DeltaReplay {
+    priv last: u64,
+    priv checkpoint: Option<u64> = .None,
+    priv hint: Option<DeltaHint> = .None,
+}
+
+priv fn delta_log_path(log: str, version: u64, suffix: str) -> str {
+    let name = ""
+    name.push_u64_pad_start(version, 20, std.text.Char(48))
+    name.push(suffix)
+    std.path.join(log, name)
+}
+
+priv fn delta_hint_count(hint: std.json.Value, key: str) -> Option<u64> fails { Error } {
+    let .Some(value) = hint.get_view(key) else { return .None }
+    if value.is_null() { return .None }
+    let count = value.as_u64() ?? fail .Invalid("Invalid Delta checkpoint '$key'")
+    .Some(count)
+}
+
+priv fn delta_checkpoint_hint(log: str, pin: Option<u64>, mut budget: u64)
+    -> Option<DeltaHint> needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(log, "_last_checkpoint")
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, budget) catch { e => fail .Io("$e") }
+    budget -= bytes.len()
+    let hint = std.json.Value.parse_bytes(bytes) catch { e => fail .Invalid("Delta checkpoint marker: $e") }
+    delta_object(hint)?
+    let version = delta_hint_count(hint, "version")? ?? fail .Invalid("Missing Delta checkpoint version")
+    if pin is .Some(last) && version > last { return .None }
+    if hint.get_view("v2Checkpoint") is .Some(v) && !v.is_null() || delta_hint_count(hint, "parts")?.is_some() {
+        fail .Unsupported("Delta V2 or multipart checkpoint")
+    }
+    let rows = delta_hint_count(hint, "size")? ?? fail .Invalid("Missing Delta checkpoint size")
+    .Some(DeltaHint { version, rows, bytes: delta_hint_count(hint, "sizeInBytes")?, adds: delta_hint_count(hint, "numOfAddFiles")? })
+}
+
+// Discovery fixes the endpoint exactly once. A hint is never a path or
+// permission to return a version earlier than the requested snapshot.
+priv fn delta_replay(log: str, pin: Option<u64>, mut budget: u64) -> DeltaReplay needs { std.sys.Fs } fails { Error } {
+    let entries = std.sys.Fs.list(log) catch { e => fail .Io("$e") }
+    let marker = false
+    let latest: u64 = 0
+    let count: u64 = 0
+    let checkpoint: Option<u64> = .None
+    for entry in entries {
+        let name = entry.name
+        if name.starts_with(".") && name.ends_with(".crc") { continue }
+        if name == "_last_checkpoint" { marker = true; continue }
+        let classic = name.ends_with(".checkpoint.parquet")
+        if name == "_sidecars" || (name.contains(".checkpoint.") && !classic) ||
+            name == "_staged_commits" || name == "_commits" {
+            if pin.is_some() { continue }
+            fail .Unsupported("Unsupported Delta log entry '$name'")
+        }
+        if !classic && !name.ends_with(".json") { continue }
+        let length: u64 = if classic { 20 + ".checkpoint.parquet".len() } else { 25 }
+        if name.len() != length {
+            if pin.is_some() { continue }
+            fail .Unsupported("Unexpected Delta log file '$name'")
+        }
+        let digits = for i in 0..20 {
+            if !std.text.is_ascii_digit(name.byte(i)) { break false }
+        } else { true }
+        if !digits {
+            if pin.is_some() { continue }
+            fail .Invalid("Invalid Delta log version '$name'")
+        }
+        let version = std.num.parse_u64(name[0..20]) ?? fail .Invalid("Invalid Delta log version")
+        if pin is .Some(last) && version > last { continue }
+        if entry.kind != .File || version > std.i64.MAX.to_u64() { fail .Invalid("Invalid Delta log file '$name'") }
+        latest = std.num.max(latest, version)
+        if classic { checkpoint = .Some(std.num.max(checkpoint ?? 0, version)) }
+        else { count += 1 }
+    }
+    let last = pin ?? latest
+    let complete = count == last + 1
+    if complete && pin.is_some() { return DeltaReplay { last } }
+    let hint: Option<DeltaHint> = if marker { delta_checkpoint_hint(log, pin, mut budget)? } else { .None }
+    if hint is .Some(h) && h.version > latest { fail .Unsupported("Missing Delta checkpoint for version ${h.version}") }
+    if complete { return DeltaReplay { last } }
+    let .Some(index) = checkpoint else {
+        if hint.is_some() { fail .Unsupported("Missing classic Delta checkpoint for incomplete history") }
+        fail .Invalid("Missing Delta history through version $last")
+    }
+    if hint is .Some(h) && h.version != index { hint = .None }
+    DeltaReplay { last, checkpoint, hint }
+}
+
+// Adapt typed checkpoint cells to the same action objects as JSON commits.
+// Absent optional struct fields disappear, while null map values remain
+// explicit (notably for null partition values).
+priv fn delta_cell(value: Value) -> std.json.Value fails { Error } {
+    match value {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int(n) => std.json.Value.from_i64(n)
+        .Text(s) => .Str(s.clone())
+        .Struct(record) => {
+            let fields = record.ty().fields()
+            let values = record.values()
+            let object = std.json.object()
+            for i in 0..fields.len() {
+                if !(values[i] is .Null) { object.push(fields[i].name, delta_cell(values[i])?) }
+            }
+            object.finish()
+        }
+        .List(list) => {
+            let items = std.buf.new<std.json.Value>()
+            for item in list.values() { items.push(delta_cell(item)?) }
+            .List(move items)
+        }
+        .Map(map) => {
+            let object = std.json.object()
+            for (key, item) in map.entries() {
+                let .Text(name) = key else { fail .Invalid("Expected Delta checkpoint string key") }
+                object.push(name, delta_cell(item)?)
+            }
+            object.finish()
+        }
+        _ => fail .Unsupported("Unexpected Delta checkpoint value of type ${type_of(value)}")
+    }
+}
+
+priv fn delta_checkpoint_batch(bytes: [u8], hint: Option<DeltaHint>) -> Batch fails { Error } {
+    if hint is .Some(h) && h.bytes is .Some(size) && size != bytes.len() { fail .Invalid("Delta checkpoint byte count mismatch") }
+    let meta = parquet.read_metadata_slice(bytes) catch { e => fail .Invalid("Delta checkpoint: $e") }
+    let rows = meta.num_rows.to_u64()
+    if hint is .Some(h) && h.rows != rows { fail .Invalid("Delta checkpoint row count mismatch") }
+    let names = std.BTreeSet.new<str>()
+    let fields = std.mem.take(mut meta.fields)
+    for field in mut fields {
+        let name = meta.schema[field.schema_index].name.clone()
+        if field.kind != .Struct || !names.insert(name.clone()) { fail .Invalid("Invalid Delta checkpoint field '$name'") }
+        // Old Spark checkpoints carry an empty commitInfo struct with an
+        // INT96 timestamp. Its first child suffices for the parent mask.
+        if name == "commitInfo" && field.children.len() > 1 { field.children.truncate(1) }
+        if name == "add" {
+            field.children.retain { child =>
+                let key = meta.schema[child.schema_index].name
+                key != "stats_parsed" && key != "partitionValues_parsed"
+            }
+        }
+    }
+    meta.fields = move fields
+    let plan = parquet_projection(move meta, [], [])?
+    let batch = load_parquet(bytes, move plan)?
+    if batch.rows != rows { fail .Invalid("Invalid Delta checkpoint row count") }
+    batch
+}
+
+priv fn delta_checkpoint_rows(batch: Batch, hint: Option<DeltaHint>, mut snapshot: DeltaSnapshot) fails { Error } {
+    let actions = DeltaActions { source: .Checkpoint }
+    for i in 0..batch.rows {
+        let found = false
+        for column in batch.columns {
+            let value: view Value = column.values[i]
+            if value is .Null { continue }
+            if found { fail .Invalid("Multiple actions in Delta checkpoint row $i") }
+            if column.name == "commitInfo" { fail .Invalid("Unexpected commitInfo in Delta checkpoint") }
+            delta_action(column.name, delta_cell(value)?, mut actions, mut snapshot)?
+            found = true
+        }
+        if !found { fail .Invalid("Empty Delta checkpoint row $i") }
+    }
+    if hint is .Some(h) && h.adds is .Some(n) && n != actions.additions.len() { fail .Invalid("Delta checkpoint add count mismatch") }
+    finish_delta_actions(actions, mut snapshot)?
+}

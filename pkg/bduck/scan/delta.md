@@ -2,8 +2,10 @@
 
 `delta_scan(path)` reads a local table directory. It lists `_delta_log` once
 to select the latest commit. Use `version => n` to pin a specific commit.
-Both forms replay consecutive JSON files from version zero through the selected
-version, then open only the data files active at that version.
+Both forms use the complete JSON history when available. After log cleanup,
+the reader starts at the latest classic single-file Parquet checkpoint at
+or before the selected version. It requires every JSON commit from the next
+version through the selected one. Only active data files are opened.
 
 ```sql
 SELECT city, count(*) FROM delta_scan('data/visits') GROUP BY city;
@@ -27,19 +29,19 @@ At least one column must be a data column. Data columns must match the names,
 order and types declared when the file was added. Later metadata can append
 nullable data columns. Older files return NULL for those columns. Renames,
 reordering, removals, partition changes, type changes and changes in
-nullability are unsupported.
+nullability are unsupported. A checkpoint lists active files without their
+original schema versions. Those files must match the checkpoint schema.
 
 The version must be a nonnegative integer within the BIGINT range. A bound SQL
-parameter works too. A pinned scan opens the exact numbered JSON files directly.
-Later commits, gaps and checkpoint markers have no effect. Missing history or
+parameter works too. A pinned scan ignores later versions. Missing history or
 vacuumed data files fail the query. There is no fallback to a different version.
 
-Latest-version discovery accepts classic single-file checkpoints alongside
-complete JSON history. It checks checkpoint filenames and the optional
-`_last_checkpoint` marker to avoid returning a stale version. The reader
-does not decode checkpoint payloads, so a checkpoint cannot replace missing
-JSON commits. Latest-version discovery rejects multipart and V2 checkpoints
-and staged commits.
+The optional `_last_checkpoint` marker cannot override the selected version.
+When it describes the checkpoint being read, the reader checks the row count
+and any advertised file size and add count. Each checkpoint row must contain
+one action. The checkpoint must include one protocol and one metadata action.
+Removal records describe files already absent at that version.
+Multipart checkpoints, V2 checkpoints and staged commits are unsupported.
 
 Protocol changes, column mapping, deletion vectors and unknown actions in the
 selected history fail the query. Whole-file removals are part of ordinary
