@@ -180,7 +180,19 @@ Use `make_timestamp`, `make_timestamp_ms` or `make_timestamp_ns` to construct un
 
 `covar_pop`, `covar_samp`, `corr` and the `regr_*` aggregates use pairs of `DOUBLE` values and skip rows where either input is null. Regression arguments are ordered as `(y, x)`. For example, `regr_slope(revenue, units)` estimates the change in revenue per unit. Floating-point results can vary with input order.
 
-Eligible integer scans run in vectors. On native files the engine reads projected non-null integer columns directly from the Arrow snapshot for supported queries. A single-table scan can also use leading text and temporal comparisons in `WHERE` to skip rows before decoding projected columns. It evaluates the full condition on the remaining rows. A scan that needs `rowid` skips this pruning and the stored vector path to retain original positions. `query_parallel` uses `std.tasks.Tasks` for supported sequence reductions. The regular session API runs serially. `Database.query_batches` delivers up to 2,048 rows per Arrow batch and stops when the consumer returns false. Simple unordered projections and filters on sequences and Parquet stream directly. Other plans materialize first.
+Eligible integer scans run in vectors. On native files the engine reads projected non-null integer columns directly from the Arrow snapshot for supported queries. A single-table scan can also use leading text and temporal comparisons in `WHERE` to skip rows before decoding projected columns. It evaluates the full condition on the remaining rows. A scan that needs `rowid` skips this pruning and the stored vector path to retain original positions. The regular session API runs serially. `Database.query_batches` delivers up to 2,048 rows per Arrow batch and stops when the consumer returns false. Simple unordered projections and filters on sequences and Parquet stream directly. Other plans materialize first.
+
+Use `db.query_parallel(sql, params, threads)` to split a reduction over a local Parquet file, temporary Parquet view or integer sequence. A positive thread count caps the number of workers. Each worker reads one projected row group at a time and holds its own aggregate state. The merge follows input order and retains exact integer totals for `SUM` and `AVG`. The standalone `bduck.query_parallel` needs only `std.tasks.Tasks` and accepts sequences only.
+
+```blood
+provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+    let db = bduck.Database.memory()
+    let sql = "SELECT region, sum(units) FROM read_parquet(?) WHERE units > 0 GROUP BY region"
+    let result = db.query_parallel(sql, [.Text("units.parquet")], 3)?
+}
+```
+
+Use integer columns for both `region` and `units` in this example. Supported queries can combine comparisons with `AND`, use one integer grouping key and compute `COUNT`, `SUM`, `AVG`, `MIN` and `MAX`. Projections run serially. Unsupported plans, NULLs in decoded inputs and requests to spill grouping return `Unsupported`. Use `query_params` for the full serial SQL subset.
 
 Set `db.options.scratch` to an existing private directory before setting the following nonzero row limits. Zero keeps the corresponding operator in memory.
 

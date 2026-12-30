@@ -406,7 +406,13 @@ priv fn consume_vector(mut plan: IntPlan, mut groups: IntGroups, mut batch: IntB
             let values = evaluate_vector(plan.outputs[i].program, batch.input, n, mut batch.left)?
             if agg.kind is .Sum | .Avg {
                 extend_totals(mut plan.outputs[i].totals, plan.result.rows)
-                for j in 0..n { plan.outputs[i].totals[batch.groups[j]].add_i64(values[j]) }
+                if plan.key.is_none() {
+                    let partial = VectorSum {}
+                    partial.reduce(values)
+                    plan.outputs[i].totals[0].add_assign(partial.total)
+                } else {
+                    for j in 0..n { plan.outputs[i].totals[batch.groups[j]].add_i64(values[j]) }
+                }
             } else if agg.kind is .Min | .Max {
                 reduce_extrema(agg.kind, values, batch.groups, plan.result.rows, mut plan.outputs[i].states)
             }
@@ -478,22 +484,15 @@ priv fn scan_partition(move plan: IntPlan, start: i64, step: i64, count: u64) ->
     IntPartition { plan: move plan, groups: move groups }
 }
 
-// BIGINT inputs and the sequence length bound every partial and merged
-// SUM and AVG total to 128 bits, even when the sequence crosses zero.
-priv fn partition_count(plan: IntPlan, seq: Sequence, threads: u64) -> u64 needs { std.tasks.Tasks } {
-    if threads < 2 || !plan.grouped || seq.count <= VECTOR_ROWS { return 1 }
-    let width = std.tasks.Tasks.width()
-    let vectors = (seq.count + VECTOR_ROWS - 1) / VECTOR_ROWS
-    std.num.min(threads, std.num.min(width, vectors))
-}
-
+// BIGINT inputs and the checked row count bound every partial and merged
+// SUM and AVG total to 128 bits, even when a partition crosses zero.
 priv fn merge_partition(mut plan: IntPlan, mut groups: IntGroups, part: IntPartition) fails { Error } {
     let n = part.groups.counts.len()
     if n == 0 || part.groups.counts[0] == 0 { return }
     let ids: Vec<u64> = Vec.with_capacity(n)
     for i in 0..n {
         let id = if plan.key.is_some() { groups.intern(part.groups.index.keys_view()[i]) } else { 0u64 }
-        groups.counts[id] += part.groups.counts[i]
+        groups.counts[id] = groups.counts[id].checked_add(part.groups.counts[i]) ?? fail .Limit("COUNT exceeds BIGINT")
         ids.push(id)
     }
     plan.result.rows = groups.counts.len()
@@ -510,16 +509,42 @@ priv fn merge_partition(mut plan: IntPlan, mut groups: IntGroups, part: IntParti
     }
 }
 
-priv fn scan_partitions(move plan: IntPlan, seq: Sequence, workers: u64) -> IntPartition needs { std.tasks.Tasks } fails { Error } {
-    let size = seq.count / workers
-    let extra = seq.count % workers
+@derive(Copy)
+priv enum VectorSource {
+    Sequence { start: i64, step: i64 },
+    Parquet { file: view ParquetPlan, fd: view std.os.Fd, size: u64, columns: [parquet.Projection], groups: [u64] },
+}
+
+priv fn read_partition(move plan: IntPlan, source: VectorSource, offset: u64, count: u64)
+    -> IntPartition needs { std.sys.Fs } fails { Error } {
+    match source {
+        .Sequence { start, step } => {
+            let first = start.wrapping_add(step.wrapping_mul(offset.to_i64()))
+            scan_partition(move plan, first, step, count)?
+        },
+        .Parquet { file, fd, size, columns, groups } => {
+            let result = parquet_partition(move plan, file, columns, groups[offset..offset + count]) { rg, requested =>
+                read_local_group(file, fd, size, rg, requested)?
+            }?
+            let .Some(part) = move result else { fail .Unsupported("Parallel Parquet scans require non-null integer inputs") }
+            move part
+        },
+    }
+}
+
+priv fn scan_partitions(move plan: IntPlan, source: VectorSource, units: u64, threads: u64)
+    -> IntPartition needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let available = if source is .Sequence { (units + VECTOR_ROWS - 1) / VECTOR_ROWS } else { units }
+    let workers = std.num.min(threads, std.num.min(std.tasks.Tasks.width(), available))
+    if workers <= 1 || !plan.grouped { return read_partition(move plan, source, 0, units)? }
+    let size = units / workers
+    let extra = units % workers
     // Workers own disjoint contiguous ranges. Merging in source order
     // preserves the first appearance of each group.
     let results = std.tasks.run_workers<std.Result<IntPartition, Error>>(workers) { worker =>
         let offset = size * worker + std.num.min(worker, extra)
-        let start = seq.start.wrapping_add(seq.step.wrapping_mul(offset.to_i64()))
         let count = if worker < extra { size + 1 } else { size }
-        try scan_partition(plan.clone(), start, seq.step, count)
+        try read_partition(plan.clone(), source, offset, count)
     }
     let groups = initial_groups(mut plan)
     for result in move results {
@@ -560,36 +585,72 @@ priv fn vector_query(nodes: [Expr], q: Query, params: [Value]) -> Option<Batch> 
 /// At most `threads` workers reduce disjoint partitions. Integer totals
 /// remain exact across partitions. Projections run serially.
 pub fn query_parallel(sql: str, params: [Value], threads: u64) -> Batch needs { std.tasks.Tasks } fails { Error } {
+    provide { std.sys.Fs.Empty } { parallel_select(.None, sql, params, threads)? }
+}
+
+/// Run one integer SELECT over a sequence, local Parquet file or temporary
+/// Parquet view. Reductions split matching row groups across at most `threads`
+/// workers, each holding one projected row group and its own aggregate state.
+/// Groups merge in scan order. Projections run serially to preserve LIMIT.
+/// Unsupported plans, projected NULLs and external grouping return Unsupported.
+pub fn Database.query_parallel(db: Database, sql: str, params: [Value], threads: u64)
+    -> Batch needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    parallel_select(.Some(db), sql, params, threads)?
+}
+
+priv fn parallel_select(db: Option<view Database>, sql: str, params: [Value], threads: u64)
+    -> Batch needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     if threads == 0 { fail .Invalid("Expected at least one worker") }
-    let p = Parser { tokens: tokenize(sql)? }
-    let expected = parameter_count(p.tokens)?
-    if expected != params.len() { fail .Bind("Expected $expected parameters, received ${params.len()}") }
-    if peek(p) != "select" && peek(p) != "from" { fail .Unsupported("Expected one SELECT over an integer sequence") }
+    let p = bound_parser(sql, params)?
+    if peek(p) != "select" && peek(p) != "from" { fail .Unsupported("Expected one SELECT") }
     let id = parse_query(mut p)?
     end_statement(p)?
-    while eat(mut p, ";") {}
-    if p.at != p.tokens.len() { fail .Syntax("Expected one statement") }
     let q = p.queries[id].clone()
-    if q.compound.is_some() || !q.subqueries.is_empty() || !q.ctes.is_empty() {
-        fail .Unsupported("Expected a single sequence without nested queries")
+    if q.sources.len() != 1 || q.compound.is_some() || !q.subqueries.is_empty() || !q.ctes.is_empty()
+        || q.sources[0].query.is_some() || !q.sources[0].values.is_empty() {
+        fail .Unsupported("Expected one source without nested queries")
     }
+    let options = if db is .Some(session) { session.options.clone() } else { Options {} }
+    if !allow_vectors(q, options) { fail .Unsupported("Parallel grouping requires in-memory groups") }
     let hidden = add_sort_keys(p.nodes, mut q)?
-    let .Some((plan, seq)) = plan_sequence(p.nodes, q, params)? else {
+    let out = if plan_sequence(p.nodes, q, params)? is .Some((plan, seq)) {
+        let source = VectorSource.Sequence { start: seq.start, step: seq.step }
+        scan_partitions(move plan, source, seq.count, threads)?
+    } else if db is .Some(session) {
+        parallel_parquet(session, p.nodes, q, params, threads)?
+    } else {
         fail .Unsupported("Expected an integer projection or reduction over a sequence")
     }
-    let workers = partition_count(plan, seq, threads)
-    let out = if workers > 1 { scan_partitions(move plan, seq, workers)? }
-        else { scan_partition(move plan, seq.start, seq.step, seq.count)? }
     let result = finish_partition(move out)?
     resolve_order(mut p.nodes, mut q)
     if q.distinct {
-        result = provide { std.sys.Fs.Empty } { apply_distinct(p.nodes, mut q, move result, params, Options {}, mut hidden)? }
+        result = apply_distinct(p.nodes, mut q, move result, params, options, mut hidden)?
     }
     if q.order.is_empty() && q.limit.is_none() && q.offset == 0 { return move result }
-    let sorted = provide { std.sys.Fs.Empty } { order_batch(p.nodes, q, result, params, Options {}, hidden)? }
+    let sorted = order_batch(p.nodes, q, result, params, options, hidden)?
     let width = sorted.columns.len() - hidden
     sorted.columns.truncate(width)
     sorted
+}
+
+priv fn parallel_parquet(db: Database, nodes: [Expr], q: Query, params: [Value], threads: u64)
+    -> IntPartition needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let source: view Source = q.sources[0]
+    let (path, expected, strings) = if source.function && (source.name == "read_parquet" || source.name == "parquet_scan") {
+        (scan_path(nodes, source, params)?, Option<std.sys.Stat>.None, scan_flag(nodes, source, params, "binary_as_string")?)
+    } else if !source.function && db.parquet_views.get_view(std.text.ascii_lower_str(source.name)) is .Some(v) {
+        (v.path.clone(), Option<std.sys.Stat>.Some(v.stamp), v.binary_as_string)
+    } else {
+        fail .Unsupported("Expected an integer sequence, local Parquet file or temporary Parquet view")
+    }
+    with_parquet_file<IntPartition>(path, nodes, q, source, params, expected, strings) { fd, size, move file =>
+        let .Some((plan, columns)) = plan_parquet_vectors(nodes, q, params, file)? else {
+            fail .Unsupported("Expected an integer projection or reduction over Parquet")
+        }
+        let groups = matching_parquet_groups(file)?
+        let input = VectorSource.Parquet { file, fd, size, columns, groups }
+        scan_partitions(move plan, input, groups.len(), threads)?
+    }?
 }
 
 // A multi-column star changes the positions of later SELECT items. The
@@ -664,13 +725,9 @@ priv fn vector_stored(
     .Some(move plan.result)
 }
 
-/// Project and decode one row group at a time. Optional fields can use the
-/// same kernels until a validity mask shows that a nullable plan is needed.
-priv fn vector_parquet(
-    nodes: [Expr], q: Query, params: [Value], scan: ParquetPlan,
-    read_group: (u64, [parquet.Projection]) -> Vec<parquet.Column> fails E,
-) -> Option<Batch> fails { Error, E } {
-    if !supports_vector_scan(nodes, q) || scan.indices.is_empty() { return .None }
+priv fn plan_parquet_vectors(nodes: [Expr], q: Query, params: [Value], scan: ParquetPlan)
+    -> Option<(IntPlan, Vec<parquet.Projection>)> fails { Error } {
+    if !supports_vector_scan(nodes, q) || vector_lanes(scan.indices.len()) == 0 { return .None }
     let projection = parquet_columns(scan, true)
     for column in projection {
         if column is .Value(index) {
@@ -679,16 +736,46 @@ priv fn vector_parquet(
         }
     }
     let .Some(plan) = plan_vectors(nodes, q, scan.schema, params, projection)? else { return .None }
+    // A scan without projected data may use footer counts only. Do not
+    // evaluate constant expressions once per untrusted metadata row.
+    if projection.is_empty() {
+        if !plan.grouped || plan.key.is_some() || !plan.predicates.is_empty() { return .None }
+        for output in plan.outputs {
+            let .Some(agg) = output.aggregate else { return .None }
+            if agg.kind != .Count || agg.arg.is_some() { return .None }
+        }
+    }
+    .Some((move plan, move projection))
+}
+
+priv fn vector_parquet(
+    nodes: [Expr], q: Query, params: [Value], scan: ParquetPlan,
+    read_group: (u64, [parquet.Projection]) -> Vec<parquet.Column> fails E,
+) -> Option<Batch> fails { Error, E } {
+    if scan.indices.is_empty() { return .None }
+    let .Some((plan, projection)) = plan_parquet_vectors(nodes, q, params, scan)? else { return .None }
+    let groups = matching_parquet_groups(scan)?
+    let .Some(part) = parquet_partition(move plan, scan, projection, groups, read_group)? else { return .None }
+    .Some(finish_partition(move part)?)
+}
+
+/// Project and decode one row group at a time. Optional fields can use the
+/// same kernels until a validity mask shows that a nullable plan is needed.
+priv fn parquet_partition(
+    move plan: IntPlan, scan: ParquetPlan, projection: [parquet.Projection], selected: [u64],
+    read_group: (u64, [parquet.Projection]) -> Vec<parquet.Column> fails E,
+) -> Option<IntPartition> fails { Error, E } {
     let groups = initial_groups(mut plan)
     // A wide schema need not allocate a full vector per column for a tiny
     // file. Bound scratch independently of the row group's decoded storage.
     let lanes = vector_lanes(scan.indices.len())
-    if lanes == 0 { return .None }
     let batch = IntBatch { input: [] }
-    for rg in 0..scan.meta.row_groups.len() {
+    let total: i64 = 0
+    for rg in selected {
         if plan.full() { break }
-        let keep = parquet.row_group_can_match(scan.meta, rg, scan.preds) catch { e => fail .Invalid("Parquet: $e") }
-        if !keep { continue }
+        let row_count = scan.meta.row_groups[rg].num_rows
+        total = total.checked_add(row_count) ?? fail Error.Limit("COUNT exceeds BIGINT")
+        if projection.is_empty() { continue }
         let columns = read_group(rg, projection)?
         for i in 0..columns.len() {
             if columns[i].valid is .Some(mask) && mask.contains(false) { return .None }
@@ -703,7 +790,7 @@ priv fn vector_parquet(
                 for x in xs { let _ = checked_integer(x.to_i64(), ty)? }
             }
         }
-        let rows = scan.meta.row_groups[rg].num_rows.to_u64()
+        let rows = row_count.to_u64()
         let at: u64 = 0
         while at < rows && !plan.full() {
             let n = std.num.min(rows - at, lanes)
@@ -726,6 +813,6 @@ priv fn vector_parquet(
             at += n
         }
     }
-    if plan.grouped { finish_vectors(mut plan, groups)? }
-    .Some(move plan.result)
+    if projection.is_empty() { groups.counts[0] = total }
+    .Some(IntPartition { plan: move plan, groups: move groups })
 }

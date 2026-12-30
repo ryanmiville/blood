@@ -233,7 +233,7 @@ pub fn Batch.read_parquet_with(
     }?
 }
 
-priv fn ParquetPlan.matching_groups(plan: ParquetPlan) -> Vec<u64> fails { Error } {
+priv fn matching_parquet_groups(plan: ParquetPlan) -> Vec<u64> fails { Error } {
     let groups: Vec<u64> = []
     for rg in 0..plan.meta.row_groups.len() {
         let keep = parquet.row_group_can_match(plan.meta, rg, plan.preds) catch { e => fail .Invalid("Parquet: $e") }
@@ -243,7 +243,7 @@ priv fn ParquetPlan.matching_groups(plan: ParquetPlan) -> Vec<u64> fails { Error
 }
 
 priv fn load_parquet(data: [u8], move plan: ParquetPlan) -> Batch fails { Error } {
-    let groups = plan.matching_groups()?
+    let groups = matching_parquet_groups(plan)?
     let schema = std.mem.replace(mut plan.schema, Batch {})
     collect_parquet(plan.meta, groups, plan.indices, move schema) { rg =>
         parquet.read_row_group_slice(data, plan.meta, rg, plan.indices) catch { e => fail Error.Invalid("Parquet: $e") }
@@ -364,11 +364,20 @@ priv fn scan_parquet_file(
     path: str, nodes: [Expr], q: Query, source: Source, params: [Value], options: Options, expected: Option<std.sys.Stat> = .None,
     binary_as_string: bool = false,
 ) -> Scanned needs { std.sys.Fs } fails { Error } {
+    with_parquet_file<Scanned>(path, nodes, q, source, params, expected, binary_as_string) { fd, size, move file =>
+        execute_parquet_scan(fd, size, move file, nodes, q, params, options)?
+    }?
+}
+
+priv fn with_parquet_file<T>(
+    path: str, nodes: [Expr], q: Query, source: Source, params: [Value], expected: Option<std.sys.Stat>, binary_as_string: bool,
+    scan_file: (std.os.Fd, u64, move ParquetPlan) -> T fails E,
+) -> T needs { std.sys.Fs } fails { Error, E } {
     let fd = open_parquet(path, expected)?
     defer std.sys.Fs.close_quiet(move fd)
     let scan = scan_plan(nodes, q, source, params)?
     let (file, size) = local_parquet(fd, path, scan, source, binary_as_string)?
-    let result = execute_parquet_scan(fd, size, move file, nodes, q, params, options)?
+    let result = scan_file(fd, size, move file)?
     if expected is .Some(stamp) { check_view_file(fd, path, stamp)? }
     result
 }
@@ -393,7 +402,7 @@ priv fn execute_parquet_scan(
     }
     let reduced = reduce_parquet(nodes, q, params, file, options) { rg, requested => read_local_group(file, fd, size, rg, requested)? }?
     if move reduced is .Some(result) { return .Projected(move result) }
-    let groups = file.matching_groups()?
+    let groups = matching_parquet_groups(file)?
     let schema = std.mem.replace(mut file.schema, Batch {})
     let batch = collect_parquet(file.meta, groups, file.indices, move schema) { rg => read_local_group(file, fd, size, rg, columns)? }?
     .Input(move batch)

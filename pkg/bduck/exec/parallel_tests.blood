@@ -1,0 +1,101 @@
+namespace bduck
+
+priv fn parallel_fixture() -> Vec<u8> fails { parquet.Writer.Error } {
+    let writer = parquet.Writer.new([
+        parquet.Field { name: "k", column_type: .Int32 },
+        parquet.Field { name: "x", column_type: .Int64, nullable: true },
+        parquet.Field { name: "s", column_type: .String },
+    ])?
+    let bytes: Vec<u8> = []
+    // The first row group is pruned by k > 0. Other groups overlap and
+    // exercise a wide intermediate sum followed by cancellation.
+    let values: Vec<i64> = [0, std.i64.MAX, 1, -std.i64.MAX, 2, 3]
+    for i in 0..values.len() {
+        let k: i32 = if i == 0 { 0 } else { (i % 3 + 1).to_i32() }
+        writer.write_row_group([
+            parquet.Column { values: .Int32([k, k]) },
+            parquet.Column { values: .Int64([values[i], 0]), valid: .Some([i > 0, true]) },
+            parquet.Column { values: .String(["λ", "abc"]) },
+        ], mut bytes)?
+    }
+    writer.finish(mut bytes)?
+    bytes
+}
+
+test "parallel Parquet reductions merge disjoint pruned partitions in scan order" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bduck-parallel")?
+        defer dir.close_quiet()
+        let path = "${dir.path()}/test.parquet"
+        std.sys.Fs.write(path, parallel_fixture()?)?
+        let db = Database.memory()
+        let _ = db.query_params("CREATE TEMP VIEW hits AS SELECT * FROM read_parquet(?)", [.Text(path.clone())])?
+        let sql = "SELECT sum(x), avg(x), count(x) FROM parquet_scan(?) WHERE k > ?"
+        let args: Vec<Value> = [.Text(path.clone()), .Int(0)]
+        let total = db.query_parallel(sql, args, 3)?
+        assert total.columns[0].values[0] is .HugeInt(x) && x == uint.I128.from_i64(6)
+        assert total.columns[1].values[0] is .Real(x) && x == 0.6
+        assert total.columns[2].values[0] is .Int(10)
+        check_vector_batch(total, db.query_params(sql, args)?)?
+        for query in [
+            "SELECT k, sum(x), avg(x), count(*), min(x), max(x) FROM HITS WHERE k > 0 GROUP BY k",
+            "SELECT k, sum(strlen(s)) FROM hits GROUP BY k ORDER BY count(*) DESC, k LIMIT 2 OFFSET 1",
+            "SELECT count(*) FROM hits",
+            "SELECT count(*), sum(x), min(x), max(x) FROM hits WHERE k > 5",
+            "SELECT k, count(*) FROM hits WHERE k % 4 = 1 GROUP BY k",
+            "SELECT sum(x + 1) FROM hits WHERE k > 0 AND x < 10",
+            "SELECT DISTINCT k FROM hits ORDER BY k DESC LIMIT 2",
+            "SELECT k, count(*) FROM hits GROUP BY k ORDER BY ALL DESC",
+            "SELECT DISTINCT ON (k % 2) k FROM hits ORDER BY ALL DESC",
+            "SELECT k FROM hits WHERE k > 0 LIMIT 3 OFFSET 4",
+            "SELECT i % 13, count(*) FROM range(6000) t(i) GROUP BY 1",
+        ] {
+            let expected = db.query(query)?
+            for threads in [1u64, 3u64, 19u64] {
+                check_vector_batch(db.query_parallel(query, [], threads)?, expected)?
+            }
+        }
+        assert (try db.query_parallel("SELECT sum(x + 1) FROM hits WHERE k > 0", [], 3)) is .Err(.Invalid)
+        assert (try db.query_parallel("SELECT count(x) FROM hits", [], 3)) is .Err(.Unsupported)
+        assert (try db.query_parallel("SELECT k FROM hits WHERE x >= 0", [], 3)) is .Err(.Unsupported)
+        assert (try db.query_parallel("SELECT x, count(*) FROM hits GROUP BY x", [], 3)) is .Err(.Unsupported)
+        db.options = Options { sort_rows: 1, scratch: dir.path().clone() }
+        let ordered = "SELECT k FROM hits GROUP BY k ORDER BY count(*) DESC, k"
+        check_vector_batch(db.query_parallel(ordered, [], 3)?, db.query(ordered)?)?
+        let distinct = "SELECT DISTINCT ON (k % 2) k FROM hits WHERE k > ? ORDER BY x DESC LIMIT 1 OFFSET 1"
+        let params: Vec<Value> = [.Int(0)]
+        let selected = db.query_parallel(distinct, params, std.u64.MAX)?
+        assert selected.columns.len() == 1 && selected.rows == 1 && selected.columns[0].values[0] is .Int(3)
+        check_vector_batch(selected, db.query_params(distinct, params)?)?
+        db.options.group_rows = 1
+        assert (try db.query_parallel(ordered, [], 3)) is .Err(.Unsupported)
+        std.sys.Fs.write(path, [1, 2])?
+        assert (try db.query_parallel("SELECT count(*) FROM hits", [], 3)) is .Err(.Io)
+    }
+}
+
+test "parallel Parquet rejects unsupported plans and only decodes matching row groups" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let bytes = view_fixture()?
+        let meta = parquet.read_metadata_slice(bytes)?
+        let .Some(chunk) = meta.row_groups[1].columns[0].meta_data else { assert false }
+        bytes[chunk.data_page_offset.to_u64()] = 0
+        std.sys.Fs.write("/test.parquet", bytes)?
+        let db = Database.memory()
+        let query = "SELECT sum(k) FROM '/test.parquet'"
+        let result = db.query_parallel("$query WHERE k < 3", [], 3)?
+        assert result.columns[0].values[0] is .HugeInt(x) && x == uint.I128.from_i64(3)
+        assert (try db.query_parallel(query, [], 3)) is .Err(.Invalid)
+        assert (try query_parallel(query, [], 3)) is .Err(.Unsupported)
+        assert (try db.query_parallel(query, [], 0)) is .Err(.Invalid)
+        assert (try db.query_parallel("$query WHERE k < ?", [], 3)) is .Err(.Bind)
+        assert (try db.query_parallel("$query; SELECT 2", [], 3)) is .Err(.Syntax)
+        for sql in [
+            "CREATE TABLE t(k INTEGER)", "SELECT count(*) FROM t", "SELECT count(*) FROM (SELECT 1)",
+            "SELECT count(DISTINCT k) FROM '/test.parquet'", "SELECT sum(k) FROM '/test.parquet' HAVING sum(k) > 0",
+            "SELECT count(*) FROM '/test.parquet', range(2)", "SELECT sum(k) FROM '/test.parquet' WHERE k = 1 OR k = 2",
+        ] {
+            assert (try db.query_parallel(sql, [], 3)) is .Err(.Unsupported)
+        }
+    }
+}
