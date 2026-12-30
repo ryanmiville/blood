@@ -1,0 +1,133 @@
+namespace bduck
+
+// ON joins retain all columns in source order. USING, ASOF and joins
+// that remove a side or null-extend the prefix keep their own execution.
+priv fn mixed_join_candidate(nodes: [Expr], q: Query) -> bool {
+    if q.sources.len() < 3 { return false }
+    let explicit = false
+    for source in q.sources {
+        if source.asof || !source.using.is_empty() || !(source.join is .Cross | .Inner | .Left) { return false }
+        if source.join != .Cross { explicit = true }
+    }
+    explicit && (q.sources[q.sources.len() - 1].join == .Cross ||
+        (q.sources[1].join == .Inner && q.sources[2].join == .Inner && needs_grouping(nodes, q)))
+}
+
+// Use the aggregate planner's own order rules. A complete ordering of the
+// groups also keeps ties and LIMIT independent of the first row seen.
+priv fn reorder_group(nodes: [Expr], q: Query, schema: Batch, params: [Value]) -> bool fails { Error } {
+    if !needs_grouping(nodes, q) || query_has_window(nodes, q) || q.qualify.is_some() ||
+        q.group_all || !q.group_sets.is_empty() || !q.distinct_on.is_empty() { return false }
+    for id in q.groups {
+        if nodes[id].kind != .Column || infer(nodes, id, schema, params)? == .NoCaseText { return false }
+        let ordered = for term in q.order {
+            let key = if order_slot(nodes, term.id, q.items) is .Some(index) { q.items[index].id } else { term.id }
+            if same_expr(nodes, id, key) { break true }
+        } else { false }
+        if !ordered { return false }
+    }
+    let plan = GroupPlan { items: [], keys: q.groups.clone() }
+    for item in q.items { group_slots(mut plan, nodes, item.id)? }
+    for sort in q.order {
+        if aggregate_call(nodes, sort.id) { group_slots(mut plan, nodes, sort.id)? }
+    }
+    if q.having is .Some(id) { group_slots(mut plan, nodes, id)? }
+    for id in plan.calls {
+        let agg = plan_aggregate(nodes, id, schema, params)?
+        if !order_independent(agg.kind, agg.source) { return false }
+        if agg.kind == .Sum && !bounded_integer_sum(agg.source) { return false }
+    }
+    true
+}
+
+// A promoted equality may run before a guard. Do not introduce a
+// conversion of either input that could fail on a previously unseen row.
+priv fn mixed_equality(nodes: [Expr], id: u64, schema: Batch) -> Option<(u64, u64)> {
+    if !equates_columns(nodes, id) { return .None }
+    let a = nodes[nodes[id].args[0]].args[0]
+    let b = nodes[nodes[id].args[1]].args[0]
+    let x = schema.columns[a].ty
+    let y = schema.columns[b].ty
+    if x != y && !(signed_integer(x) && signed_integer(y)) { return .None }
+    .Some((std.num.min(a, b), std.num.max(a, b)))
+}
+
+// A leading inner component may use its own ON terms and necessary
+// WHERE equalities. A later LEFT JOIN's ON never filters its left side.
+priv fn inner_prefix(db: Database, mut nodes: Vec<Expr>, q: Query, mut inputs: Vec<Batch>,
+    params: [Value], schema: Batch, filters: [u64]) -> (Batch, u64) needs { std.sys.Fs } fails { Error } {
+    let count = 1u64
+    let ids: Vec<u64> = []
+    let width = inputs[0].columns.len()
+    while count < inputs.len() && q.sources[count].join == .Inner {
+        let .Some(root) = q.sources[count].on else { break }
+        let before = ids.len()
+        conjuncts(nodes, root, mut ids)
+        let ready = for k in before..ids.len() {
+            let .Some((a, b)) = mixed_equality(nodes, ids[k], schema) else { break false }
+            if a >= width || b < width { break false }
+        } else { true }
+        if !ready { ids.truncate(before); break }
+        width += inputs[count].columns.len()
+        count += 1
+    }
+    if count < 3 || !(reorder_group(nodes, q, schema, params) ?? false) {
+        return (std.mem.replace(mut inputs[0], Batch {}), 1)
+    }
+    for id in filters {
+        if mixed_equality(nodes, id, schema) is .Some((_, b)) {
+            if b < width { ids.push(id) }
+        } else if literal_filter_column(nodes, id, schema) is .Some(slot) && slot < width { ids.push(id) }
+    }
+    let part = empty_like(schema)
+    part.columns.truncate(width)
+    let group: Vec<Batch> = []
+    for i in 0..count { group.push(std.mem.replace(mut inputs[i], Batch {})) }
+    (join_group(db, mut nodes, q, move group, params, [], move part, ids)?, count)
+}
+
+// Bind each ON at its original boundary and WHERE against all sources.
+// Keep WHERE for final evaluation. A trailing cross product can use a
+// hash lookup as soon as both keys exist, including a NULL-extended key.
+priv fn mixed_joins(db: Database, mut nodes: Vec<Expr>, mut q: Query, mut inputs: Vec<Batch>,
+    params: [Value], mut hidden: u64) -> Batch needs { std.sys.Fs } fails { Error } {
+    let schema = Batch {}
+    let tail = 0u64
+    for i in 0..inputs.len() {
+        let part = empty_like(inputs[i])
+        schema.columns.append_move(move part.columns)
+        if q.sources[i].on is .Some(id) {
+            bind_expr(mut nodes, id, schema)?
+            let _ = infer(nodes, id, schema, params)?
+            tail = i + 1
+        }
+    }
+    bind_select_list(mut nodes, mut q, schema, mut hidden, params)?
+    let filters: Vec<u64> = []
+    if q.filter is .Some(root) {
+        bind_expr(mut nodes, root, schema)?
+        let _ = infer(nodes, root, schema, params)?
+        conjuncts(nodes, root, mut filters)
+    }
+    let (input, start) = inner_prefix(db, mut nodes, q, mut inputs, params, schema, filters)?
+    let original = nodes.len()
+    defer nodes.truncate(original)
+    for i in start..inputs.len() {
+        let keys: Vec<u64> = []
+        if i >= tail {
+            let width = input.columns.len()
+            for term in filters {
+                let .Some((a, b)) = mixed_equality(nodes, term, schema) else { continue }
+                if a < width && b >= width && b - width < inputs[i].columns.len() { keys.push(term) }
+            }
+        }
+        if keys.is_empty() {
+            input = join_batches(nodes, q.sources[i], input, inputs[i], params, db.options)?
+        } else {
+            let lookup = Source { join: .Inner, on: .Some(conjunction(mut nodes, keys)) }
+            input = join_batches(nodes, lookup, input, inputs[i], params, db.options, true)?
+        }
+        inputs[i] = Batch {}
+    }
+    move input
+}

@@ -100,21 +100,26 @@ priv fn restore_filter(mut nodes: Vec<Expr>, terms: [Join.Predicate], original: 
     }
 }
 
+// A guard in the full predicate may suppress a failing conversion.
+priv fn literal_filter_column(nodes: [Expr], id: u64, schema: Batch) -> Option<u64> {
+    if nodes[id].kind != .Binary || nodes[id].name != "=" { return .None }
+    let a = nodes[id].args[0]
+    let b = nodes[id].args[1]
+    let col = if nodes[a].kind == .Column { a } else { b }
+    let literal = if col == a { b } else { a }
+    if nodes[col].kind != .Column || nodes[literal].kind != .Literal { return .None }
+    let slot = nodes[col].args[0]
+    if !same_key_type(nodes[literal].value, schema.columns[slot].ty) { return .None }
+    .Some(slot)
+}
+
 /// Derive a necessary single-input filter. An AND can lose either arm, but
 /// an OR needs a constraint in both arms. The original OR still checks pairs.
 priv fn input_filter(mut nodes: Vec<Expr>, id: u64, input: u64, slots: [Join.Slot], schema: Batch) -> Option<u64> {
     if nodes[id].kind != .Binary { return .None }
     let a = nodes[id].args[0]
     let b = nodes[id].args[1]
-    if nodes[id].name == "=" {
-        let col = if nodes[a].kind == .Column { a } else { b }
-        let literal = if col == a { b } else { a }
-        if nodes[col].kind != .Column || nodes[literal].kind != .Literal { return .None }
-        let slot = nodes[col].args[0]
-        // A guard in the full predicate may suppress a failing conversion.
-        if slots[slot].input != input || !same_key_type(nodes[literal].value, schema.columns[slot].ty) { return .None }
-        return .Some(id)
-    }
+    if literal_filter_column(nodes, id, schema) is .Some(slot) && slots[slot].input == input { return .Some(id) }
     let either = nodes[id].name == "or"
     if !either && nodes[id].name != "and" { return .None }
     let lhs = input_filter(mut nodes, a, input, slots, schema)
@@ -132,12 +137,8 @@ priv fn input_filter(mut nodes: Vec<Expr>, id: u64, input: u64, slots: [Join.Slo
 priv fn optimized_joins(db: Database, mut nodes: Vec<Expr>, mut q: Query, move inputs: Vec<Batch>, params: [Value],
     mut hidden: u64, stored: [Option<StoredJoinInput>] = []) -> Batch needs { std.sys.Fs } fails { Error } {
     let schema = Batch {}
-    let slots: Vec<Join.Slot> = []
-    let active: Vec<u64> = []
     for i in 0..inputs.len() {
-        active.push(i)
         let part = empty_like(inputs[i])
-        for column in 0..part.columns.len() { slots.push(Join.Slot { input: i, column }) }
         schema.columns.append_move(move part.columns)
     }
 
@@ -151,6 +152,17 @@ priv fn optimized_joins(db: Database, mut nodes: Vec<Expr>, mut q: Query, move i
         bind_expr(mut nodes, root, schema)?
         let _ = infer(nodes, root, schema, params)?
         conjuncts(nodes, root, mut ids)
+    }
+    join_group(db, mut nodes, q, move inputs, params, stored, move schema, ids)?
+}
+
+priv fn join_group(db: Database, mut nodes: Vec<Expr>, q: Query, move inputs: Vec<Batch>, params: [Value],
+    stored: [Option<StoredJoinInput>], move schema: Batch, ids: [u64]) -> Batch needs { std.sys.Fs } fails { Error } {
+    let slots: Vec<Join.Slot> = []
+    let active: Vec<u64> = []
+    for i in 0..inputs.len() {
+        active.push(i)
+        for column in 0..inputs[i].columns.len() { slots.push(Join.Slot { input: i, column }) }
     }
     let original = nodes.len()
     let terms: Vec<Join.Predicate> = []

@@ -218,12 +218,14 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
     }
     let input = Batch { rows: 1 }
     let optimize = q.sources.len() > 1 && q.filter.is_some()
+    let mixed = optimize && !input_only && q.receiver.is_none() && mixed_join_candidate(p.nodes, q)
     for source in q.sources {
-        if source.join != .Cross || lateral_unnest(p.nodes, source) || lateral_values(source) { optimize = false }
+        if source.join != .Cross { optimize = false }
+        if lateral_unnest(p.nodes, source) || lateral_values(source) { optimize = false; mixed = false }
     }
     let sources = stage_derived(db, mut p, mut q, params, mut scope, depth)?
     let correlated = sources.any { s => s.derived.is_some() }
-    if correlated { optimize = false }
+    if correlated { optimize = false; mixed = false }
     let inputs: Vec<Batch> = []
     let defer_inputs = optimize && scope.is_empty() && q.receiver.is_none()
     let stored: Vec<Option<StoredJoinInput>> = []
@@ -283,7 +285,7 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
             },
         }
         if joined { sources[i].table = move batch }
-        else if optimize { inputs.push(move batch) }
+        else if optimize || mixed { inputs.push(move batch) }
         else if i == 0 { input = move batch }
         else {
             if q.sources[i].on is .Some(id) { bind_expr(mut p.nodes, id, join_schema(input, batch))? }
@@ -302,7 +304,9 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
     // Retain the FROM scope, including qualifiers and hidden identifiers,
     // until the mutation joins it to its target and binds the WHERE clause.
     if input_only { return move input }
-    if !optimize { bind_select_list(mut p.nodes, mut q, input, mut hidden, params)? }
+    if mixed {
+        input = mixed_joins(db, mut p.nodes, mut q, mut inputs, params, mut hidden)?
+    } else if !optimize { bind_select_list(mut p.nodes, mut q, input, mut hidden, params)? }
     if q.receiver is .Some(receiver) && !optimize {
         prepare_correlation(mut p.nodes, mut q, receiver, input, params, move sources)?
     }

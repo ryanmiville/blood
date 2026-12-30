@@ -265,14 +265,19 @@ priv fn join_schema(left: Batch, right: Batch) -> Batch {
     out
 }
 
-priv fn join_batches(nodes: [Expr], source: Source, left: Batch, right: Batch, params: [Value], options: Options = Options {})
+priv fn join_batches(nodes: [Expr], source: Source, left: Batch, right: Batch, params: [Value],
+    options: Options = Options {}, ordered: bool = false)
     -> Batch needs { std.sys.Fs } fails { Error } {
     let out = join_schema(left, right)
     let condition = join_condition(nodes, source, left, right, out, params)?
     if source.join is .Cross { check_cross(left, right)? }
     let budget = options.join_rows
+    // A filtered Cartesian product probes in left row order even if a
+    // smaller hash table could be built on that side.
+    let build_left = !ordered && !condition.keys.is_empty() && left.rows < right.rows
+    let build_rows = if build_left { left.rows } else { right.rows }
     let spill = budget > 0 && !condition.keys.is_empty() && (
-        std.num.min(left.rows, right.rows) > budget
+        build_rows > budget
         || (left.rows > budget && (source.join is .Left | .Full | .Semi | .Anti))
         || (right.rows > budget && (source.join is .Right | .Full))
     )
@@ -282,10 +287,10 @@ priv fn join_batches(nodes: [Expr], source: Source, left: Batch, right: Batch, p
         } else if spill {
             if options.scratch.is_empty() { fail Error.Limit("Hash join needs a scratch directory") }
             with_scratch(options.scratch) { fd =>
-                match_pairs(nodes, condition, source.join, left, right, params, .Some(fd), mut out)?
+                match_pairs(nodes, condition, source.join, left, right, params, build_left, .Some(fd), mut out)?
             }?
         } else {
-            match_pairs(nodes, condition, source.join, left, right, params, .None, mut out)?
+            match_pairs(nodes, condition, source.join, left, right, params, build_left, .None, mut out)?
         }
     } catch {
         std.sys.IoError { kind, .. } => fail .Io("Hash join scratch directory '${options.scratch}': $kind"),
@@ -314,12 +319,11 @@ priv fn append_match(
 }
 
 priv fn match_pairs(nodes: [Expr], condition: Join.Condition, join: Join, left: Batch, right: Batch, params: [Value],
-    disk: Option<view std.os.Fd>, mut out: Batch) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    build_left: bool, disk: Option<view std.os.Fd>, mut out: Batch) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let text: u64 = 0
     let existence = join is .Semi | .Anti
     let keep_left = join is .Left | .Full | .Semi | .Anti
     let keep_right = join is .Right | .Full
-    let build_left = !condition.keys.is_empty() && left.rows < right.rows
     let n = if build_left { left.rows } else { right.rows }
     let matched_left = MatchFlags { offset: 0, count: if keep_left { left.rows } else { 0 } }
     let matched_right = MatchFlags { offset: 0, count: if keep_right { right.rows } else { 0 } }
