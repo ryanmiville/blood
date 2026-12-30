@@ -12,25 +12,44 @@ SELECT count(*) FROM iceberg_scan('warehouse/visits/metadata/v2.metadata.json')
 
 The reader follows the Avro manifest list, data manifests and delete manifests. It skips removed
 files and checks the live Parquet files against the declared sizes, row counts,
-field IDs, names and types in the declared schema history. An empty snapshot retains its schema.
-Supported types are boolean, int, long, float, double, string and decimal.
+field IDs and types in the declared schema history. An empty snapshot retains its schema.
+Supported scalar types are boolean, int, long, float, double, string and decimal.
 Decimals preserve the declared precision and scale through 38 digits.
+
+## Nested fields
+
+Iceberg structs, lists and maps become SQL STRUCT, LIST and MAP values.
+List elements and map values may themselves be nested. Map keys must be
+non-null scalars. A null parent masks its required children. Empty lists and
+maps remain distinct from NULL, and optional elements and values retain NULLs.
+
+```sql
+SELECT id, detail.rank, entries[1].total, tags['k']
+FROM iceberg_scan('warehouse/events')
+ORDER BY id
+```
+
+In this example, `detail` is a struct, `entries` is a list of structs and
+`tags` is a map with string keys. The first list element is at index 1.
 
 ## Schema changes
 
-The reader matches flat Parquet columns by field ID. A column can be renamed,
-reordered or dropped. Adding an optional field fills older rows with NULL.
+The reader matches Parquet fields by ID at each nesting level. Top-level
+columns and struct members can be renamed, reordered or dropped. Adding
+an optional field fills older rows with NULL.
 A field added under a previously used name needs a new ID. A dropped field
 can still supply the key for an equality delete on an older data file.
 
 Supported promotions are int to long, float to double and a larger decimal
 precision at the same scale. The reader rejects absent, duplicate or reused
-IDs, unknown schemas, field defaults and added required columns.
+IDs, unknown schemas, field defaults and required additions to an existing
+struct. A field cannot move to another parent. List elements and map keys
+and values keep their IDs. Map key types cannot change.
 
 ## Partitions
 
 Tables may use a single partition spec with identity, bucket, truncate or
-void transforms on supported source types. For example, a table bucketed by
+void transforms on supported top-level scalar sources. For example, a table bucketed by
 `id` and partitioned by `label` can be queried with ordinary SQL.
 
 ```sql
@@ -59,7 +78,7 @@ metadata's `total-records` is six and `SELECT count(*)` returns two.
 The reader matches all fields in the manifest's `equality_ids` list by field
 ID, regardless of Parquet column order. A null key matches a null value.
 An equality file can contain extra table columns, which do not participate in
-the match. Supported keys are boolean, int, long, string and decimal. Iceberg
+the match. Supported keys are top-level boolean, int, long, string and decimal fields. Iceberg
 excludes float and double from equality keys.
 
 Equality deletes apply only to data with a strictly lower data sequence number.
@@ -74,7 +93,7 @@ the declared table location onto the supplied root, so a complete local copy
 can move. It accepts relative paths and local `file:/` and `file:///` URIs.
 Remote storage, escaping paths, symbolic links below the root, compressed
 table JSON, partition evolution, unknown partition transforms,
-nested fields, encrypted files and position deletes with a nested row payload
+encrypted files and position deletes with a nested row payload
 are unsupported.
 
 ## Limits per scan
@@ -83,7 +102,9 @@ are unsupported.
   blocks each have a 64 MiB total limit. Avro codecs are null, deflate,
   Snappy with CRC32 and Zstandard.
 - The reader accepts up to 1,024 manifests, 8,192 live files and 4,096
-  columns. A spec can have up to 1,024 fields within the Avro schema limit.
+  fields per schema, counting nested IDs. Schema history is limited to 65,536
+  fields in total. Parquet paths allow 32 levels including repetition wrappers.
+  A spec can have up to 1,024 fields within the Avro schema limit.
   Data and delete files together total at most 256 MiB of Parquet. Materialized
   values and text payloads across both kinds of file share a 512 MiB limit.
 - Avro permits 128 header keys, 1,024 schema nodes, 24 schema levels below
@@ -97,5 +118,8 @@ Apache Iceberg 1.9.2 generated the regression fixtures. Its `IcebergGenerics.rea
 returned IDs 2 and 3 before the position delete and only ID 3 afterward.
 For the equality fixture, the same reader retained IDs 2 through 7.
 ID 4 belonged to a different partition and ID 7 was inserted in the delete
-commit. Both had the deleted key.
+commit. Both had the deleted key. The nested fixture contains six rows from
+two files. Between appends, Iceberg renamed and widened a struct member,
+replaced another member with an optional field, reordered the struct and
+renamed a member inside a list element.
 The reader runs in Blood.

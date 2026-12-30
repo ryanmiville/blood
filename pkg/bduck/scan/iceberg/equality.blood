@@ -12,6 +12,7 @@ priv fn equality_slots(schema: IcebergSchema, ids: [u64]) -> Vec<u64> fails { Er
     let slots: Vec<u64> = []
     for id in ids {
         let slot = schema.ids.index_of(id) ?? fail .Invalid("Unknown Iceberg equality field ID $id")
+        if schema.columns[slot].ty is .Struct | .List | .Map { fail .Unsupported("Nested Iceberg equality key $id") }
         if schema.columns[slot].ty is .Float | .Real { fail .Invalid("Floating-point Iceberg equality field $id") }
         slots.push(slot)
     }
@@ -20,10 +21,11 @@ priv fn equality_slots(schema: IcebergSchema, ids: [u64]) -> Vec<u64> fails { Er
 
 priv fn read_equality_keys(root: str, table: IcebergTable, file: ManifestItem,
     mut latest: std.BTreeMap<str, u64>, mut remaining: u64) needs { std.sys.Fs } fails { Error } {
-    let (batch, fields) = iceberg_parquet(root, table, file, file.equality_ids)?
+    let source = iceberg_parquet(root, table, file, file.equality_ids)?
+    let batch: view Batch = source.batch
     let selected: Vec<u64> = []
     for id in file.equality_ids {
-        selected.push(fields.get_cloned(id) ?? fail .Invalid("Missing Iceberg equality field ID $id"))
+        selected.push(source.slots.get_cloned(id) ?? fail .Invalid("Missing Iceberg equality field ID $id"))
     }
     let used = validate_batch(batch)?
     if used > remaining { fail .Limit("Iceberg deletes exceed the materialization limit") }

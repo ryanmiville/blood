@@ -1,0 +1,113 @@
+namespace bduck
+
+// SQL types describe values. Iceberg additionally identifies each node
+// by ID, including list elements and map keys and values.
+@derive(Eq)
+priv enum IcebergKind {
+    Struct,
+    List,
+    Map,
+    Scalar { ty: Type, precision: Option<u8> },
+}
+
+@derive(Eq)
+priv struct IcebergField {
+    priv parent: u64,
+    priv slot: u64,
+    priv required: bool,
+    priv children: Vec<u64> = [],
+    priv kind: IcebergKind,
+}
+
+priv fn iceberg_field(schema: IcebergSchema, id: u64) -> view IcebergField from { schema } fails { Error } {
+    let .Some(field) = schema.fields.get_view(id) else { fail .Invalid("Unknown Iceberg field $id") }
+    field
+}
+
+priv fn iceberg_members(doc: std.json.Cursor, parent: u64, depth: u64, mut ids: Vec<u64>, mut schema: IcebergSchema)
+    -> Vec<StructField> fails { std.json.Bad, Error } {
+    let fields = doc.field("fields")?
+    let names = std.BTreeSet.new<str>()
+    let result: Vec<StructField> = []
+    while fields.next_elem()? is .Some(field) {
+        let id = field.field("id")?.as_u64()?
+        let name = field.field("name")?.as_str()?
+        if name.is_empty() || name.contains("\0") || !names.insert(std.text.ascii_lower_str(name)) {
+            fail .Invalid("Invalid or duplicate Iceberg field '$name'")
+        }
+        if field.opt_field("initial-default")?.is_some() || field.opt_field("write-default")?.is_some() {
+            fail .Unsupported("Iceberg field defaults")
+        }
+        let required = field.field("required")?.as_bool()?
+        let (ty, precision) = iceberg_type(field.field("type")?, id, required, parent, depth, mut ids, mut schema)?
+        result.push(StructField { name: move name, ty: move ty, precision })
+    }
+    if result.is_empty() { fail .Unsupported("Empty Iceberg struct") }
+    result
+}
+
+priv fn iceberg_primitive(text: str) -> (Type, Option<u8>, parquet.PhysicalType) fails { Error } {
+    match text {
+        "boolean" => (.Bool, .None, .Boolean),
+        "int" => (.Integer, .None, .Int32),
+        "long" => (.Int, .None, .Int64),
+        "float" => (.Float, .None, .Float),
+        "double" => (.Real, .None, .Double),
+        "string" => (.Text, .None, .ByteArray),
+        _ if text.starts_with("decimal(") => {
+            let (ty, precision) = local_decimal(text)?
+            (move ty, precision, .FixedLenByteArray)
+        },
+        _ => fail .Unsupported("Iceberg type '$text'"),
+    }
+}
+
+priv fn iceberg_type(node: std.json.Cursor, id: u64, required: bool, parent: u64, depth: u64,
+    mut ids: Vec<u64>, mut schema: IcebergSchema) -> (Type, Option<u8>) fails { std.json.Bad, Error } {
+    if depth > arrow.MAX_NESTING_DEPTH { fail .Limit("Iceberg nesting limit exceeded") }
+    if schema.fields.len() >= 4096 { fail .Limit("Iceberg schema exceeds 4096 fields") }
+    if id == 0 || id > std.i32.MAX.to_u64() || schema.fields.contains(id) {
+        fail .Invalid("Invalid or duplicate Iceberg field ID $id")
+    }
+    let slot = ids.len()
+    ids.push(id)
+    if node.kind()? is .Str {
+        let (ty, precision, physical) = iceberg_primitive(node.as_str()?)?
+        schema.physical.push(physical)
+        schema.fields.insert(id, IcebergField { parent, slot, required, kind: .Scalar { ty: ty.clone(), precision } })
+        return (move ty, precision)
+    }
+    // Reserve the group ID before descending to catch an ID reused by a child.
+    let kind: IcebergKind = match node.field("type")?.as_str()? {
+        "struct" => .Struct,
+        "list" => .List,
+        "map" => .Map,
+        other => fail .Unsupported("Iceberg complex type '$other'"),
+    }
+    schema.fields.insert(id, IcebergField { parent, slot, required, kind: kind.clone() })
+    let children: Vec<u64> = []
+    let ty: Type = match kind {
+        .Struct => {
+            let fields = iceberg_members(node, id, depth + 1, mut children, mut schema)?
+            .Struct(StructType.new(move fields)?)
+        },
+        .List => {
+            let element_id = node.field("element-id")?.as_u64()?
+            let needed = node.field("element-required")?.as_bool()?
+            let (item, precision) = iceberg_type(node.field("element")?, element_id, needed, id, depth + 1, mut children, mut schema)?
+            .List(ListType.new(item, precision)?)
+        },
+        .Map => {
+            let key_id = node.field("key-id")?.as_u64()?
+            let value_id = node.field("value-id")?.as_u64()?
+            let needed = node.field("value-required")?.as_bool()?
+            let (key, kp) = iceberg_type(node.field("key")?, key_id, true, id, depth + 1, mut children, mut schema)?
+            if key is .Struct | .List | .Map { fail .Unsupported("Nested Iceberg map key") }
+            let (value, vp) = iceberg_type(node.field("value")?, value_id, needed, id, depth + 1, mut children, mut schema)?
+            .Map(MapType.new(key, value, kp, vp)?)
+        },
+        .Scalar => fail .Invalid("Expected an Iceberg group type"),
+    }
+    let _ = schema.fields.replace(id, IcebergField { parent, slot, required, kind: move kind, children: move children })
+    (move ty, .None)
+}

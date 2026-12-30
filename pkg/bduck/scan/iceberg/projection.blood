@@ -1,0 +1,115 @@
+namespace bduck
+
+// ReadField omits the physical repetition wrappers. Validate every
+// remaining field, including unprojected fields and dropped children.
+priv fn parquet_iceberg_field(meta: parquet.FileMetaData, field: parquet.ReadField, parent: u64, slot: u64,
+    mut fields: Map<u64, IcebergField>) -> u64 fails { Error } {
+    let node: view parquet.SchemaElement = meta.schema[field.schema_index]
+    let raw = node.field_id ?? fail .Invalid("Missing Iceberg field ID on '${node.name}'")
+    if raw <= 0 { fail .Invalid("Invalid Iceberg field ID $raw") }
+    let id = raw.to_u64()
+    let kind: IcebergKind = match field.kind {
+        .Scalar(index) => {
+            let column = parquet_column(meta.leaves[index], node)?
+            .Scalar { ty: move column.ty, precision: column.precision }
+        },
+        .Struct => .Struct,
+        .List => .List,
+        .Map => .Map,
+    }
+    let children: Vec<u64> = []
+    for i in 0..field.children.len() {
+        children.push(parquet_iceberg_field(meta, field.children[i], id, i, mut fields)?)
+    }
+    if fields.contains(id) { fail .Invalid("Duplicate Iceberg Parquet field ID $id") }
+    if fields.len() >= 4096 { fail .Limit("Iceberg Parquet schema exceeds 4096 fields") }
+    let required = node.repetition == .Some(.Required)
+    fields.insert(id, IcebergField { parent, slot, required, children: move children, kind: move kind })
+    id
+}
+
+// One plan per file and projected column. Slots refer to the source
+// STRUCT order, children are in the requested output order.
+priv struct IcebergProjection {
+    priv id: u64,
+    priv slot: Option<u64> = .None,
+    priv direct: bool = false,
+    priv required: bool = false,
+    priv children: Vec<IcebergProjection> = [],
+}
+
+priv fn iceberg_projection(schema: IcebergSchema, written: IcebergSchema, layout: Map<u64, IcebergField>, id: u64)
+    -> IcebergProjection fails { Error } {
+    let target = iceberg_field(schema, id)?
+    let .Some(actual) = layout.get_view(id) else {
+        if target.required { fail .Invalid("Missing required Iceberg field $id") }
+        return IcebergProjection { id }
+    }
+    if actual.parent != target.parent || !iceberg_promotion(actual.kind, target.kind) {
+        fail .Unsupported("Cannot project Iceberg field $id onto the current type")
+    }
+    let required = target.required || iceberg_field(written, id)?.required
+    // Top-level nullability has already been checked. A required child
+    // is checked only inside a present parent, never inside a masked slot.
+    let direct = actual.children == target.children && (!required || actual.required || actual.parent == 0)
+    let children: Vec<IcebergProjection> = []
+    for child in target.children {
+        let projection = iceberg_projection(schema, written, layout, child)?
+        direct = direct && projection.direct
+        children.push(move projection)
+    }
+    IcebergProjection { id, slot: .Some(actual.slot), direct, required, children: move children }
+}
+
+priv fn charge_iceberg(mut remaining: u64, bytes: u64) fails { Error } {
+    remaining = remaining.checked_sub(bytes) ?? fail .Limit("Iceberg snapshot exceeds the materialization limit")
+}
+
+// Charge the projected shape before allocating it. Nested additions can
+// expand a small on-disk list into many more materialized Value slots.
+priv fn project_iceberg_value(projection: IcebergProjection, value: Value, ty: Type, mut remaining: u64)
+    -> Value fails { Error } {
+    if value is .Null {
+        if projection.required { fail .Invalid("Null in required Iceberg field ${projection.id}") }
+        return .Null
+    }
+    match ty {
+        .Struct(record) => {
+            let .Struct(source) = value else { fail .Invalid("Expected an Iceberg struct") }
+            charge_iceberg(mut remaining, MAX_MATERIALIZED_BYTES - struct_budget(record)?)?
+            let values: Vec<Value> = Vec.with_capacity(projection.children.len())
+            for i in 0..projection.children.len() {
+                let child: view IcebergProjection = projection.children[i]
+                let .Some(slot) = child.slot else { values.push(.Null); continue }
+                values.push(project_iceberg_value(child, source.values()[slot], record.fields()[i].ty, mut remaining)?)
+            }
+            .Struct(StructValue.new(record, move values)?)
+        },
+        .List(list) => {
+            let .List(source) = value else { fail .Invalid("Expected an Iceberg list") }
+            let count = source.values().len()
+            charge_iceberg(mut remaining, MAX_MATERIALIZED_BYTES - list_budget(list, count)?)?
+            let values: Vec<Value> = Vec.with_capacity(count)
+            for item in source.values() {
+                values.push(project_iceberg_value(projection.children[0], item, list.element(), mut remaining)?)
+            }
+            .List(ListValue.new(list, move values)?)
+        },
+        .Map(map) => {
+            let .Map(source) = value else { fail .Invalid("Expected an Iceberg map") }
+            let count = source.entries().len()
+            charge_iceberg(mut remaining, MAX_MATERIALIZED_BYTES - map_budget(map, count)?)?
+            let entries: Vec<(Value, Value)> = Vec.with_capacity(count)
+            for (key, item) in source.entries() {
+                let k = project_iceberg_value(projection.children[0], key, map.key_type(), mut remaining)?
+                let v = project_iceberg_value(projection.children[1], item, map.value_type(), mut remaining)?
+                entries.push((move k, move v))
+            }
+            .Map(MapValue.new(map, move entries)?)
+        },
+        _ => {
+            charge_iceberg(mut remaining, payload_bytes(value))?
+            value.clone()
+        },
+    }
+}

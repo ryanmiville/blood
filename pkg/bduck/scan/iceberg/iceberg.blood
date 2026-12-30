@@ -7,7 +7,8 @@ priv struct IcebergSchema {
     priv id: u64,
     priv columns: Vec<Column> = [],
     priv ids: Vec<u64> = [],
-    priv required: Vec<bool> = [],
+    priv fields: Map<u64, IcebergField> = Map.new(),
+    // Physical leaf types in depth-first order.
     priv physical: Vec<parquet.PhysicalType> = [],
 }
 
@@ -76,50 +77,23 @@ priv fn iceberg_json(bytes: [u8]) -> std.json.Cursor fails { std.json.Bad, Error
 priv fn iceberg_schema(doc: std.json.Cursor) -> IcebergSchema fails { std.json.Bad, Error } {
     if doc.field("type")?.as_str()? != "struct" { fail .Invalid("Expected an Iceberg struct schema") }
     let schema = IcebergSchema { id: doc.field("schema-id")?.as_u64()? }
-    let fields = doc.field("fields")?
-    let names = std.BTreeSet.new<str>()
-    let ids = std.BTreeSet.new<u64>()
-    while fields.next_elem()? is .Some(field) {
-        if schema.ids.len() >= 4096 { fail .Limit("Iceberg schema exceeds 4096 columns") }
-        let id = field.field("id")?.as_u64()?
-        let name = field.field("name")?.as_str()?
-        if id == 0 || id > std.i32.MAX.to_u64() || !ids.insert(id) || name.is_empty() || name.contains("\0")
-            || !names.insert(std.text.ascii_lower_str(name)) { fail .Invalid("Invalid or duplicate Iceberg field '$name'") }
-        let kind = field.field("type")?
-        if field.opt_field("initial-default")?.is_some() || field.opt_field("write-default")?.is_some() {
-            fail .Unsupported("Iceberg field defaults")
-        }
-        if !(kind.kind()? is .Str) { fail .Unsupported("Nested Iceberg field '$name'") }
-        let text = kind.as_str()?
-        let precision: Option<u8> = .None
-        let pair: (Type, parquet.PhysicalType) = match text {
-            "boolean" => (.Bool, .Boolean),
-            "int" => (.Integer, .Int32),
-            "long" => (.Int, .Int64),
-            "float" => (.Float, .Float),
-            "double" => (.Real, .Double),
-            "string" => (.Text, .ByteArray),
-            _ if text.starts_with("decimal(") => {
-                let (ty, width) = local_decimal(text)?
-                precision = width
-                (ty, .FixedLenByteArray)
-            },
-            _ => fail .Unsupported("Iceberg type '$text'"),
-        }
-        let (ty, physical) = pair
-        schema.columns.push(Column { name: move name, ty, precision })
-        schema.physical.push(physical)
-        schema.ids.push(id)
-        schema.required.push(field.field("required")?.as_bool()?)
+    let ids: Vec<u64> = []
+    let fields = iceberg_members(doc, 0, 0, mut ids, mut schema)?
+    for field in move fields {
+        schema.columns.push(Column { name: move field.name, ty: move field.ty, precision: field.precision })
     }
-    if schema.columns.is_empty() { fail .Unsupported("Iceberg table with no columns") }
+    schema.ids = move ids
     schema
 }
 
 priv fn check_manifest_schema(table: IcebergTable, other: IcebergSchema) fails { Error } {
     let schema = declared_schema(table, other.id)?
-    if other.id != schema.id || other.ids != schema.ids || other.required != schema.required || other.physical != schema.physical {
+    if other.ids != schema.ids || other.fields.len() != schema.fields.len() {
         fail .Unsupported("Iceberg manifest schema mismatch")
+    }
+    for id in schema.fields.keys_view() {
+        let .Some(field) = other.fields.get_view(id) else { fail .Unsupported("Iceberg manifest field ID mismatch") }
+        if iceberg_field(schema, id)? != field { fail .Unsupported("Iceberg manifest field mismatch") }
     }
     for i in 0..schema.columns.len() {
         if schema.columns[i].name != other.columns[i].name || schema.columns[i].ty != other.columns[i].ty
@@ -221,6 +195,7 @@ priv fn iceberg_partitions(doc: std.json.Cursor, schema: IcebergSchema)
             || !names.insert(name.clone()) { fail .Invalid("Invalid or duplicate Iceberg partition field") }
         let source = field.field("source-id")?.as_u64()?
         let index = schema.ids.index_of(source) ?? fail .Invalid("Unknown Iceberg partition source $source")
+        if schema.columns[index].ty is .Struct | .List | .Map { fail .Unsupported("Nested Iceberg partition source") }
         let transform = field.field("transform")?.as_str()?
         let ty = partition_type(schema.columns[index].ty, transform)?
         partitions.push(IcebergPartition { id, source, name: move name, transform: move transform, ty })
@@ -422,7 +397,7 @@ priv fn read_iceberg(path: str) -> Batch needs { std.sys.Fs } fails { Error } {
         append_iceberg_file(root, table, file, schema, mut out, mut remaining)?
     }
     for i in 0..table.schema.ids.len() {
-        if !table.schema.required[i] { continue }
+        if !iceberg_field(table.schema, table.schema.ids[i])?.required { continue }
         for value in out.columns[i].values {
             if value is .Null { fail .Invalid("Null in required Iceberg column '${out.columns[i].name}'") }
         }
