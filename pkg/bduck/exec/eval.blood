@@ -179,14 +179,14 @@ priv fn binary_type(op: str, left: Type, right: Type) -> Type fails { Error } {
     }
 }
 
-// String literals and bound text can adopt a temporal type. A VARCHAR
-// column or explicit VARCHAR cast requires an explicit conversion. Keep
-// this distinction even if several untyped strings precede the first date.
+// An initial string literal or text parameter can adopt the other
+// operand's type. Combining it with another string or NULL resolves
+// it to VARCHAR. A list constructor can retain its first literal as
+// a template until a concrete element type arrives.
 priv struct ResultTypes {
     priv ty: Type = .Null,
     priv precision: Option<u8> = .None,
     priv flexible: bool = true,
-    priv inputs: u64 = 0,
     priv number: Option<u64> = .None,
 }
 
@@ -199,16 +199,15 @@ priv fn include_result(
     // Only the first pair can use a literal on the left. After that the
     // accumulated type is concrete even if both inputs were literals.
     types.number = if first && number { .Some(id) } else { .None }
-    types.inputs += 1
-    if ty is .Null { return }
+    if ty is .Null {
+        if types.ty == .Text && !list_template { types.flexible = false }
+        return
+    }
     let expr: view Expr = nodes[id]
     let literal = ty is .Text && (expr.kind is .Literal | .Param)
     if types.ty is .List | .Struct | .Map || ty is .List | .Struct | .Map {
         if literal { return }
-        // A result pair has already resolved any strings to VARCHAR.
-        // list_value can keep an initial string literal flexible until
-        // its first concrete argument determines the element type.
-        if !(types.ty == .Text && types.flexible && (types.inputs == 2 || list_template)) {
+        if !(types.ty == .Text && types.flexible) {
             check_nested_mix(types.ty, ty)?
         }
         types.ty = common_type(types.ty, ty)
@@ -221,9 +220,7 @@ priv fn include_result(
         }
     } else if types.ty is .Blob || ty is .Blob {
         if types.ty is .Blob && literal { return }
-        // A single untyped string can adopt BLOB. A prior pair of
-        // strings or a string and NULL has already resolved to VARCHAR.
-        if !(ty is .Blob) || !(types.ty is .Null | .Blob || (types.ty is .Text && types.flexible && types.inputs == 2)) {
+        if !(ty is .Blob) || !(types.ty is .Null | .Blob || (types.ty is .Text && types.flexible)) {
             fail .Bind("Combining BLOB and other types requires an explicit cast")
         }
         types.ty = .Blob
@@ -264,7 +261,7 @@ priv fn include_result(
     } else {
         types.ty = common_type(types.ty, ty)
     }
-    types.flexible = types.flexible && literal
+    types.flexible = types.flexible && literal && (first || list_template)
 }
 
 // Resolve SQL types and fixed-point widths together. A remainder may

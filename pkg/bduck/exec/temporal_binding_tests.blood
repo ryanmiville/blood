@@ -7,7 +7,7 @@ test "temporal result types distinguish bound strings from typed VARCHAR" {
             SELECT if(false, DATE '2000-01-01', ?),
                    ifnull(DATE '2020-05-05', TIMESTAMP '1996-11-05 10:11:56'),
                    CASE WHEN false THEN 'bad' WHEN false THEN NULL ELSE DATE '2001-02-03' END,
-                   coalesce(NULL,'2001-02-03',NULL::date),
+                   coalesce(NULL, NULL::date, '2001-02-03'),
                    least('2001-1-2', DATE '2001-01-15'), '2001-02-03'::varchar = DATE '2001-02-03'
             """, [.Text("2004-02-29")])?
         for i in [0u64, 2, 3, 4] { assert result.columns[i].ty == .Temporal(.Date) }
@@ -18,12 +18,15 @@ test "temporal result types distinguish bound strings from typed VARCHAR" {
         assert result.columns[3].values[0].format() == "2001-02-03"
         assert result.columns[4].values[0].format() == "2001-01-02"
         assert result.columns[5].values[0] is .Bool(true)
-        let dates = db.query("VALUES ('2001-01-01'), (NULL), (DATE '2002-02-02')")?
+        let dates = db.query("VALUES (DATE '2001-01-01'), (NULL), ('2002-02-02')")?
         assert dates.columns[0].ty == .Temporal(.Date)
         assert dates.columns[0].values[0] is .Temporal(t) && t.unit() == .Date
         assert dates.columns[0].values[1] is .Null
         for sql in [
             "SELECT if(true, DATE '2000-01-01', '1990-01-01'::varchar)",
+            "VALUES ('2001-01-01'), (NULL), (DATE '2002-02-02')",
+            "SELECT coalesce(NULL,'2001-02-03',NULL::date)",
+            "SELECT coalesce('2000-01-01','2000-01-02',DATE '2000-01-03')",
             "SELECT coalesce(NULL, '1990-01-01'::varchar, '2000-01-01', NULL::date)",
             "SELECT DATE '2001-01-01' BETWEEN '1999-01-01'::varchar AND '2005-01-01'",
             "SELECT '1999-01-01'::varchar < DATE '2000-01-01'",
@@ -33,6 +36,27 @@ test "temporal result types distinguish bound strings from typed VARCHAR" {
         let mixed = db.query("SELECT DATE '2000-01-01' UNION ALL SELECT 'other'::varchar")?
         assert mixed.columns[0].ty == .Text
         assert mixed.columns[0].values[0] is .Text(s) && s == "2000-01-01"
+    }
+}
+
+test "an intermediate VARCHAR in a result expression loses literal coercion" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        for sql in [
+            "SELECT coalesce(NULL, '42', 123)",
+            "SELECT coalesce('42', NULL, 123)",
+            "SELECT CASE WHEN true THEN '42' WHEN false THEN 123 END",
+            "SELECT CASE WHEN false THEN '1' WHEN true THEN true ELSE '0' END",
+            "SELECT least(NULL, '1.2', 2::DECIMAL(3,1))",
+            "SELECT greatest('2', '3', 4::FLOAT)",
+            "SELECT [NULL, '1 day', INTERVAL '2 days']",
+            "VALUES ('42'), (123)",
+        ] { assert (try db.query(sql)) is .Err(.Bind) }
+        let out = db.query("SELECT coalesce('42', 123), coalesce(NULL, NULL, 7), ['1', NULL, '2', 3], ['x', 'y', 'z'::BLOB]")?
+        assert out.columns[0].values[0] is .Int(42)
+        assert out.columns[1].values[0] is .Int(7)
+        assert out.columns[2].values[0].format() == "[1, NULL, 2, 3]"
+        assert out.columns[3].values[0] is .List(list) && list.values()[0] is .Blob
     }
 }
 
