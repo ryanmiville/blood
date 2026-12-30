@@ -148,12 +148,6 @@ priv fn scan_option(nodes: [Expr], source: Source, params: [Value], expected: st
     fail .Unsupported("Expected the named option '$expected' for ${source.name}")
 }
 
-priv fn scan_flag(nodes: [Expr], source: Source, params: [Value], expected: str) -> bool fails { Error } {
-    let .Some(value) = scan_option(nodes, source, params, expected)? else { return false }
-    let .Bool(enabled) = value else { fail .Unsupported("Expected $expected = true or false") }
-    enabled
-}
-
 priv fn projected_names(names: [str]) -> std.BTreeSet<str> {
     let selected = std.BTreeSet.new<str>()
     for name in names { let _ = selected.insert(std.text.ascii_lower_str(name)) }
@@ -299,13 +293,13 @@ priv fn scan_table(
 }
 
 priv fn scan_path(nodes: [Expr], source: Source, params: [Value]) -> str fails { Error } {
-    let option = json_source(source.name) || source.name == "read_csv" || source.name == "read_csv_auto" ||
-        source.name == "delta_scan"
+    let option = json_source(source.name) || source.name == "delta_scan" || source.name == "duckdb_file_columns"
+    let csv = source.name is "read_csv" | "read_csv_auto"
     let table = source.name == "read_duckdb"
     if table && source.args.len() != 2 && source.args.len() != 3 {
         fail .Bind("Expected read_duckdb(path, table_name [, immutable = true])")
     }
-    if !table && source.args.len() != 1 && !((option || source.name == "duckdb_file_columns") && source.args.len() == 2) {
+    if source.args.is_empty() || (!table && !csv && source.args.len() != 1 && !(option && source.args.len() == 2)) {
         fail .Bind("Expected one file path for ${source.name}")
     }
     let arg = eval(nodes, source.args[0], Batch { rows: 1 }, 0, params)?

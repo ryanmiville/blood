@@ -410,6 +410,28 @@ test "Fragmented comments discard bytes immediately except for a trailing CR" {
     assert r.next_record(mut rec)? is .Eof
 }
 
+test "Skipping a physical prefix handles split CRLF, arbitrary quotes and early EOF" {
+    let data = b"\"bad\r\nother\r\n\n\"a\nb\",c\n"
+    for cut in 0..data.len() + 1 {
+        let r = StreamReader.new(STRICT)
+        r.feed(data[0..cut])
+        let _ = r.skip_lines(3)
+        r.feed(data[cut..])
+        assert r.skip_lines(3) && r.line() == 4
+        r.finish()
+        let log = Log {}
+        assert r.scan_row(mut log)? is .Row
+        assert log.cells[0].view_of().eq(b"a\nb")
+        assert r.scan_row(mut log)? is .Eof
+    }
+    let r = StreamReader.new(STRICT)
+    r.feed(b"prefix without newline")
+    assert r.skip_lines(0) && r.consumed_bytes() == 0
+    assert !r.skip_lines(2) && r.buffered_bytes() == 0
+    r.finish()
+    assert r.skip_lines(2)
+}
+
 test "Comments skip physical lines at every cut and between counted rows" {
     let o = Options { delimiter: ';', strict_quotes: true }
     let data = b"#\"unclosed\r\n#second\r\"a\n#b\";c\n#ignored\nlast;#value\n"

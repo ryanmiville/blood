@@ -21,7 +21,7 @@ pub struct StreamReader {
     priv cur: Cursor
     priv base_offset: u64
     priv eof: bool
-    priv in_comment: bool
+    priv skipping_line: bool
     priv probe_active: bool
     priv plain_dirty: bool
     priv probe_at: u64
@@ -44,7 +44,7 @@ pub fn StreamReader.with_capacity(opts: Options, cap: u64) -> StreamReader {
         cur: Cursor.new(0, 1),
         base_offset: 0,
         eof: false,
-        in_comment: false,
+        skipping_line: false,
         probe_active: false,
         plain_dirty: false,
         probe_at: 0,
@@ -215,25 +215,36 @@ pub fn StreamReader.next_row(mut r: StreamReader, mut spans: Vec<FieldSpan>) -> 
 /// comments as ordinary bytes. Call before each pull. False means feed more or finish:
 /// even an unterminated comment retains at most a trailing CR for CRLF lookahead.
 pub fn StreamReader.skip_comments(mut r: StreamReader, marker: u8) -> bool {
+    skip_prefix(mut r, .Some(marker), std.u64.MAX)
+}
+
+/// Ignore the first count physical lines of a stream before parsing records.
+/// Quotes in this prefix are ordinary bytes. If false, feed more or finish and
+/// retry with the same count. True means the prefix is complete or EOF arrived.
+pub fn StreamReader.skip_lines(mut r: StreamReader, count: u64) -> bool {
+    skip_prefix(mut r, .None, count)
+}
+
+priv fn skip_prefix(mut r: StreamReader, marker: Option<u8>, through: u64) -> bool {
     let data = r.buf.view_of()
-    while r.cur.at < data.len {
+    while r.cur.line <= through && r.cur.at < data.len {
         let at = r.cur.at
-        if !r.in_comment && data[at] != marker { return true }
+        if marker is .Some(ch) && !r.skipping_line && data[at] != ch { return true }
         let stop = std.bytes.find_byte2(data, at, data.len, '\r', '\n')
         if stop == data.len || (data[stop] == '\r' && stop + 1 == data.len && !r.eof) {
             reset_cursor(mut r.cur, stop, r.cur.line)
-            r.in_comment = !r.eof
+            r.skipping_line = !r.eof
             r.plain_checked = 0
             r.plain_dirty = false
             return r.eof
         }
         let next = if data[stop] == '\r' { skip_cr(data, stop) } else { stop + 1 }
         reset_cursor(mut r.cur, next, r.cur.line + 1)
-        r.in_comment = false
+        r.skipping_line = false
         r.plain_checked = 0
         r.plain_dirty = false
     }
-    r.eof
+    r.cur.line > through || r.eof
 }
 
 /// Pull the next complete record into `sink` with zero premature `on_field` callbacks on
@@ -338,7 +349,7 @@ priv fn feed_carry<S: FieldSink>(mut r: StreamReader, chunk: [u8], mut sink: S, 
     // If a previous chunk left an incomplete row in `r.buf`, complete ONLY that straddling row
     // by copying just its finishing bytes from `chunk`, then scan the rest of `chunk` zero-copy.
     if r.buf.len() > 0 {
-        if !r.in_comment && !r.eof && !r.plain_dirty && !r.probe_active {
+        if !r.skipping_line && !r.eof && !r.plain_dirty && !r.probe_active {
             let blen = r.buf.len()
             if blen <= r.opts.max_field_bytes && blen < r.opts.max_fields_per_row {
                 let qch = r.opts.quote

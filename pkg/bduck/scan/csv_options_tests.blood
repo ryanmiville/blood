@@ -1,0 +1,99 @@
+namespace bduck
+
+test "CSV headerless integer vectors retain the first row after a split preamble" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let data = "\""
+        data.push("a".repeat(std.sys.COPY_CHUNK - 2))
+        data.push("\r\nignored\r\n9|40\n")
+        data.push("1|2\n2|NA\n3|\"NA\"\n".repeat(4096))
+        std.sys.write_text("/values.csv", data)?
+        let sql = """
+            SELECT sum(k),count(v),sum(v),count(*) FROM read_csv_auto(?,header=false,skip=?,sep=?,
+                names=['k','v'],nullstr=?)
+            """
+        provide { SingleCsvPass() } {
+            let out = db.query_params(sql, [.Text("/values.csv"), .Int(2), .Text("|"), .Text("NA")])?
+            assert out.columns[0].values[0].format() == "24585"
+            assert out.columns[1].values[0] is .Int(4097)
+            assert out.columns[2].values[0].format() == "8232"
+            assert out.columns[3].values[0] is .Int(12289)
+        }
+    }
+}
+
+test "CSV options survive inference fallback and page delivery with partial names" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let data = "skip me\n001;1;2\n"
+        data.push("002;NA;3\n".repeat(3000))
+        data.push("abc;\"n/a\";4\n")
+        std.sys.write_text("/mixed.csv", data)?
+        let source = """
+            read_csv('/mixed.csv',header=false,delimiter=';',skip=1,
+                nullstr=['NA','n/a'],column_names=['code','v'])
+            """
+        let out = db.query("SELECT min(code),max(code),sum(v),sum(column2) FROM $source")?
+        assert out.columns[0].values[0] is .Text("001")
+        assert out.columns[1].values[0] is .Text("abc")
+        assert out.columns[2].values[0].format() == "1"
+        assert out.columns[3].values[0].format() == "9006"
+        let seen: u64 = 0
+        let count = db.query_batches("SELECT code,v FROM $source WHERE column2>1", []) { batch =>
+            let page = Batch.from_arrow(batch)?
+            for row in 0..page.rows {
+                let expected = if seen == 0 { "001" } else if seen == 3001 { "abc" } else { "002" }
+                assert page.columns[0].values[row] is .Text(s) && s == expected
+                if seen == 0 { assert page.columns[1].values[row] is .Int(1) }
+                else { assert page.columns[1].values[row] is .Null }
+                seen += 1
+            }
+            true
+        }?
+        assert count == 3002 && seen == count
+    }
+}
+
+test "CSV options distinguish explicit nulls from empty strings and preserve header spelling" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        std.sys.write_text("/v.csv", "meta\nx|Full Name|z\n1|NA|\n2|\"NA\"|\"\"\n3|\"a|b\nc\"|NA\n")?
+        let rows = db.query("""
+            FROM read_csv('/v.csv', header=true, skip=1, names=['id'], delim='|',
+                allow_quoted_nulls=false, nullstr='NA', all_varchar=true)
+            """)?
+        assert rows.rows == 3
+        assert rows.columns[0].name == "id" && rows.columns[1].name == "Full Name"
+        assert rows.columns[0].values[0] is .Text("1")
+        assert rows.columns[1].values[0] is .Null && rows.columns[1].values[1] is .Text("NA")
+        assert rows.columns[1].values[2] is .Text("a|b\nc")
+        assert rows.columns[2].values[0] is .Text("") && rows.columns[2].values[1] is .Text("")
+        assert rows.columns[2].values[2] is .Null
+        std.sys.write_text("/tabs.csv", "1\t2\t3\t4\t5\t6\t7\t8\t9\t10\t11")?
+        let wide = db.query("SELECT column10,column00 FROM read_csv('/tabs.csv',separator='\\t',header=false)")?
+        assert wide.columns[0].values[0] is .Int(11) && wide.columns[1].values[0] is .Int(1)
+    }
+}
+
+test "CSV headerless all-varchar scans stop on cancellation and validate unsupported options" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let data = "001\n".repeat(25000)
+        data.push("bad,width")
+        std.sys.write_text("/v.csv", data)?
+        let sql = "FROM read_csv('/v.csv', all_varchar=true, header=false, names=['s'])"
+        provide { FirstCsvChunk } {
+            assert db.query("$sql LIMIT 1")?.columns[0].values[0] is .Text("001")
+            assert db.query_batches(sql, []) { _ => false }? == VECTOR_ROWS
+        }
+        assert (try db.query(sql)) is .Err(.Invalid)
+        std.sys.write_text("/bad.csv", "a,b\n1,2\n")?
+        for option in [
+            "header=true,header=false", "sep=',',delim=';'", "delimiter='||'", "skip=-1",
+            "names=['x','X']", "names=['c','d','e']", "names=['']", "names=['a'],column_names=['b']",
+            "nullstr=[]", "nullstr=NULL", "nullstr='a,b'", "nullstr=[1]", "unknown=true", "42",
+        ] {
+            assert (try db.query("FROM read_csv('/bad.csv',$option)")).is_err()
+        }
+    }
+}
