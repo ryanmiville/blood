@@ -16,14 +16,14 @@ blood build --frozen -o sales
 ./sales
 ```
 
-The program prints `West  2 orders  42 total`. The test also looks up a name containing an apostrophe. See [main.blood](main.blood) for both database interfaces.
+The program prints `West  2 orders  42 total`. The tests also look up a name containing an apostrophe and bind a `sql.duckdb.HugeInt` sum larger than `i64.MAX` into another query. See [main.blood](main.blood) for both database interfaces.
 
 ## Use your own project
 
 For direct columnar queries add the engine to an existing Blood project.
 
 ```sh
-rev=c1edf5319626ffb39a7f52d997143af5e778242b
+rev=2545a016500b0c35c44e7aeb489d6ff4c08b6032
 blood pkg add "github:ryanmiville/blood@$rev" --path pkg/bduck --name bduck --caps Fs,Scheduler
 ```
 
