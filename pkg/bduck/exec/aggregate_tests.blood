@@ -1,5 +1,36 @@
 namespace bduck
 
+test "GROUP BY ALL groups visible input expressions and excludes hidden reductions" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let grouped = db.query("""
+            SELECT i%2 AS k, 1 AS constant, count(*) AS n FROM range(5) t(i)
+            GROUP BY ALL ORDER BY sum(i) DESC
+            """)?
+        assert grouped.rows == 2 && grouped.columns.len() == 3
+        assert grouped.columns[0].values[0] is .Int(0)
+        assert grouped.columns[2].values[0] is .Int(3)
+        assert grouped.columns[2].values[1] is .Int(2)
+        let ranked = db.query("""
+            SELECT i%2 AS k, rank() OVER (ORDER BY sum(i)) AS r FROM range(5) t(i)
+            GROUP BY ALL ORDER BY ALL DESC
+            """)?
+        assert ranked.columns[0].values[0] is .Int(1)
+        assert ranked.columns[1].values[0] is .Int(1)
+        let direct = db.query("SELECT i AS k, count(*) FROM range(4) t(i) GROUP BY ALL ORDER BY t.i DESC")?
+        assert direct.columns[0].values[0] is .Int(3)
+        for sql in [
+            "SELECT i, sum(i)+i FROM range(5) t(i) GROUP BY ALL",
+            "SELECT i, row_number() OVER (ORDER BY i) FROM range(5) t(i) GROUP BY ALL",
+            "SELECT i AS k, count(*) FROM range(5) t(i) GROUP BY ALL ORDER BY k+1",
+            "SELECT i, count(*) FROM range(5) t(i) GROUP BY ALL ORDER BY count(*)+i",
+            "SELECT * FROM range(5) t(i) GROUP BY ALL ORDER BY i+1",
+        ] {
+            assert (try db.query(sql)) is .Err(.Bind)
+        }
+    }
+}
+
 priv fn aggregate_input() -> Batch {
     Batch { rows: 6, columns: [
         Column { name: "g", ty: .Text, values: [.Text("a"), .Null, .Text("a"), .Null, .Text("b"), .Text("a")] },

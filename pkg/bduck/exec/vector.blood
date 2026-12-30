@@ -254,6 +254,9 @@ priv fn plan_vectors(
     nodes: [Expr], q: Query, schema: Batch, params: [Value], projection: [parquet.Projection] = [],
 ) -> Option<IntPlan> fails { Error } {
     if q.having.is_some() || q.qualify.is_some() || q.groups.len() > 1 { return .None }
+    if needs_group_order_binding(nodes, q) { return .None }
+    for id in q.outer_keys { let _ = resolve_column(schema, nodes[id])? }
+    for id in q.distinct_on { if nodes[id].kind == .Star { return .None } }
     // The general executor binds outer columns and skips unused EXISTS projections.
     if q.receiver is .Some(receiver) && (q.filter.is_some() || receiver.kind == .Exists) { return .None }
     // Physical integers can also encode DECIMAL or temporal columns.
@@ -572,10 +575,12 @@ pub fn query_parallel(sql: str, params: [Value], threads: u64) -> Batch needs { 
     let out = if workers > 1 { scan_partitions(move plan, seq, workers)? }
         else { scan_partition(move plan, seq.start, seq.step, seq.count)? }
     let result = finish_partition(move out)?
-    if q.distinct { result = distinct_rows(result, hidden) }
-    if q.order.is_empty() && q.limit.is_none() && q.offset == 0 { return move result }
     resolve_order(mut p.nodes, mut q)
-    let sorted = provide { std.sys.Fs.Empty } { order_batch(p.nodes, q, result, params, Options {})? }
+    if q.distinct {
+        result = provide { std.sys.Fs.Empty } { apply_distinct(p.nodes, mut q, move result, params, Options {}, mut hidden)? }
+    }
+    if q.order.is_empty() && q.limit.is_none() && q.offset == 0 { return move result }
+    let sorted = provide { std.sys.Fs.Empty } { order_batch(p.nodes, q, result, params, Options {}, hidden)? }
     let width = sorted.columns.len() - hidden
     sorted.columns.truncate(width)
     sorted
@@ -585,7 +590,7 @@ pub fn query_parallel(sql: str, params: [Value], threads: u64) -> Batch needs { 
 // general executor expands the star before resolving group and sort keys.
 priv fn supports_vector_scan(nodes: [Expr], q: Query) -> bool {
     if q.sources.len() != 1 { return false }
-    if !q.order.is_empty() || !q.groups.is_empty() || q.group_all {
+    if !q.order.is_empty() || !q.distinct_on.is_empty() || !q.groups.is_empty() || q.group_all {
         for item in q.items {
             if nodes[item.id].kind == .Star { return false }
         }

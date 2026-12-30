@@ -109,6 +109,10 @@ The engine handles CTEs, joins, scalar and correlated subqueries, grouped reduct
 
 An aggregate can order its own inputs, as in `string_agg(name, ', ' ORDER BY score DESC, name) FILTER (WHERE active)`. For a window aggregate, the window determines which rows survive the frame and exclusions, then the aggregate processes those rows in its own order. Ordered reductions can sort runs on disk with `group_rows` and `scratch`. They can require materializing the source, even on local Parquet. Orders that affect a result cannot yet run in parallel or with a residual correlated predicate. `WITHIN GROUP` and aggregate `ORDER BY ALL` are unsupported.
 
+`GROUP BY ALL` groups by the selected nonaggregate expressions that reference input columns. Query-level `ORDER BY ALL` sorts the visible result columns from left to right, including columns with repeated labels. A direction and null placement, as in `ORDER BY ALL DESC NULLS FIRST`, apply to every key. A lone `*` in place of `ALL` works in both clauses. `OFFSET` can precede or follow `LIMIT`.
+
+`DISTINCT ON (key, ...)` keeps the first row per key under the query's `ORDER BY`, then applies `OFFSET` and `LIMIT`. Without ordering, the first row encountered wins. Keys can reference output aliases, positions or expressions outside the select list. Ordered selection sorts the full input and can spill with `sort_rows` and `scratch`. Correlated `DISTINCT ON` with an inner data source is unsupported.
+
 `SELECT * FROM repeat(42, 3)` returns three rows. Use string literals for text values. A missing identifier is an error. Derived tables, CTEs and `CREATE TABLE AS` disambiguate repeated column names with numeric suffixes. A top-level query can return duplicate labels.
 
 Later select items and `WHERE` can reference earlier select aliases. Input columns take precedence over aliases. For example, `SELECT price * qty AS cost, cost * 2 AS doubled FROM sales WHERE doubled > 100` can reuse both names. The engine limits alias expansion to 65,536 expression nodes.

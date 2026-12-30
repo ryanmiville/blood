@@ -59,6 +59,20 @@ test "FROM first accepts a projection or supplies a wildcard" {
     assert scans.sources[2].join == .Cross
 }
 
+test "ORDER BY ALL accepts modifiers and is exclusive to a whole ordering clause" {
+    let p = parsed_query("SELECT x, count(*) FROM t GROUP BY ALL ORDER BY ALL DESC NULLS FIRST")?
+    let q = p.queries[0]
+    assert q.group_all && q.groups.is_empty()
+    assert order_all(p.nodes, q.order)
+    assert q.order[0].desc && q.order[0].nulls_first
+    let quoted = parsed_query("SELECT 1 AS \"all\" ORDER BY \"all\" ASC NULLS LAST")?
+    assert !order_all(quoted.nodes, quoted.queries[0].order)
+    for sql in ["SELECT 1 ORDER BY ALL, 1", "SELECT 1 ORDER BY 1, ALL",
+        "SELECT 1 GROUP BY ALL, 1", "SELECT 1 GROUP BY 1, ALL"] {
+        assert (try parsed_query(sql)) is .Err(.Syntax)
+    }
+}
+
 test "nested queries and CTEs retain their own ORDER BY and LIMIT" {
     let p = parsed_query("""
         WITH a(i) AS (VALUES (1), (2)), b AS (FROM a LIMIT 1)

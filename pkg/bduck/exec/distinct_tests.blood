@@ -1,0 +1,74 @@
+namespace bduck
+
+test "DISTINCT ON ranks hidden keys before slicing and keeps stable ties across runs" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let sql = """
+            SELECT DISTINCT ON (g, k) v
+            FROM (VALUES (1,2,'a',8),(1,2,'b',9),(1,2,'c',9),(1,3,'d',5),
+                         (NULL,2,'e',1),(NULL,2,'f',NULL)) t(g,k,v,score)
+            ORDER BY score DESC NULLS FIRST
+            """
+        for budget in [0u64, 1u64] {
+            db.options.sort_rows = budget
+            db.options.scratch = "/"
+            let b = db.query(sql)?
+            assert b.rows == 3 && b.columns.len() == 1
+            assert b.columns[0].values[0] is .Text("f")
+            assert b.columns[0].values[1] is .Text("b")
+            assert b.columns[0].values[2] is .Text("d")
+            let tail = db.query("$sql LIMIT 1 OFFSET 2")?
+            assert tail.rows == 1 && tail.columns[0].values[0] is .Text("d")
+            let empty = db.query("$sql LIMIT 0")?
+            assert empty.rows == 0 && empty.columns.len() == 1 && empty.columns[0].name == "v"
+        }
+    }
+}
+
+test "DISTINCT ON aliases, expressions, stars and positions use the intended scope" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let source = "FROM (VALUES (1,9),(2,8),(3,7),(1,6)) t(a,b)"
+        for term in ["a", "1", "t.a%2"] {
+            let b = db.query("SELECT DISTINCT ON ($term) a%2 AS a,b $source ORDER BY 2")?
+            assert b.rows == 2 && b.columns[1].values[0] is .Int(6) && b.columns[1].values[1] is .Int(8)
+        }
+        let all = db.query("SELECT DISTINCT ON (t.*) a $source ORDER BY b")?
+        assert all.rows == 4 && all.columns.len() == 1
+        let by_group = db.query("SELECT DISTINCT ON (1) * $source ORDER BY 1,2 DESC")?
+        assert by_group.rows == 3 && by_group.columns.len() == 2 && by_group.columns[1].values[0] is .Int(9)
+        let sorted = db.query("SELECT DISTINCT ON (a) b $source ORDER BY ALL")?
+        assert sorted.rows == 3 && sorted.columns[0].values[0] is .Int(6)
+        let grouped = db.query("SELECT DISTINCT ON (a%2) a $source GROUP BY a ORDER BY max(b) DESC")?
+        assert grouped.rows == 2 && grouped.columns[0].values[0] is .Int(1)
+        for key in ["0", "2", "-1", "NULL", "missing"] {
+            assert (try db.query("SELECT DISTINCT ON ($key) a $source ORDER BY b")) is .Err(.Bind)
+        }
+        assert (try db.query("SELECT DISTINCT ON (a) b $source ORDER BY 2")) is .Err(.Bind)
+        assert (try db.query("SELECT DISTINCT ON (a) b $source GROUP BY 2,1")) is .Err(.Bind)
+        assert (try db.query("SELECT DISTINCT ON (a%2) a $source GROUP BY ALL")) is .Err(.Bind)
+        let exists = db.query("SELECT EXISTS (SELECT DISTINCT ON (a) CAST('bad' AS INT) $source)")?
+        assert exists.columns[0].values[0] is .Bool(true)
+    }
+}
+
+test "DISTINCT ON removes hidden columns inside a set and validates correlated single row keys" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE t AS SELECT * FROM (VALUES (1,9,7),(1,8,6),(2,5,4)) s(i,j,k)")?
+        let set = db.query("SELECT DISTINCT ON (i) j FROM t UNION ALL SELECT 3 ORDER BY 1")?
+        assert set.rows == 3 && set.columns.len() == 1 && set.columns[0].values[2] is .Int(9)
+        let b = db.query("SELECT (SELECT DISTINCT ON (i) j ORDER BY i,k) AS k FROM t ORDER BY k")?
+        assert b.rows == 3 && b.columns[0].values[0] is .Int(5) && b.columns[0].values[2] is .Int(9)
+        assert (try db.query("SELECT (SELECT DISTINCT ON (missing) j) FROM t")) is .Err(.Bind)
+        assert (try db.query("SELECT (SELECT DISTINCT ON (i) j ORDER BY missing) FROM t")) is .Err(.Bind)
+    }
+}
+
+test "DISTINCT ON retains hidden sequence keys through parallel projection" {
+    provide { std.tasks.PoolTasks } {
+        let b = query_parallel("SELECT DISTINCT ON (i%3) i FROM range(12) t(i) ORDER BY i DESC LIMIT 2 OFFSET 1", [], 2)?
+        assert b.rows == 2 && b.columns.len() == 1
+        assert b.columns[0].values[0] is .Int(10) && b.columns[0].values[1] is .Int(9)
+    }
+}

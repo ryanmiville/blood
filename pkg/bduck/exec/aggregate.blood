@@ -68,10 +68,17 @@ priv fn aggregate_call(nodes: [Expr], id: u64) -> bool {
     false
 }
 
-priv fn references_column(nodes: [Expr], id: u64) -> bool {
-    if nodes[id].kind == .Column { return true }
-    for arg in nodes[id].args {
-        if references_column(nodes, arg) { return true }
+priv fn references_column(nodes: [Expr], id: u64, outside_aggregate: bool = false) -> bool {
+    let expr: view Expr = nodes[id]
+    if expr.kind == .Column { return true }
+    if outside_aggregate && expr.kind == .Call && expr.window.is_none() && is_aggregate(expr.name) { return false }
+    for arg in expr.args {
+        if references_column(nodes, arg, outside_aggregate) { return true }
+    }
+    if outside_aggregate && expr.window is .Some(win) {
+        for arg in win.partition { if references_column(nodes, arg, true) { return true } }
+        for term in win.order { if references_column(nodes, term.id, true) { return true } }
+        for offset in frame_offsets(win) { if references_column(nodes, offset, true) { return true } }
     }
     false
 }
@@ -462,20 +469,58 @@ priv fn bind_clause(mut nodes: Vec<Expr>, id: u64, items: [Item], input: Batch) 
     }
 }
 
+// Fast paths cannot resolve a new input expression against the final output.
+priv fn needs_group_order_binding(nodes: [Expr], q: Query) -> bool {
+    if !q.group_all || order_all(nodes, q.order) { return false }
+    for term in q.order {
+        if references_column(nodes, term.id, true) && order_slot(nodes, term.id, q.items, true).is_none() {
+            return true
+        }
+    }
+    false
+}
+
+// An ORDER BY expression outside the SELECT list cannot introduce a new
+// grouping key. Resolve aliases on a copy, retaining the output spelling
+// for expressions such as count_alias + 1 evaluated after projection.
+priv fn bind_group_order(mut nodes: Vec<Expr>, mut q: Query, input: Batch) fails { Error } {
+    if !needs_group_order_binding(nodes, q) { return }
+    let bound = nodes.clone()
+    for item in q.items { bind_expr(mut bound, item.id, input)? }
+    for i in 0..q.order.len() {
+        let id = q.order[i].id
+        if !references_column(nodes, id, true) || order_slot(nodes, id, q.items, true).is_some() { continue }
+        bind_clause(mut bound, id, q.items, input)?
+        if order_slot(bound, id, q.items, true) is .Some(slot) {
+            q.order[i].id = nodes.len()
+            nodes.push(Expr { kind: .Column, args: [slot] })
+        } else if references_column(bound, id, true) {
+            fail .Bind("GROUP BY ALL only groups expressions in the SELECT list")
+        }
+    }
+}
+
 priv fn group_keys(mut nodes: Vec<Expr>, q: Query, input: Batch) -> Vec<u64> fails { Error } {
     let keys: Vec<u64> = []
     if q.group_all {
         for item in q.items {
-            if !aggregate_call(nodes, item.id) && !has_window(nodes, item.id) && references_column(nodes, item.id) {
-                keys.push(item.id)
+            if !references_column(nodes, item.id, true) { continue }
+            if item.hidden {
+                if order_slot(nodes, item.id, q.items, true).is_none() {
+                    fail .Bind("GROUP BY ALL only groups expressions in the SELECT list")
+                }
+                continue
             }
+            if has_window(nodes, item.id) { fail .Bind("GROUP BY ALL cannot group on a window expression") }
+            if aggregate_call(nodes, item.id) { fail .Bind("GROUP BY ALL cannot mix aggregates and ungrouped columns") }
+            keys.push(item.id)
         }
         return keys
     }
     for index in q.groups {
         let id = index
         if nodes[id].kind == .Literal && nodes[id].value is .Int(position) {
-            if position < 1 || position.to_u64() > q.items.len() {
+            if position < 1 || position.to_u64() > q.items.len() || q.items[position.to_u64() - 1].hidden {
                 fail .Bind("GROUP BY position $position is outside the SELECT list")
             }
             id = q.items[position.to_u64() - 1].id

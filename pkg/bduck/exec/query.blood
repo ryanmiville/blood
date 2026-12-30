@@ -76,55 +76,73 @@ priv fn uses_alias(nodes: [Expr], id: u64, items: [Item]) -> bool {
 }
 
 // Compute keys that are absent from the SELECT list alongside the visible
-// columns. They participate in ordering only and are discarded after LIMIT.
+// columns. DISTINCT ON and ORDER BY can share a hidden expression.
 priv fn add_sort_keys(nodes: [Expr], mut q: Query) -> u64 fails { Error } {
-    if q.compound.is_some() || q.group_all { return 0 }
     let width = q.items.len()
+    for id in q.distinct_on {
+        if nodes[id].kind == .Star { continue }
+        if order_position(nodes, id, std.u64.MAX)?.is_some() { continue }
+        if nodes[id].kind == .Literal { fail .Bind("DISTINCT ON requires integer positions or expressions") }
+        if order_slot(nodes, id, q.items).is_none() { q.items.push(Item { id, hidden: true }) }
+    }
+    if q.compound.is_some() || order_all(nodes, q.order) { return q.items.len() - width }
     let star = for item in q.items {
         if nodes[item.id].kind == .Star { break true }
     } else { false }
     for term in q.order {
         let id = term.id
+        if !q.distinct_on.is_empty() {
+            if order_position(nodes, id, std.u64.MAX)?.is_some() || nodes[id].kind == .Literal { continue }
+            if order_slot(nodes, id, q.items).is_none() { q.items.push(Item { id, hidden: true }) }
+            continue
+        }
         // A wildcard omits virtual rowids and may exclude a whole join
         // input. Keep those keys while the source columns are still in scope.
-        if star && !needs_rowid(nodes, id) && !has_window(nodes, id) &&
+        if star && !needs_rowid(nodes, id) && !has_window(nodes, id) && !aggregate_call(nodes, id) &&
             !(nodes[id].kind == .Column && (width > 1 || q.sources.len() > 1 || !nodes[id].qualifier.is_empty())) { continue }
+        if q.group_all && !aggregate_call(nodes, id) && !has_window(nodes, id) { continue }
         if !star && (order_position(nodes, id, width)?.is_some() || nodes[id].kind == .Literal) { continue }
         if uses_alias(nodes, id, q.items) && !(q.qualify.is_some() && has_window(nodes, id)) { continue }
         let found = for item in q.items {
             if same_expr(nodes, id, item.id) { break true }
         } else { false }
-        if !found { q.items.push(Item { id }) }
+        if !found { q.items.push(Item { id, hidden: true }) }
     }
     q.items.len() - width
 }
 
-priv fn resolve_order(mut nodes: Vec<Expr>, mut q: Query) {
-    for j in 0..q.order.len() {
-        let term = q.order[j]
-        let id = term.id
-        if nodes[id].kind == .Literal { continue }
-        let slot: Option<u64> = .None
-        // ORDER BY gives the last explicit output alias priority over
-        // a same-named input. GROUP BY resolves against the input first.
-        if nodes[id].kind == .Column && nodes[id].qualifier.is_empty() && nodes[id].args.is_empty() {
-            for i in 0..q.items.len() {
-                let item: view Item = q.items[i]
-                if !item.implicit && !item.alias.is_empty() && std.text.eq_ignore_ascii_case(item.alias, nodes[id].name) {
-                    slot = .Some(i)
-                }
+priv fn order_slot(nodes: [Expr], id: u64, items: [Item], visible_only: bool = false) -> Option<u64> {
+    let slot: Option<u64> = .None
+    // ORDER BY gives the last explicit output alias priority over
+    // a same-named input. GROUP BY resolves against the input first.
+    if nodes[id].kind == .Column && nodes[id].qualifier.is_empty() && nodes[id].args.is_empty() {
+        for i in 0..items.len() {
+            let item: view Item = items[i]
+            if !item.implicit && !item.alias.is_empty() && std.text.eq_ignore_ascii_case(item.alias, nodes[id].name) {
+                slot = .Some(i)
             }
-        }
-        if slot.is_none() {
-            for i in 0..q.items.len() {
-                if same_expr(nodes, id, q.items[i].id) { slot = .Some(i); break }
-            }
-        }
-        if slot is .Some(i) {
-            q.order[j].id = nodes.len()
-            nodes.push(Expr { kind: .Column, args: [i] })
         }
     }
+    if slot.is_some() { return slot }
+    for i in 0..items.len() {
+        if visible_only && items[i].hidden { continue }
+        if same_expr(nodes, id, items[i].id) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn resolve_key(mut nodes: Vec<Expr>, id: u64, items: [Item]) -> u64 {
+    if nodes[id].kind is .Literal | .Star { return id }
+    if nodes[id].kind == .Column && nodes[id].name.is_empty() { return id }
+    let .Some(i) = order_slot(nodes, id, items) else { return id }
+    let key = nodes.len()
+    nodes.push(Expr { kind: .Column, args: [i] })
+    key
+}
+
+priv fn resolve_order(mut nodes: Vec<Expr>, mut q: Query) {
+    for term in mut q.order { term.id = resolve_key(mut nodes, term.id, q.items) }
+    for id in mut q.distinct_on { id = resolve_key(mut nodes, id, q.items) }
 }
 
 priv fn needs_grouping(nodes: [Expr], q: Query) -> bool {
@@ -143,13 +161,13 @@ priv fn allow_vectors(q: Query, options: Options) -> bool {
 }
 
 priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value], mut scope: Vec<Relation>,
-    depth: u64, mut keys: Vec<SetKey>, hidden: u64)
+    depth: u64, mut keys: Vec<SetKey>, mut hidden: u64)
     -> Batch needs { std.sys.Fs } fails { Error } {
     // A bare star contributes no values to EXISTS. Drop it before scan
     // planning so only filter, join and correlation columns are loaded.
     let exists_only = q.receiver is .Some(receiver) && receiver.kind == .Exists && q.qualify.is_none()
         && q.compound.is_none() && q.order.is_empty() && q.offset == 0
-    if exists_only && !q.sources.is_empty() && q.items.len() == 1 && q.items[0].alias.is_empty()
+    if exists_only && q.distinct_on.is_empty() && !q.sources.is_empty() && q.items.len() == 1 && q.items[0].alias.is_empty()
         && p.nodes[q.items[0].id].kind == .Star && p.nodes[q.items[0].id].qualifier.is_empty()
         && !needs_grouping(p.nodes, q) {
         q.items.clear()
@@ -197,13 +215,16 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
         if filtered { return take_rows(input, selected) }
         return move input
     }
+    for id in q.outer_keys { let _ = resolve_column(input, p.nodes[id])? }
     q.items = expand_stars(mut p.nodes, q.items, input)?
+    expand_distinct_stars(mut p.nodes, mut q, input, mut hidden)?
     if !q.wrapped { set_expressions(mut keys, p.nodes, q.items, hidden, q.items.len()) }
     if q.qualify.is_some() {
         for term in q.order {
             if has_window(p.nodes, term.id) { bind_clause(mut p.nodes, term.id, q.items, input)? }
         }
     }
+    bind_group_order(mut p.nodes, mut q, input)?
     resolve_order(mut p.nodes, mut q)
     // Hash aggregation visits the selected source rows directly. Sorting
     // spilled runs and the other operators still require a dense input.
@@ -220,6 +241,9 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
     if exists_only && q.receiver is .Some(receiver) && p.nodes[receiver.node].probe.is_none() {
         if !query_has_window(p.nodes, q) {
             for item in q.items { let _ = infer(p.nodes, item.id, input, params)? }
+            for id in q.distinct_on { let _ = order_position(p.nodes, id, q.items.len() - hidden)? }
+            q.distinct = false
+            hidden = 0
             return Batch { rows: std.num.min(input.rows, 1u64) }
         }
     }
@@ -251,7 +275,9 @@ priv fn execute_branch(db: Database, mut p: Parser, id: u64, params: [Value], mu
     let order: Vec<Sort> = []
     if q.compound.is_some() {
         order = std.mem.take(mut q.order)
-        for term in order { keys.push(SetKey { id: term.id }) }
+        if !order_all(p.nodes, order) {
+            for term in order { keys.push(SetKey { id: term.id }) }
+        }
     }
     let hidden = add_sort_keys(p.nodes, mut q)?
     // ORDER BY windows participate in the same stage as visible expressions.
@@ -259,9 +285,11 @@ priv fn execute_branch(db: Database, mut p: Parser, id: u64, params: [Value], mu
         if q.group_all { fail .Bind("QUALIFY cannot be combined with GROUP BY ALL") }
         if !query_has_window(p.nodes, q) { fail .Bind("QUALIFY requires a window function") }
     }
-    let result = execute_select(db, mut p, mut q, params, mut scope, depth, mut keys, hidden)?
+    let result = execute_select(db, mut p, mut q, params, mut scope, depth, mut keys, mut hidden)?
     if !keys.is_empty() && !q.wrapped { set_labels(mut keys, p.nodes, result, hidden) }
-    if q.distinct { result = distinct_rows(result, hidden) }
+    if q.distinct {
+        result = apply_distinct(p.nodes, mut q, move result, params, db.options, mut hidden)?
+    }
     if q.compound is .Some(op) {
         let other = execute_branch(db, mut p, op.right, params, mut scope, depth + 1, mut keys)?
         result = combine_batches(move result, move other, op)?
@@ -274,7 +302,7 @@ priv fn execute_branch(db: Database, mut p: Parser, id: u64, params: [Value], mu
     if hidden > 0 {
         for term in q.order { let _ = order_position(p.nodes, term.id, result.columns.len() - hidden)? }
     }
-    let sorted = order_batch(p.nodes, q, result, params, db.options)?
+    let sorted = order_batch(p.nodes, q, result, params, db.options, hidden)?
     let width = sorted.columns.len() - hidden
     sorted.columns.truncate(width)
     sorted

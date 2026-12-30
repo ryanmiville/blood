@@ -131,9 +131,11 @@ priv fn topk_parquet(
     for item in q.items {
         if !(nodes[item.id].kind is .Column | .Star) { return .None }
     }
-    for term in q.order {
-        let key: view Expr = nodes[term.id]
-        if key.kind != .Column && !(key.kind == .Literal && key.value is .Int) { return .None }
+    if !order_all(nodes, q.order) {
+        for term in q.order {
+            let key: view Expr = nodes[term.id]
+            if key.kind != .Column && !(key.kind == .Literal && key.value is .Int) { return .None }
+        }
     }
     let bound = nodes.to_vec()
     expand_aliases(mut bound, q, file.schema)?
@@ -147,6 +149,7 @@ priv fn topk_parquet(
     resolve_order(mut bound, mut query)
     for item in query.items { bind_expr(mut bound, item.id, file.schema)? }
     let projected = project(bound, query.items, file.schema, params)?
+    expand_order_all(mut bound, mut query.order, projected.columns.len())
     let plan = SortPlan { nodes: bound, params, order: query.order }
     for term in query.order {
         let .Some(slot) = sort_column(bound, term.id, projected, params)? else { return .None }

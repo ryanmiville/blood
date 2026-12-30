@@ -1,0 +1,52 @@
+namespace bduck
+
+// ON (*) expands against the source, independently of the SELECT list.
+// Bind those keys by their source slots even when output labels repeat.
+priv fn expand_distinct_stars(mut nodes: Vec<Expr>, mut q: Query, input: Batch, mut hidden: u64) fails { Error } {
+    let stars = for id in q.distinct_on { if nodes[id].kind == .Star { break true } } else { false }
+    if !stars { return }
+    let keys: Vec<u64> = []
+    for id in q.distinct_on {
+        if nodes[id].kind != .Star { keys.push(id); continue }
+        let items = expand_stars(mut nodes, [Item { id }], input)?
+        for item in move items {
+            keys.push(item.id)
+            if order_slot(nodes, item.id, q.items).is_none() {
+                item.hidden = true
+                q.items.push(move item)
+                hidden += 1
+            }
+        }
+    }
+    q.distinct_on = move keys
+}
+
+// DISTINCT ON keeps the first row under the entire ORDER BY. Choose from
+// the stable permutation before applying LIMIT or OFFSET. A set-level sort
+// belongs to the combined result and has already been taken out of q.
+priv fn apply_distinct(nodes: [Expr], mut q: Query, move input: Batch, params: [Value], options: Options, mut hidden: u64)
+    -> Batch needs { std.sys.Fs } fails { Error } {
+    if q.distinct_on.is_empty() { return distinct_rows(input, hidden) }
+    let width = input.columns.len() - hidden
+    let slots: Vec<u64> = []
+    for id in q.distinct_on {
+        if order_position(nodes, id, width)? is .Some(i) { slots.push(i) }
+        else { slots.push(resolve_column(input, nodes[id])?) }
+    }
+    for term in q.order { let _ = order_position(nodes, term.id, width)? }
+    let sorted = if q.order.is_empty() { [] } else {
+        let ordering = Query { order: std.mem.take(mut q.order) }
+        ordered_rows(nodes, ordering, input, params, options, hidden)?
+    }
+    let seen: Set<str> = Set.new()
+    let rows: Vec<u64> = []
+    for i in 0..input.rows {
+        let row = if sorted.is_empty() { i } else { sorted[i] }
+        let encoded = ""
+        for slot in slots { encoded.push(key(input.columns[slot].values[row])) }
+        if seen.insert(move encoded) { rows.push(row) }
+    }
+    input.columns.truncate(width)
+    hidden = 0
+    take_rows(input, rows)
+}

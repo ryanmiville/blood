@@ -14,6 +14,20 @@ priv struct RankedRow {
     priv slot: u64 = 0,
 }
 
+priv fn order_all(nodes: [Expr], order: [Sort]) -> bool {
+    order.len() == 1 && nodes[order[0].id].kind == .Star && nodes[order[0].id].name == "all"
+}
+
+// Bounded scans use the same projected slots as ordinary positional keys.
+priv fn expand_order_all(mut nodes: Vec<Expr>, mut order: Vec<Sort>, width: u64) {
+    if !order_all(nodes, order) { return }
+    order = Vec.filled(width, order[0])
+    for i in 0..width {
+        order[i].id = nodes.len()
+        nodes.push(Expr { kind: .Column, args: [i] })
+    }
+}
+
 priv fn order_position(nodes: [Expr], id: u64, width: u64) -> Option<u64> fails { Error } {
     let expr: view Expr = nodes[id]
     if expr.kind is .Unary && expr.name == "-" {
@@ -145,17 +159,27 @@ priv fn sorted_run(plan: SortPlan, input: Batch, start: u64, end: u64, keep: u64
     rows
 }
 
-priv fn order_batch(nodes: [Expr], q: Query, input: Batch, params: [Value], options: Options) -> Batch
+priv fn order_batch(nodes: [Expr], q: Query, input: Batch, params: [Value], options: Options, hidden: u64 = 0) -> Batch
     needs { std.sys.Fs } fails { Error } {
-    let plan = SortPlan { nodes, params, order: q.order }
-    for term in q.order {
-        plan.columns.push(sort_column(nodes, term.id, input, params)?)
+    take_rows(input, ordered_rows(nodes, q, input, params, options, hidden)?)
+}
+
+priv fn ordered_rows(nodes: [Expr], q: Query, input: Batch, params: [Value], options: Options, hidden: u64) -> Vec<u64>
+    needs { std.sys.Fs } fails { Error } {
+    // ORDER BY ALL binds by position, including repeated output labels.
+    // At this point stars, set operators, windows and grouping are complete.
+    let all = order_all(nodes, q.order)
+    let expanded = if all { Vec.filled(input.columns.len() - hidden, q.order[0]) } else { [] }
+    let order: [Sort] = if all { expanded.view_of() } else { q.order.view_of() }
+    let plan = SortPlan { nodes, params, order }
+    for i in 0..order.len() {
+        plan.columns.push(if all { .Some(i) } else { sort_column(nodes, order[i].id, input, params)? })
     }
     let start = std.num.min(input.rows, q.offset)
     let count = std.num.min(input.rows - start, q.limit ?? input.rows)
     let end = start + count
     let rows = Vec.with_capacity<u64>(count)
-    if count == 0 { return take_rows(input, rows) }
+    if count == 0 { return rows }
     if q.order.is_empty() {
         for i in start..end { rows.push(i) }
     } else if options.sort_rows == 0 || end <= options.sort_rows {
@@ -168,7 +192,7 @@ priv fn order_batch(nodes: [Expr], q: Query, input: Batch, params: [Value], opti
             _ => ?,
         }
     }
-    take_rows(input, rows)
+    rows
 }
 
 // Only row IDs go to disk. The projected batch stays resident and expressions

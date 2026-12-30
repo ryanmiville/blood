@@ -136,6 +136,11 @@ priv fn parse_items(mut p: Parser) -> Vec<Item> fails { Error } {
 
 priv fn parse_projection(mut p: Parser, mut q: Query) fails { Error } {
     q.distinct = eat(mut p, "distinct")
+    if q.distinct && eat(mut p, "on") {
+        expect(mut p, "(")?
+        q.distinct_on = parse_expr_list(mut p)?
+        expect(mut p, ")")?
+    }
     if !q.distinct { let _ = eat(mut p, "all") }
     q.items = parse_items(mut p)?
     // Preserve the written output name when a reference to an earlier
@@ -183,7 +188,13 @@ priv fn parse_term(mut p: Parser) -> Query fails { Error } {
     if eat(mut p, "group") {
         expect(mut p, "by")?
         q.group_all = eat(mut p, "all")
-        if !q.group_all { q.groups = parse_expr_list(mut p)? }
+        if !q.group_all {
+            q.groups = parse_expr_list(mut p)?
+            if q.groups.len() == 1 && p.nodes[q.groups[0]].kind == .Star {
+                q.group_all = true
+                q.groups.clear()
+            }
+        }
     }
     if eat(mut p, "having") { q.having = .Some(parse_expr(mut p)?) }
     if eat(mut p, "qualify") { q.qualify = .Some(parse_expr(mut p)?) }
@@ -264,10 +275,24 @@ priv fn parse_query(mut p: Parser) -> u64 fails { Error } {
     q.ctes = move ctes
     if eat(mut p, "order") {
         expect(mut p, "by")?
-        q.order = parse_sort(mut p)?
+        // Keep the wildcard until the final projection is known. This also
+        // keeps ordered queries out of unordered LIMIT and streaming plans.
+        if eat(mut p, "all") {
+            let id = append_expr(mut p, Expr { kind: .Star, name: "all" })?
+            q.order.push(sort_term(mut p, id)?)
+        } else {
+            q.order = parse_sort(mut p)?
+            // A lone star means the visible projection, even when qualified.
+            if q.order.len() == 1 && p.nodes[q.order[0].id].kind == .Star {
+                p.nodes[q.order[0].id].name = "all"
+                p.nodes[q.order[0].id].qualifier = ""
+            }
+        }
     }
+    let offset_first = eat(mut p, "offset")
+    if offset_first { q.offset = parse_count(mut p)? }
     if eat(mut p, "limit") && !eat(mut p, "all") { q.limit = .Some(parse_count(mut p)?) }
-    if eat(mut p, "offset") { q.offset = parse_count(mut p)? }
+    if !offset_first && eat(mut p, "offset") { q.offset = parse_count(mut p)? }
     q.subqueries = p.subqueries.pop() ?? fail .Invalid("Missing SELECT scope")
     append_query(mut p, move q)
 }
