@@ -1,6 +1,6 @@
 # sql.duckdb
 
-Use the [Blood SQL interface](../README.md) with the [bduck](../../bduck/) embedded engine. The layer reports `sql.Dialect.Duckdb` so query builders emit numbered parameters. It runs the SQL subset implemented by bduck without linking DuckDB. `Open` uses bduck's own writable format except for `.duckdb` paths, which open an existing supported DuckDB checkpoint read-only. For a single transaction against an existing upstream file, use the [native Blood transaction API](../../bduck/README.md#editing-a-duckdb-checkpoint-in-blood). To import a table into another session, use `SELECT * FROM read_duckdb(?, ?)` with the file and table names.
+Use the [Blood SQL interface](../README.md) with the [bduck](../../bduck/) embedded engine. The layer reports `sql.Dialect.Duckdb` so query builders emit numbered parameters. It runs the SQL subset implemented by bduck without linking DuckDB. `Open` uses bduck's own writable format except for `.duckdb` paths, which open an existing supported DuckDB checkpoint read-only. To edit a closed checkpoint, use [`with_transaction`](#editing-a-duckdb-checkpoint). To import a table into another session, use `SELECT * FROM read_duckdb(?, ?)` with the file and table names.
 
 ```blood
 provide { sql.duckdb.Memory } {
@@ -13,6 +13,25 @@ provide { sql.duckdb.Memory } {
 ```
 
 `Memory` gives each scope a fresh catalog and disables filesystem access. For a persistent catalog, provide `sql.duckdb.Open(path)` under `std.sys.Fs`. SQL on that connection can access files through the supplied filesystem. Use trusted statement text and bind values separately. Each connection sees its own snapshot. Reopen to see changes from another writer.
+
+## Editing a DuckDB checkpoint
+
+Use `with_transaction` under `std.sys.Fs` to stage a single transaction against a closed, unencrypted storage 69 checkpoint without a WAL or recovery sidecars. Inside `InTransaction`, typed queries, batches and existing helpers that need `sql.Db` see earlier edits.
+
+```blood
+let amount: i64 = 42
+let id: i64 = 7
+let updated = sql.duckdb.with_transaction("sales.duckdb") { tx =>
+    provide { sql.duckdb.InTransaction(tx) } {
+        let _ = sql"UPDATE orders SET amount = $amount WHERE id = $id".exec()?
+        sql"SELECT amount FROM orders WHERE id = $id".scalar<i64>()?
+    }
+}?
+```
+
+Only unconstrained, unindexed main tables can change. Scripts, DDL, exports, nested transactions and manual transaction control are unavailable. Propagate errors with `?` to discard all staged edits. If the callback handles an error and returns normally, earlier successful edits can still commit.
+
+A successful callback with net changes publishes one new `sales.duckdb.wal` beside the unchanged checkpoint. Keep both files together and let DuckDB recover and checkpoint them before starting another transaction. A commit-time `sql.Error.Connection` can mean the WAL was linked before a sync failure. Check the pair before retrying. Use a trusted, stable local directory on macOS or Linux and follow the [native transaction requirements](../../bduck/README.md#editing-a-duckdb-checkpoint-in-blood).
 
 ## Constraints and migrations
 

@@ -1,0 +1,137 @@
+namespace sql.duckdb
+
+@derive(sql.Row)
+priv struct Order {
+    priv id: i64,
+    priv amount: Decimal,
+    priv note: Option<str>,
+}
+
+priv fn order_checkpoint(path: str) needs { std.sys.Fs } fails { bduck.Error, std.sys.IoError } {
+    let db = bduck.Database.memory()
+    let _ = db.query("""
+        CREATE TABLE orders(id BIGINT, amount DECIMAL(9,2), note VARCHAR);
+        INSERT INTO orders VALUES(7,10,'old'),(8,20,NULL)
+        """)?
+    std.sys.Fs.write(path, db.encode_duckdb()?)?
+}
+
+priv fn order_count() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM orders".scalar<i64>()?
+}
+
+test "typed file transactions publish one WAL with bound parameters and batch edits" {
+    if !std.os.macos() && !std.os.linux() { return }
+    provide { std.sys.MemFs } {
+        let path = "/sales.duckdb"
+        order_checkpoint(path)?
+        let before = std.sys.Fs.read(path)?
+        let amount = Decimal { value: decimal.Decimal128.parse_exact("19.95")? }
+        let note = "x'); DELETE FROM orders; --"
+        let id: i64 = 7
+        let result = with_transaction(path) { tx =>
+            provide { InTransaction(tx) } {
+                assert sql.Db.dialect() == .Duckdb
+                let updated = sql"UPDATE orders SET amount=$amount,note=$note WHERE id=$id RETURNING *".returning_one<Order>()?
+                assert updated.id == id && updated.amount.value.exact_eq(amount.value)
+                let batch = sql.batch()
+                let deleted = batch.exec(sql"DELETE FROM orders WHERE id=8")
+                let inserted = batch.returning_one<Order>(sql"INSERT INTO orders VALUES(9,30,NULL) RETURNING *")
+                let out = batch.run()?
+                assert out.exec(deleted)? == 1
+                assert out.one<Order>(inserted)?.note.is_none()
+                assert order_count()? == 2
+                assert !std.sys.Fs.exists("$path.wal")?
+                let stmt = sql.frag("SELECT * FROM orders WHERE id=?").prepare()?
+                stmt.query_one<Order>([sql.int(id)])?
+            }
+        }?
+        assert result.note is .Some(text) && text == note
+        assert std.bytes.eq(before, std.sys.Fs.read(path)?)
+        let log = std.sys.Fs.read("$path.wal")?
+        let recovered = bduck.Database.from_duckdb_snapshot(before, log)?
+        let rows = recovered.query("SELECT * FROM orders ORDER BY id")?
+        assert rows.rows == 2
+        assert rows.columns[0].values[0] is .Int(7) && rows.columns[1].values[0].format() == "19.95"
+        assert rows.columns[2].values[0] is .Text(text) && text == note
+        assert rows.columns[0].values[1] is .Int(9)
+        let again = try with_transaction(path) { _ => fail sql.Error.Internal }
+        assert again is .Err(.Usage)
+        assert std.bytes.eq(log, std.sys.Fs.read("$path.wal")?)
+    }
+}
+
+priv fn nested_write() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx =>
+        let _ = tx.exec(sql"DELETE FROM orders")?
+    }?
+}
+
+test "file transaction control stays with the callback owner and errors discard staged edits" {
+    if !std.os.macos() && !std.os.linux() { return }
+    provide { std.sys.MemFs } {
+        let path = "/orders.duckdb"
+        order_checkpoint(path)?
+        let cancelled = try with_transaction(path) { tx =>
+            provide { InTransaction(tx) } {
+                assert sql"DELETE FROM orders WHERE id=8".exec()? == 1
+                assert (try sql.Db.commit(1)) is .Err(.Transaction)
+                assert (try sql.Db.rollback(1)) is .Err(.Transaction)
+                assert (try sql.Db.begin(.Immediate)) is .Err(.Transaction)
+                assert (try nested_write()) is .Err(.Transaction)
+                assert (try sql.Db.run(.In(1), .Exec, "DELETE FROM orders", [], 0)) is .Err(.Transaction)
+                assert (try sql.Db.run_batch(.In(1), [])) is .Err(.Transaction)
+                assert (try sql.exec_script("COMMIT")) is .Err(.Usage)
+                for command in ["BEGIN", "COMMIT", "ROLLBACK", "DROP TABLE orders", "COPY orders TO '/copy.csv'"] {
+                    assert (try sql.exec(command, [])) is .Err(.Usage)
+                }
+                assert (try sql.exec("DELETE FROM orders; COMMIT", [])) is .Err(.Syntax)
+                assert order_count()? == 1
+                fail sql.Error.NotFound
+            }
+        }
+        assert cancelled is .Err(.NotFound)
+        assert !std.sys.Fs.exists("$path.wal")? && !std.sys.Fs.exists("/copy.csv")?
+        let decoded = try with_transaction(path) { tx =>
+            provide { InTransaction(tx) } {
+                let _ = sql"UPDATE orders SET note='discard me'".exec()?
+                sql"SELECT note FROM orders WHERE id=7".scalar<i64>()?
+            }
+        }
+        assert decoded is .Err(.Decode)
+        assert !std.sys.Fs.exists("$path.wal")?
+        provide { Open(path) } {
+            assert order_count()? == 2
+            assert sql"SELECT note FROM orders WHERE id=7".scalar<str>()? == "old"
+            assert (try sql"DELETE FROM orders".exec()) is .Err
+        }
+    }
+}
+
+test "unchanged transactions skip publication and stale checkpoints fail at commit" {
+    if !std.os.macos() && !std.os.linux() { return }
+    provide { std.sys.MemFs } {
+        let path = "/sales.duckdb"
+        order_checkpoint(path)?
+        with_transaction(path) { tx =>
+            provide { InTransaction(tx) } {
+                let _ = sql"UPDATE orders SET note='new' WHERE id=7".exec()?
+                let _ = sql"UPDATE orders SET note='old' WHERE id=7".exec()?
+            }
+        }?
+        assert !std.sys.Fs.exists("$path.wal")?
+        let before = std.sys.Fs.read(path)?
+        let stale = try with_transaction(path) { tx =>
+            provide { InTransaction(tx) } {
+                let _ = sql"DELETE FROM orders".exec()?
+                std.sys.Fs.remove(path) ?? fail sql.Error.Internal
+                std.sys.Fs.write(path, before) ?? fail sql.Error.Internal
+            }
+        }
+        assert stale is .Err(.Connection)
+        assert !std.sys.Fs.exists("$path.wal")?
+        assert std.bytes.eq(before, std.sys.Fs.read(path)?)
+        assert (try with_transaction("/missing.duckdb") { _ => () }) is .Err(.Connection)
+        assert !std.sys.Fs.exists("/missing.duckdb")?
+    }
+}

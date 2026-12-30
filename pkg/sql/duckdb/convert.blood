@@ -108,11 +108,14 @@ priv fn into_rows(move batch: bduck.Batch) -> sql.Rows fails { sql.Error } {
     sql.Rows { columns, items }
 }
 
-priv fn execute(mut db: bduck.Database, kind: sql.BatchKind, s: str, params: [sql.Val]) -> sql.BatchOut needs { std.sys.Fs } fails { sql.Error } {
+priv fn bind_params(params: [sql.Val]) -> Vec<bduck.Value> fails { sql.Error } {
     if params.len() > sql.Dialect.Duckdb.caps().max_bind_params { fail .Usage }
     let args: Vec<bduck.Value> = Vec.with_capacity(params.len())
     for param in params { args.push(bind(param)?) }
-    let batch = db.query_params(s, args) catch { e => fail map_error(e) }
+    args
+}
+
+priv fn into_output(kind: sql.BatchKind, move batch: bduck.Batch) -> sql.BatchOut fails { sql.Error } {
     match kind {
         .Exec => {
             if batch.changed > std.i64.MAX.to_u64() { fail .Decode }
@@ -120,4 +123,10 @@ priv fn execute(mut db: bduck.Database, kind: sql.BatchKind, s: str, params: [sq
         }
         .Query | .Returning => .Rows { rows: into_rows(move batch)? }
     }
+}
+
+priv fn execute(mut db: bduck.Database, kind: sql.BatchKind, s: str, params: [sql.Val]) -> sql.BatchOut needs { std.sys.Fs } fails { sql.Error } {
+    let args = bind_params(params)?
+    let batch = db.query_params(s, args) catch { e => fail map_error(e) }
+    into_output(kind, move batch)?
 }

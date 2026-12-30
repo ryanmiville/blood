@@ -1,0 +1,66 @@
+namespace sql.duckdb
+
+/// A private DuckDB checkpoint transaction borrowed by InTransaction.
+/// Only with_transaction can publish the staged changes.
+pub linear struct Transaction {
+    priv file: std.sync.Shared<std.sync.Mutex<bduck.DuckdbTransaction>>,
+}
+
+priv fn finish(move tx: Transaction) -> bduck.DuckdbTransaction fails { sql.Error } {
+    let Transaction { file } = move tx
+    match move file.try_unwrap_mutex() {
+        .Ok(staged) => move staged,
+        .Err(handle) => {
+            handle.release_mutex()
+            fail .Transaction
+        },
+    }
+}
+
+/// Publish one WAL beside a closed DuckDB checkpoint only on normal return.
+/// An error from the body discards the staged changes. If commit reports a
+/// connection error, inspect the pair before retrying as publication may
+/// have succeeded before the final directory sync failed.
+@inline
+pub fn with_transaction<T>(path: str, body: Transaction -> T from { body } fails E) -> T
+    needs { std.sys.Fs } fails { sql.Error, E } {
+    let file = bduck.DuckdbTransaction.open(path) catch { e => fail map_error(e) }
+    let tx = Transaction { file: std.sync.Shared.new_mutex(move file) }
+    let result = {
+        errdefer { let _ = try finish(move tx) }
+        body(tx)?
+    }
+    let staged = finish(move tx)?
+    let _ = staged.commit() catch { e => fail map_error(e) }
+    result
+}
+
+priv fn execute_file(mut file: bduck.DuckdbTransaction, kind: sql.BatchKind, s: str, params: [sql.Val]) -> sql.BatchOut
+    needs { std.sys.Fs } fails { sql.Error } {
+    let args = bind_params(params)?
+    let batch = file.query(s, args) catch { e => fail map_error(e) }
+    into_output(kind, move batch)?
+}
+
+/// Route ordinary sql.Db calls through a single already-active transaction.
+/// Its owner controls publication. No scripts, nested transactions or
+/// manually supplied transaction handles are accepted.
+pub layer InTransaction(tx: Transaction): sql.Db needs { std.sys.Fs } {
+    fn dialect() -> sql.Dialect { .Duckdb }
+    fn run(scope: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if scope != .Auto { fail .Transaction }
+        tx.file.with_mutex { mut file => execute_file(mut file, kind, s, params)? }
+    }
+    fn run_batch(scope: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        if scope != .Auto { fail .Transaction }
+        tx.file.with_mutex { mut file =>
+            let out: Vec<sql.BatchOut> = Vec.with_capacity(ops.len())
+            for op in ops { out.push(execute_file(mut file, op.kind, op.sql, op.params)?) }
+            out
+        }
+    }
+    fn exec_script(_s: str) fails { sql.Error } { fail .Usage }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { fail .Transaction }
+    fn commit(_id: u64) fails { sql.Error } { fail .Transaction }
+    fn rollback(_id: u64) fails { sql.Error } { fail .Transaction }
+}
