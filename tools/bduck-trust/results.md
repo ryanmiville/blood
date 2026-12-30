@@ -518,6 +518,19 @@ Every run matched the DuckDB reference output byte for byte. After one warmup pe
 | Q42 | 47.25 | 25.54 | 17.3 | 48.2 |
 | Q43 | 55.14 | 25.46 | 14.7 | 47.6 |
 
+### Ranking before projection
+
+The [next release](https://github.com/ryanmiville/blood/commit/f8f4d4410) can rank merged groups before copying the projected rows. Repeating the four-worker comparison on the first partition gave 43/43 exact matches again. Blood won 22/43 on time and 37/43 on peak memory. The sums of query medians were 2167.50 ms in Blood and 1390.16 ms in DuckDB. Blood's median peak memory on Q33 fell to 521.6 MiB and elapsed time to 321.12 ms. Q40 took 242.78 ms. The full set of groups still has to fit before ranking.
+
+The four ordered projections also matched DuckDB byte for byte on all 99,997,497 rows of `typedfull.parquet`. Each query read the file directly. Both engines had four workers available, DuckDB had a 3 GB memory limit, and DuckDB ran first in each pair. These are single runs with startup included. Blood used less peak memory in all four comparisons. DuckDB finished each one faster.
+
+| Full file | Blood seconds | DuckDB seconds | Blood MiB | DuckDB MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Q24 | 11.52 | 0.89 | 365.9 | 753.1 |
+| Q25 | 2.18 | 0.30 | 276.6 | 368.0 |
+| Q26 | 1.73 | 0.52 | 277.4 | 370.4 |
+| Q27 | 2.18 | 0.25 | 277.8 | 361.0 |
+
 ### TPC-DS follow-up
 
 The [December 30 follow-up](https://github.com/ryanmiville/blood/commit/52d15cf2b) used the same TPC-DS method described above. Each time column sums medians over queries with exact output. Other local builds were running during the comparison, so timing differences between releases are indicative.
