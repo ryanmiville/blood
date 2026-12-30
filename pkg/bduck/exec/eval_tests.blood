@@ -11,6 +11,38 @@ priv fn evaluate_expression(sql: str) -> Value fails { Error } {
     value
 }
 
+test "constant arithmetic preserves the SQL tree and does not capture parameter positions" {
+    let p = Parser { tokens: tokenize("1200 + 3 * (8 - 5)")? }
+    let id = parse_expr(mut p)?
+    bind_expr(mut p.nodes, id, Batch {})?
+    assert p.nodes[id].kind == .Binary && p.nodes[id].value is .Int(1209)
+    assert infer(p.nodes, id, Batch {}, [])? == .Integer
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let report = prepare("SELECT i, ? + (3 * 4), -(1 + 3) FROM range(5) t(i) WHERE i IN (2 + 1, ? * 2) ORDER BY i")?
+        let first = report.query(db, [.Int(21), .Int(1)])?
+        let second = report.query(db, [.Int(7), .Int(2)])?
+        assert first.rows == 2 && first.columns[0].values[0] is .Int(2)
+        assert first.columns[1].values[1] is .Int(33) && first.columns[2].values[0] is .Int(-4)
+        assert second.rows == 2 && second.columns[0].values[0] is .Int(3)
+        assert second.columns[1].values[0] is .Int(19)
+        let types = db.query("SELECT typeof(1+3),typeof(2.5*3.25),2.5*3.25, (2+3)*4 GROUP BY (2+3)*4")?
+        assert types.columns[0].values[0].format() == "INTEGER"
+        assert types.columns[2].values[0].format() == "8.125"
+        assert types.columns[3].values[0] is .Int(20)
+    }
+}
+
+test "a failed constant is evaluated only when reached" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let guarded = db.query("SELECT CASE WHEN i=0 THEN 1 ELSE 2147483647+1 END FROM range(1) t(i)")?
+        assert guarded.columns[0].values[0] is .Int(1)
+        assert db.query("SELECT 2147483647+1 FROM range(0)")?.rows == 0
+        assert (try db.query("SELECT 2147483647+1 FROM range(1)")).is_err()
+    }
+}
+
 test "qualified references bind once and preserve row and parameter selection" {
     let batch = Batch {
         rows: 2,

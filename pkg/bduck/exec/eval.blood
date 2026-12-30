@@ -735,6 +735,13 @@ priv fn binary_value(op: str, a: Value, b: Value) -> Value fails { Error } {
 
 /// The parser bounds tree height. In a bound column the argument is a physical
 /// slot, so repeated binding must stop before traversing its argument list.
+// Only nodes with a context-independent numeric result can supply another
+// constant. In particular, a parameter's value field is its position.
+priv fn numeric_constant(expr: Expr) -> bool {
+    expr.kind is .Literal | .Binary | .Unary &&
+        expr.value is .Int | .HugeInt | .UInt | .UHugeInt | .Real | .Decimal
+}
+
 priv fn bind_expr(mut nodes: Vec<Expr>, id: u64, input: Batch, capture: Option<OuterCapture> = .None) fails { Error } {
     // A reduction whose operands all belong to an enclosing scope must
     // participate in that scope's grouping, even inside an EXISTS list.
@@ -757,6 +764,15 @@ priv fn bind_expr(mut nodes: Vec<Expr>, id: u64, input: Batch, capture: Option<O
     for i in 0..nodes[id].args.len() {
         let child = nodes[id].args[i]
         bind_expr(mut nodes, child, input, capture)?
+    }
+    // Preserve the original tree for naming, type inference and GROUP BY.
+    // Failed operations must still occur only if execution reaches them.
+    if nodes[id].kind is .Binary | .Unary && nodes[id].value is .Null &&
+        nodes[id].name is "+" | "-" | "*" | "/" | "//" | "%" | "^" &&
+        numeric_constant(nodes[nodes[id].args[0]]) &&
+        (nodes[id].kind == .Unary || numeric_constant(nodes[nodes[id].args[1]])) {
+        let value = eval(nodes, id, input, 0, []) ?? Value.Null
+        nodes[id].value = move value
     }
     // Keep the cast node for its output name, type and precision. Only
     // reuse successful, non-null conversions of literal operands. A failed
@@ -1169,6 +1185,7 @@ priv fn eval(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value]) ->
         },
         .Param => params[parameter_index(expr, params)?].clone(),
         .Star => fail .Bind("Unexpected '*' in expression"),
+        .Unary | .Binary if !(expr.value is .Null) => expr.value.clone(),
         .Unary => eval_unary(expr.name, nodes, id, input, row, params)?,
         .Binary => eval_binary(expr.name, nodes, id, input, row, params)?,
         .Cast => {
