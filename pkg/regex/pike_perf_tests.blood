@@ -502,6 +502,36 @@ test "pike_perf: SaveNode compaction, raw-byte captures, and 200-group alternati
     assert c200.group(174) is .Some((3, 8)) && c200.group(1) is .None && c200.group(200) is .None
 }
 
+@budget(max_heap_allocs: 0)
+priv fn pp_anchored_capture(p: Pike, hay: str) -> Option<Captures> {
+    let work = p.work()
+    captures(p, mut work, hay)
+}
+
+test "pike_perf: greedy suffixes use inline captures and defer VM scratch to fallback" {
+    let p = pike_unicode("^([^:]+):(.*)$")?
+    for hay in ["a:", "é:🍎", "key:value:more", "label:${pp_rep("é🍎", 1024)}"] {
+        let .Some(found) = pp_anchored_capture(p, hay) else { assert false; return }
+        let colon = hay.find(":") ?? 0
+        assert found.group(0) is .Some((0, end)) && end == hay.len()
+        assert found.group(1) is .Some((0, key_end)) && key_end == colon
+        assert found.group(2) is .Some((lo, hi)) && lo == colon + 1 && hi == hay.len()
+    }
+    let fallback = pike_unicode("^([a-z]+)a$")?
+    let work = fallback.work()
+    assert captures(fallback, mut work, "baaa") is .Some(first) && first.group(1) is .Some((0, 3))
+    assert captures(fallback, mut work, "bb") is .None
+    assert captures(fallback, mut work, "aa") is .Some(last) && last.group(1) is .Some((0, 1))
+}
+
+test "pike_perf: end-of-text exits agree with VM across classes and line modes" {
+    for pat in ["^(.*)$", "^([^:]+):([a-z]*)$", "^(?s:(.*))$", "^(.*)$|^((?:.|\\n)*)$", "(?m)^(.+)$"] {
+        for hay in ["", "a:xy", "a:xy!", "é:🍎", "a:\nb", "hello\r\n", "a:b\n"] {
+            pp_assert_onepass_parity(pat, hay)?
+        }
+    }
+}
+
 test "pike_perf: speculative onepass parity with pike_exec" {
     let log_pat: str = "^(\\S+) - - \\[(.*?)\\] \"(.*?)\" (\\d+) (\\d+)$"
     let log_p: Pike = pike_unicode(log_pat)?

@@ -786,7 +786,7 @@ priv fn pike_skip_saves(ops: [PikeOp], start: u32) -> u32 {
 /// Exit target and class-overlap relation of a greedy single-class `PikeOp.Loop` self-loop.
 @derive(Copy)
 priv enum GreedyLoopExit {
-    Match,
+    Terminal,
     DisjointSym(u64),
     PartialSym(u64),
     SubsetSym(u64),
@@ -799,7 +799,10 @@ priv struct GreedySelfLoop {
 }
 
 /// Classify a greedy single-class self-loop (`second == exit`, `ops[first]` is `Sym` back to `pc`)
-/// whose exit (past up to 6 `Save` ops) is `Match` or `Sym`. Shared by one-pass and bit-state.
+/// whose exit (past up to 6 `Save` ops) is `Match`, end-of-text or `Sym`.
+/// End-of-text can only succeed after consuming the whole suffix. Take
+/// the loop greedily and let the normal exit path run saves and assertions.
+/// A multiline end-of-line assertion can succeed earlier and stays separate.
 @inline
 priv fn pike_greedy_self_loop(
     ops: [PikeOp], pc: u32, first: u32, second: u32, exit: u32,
@@ -808,8 +811,8 @@ priv fn pike_greedy_self_loop(
     let .Sym { mask: loop_mask, to } = ops[first.to_u64()] else { return .None }
     if to != pc { return .None }
     let after: PikeOp = ops[pike_skip_saves(ops, second).to_u64()]
-    if after is .Match {
-        return .Some(GreedySelfLoop { loop_mask, exit: .Match })
+    if after is .Match | .Assert { kind: .EndText, .. } {
+        return .Some(GreedySelfLoop { loop_mask, exit: .Terminal })
     }
     if after is .Sym { mask: exit_mask, .. } {
         let overlap: u64 = exit_mask & loop_mask
@@ -894,14 +897,17 @@ priv fn pike_onepass_can_live(
     true
 }
 
+@inline
+priv fn pike_onepass_eligible(prog: PikeProg, nslots: u64) -> bool {
+    !prog.raw_bytes && !prog.longest && prog.run is .None && prog.ops.len() != 0 && nslots <= CAP_INLINE_SLOTS
+}
+
 /// Speculative single-thread anchored leftmost-first execution over valid UTF-8 into a caller-owned
 /// 16-slot stack array (zero heap allocation). Never skips a live higher-priority branch; returns
 /// `false` on ill-formed UTF-8, epsilon cycle, or dead end so the caller falls back to `pike_exec`.
 @overflow(wrap)
 priv fn pike_try_onepass_slots(prog: PikeProg, alpha: Alphabet, d: [u8], lo: u64, nslots: u64, mut slots: [u64; 16]) -> bool {
-    if prog.raw_bytes || prog.longest || prog.run is .Some || prog.ops.len() == 0u64 || lo > d.len() || nslots > CAP_INLINE_SLOTS {
-        return false
-    }
+    if !pike_onepass_eligible(prog, nslots) || lo > d.len() { return false }
     if (prog.anchored && lo > 0u64) || d.len() - lo < prog.min_bytes { return false }
     let eof: u64 = prog.eof_cls
     let (prev_cls, prev_dl) = pike_prev_pair(alpha, d, lo)
@@ -942,10 +948,10 @@ priv fn pike_try_onepass_slots(prog: PikeProg, alpha: Alphabet, d: [u8], lo: u64
             },
             .Fork { first, second } | .Loop { first, second, .. } => {
                 if op is .Loop { exit, .. } {
-                    // Greedy single-class self-loop exiting to `Match` or a disjoint `Sym`.
+                    // Greedy single-class self-loop with no possible earlier exit.
                     if pike_greedy_self_loop(ops, pc, first, second, exit) is .Some(gl) {
                         let ex_ok: bool = match gl.exit {
-                            .Match | .DisjointSym(_) => true,
+                            .Terminal | .DisjointSym(_) => true,
                             .SubsetSym(_) => return false,
                             .PartialSym(_) => false,
                         }
