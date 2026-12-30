@@ -258,3 +258,34 @@ Two queries over `range(8192) t(i)` used the same frame for every expression, `O
 | `sum(i)`, `avg(i)`, `count(i)` | 14.194 billion | 80.19 million | 472.81 ms | 4.39 ms | 5.7 → 5.8 MiB |
 
 The extrema use a deque of candidates. The other query uses one prefix total per partition row. Both strategies trade extra memory for fewer repeated evaluations. A separate alternating run under heavier load had inconclusive wall-clock timings. These results apply to the two fixed frames tested here. Exclusions on extrema, retreating boundaries and order-sensitive reductions can still require repeated scans.
+
+## Focused Parquet measurements on 30 December 2026 UTC
+
+Each row compares the release builds immediately before and after the named engine change. Times and peak resident memory are separate medians of three fresh processes measured with `/usr/bin/time -l` on the same Mac. The commands ran in alternating order with other work on the machine. Time includes startup and printing. The timer reports hundredths of a second, so the 0.01 s result has limited precision.
+
+| Query | Engine change | Before (s) | After (s) | Before (MiB) | After (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Grouped decimals, 1.2 million rows | [Exact decimal vector operations](https://github.com/ryanmiville/blood/commit/cc0d509e8) | 0.20 | 0.03 | 7.75 | 7.30 |
+| ClickBench Q29, 1 million rows | [Regex matching](https://github.com/ryanmiville/blood/commit/d48d22bb3) | 0.96 | 0.50 | 25.25 | 27.02 |
+| ClickBench Q36, 1 million rows | [Dependent grouping keys](https://github.com/ryanmiville/blood/commit/13eeeade6) | 0.27 | 0.01 | 49.22 | 21.86 |
+| ClickBench Q36 with spill | Same change | 0.32 | 0.08 | 27.52 | 16.20 |
+
+For Q29 and Q36, use the `typed0.parquet` conversion above and the additional sort keys from the full run. Create the `hits` view and execute one query per invocation. For the spill case use `--group-rows 65536 --join-rows 65536 --sort-rows 65536 --scratch "$scratch"` with an empty temporary directory. Outputs matched DuckDB and each pair of bduck builds produced identical bytes. These measurements cover two selected queries. The full run above still shows substantial performance gaps.
+
+For the decimal case, generate the input once in DuckDB.
+
+```sql
+COPY (
+    SELECT (i%4096)::INT AS k, (i%41)::SMALLINT AS qty,
+           CASE WHEN i%57=0 THEN NULL ELSE ((i%23424)-12567)::DECIMAL(12,2)/100 END::DECIMAL(12,2) AS amount,
+           CASE WHEN i%105=0 THEN NULL ELSE (i%67)/100 END::DECIMAL(6,3) AS rate
+    FROM range(1200000) t(i)
+) TO 'input.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 40960, COMPRESSION SNAPPY);
+```
+
+Run this query in memory in both CLIs. With `SET threads=1`, DuckDB 2.0.1 returned identical rows in a median 0.04 s and used a median 35.47 MiB. The one-tick timing difference is too small to establish a consistent lead.
+
+```sql
+SELECT k, count(*), sum(amount), min(rate), max(amount), avg(amount), count(rate)
+FROM 'input.parquet' GROUP BY k ORDER BY k;
+```
