@@ -1,20 +1,23 @@
 namespace bduck_trust
 
-// Keep the original line as the SQL argument. Its physical line number is the stable query ID.
-priv fn parse_workload(text: str) -> Vec<Query> fails { Error } {
+// Keep the original line intact after any setup. Its physical line number is the stable query ID.
+priv fn parse_workload(text: str, prefix: str = "") -> Vec<Query> fails { Error } {
     let lines = text.lines()
     let queries: Vec<Query> = []
     for i in 0..lines.len() {
         let line = lines[i]
         if line.trim().is_empty() || line.trim().starts_with("--") { continue }
         if line.contains("\x00") { fail Error { message: "NUL byte on workload line ${i + 1}" } }
-        queries.push(Query { group: .All, name: "workload/${i + 1}", sql: line.clone() })
+        queries.push(Query { group: .All, name: "workload/${i + 1}", sql: "$prefix$line" })
     }
     if queries.is_empty() { fail Error { message: "workload contains no SQL queries" } }
     queries
 }
 
-priv fn import_parquet(path: str, table: str) -> str fails { Error } {
+@derive(Copy)
+priv enum ParquetMode { Table, View }
+
+priv fn parquet_setup(path: str, table: str, mode: ParquetMode) -> str fails { Error } {
     if table.is_empty() || !std.text.is_ascii_alpha(table.byte(0)) {
         fail Error { message: "--table must start with an ASCII letter" }
     }
@@ -25,7 +28,8 @@ priv fn import_parquet(path: str, table: str) -> str fails { Error } {
         }
     }
     let file = path.replace("'", "''")
-    "CREATE TABLE $table AS SELECT * FROM read_parquet('$file');"
+    let kind = if mode is .View { "TEMP VIEW" } else { "TABLE" }
+    "CREATE $kind $table AS SELECT * FROM read_parquet('$file');"
 }
 
 priv fn read_input(file: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Error } {
@@ -36,14 +40,21 @@ priv fn read_input(file: str) -> str needs { std.sys.Fs } fails { std.sys.IoErro
 }
 
 priv fn external_workload(engines: Engines, file: str, options: Options)
-    -> Vec<Query> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Error } {
-    let queries = parse_workload(read_input(file)?)?
-    if options.parquet is .Some(path) {
-        let resolved = std.sys.Fs.resolve(path)?
-        if !(std.sys.Fs.stat(resolved)?.kind is .File) { fail Error { message: "$path is not a regular file" } }
-        let setup = import_parquet(resolved, options.table ?? "hits")?
-        let _ = execute(reference(engines.duckdb, setup, engines.oracle_db))?
-        let _ = execute(candidate(engines, setup))?
+    -> Vec<Query> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Error } {
+    let text = read_input(file)?
+    let .Some(path) = options.parquet else { return parse_workload(text)? }
+    let resolved = std.sys.Fs.resolve(path)?
+    if !(std.sys.Fs.stat(resolved)?.kind is .File) { fail Error { message: "$path is not a regular file" } }
+    let table = options.table ?? "hits"
+    if options.lazy {
+        let setup = parquet_setup(resolved, table, .View)?
+        std.sys.Stdio.write_out("workload\ttemporary view $table\tsetup included in every invocation\n")?
+        return parse_workload(text, "$setup\n")?
     }
+    let queries = parse_workload(text)?
+    let setup = parquet_setup(resolved, table, .Table)?
+    std.sys.Stdio.write_out("workload\timported table $table\tsetup once per CLI, excluded from query timings\n")?
+    let _ = execute(reference(engines.duckdb, setup, engines.oracle_db))?
+    let _ = execute(candidate(engines, setup))?
     queries
 }

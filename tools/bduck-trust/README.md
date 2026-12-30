@@ -56,13 +56,16 @@ Exit status is 0 when every comparison passes, 1 for query failures and 2 for us
 ```sh
 ./bduck-trust --bduck /tmp/bduck --workload queries.sql --check-only
 ./bduck-trust --bduck /tmp/bduck --workload queries.sql --parquet hits.parquet --table hits --spill-rows 4096 --check-only
+./bduck-trust --bduck /tmp/bduck --workload queries.sql --parquet hits.parquet --lazy
 ```
 
 Supply a trusted UTF-8 file with one read-only SQL query per line. The harness runs each line verbatim in both CLIs, skips blank lines and standalone `--` comments, and reports the original one-based line number. Use explicit ordering for multirow results. SQL runs with your local account's privileges.
 
 Without `--parquet`, each query uses a fresh in-memory database. With `--parquet`, both engines first import the same local file into separate temporary databases using `CREATE TABLE ... AS SELECT * FROM read_parquet(...)`. The table defaults to `hits`. Use `--table` to match the name in the SQL. The harness excludes imports from timing and includes opening the database for each query.
 
-For example, you can supply a local ClickBench query list that references `hits` and a compatible Parquet sample. Both engines must support the file's schema and compression. The entire table must fit their import limits, and each result must fit the 1 MiB capture limit. A smaller or differently distributed dataset can change query plans and results. These comparisons measure local CLI behavior and do not constitute certified benchmark results.
+With `--lazy`, both CLIs run in fresh `:memory:` databases. The harness prepends `CREATE TEMP VIEW hits AS SELECT * FROM read_parquet('...');` to each original SQL line, using the same resolved path and `--table` name on both sides. Each timed invocation includes view creation and any file reads performed by the query. The report identifies the chosen setup and whether it contributes to timings.
+
+For example, you can supply a local ClickBench query list that references `hits` and a compatible Parquet sample. Both engines must support the file's schema and compression. Table imports must fit their materialization limits, and each result must fit the 1 MiB capture limit. A smaller or differently distributed dataset can change query plans and results. These comparisons measure local CLI behavior and do not constitute certified benchmark results.
 
 ## DuckDB SQLLogicTest files
 

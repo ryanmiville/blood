@@ -26,8 +26,10 @@ priv struct Options {
     priv workload: Option<str>,
     @cli.Command(value_name: "PATH", help: "Compare standalone queries in a trusted DuckDB SQLLogicTest file")
     priv slt: Option<str>,
-    @cli.Command(value_name: "PATH", help: "Import a local Parquet file into both databases for --workload")
+    @cli.Command(value_name: "PATH", help: "Use a local Parquet file as the workload table")
     priv parquet: Option<str>,
+    @cli.Command(help: "Create a temporary view inside every --workload --parquet invocation")
+    priv lazy: bool,
     @cli.Command(value_name: "NAME", help: "Table name for --parquet (default hits)")
     priv table: Option<str>,
     @cli.Command(help: "Compare outputs once without timing")
@@ -56,6 +58,9 @@ priv fn validate(options: Options) fails { Error } {
     }
     if options.workload.is_none() && options.parquet.is_some() {
         fail Error { message: "--parquet requires --workload" }
+    }
+    if options.lazy && options.parquet.is_none() {
+        fail Error { message: "--lazy requires --workload and --parquet" }
     }
     if options.parquet.is_none() && options.table.is_some() {
         fail Error { message: "--table requires --parquet" }
@@ -188,7 +193,7 @@ priv fn run(options: Options, directory: str) -> u8 needs { std.sys.Env, std.sys
     }
     if options.group is .Differential { return differential(engines, options)? }
     if options.slt is .Some(path) { return run_slt(engines, path)? }
-    if options.group is .Tpch || options.parquet.is_some() {
+    if options.group is .Tpch || (options.parquet.is_some() && !options.lazy) {
         engines.oracle_db = std.path.join(directory, "oracle.duckdb")
         engines.candidate_db = if options.shared_checkpoint { engines.oracle_db.clone() }
             else { std.path.join(directory, "candidate.db") }

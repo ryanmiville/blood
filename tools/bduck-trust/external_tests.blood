@@ -13,14 +13,53 @@ test "workload SQL stays verbatim and query IDs preserve physical line numbers" 
 }
 
 test "Parquet registration escapes the file path and rejects SQL in the name" {
-    let setup = import_parquet("/tmp/o'neil/hits.parquet", "hits_2")?
+    let setup = parquet_setup("/tmp/o'neil/hits.parquet", "hits_2", .Table)?
     assert setup == "CREATE TABLE hits_2 AS SELECT * FROM read_parquet('/tmp/o''neil/hits.parquet');"
-    assert (try import_parquet("data.parquet", "hits; DROP TABLE x")).is_err()
-    assert (try import_parquet("data.parquet", "1hit")).is_err()
+    assert (try parquet_setup("data.parquet", "hits; DROP TABLE x", .View)).is_err()
+    assert (try parquet_setup("data.parquet", "1hit", .Table)).is_err()
+}
+
+test "lazy Parquet queries use identical view setup and original SQL on both CLIs" {
+    let setup = parquet_setup("/tmp/o'neil/hits.parquet", "events_2", .View)?
+    assert setup == "CREATE TEMP VIEW events_2 AS SELECT * FROM read_parquet('/tmp/o''neil/hits.parquet');"
+    let text = "  SELECT count(*) FROM events_2;  \nSELECT 1; -- trailing comment\n"
+    let queries = parse_workload(text, "$setup\n")?
+    assert queries[0].sql == "$setup\n  SELECT count(*) FROM events_2;  "
+    assert queries[1].sql == "$setup\nSELECT 1; -- trailing comment"
+    let engines = Engines { bduck: "bduck", duckdb: "duckdb" }
+    for query in queries {
+        let trial = candidate(engines, query.sql)
+        let oracle = reference(engines.duckdb, query.sql, engines.oracle_db)
+        assert trial.args == [":memory:", query.sql.clone()]
+        assert oracle.args[oracle.args.len() - 2] == ":memory:"
+        assert oracle.args[oracle.args.len() - 1] == query.sql
+    }
+}
+
+test "lazy mode prepares workload SQL without importing the file first" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("bduck-trust", { directory =>
+            let file = std.path.join(directory, "queries.sql")
+            let data = std.path.join(directory, "a'b.parquet")
+            std.sys.write_text(file, "SELECT count(*) FROM hits;\n")?
+            std.sys.write_text(data, "")?
+            let options = cli.parse<Options>(["--workload", file.clone(), "--parquet", data.clone(), "--lazy"])?
+            validate(options)?
+            let engines = Engines { bduck: "missing", duckdb: "missing" }
+            let queries = external_workload(engines, file, options)?
+            let path = data.replace("'", "''")
+            assert queries[0].sql == "CREATE TEMP VIEW hits AS SELECT * FROM read_parquet('$path');\nSELECT count(*) FROM hits;"
+        })?
+    }
 }
 
 test "workload options reject incompatible inputs before starting either CLI" {
     validate(cli.parse<Options>(["--workload", "queries.sql", "--parquet", "data.parquet", "--table", "hits"])?)?
+    validate(cli.parse<Options>(["--workload", "queries.sql", "--parquet", "data.parquet", "--lazy"])?)?
+    assert (try validate(cli.parse<Options>(["--lazy"])?)).is_err()
+    assert (try validate(cli.parse<Options>(["--workload", "queries.sql", "--lazy"])?)).is_err()
+    assert (try validate(cli.parse<Options>(["--group", "tpch", "--lazy"])?)).is_err()
+    assert (try validate(cli.parse<Options>(["--slt", "sample.test", "--lazy"])?)).is_err()
     assert (try validate(cli.parse<Options>(["--workload", "queries.sql", "--group", "tpch"])?)).is_err()
     assert (try validate(cli.parse<Options>(["--parquet", "data.parquet"])?)).is_err()
     assert (try validate(cli.parse<Options>(["--workload", "queries.sql", "--table", "hits"])?)).is_err()
