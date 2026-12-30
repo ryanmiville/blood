@@ -1,0 +1,242 @@
+namespace bduck_trust
+
+@derive(Copy, Eq)
+priv enum Sorting { Original, Rows, Values }
+
+priv struct Record {
+    priv line: u64,
+    priv sql: str = "",
+    priv types: str = "",
+    priv sorting: Sorting = .Original,
+    priv skip: Option<str> = .None,
+}
+
+priv fn parse_record(line: u64, header: [str], body: [str]) -> Record {
+    let record = Record { line }
+    if header.len() < 2 || header.len() > 3 {
+        record.skip = .Some("unsupported query header or label")
+        return record
+    }
+    record.types = header[1].clone()
+    for i in 0..record.types.len() {
+        if record.types.byte(i) != 'I' && record.types.byte(i) != 'T' && record.types.byte(i) != 'R' {
+            record.skip = .Some("unsupported column type")
+            return record
+        }
+    }
+    if header.len() == 3 {
+        match header[2] {
+            "nosort" => (),
+            "rowsort" => record.sorting = .Rows,
+            "valuesort" => record.sorting = .Values,
+            _ => { record.skip = .Some("unsupported sort or connection"); return record },
+        }
+    }
+    for part in body {
+        if part.trim() == "----" {
+            if record.sql.is_empty() { record.skip = .Some("empty query") }
+            else if !admitted(record.sql) { record.skip = .Some("outside the standalone SQL subset") }
+            return record
+        }
+        if !record.sql.is_empty() { record.sql.push("\n") }
+        record.sql.push(part)
+    }
+    record.skip = .Some("missing result separator")
+    record
+}
+
+// A control directive can change the meaning of all subsequent records.
+priv fn records(text: str) -> Vec<Record> {
+    let lines = text.lines()
+    let out: Vec<Record> = []
+    let at: u64 = 0
+    let conditional = false
+    let controlled = false
+    while at < lines.len() {
+        let line = lines[at].trim()
+        at += 1
+        if line.is_empty() || line.starts_with("#") { continue }
+        let header = line.split_whitespace()
+        let kind = header[0]
+        if kind == "skipif" || kind == "onlyif" { conditional = true; continue }
+        if kind != "query" && kind != "statement" {
+            controlled = true
+            continue
+        }
+        let start = at
+        while at < lines.len() && !lines[at].trim().is_empty() { at += 1 }
+        let entry = if kind == "query" {
+            parse_record(start, header, lines[start..at])
+        } else {
+            Record { line: start, skip: .Some("statement") }
+        }
+        if conditional || controlled { entry.skip = .Some("conditional or stateful directive") }
+        conditional = false
+        out.push(move entry)
+    }
+    out
+}
+
+// A deliberately small admission grammar. Only known local SQL words, aliases,
+// arithmetic, and simple quoted literals enter either process.
+priv fn allowed_word(word: str) -> bool {
+    match word {
+        "select" | "values" | "with" | "as" | "from" | "where" | "or" | "and" | "not" | "is" |
+        "distinct" | "all" | "union" | "intersect" | "except" | "between" | "in" | "exists" |
+        "case" | "when" | "then" | "else" | "end" | "null" | "true" | "false" | "unknown" |
+        "order" | "by" | "asc" | "desc" | "nulls" | "first" | "last" | "limit" | "offset" |
+        "join" | "inner" | "outer" | "left" | "right" | "full" | "cross" | "on" | "using" |
+        "group" | "having" | "over" | "partition" | "like" | "ilike" | "cast" | "try_cast" |
+        "int" | "integer" | "bigint" | "smallint" | "tinyint" | "int8" | "float" | "double" |
+        "decimal" | "varchar" | "text" | "boolean" | "date" | "timestamp" |
+        "range" | "generate_series" | "count" | "sum" | "avg" | "min" | "max" |
+        "abs" | "round" | "floor" | "ceil" | "ceiling" | "sqrt" | "pow" | "power" | "gcd" | "lcm" |
+        "mod" | "factorial" | "isfinite" | "isinf" | "isnan" | "signbit" |
+        "if" | "ifnull" | "nullif" | "coalesce" | "greatest" | "least" |
+        "length" | "lower" | "upper" | "substr" | "substring" | "concat" |
+        "rank" | "dense_rank" | "row_number" | "lag" | "lead" |
+        "a" | "b" | "c" | "d" | "i" | "j" | "k" | "n" | "t" | "u" | "v" | "x" | "y" | "z" |
+        "id" | "tbl" | "t1" | "t2" => true,
+        _ => false,
+    }
+}
+
+priv fn admitted(sql: str) -> bool {
+    let lower = std.text.ascii_lower_str(sql.trim())
+    if lower.contains("--") || lower.contains("/*") || lower.contains("\\") || lower.contains("\x00") { return false }
+    let at: u64 = 0
+    let source = false
+    let aliases = std.BTreeSet.new<str>()
+    let declaring = false
+    let columns = false
+    while at < lower.len() {
+        let byte = lower.byte(at)
+        if std.text.is_ascii_alpha(byte) || byte == '_' {
+            let start = at
+            at += 1
+            while at < lower.len() && (std.text.is_ascii_alnum(lower.byte(at)) || lower.byte(at) == '_') { at += 1 }
+            let word = lower[start..at].clone()
+            if start == 0 && word != "select" && word != "values" && word != "with" { return false }
+            let next = at
+            while next < lower.len() && std.text.is_ascii_space(lower.byte(next)) { next += 1 }
+            let called = next < lower.len() && lower.byte(next) == '('
+            if !allowed_word(word) && !(aliases.contains(word) && !called) {
+                if !declaring && !columns { return false }
+                if word.starts_with("read_") || word.ends_with("_scan") || word.starts_with("duckdb_") { return false }
+                let _ = aliases.insert(word.clone())
+            }
+            if declaring && called { columns = true }
+            declaring = word == "as" || word == "with"
+            if word == "from" || word == "join" { source = true }
+        } else if at == 0 {
+            return false
+        } else if byte == '\'' {
+            // DuckDB and bduck permit a quoted filename as a table source.
+            if source { return false }
+            at += 1
+            while at < lower.len() && lower.byte(at) != '\'' { at += 1 }
+            if at == lower.len() { return false }
+            at += 1
+        } else if byte == ';' {
+            return at + 1 == lower.len()
+        } else {
+            if !std.text.is_ascii_space(byte) && !std.text.is_ascii_digit(byte)
+                && std.bytes.find_byte_opt("(),.+-*/%<>=!|:", byte).is_none() { return false }
+            if byte == ')' { columns = false }
+            if !std.text.is_ascii_space(byte) { declaring = false }
+            at += 1
+        }
+    }
+    !lower.is_empty()
+}
+
+priv fn normalized(record: Record, output: str) -> Vec<str> fails { Error } {
+    let result: Vec<str> = []
+    for line in output.lines() {
+        let cells = line.split("\t")
+        if cells.len() != record.types.len() { fail Error { message: "unexpected column count or embedded delimiter" } }
+        for i in 0..cells.len() {
+            if record.types.byte(i) == 'R' && cells[i] != "NULL" {
+                let value = std.num.parse_f64(cells[i]) catch {
+                    std.Malformed { .. } => fail Error { message: "invalid real result" },
+                }
+                cells[i] = std.text.fmt_f64_fixed(value, 3)
+            }
+        }
+        if record.sorting is .Values { result.append_move(move cells) }
+        else { result.push(std.text.join(cells, "\t")) }
+    }
+    if record.sorting != .Original { result.sort() }
+    result
+}
+
+@derive(Copy)
+priv struct Counts {
+    priv passed: u64 = 0,
+    priv failed: u64 = 0,
+    priv unsupported: u64 = 0,
+    priv errors: u64 = 0,
+    priv skipped: u64 = 0,
+}
+
+priv fn compare_record(engines: Engines, record: Record, mut counts: Counts)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Error } {
+    let oracle = reference(engines.duckdb, record.sql)
+    oracle.args.insert(0, "-safe") ?? fail Error { message: "unable to enable DuckDB safe mode" }
+    let expected = execute(oracle) catch {
+        Error { message } => {
+            if message.contains("Catalog Error: Table with name ") && message.contains("does not exist!") {
+                counts.skipped += 1
+                std.sys.Stdio.write_out("SKIP\t${record.line}\tmissing setup table\n")?
+                return
+            }
+            fail Error { message: move message }
+        },
+        _ => ?,
+    }
+    let actual = execute(candidate(engines, record.sql)) catch {
+        Error { message } => {
+            if message.contains("bduck: Error.Unsupported") {
+                counts.unsupported += 1
+                std.sys.Stdio.eprintln("UNSUPPORTED\t${record.line}\n${record.sql}\n$message")
+                return
+            }
+            fail Error { message: move message }
+        },
+        _ => ?,
+    }
+    let left = normalized(record, expected.rows)?
+    let right = normalized(record, actual.rows)?
+    if left == right {
+        counts.passed += 1
+        std.sys.Stdio.write_out("PASS\t${record.line}\n")?
+    } else {
+        counts.failed += 1
+        let diff = Difference.Rows { expected: std.text.join(left, "\n"), actual: std.text.join(right, "\n") }
+        std.sys.Stdio.eprintln("FAIL\t${record.line}\n${record.sql}\nDuckDB entries ${left.len()}, bduck entries ${right.len()}\n${evidence(diff)}")
+    }
+}
+
+priv fn run_slt(engines: Engines, file: str) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Error } {
+    let cases = records(read_input(file)?)
+    let counts = Counts {}
+    for record in cases {
+        if record.skip is .Some(reason) {
+            counts.skipped += 1
+            std.sys.Stdio.write_out("SKIP\t${record.line}\t$reason\n")?
+            continue
+        }
+        compare_record(engines, record, mut counts) catch {
+            Error { message } => {
+                counts.errors += 1
+                std.sys.Stdio.eprintln("ERROR\t${record.line}\n${record.sql}\n$message")
+            },
+            _ => ?,
+        }
+    }
+    std.sys.Stdio.write_out("slt $file\t${counts.passed} passed\t${counts.failed} failed\t${counts.unsupported} unsupported\t${counts.errors} errors\t${counts.skipped} skipped\n")?
+    if counts.failed + counts.errors + counts.unsupported > 0 { return 1 }
+    if counts.passed == 0 { return 2 }
+    0
+}

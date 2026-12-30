@@ -1,0 +1,65 @@
+namespace bduck_trust
+
+test "SQLLogicTest preserves multiline SQL and reports the header line" {
+    let input = "# fixture\r\n\r\nquery II rowsort\r\nWITH t(i) AS (VALUES (2), (1))\r\nSELECT i, i + 1 FROM t;\r\n----\r\n1\t2\r\n2\t3\r\n\r\nquery I\r\nSELECT 1\r\n----\r\n1"
+    let cases = records(input)
+    assert cases.len() == 2
+    assert cases[0].line == 3
+    assert cases[0].sql == "WITH t(i) AS (VALUES (2), (1))\nSELECT i, i + 1 FROM t;"
+    assert cases[0].sorting == .Rows
+    assert cases[0].skip.is_none()
+    assert cases[1].line == 10
+    assert cases[1].sorting == .Original
+}
+
+test "statements, labels, conditional blocks and stateful directives are skipped" {
+    let input = "statement ok\nCREATE TABLE t(i INT)\n\nquery I rowsort label\nSELECT 1\n----\n1\n\nskipif duckdb\nquery I\nSELECT 1\n----\n1\n\nquery I\nSELECT 2\n----\n2\n\nloop i 1 3\nquery I\nSELECT 3\n----\n3"
+    let cases = records(input)
+    assert cases.len() == 5
+    assert cases[0].skip.is_some()
+    assert cases[1].skip.is_some()
+    assert cases[2].skip.is_some()
+    assert cases[3].skip.is_none()
+    assert cases[4].skip.is_some()
+}
+
+test "admission accepts only the standalone SQL subset" {
+    assert admitted("SELECT 1, 'a''b', NULL;")
+    assert admitted("VALUES (1), (2)")
+    assert admitted("WITH t(i) AS (VALUES (3), (NULL)) SELECT sum(i) FROM t")
+    assert admitted("WITH numbers(price) AS (VALUES (2), (3)) SELECT sum(price) AS total FROM numbers")
+    assert admitted("SELECT count(*) FROM range(3) tbl(i)")
+    let denied: Vec<str> = [
+        "UPDATE t SET i=1", "SELECT 1; COPY t TO 'file'", "WITH t AS (DELETE FROM t) SELECT 1",
+        "SELECT * FROM 'file.parquet'", "SELECT * FROM t, 'file.csv'", "SELECT * FROM read_csv('file')",
+        "SELECT * FROM READ_DUCKDB('file', 't')", "SELECT * FROM parquet_scan('file')",
+        "SELECT * FROM \"read_csv\"('file')", "SELECT * FROM delta_scan('file')",
+        "SELECT * FROM iceberg_scan('file')", "SELECT * FROM duckdb_file_columns('file')",
+        "SELECT * FROM read_arrow('file')", "SELECT * FROM glob('*')", "SELECT nextval('x')",
+        "WITH glob AS (SELECT 1) SELECT * FROM glob('*')",
+        "WITH read_csv AS (SELECT 1) SELECT * FROM read_csv('file')",
+        "SELECT 1 -- comment", "SELECT 1 /* comment */", "SELECT 'unterminated", "SELECT 1\x00", "SELECT æ",
+    ]
+    for sql in denied { assert !admitted(sql) }
+}
+
+test "row and value sorting preserve duplicates and distinguish tuple order" {
+    let row = Record { line: 1, types: "II", sorting: .Rows }
+    let value = Record { line: 1, types: "II", sorting: .Values }
+    let output = "2\t1\n1\t2\n2\t1\n"
+    assert normalized(row, output)? == ["1\t2", "2\t1", "2\t1"]
+    assert normalized(value, output)? == ["1", "1", "1", "2", "2", "2"]
+    assert (try normalized(row, "1\n")).is_err()
+}
+
+test "only real columns round and NULL retains its representation" {
+    let record = Record { line: 1, types: "RIT" }
+    assert normalized(record, "1.23456\t3\t3.000\nNULL\t1\tNULL\n")? == ["1.235\t3\t3.000", "NULL\t1\tNULL"]
+    assert (try normalized(record, "text\t3\t3.000\n")).is_err()
+}
+
+test "SQLLogicTest input rejects competing workload and group options" {
+    validate(cli.parse<Options>(["--slt", "a.test", "--spill-rows", "4"])?)?
+    assert (try validate(cli.parse<Options>(["--slt", "a.test", "--group", "range"])?)).is_err()
+    assert (try validate(cli.parse<Options>(["--slt", "a.test", "--workload", "a.sql"])?)).is_err()
+}

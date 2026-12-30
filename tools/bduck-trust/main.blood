@@ -24,6 +24,8 @@ priv struct Options {
     priv spill_rows: Option<u64>,
     @cli.Command(value_name: "PATH", help: "Trusted SQL file, one query per line, instead of built-in groups")
     priv workload: Option<str>,
+    @cli.Command(value_name: "PATH", help: "Compare standalone queries in a trusted DuckDB SQLLogicTest file")
+    priv slt: Option<str>,
     @cli.Command(value_name: "PATH", help: "Import a local Parquet file into both databases for --workload")
     priv parquet: Option<str>,
     @cli.Command(value_name: "NAME", help: "Table name for --parquet (default hits)")
@@ -46,6 +48,9 @@ priv struct Engines {
 
 priv fn validate(options: Options) fails { Error } {
     if options.spill_rows is .Some(0) { fail Error { message: "--spill-rows must be positive" } }
+    if options.slt.is_some() && (options.workload.is_some() || options.group != .All) {
+        fail Error { message: "choose either --slt, --workload or --group" }
+    }
     if options.workload.is_some() && options.group != .All {
         fail Error { message: "choose either --workload or --group" }
     }
@@ -182,6 +187,7 @@ priv fn run(options: Options, directory: str) -> u8 needs { std.sys.Env, std.sys
         candidate_args: spill_args(options, directory)?,
     }
     if options.group is .Differential { return differential(engines, options)? }
+    if options.slt is .Some(path) { return run_slt(engines, path)? }
     if options.group is .Tpch || options.parquet.is_some() {
         engines.oracle_db = std.path.join(directory, "oracle.duckdb")
         engines.candidate_db = if options.shared_checkpoint { engines.oracle_db.clone() }

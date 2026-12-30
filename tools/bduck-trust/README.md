@@ -64,6 +64,20 @@ Without `--parquet`, each query uses a fresh in-memory database. With `--parquet
 
 For example, you can supply a local ClickBench query list that references `hits` and a compatible Parquet sample. Both engines must support the file's schema and compression. The entire table must fit their import limits, and each result must fit the 1 MiB capture limit. A smaller or differently distributed dataset can change query plans and results. These comparisons measure local CLI behavior and do not constitute certified benchmark results.
 
+## DuckDB SQLLogicTest files
+
+```sh
+./bduck-trust --bduck /tmp/bduck --slt /path/to/duckdb/test/sql/function/generic/test_if_null.test
+```
+
+Use one trusted local `.test` file per invocation. The harness compares live DuckDB and bduck results for standalone `query` blocks in fresh in-memory databases. It reads SQL up to the `----` separator and uses the header's column types and sorting mode. It does not validate the stored answer or hash. Queries run once, with DuckDB's `-safe` option and the same timeout and capture limit as other workloads. [DuckDB test format](https://duckdb.org/docs/current/dev/sqllogictest/intro) · [Upstream test files](https://github.com/duckdb/duckdb/tree/v1.4.4/test/sql)
+
+The supported headers use `I`, `T` and `R` columns. The harness compares `I` and `T` as printed and rounds numeric `R` cells to three decimal places, preserving `NULL`. The default `nosort` compares rows in order. `rowsort` sorts complete rows and `valuesort` sorts individual cells. Both retain duplicates. This is a differential check with explicit rounding, independent of DuckDB's own expected-result comparison rules. [Result verification](https://duckdb.org/docs/current/dev/sqllogictest/result_verification)
+
+The harness admits a conservative subset of `SELECT`, `VALUES` and nonrecursive `WITH` queries. It restricts SQL words and functions, excludes file sources, comments and multiple statements, and rejects quoted filenames after `FROM` or `JOIN`. The CLI's tab-separated output requires values without embedded tabs or newlines. Use trusted inputs because queries can still consume local resources.
+
+Each result identifies the header's one-based line number. `PASS` means the normalized results matched. `FAIL` reports a difference, `UNSUPPORTED` identifies an explicit bduck unsupported-feature response, and `ERROR` covers other execution and result-format failures. `SKIP` includes statement blocks, unsupported headers or SQL, missing setup tables and conditional blocks. Stateful directives such as `loop` and `require` cause following records to be skipped. Skips are counted separately from passes. The exit status is 1 for any failure, unsupported response or error, 2 for an empty or all-skipped run, and 0 when at least one query passed and there were no failures.
+
 ## Seeded differential checks
 
 ```sh
