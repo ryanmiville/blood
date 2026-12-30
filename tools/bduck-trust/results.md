@@ -141,3 +141,23 @@ SELECT count(*), sum(strlen(note)), min(id), max(id) FROM read_parquet('wide.par
 ### SQL comparisons
 
 The streaming build passed all 132 TPC-H comparisons across the two file layouts and three scale factors above, the 22 forced-spill checks at scale 0.01, all 11 built-in cases and 1,000 seeded comparisons. The [43 ClickBench queries](https://github.com/ClickHouse/ClickBench/blob/37002d73d6697a3d5afd8eb4c341b93103ba1710/duckdb/queries.sql) ran through temporary views on small synthetic fixtures. On the fixture with distinct group counts, 42 outputs matched exactly. Query 18 selected a different subset of groups with `LIMIT` and no `ORDER BY`. Removing the limit and sorting the 48 groups yielded equal results. A fixture with tied ranks matched 39 of 43 outputs exactly. These checks do not measure full-scale ClickBench performance.
+
+## Public ClickBench data on 30 December 2026 UTC
+
+On the [first public partition](https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_0.parquet) with 1,000,000 rows, [bduck with compact grouping](https://github.com/ryanmiville/blood/commit/f33c5e4da76a3a616cad193f178aabbe3a994a32) completed all [43 original queries](https://github.com/ClickHouse/ClickBench/blob/37002d73d6697a3d5afd8eb4c341b93103ba1710/duckdb/queries.sql) under its default settings. The harness reported 32 byte-for-byte matches with DuckDB 2.0.1. Ten queries ordered by a non-unique key, and Q18 applied a limit without ordering. The exact count varies with DuckDB's tie order. We checked complete results for the differing queries using `EXCEPT ALL` in both directions. With explicit secondary sort keys and a defined order for Q18, all 43 outputs matched byte-for-byte. The harness compares formatted values and does not check the column types.
+
+The original partition has unannotated byte arrays and integer event dates and times. Download it as `part0.parquet` and use DuckDB to prepare the same typed input for both engines.
+
+```sql
+SET threads=2;
+SET memory_limit='1GB';
+COPY (SELECT * REPLACE (
+          epoch_ms(EventTime * 1000) AS EventTime,
+          DATE '1970-01-01' + EventDate::INT AS EventDate)
+      FROM read_parquet('part0.parquet', binary_as_string=true))
+TO 'typed0.parquet' (FORMAT PARQUET, COMPRESSION SNAPPY, ROW_GROUP_SIZE 16384);
+```
+
+Run `target/bduck-trust --bduck "$PWD/target/bduck" --workload queries.sql --parquet typed0.parquet --lazy --check-only`. Query numbers here start at one. For the ordering check, append the remaining grouping keys in ascending order after the original sort keys. Order Q18 by `UserID, SearchPhrase`, append `WatchID` to Q24 and append `SearchPhrase` to Q25. Keep the original limits and offsets.
+
+In Q33 all 1,000,000 groups had a count of one. Before the change, the default execution hit its 512 MiB logical budget with 910 MiB peak RSS. Compact count, sum and average state reduced peak RSS to 405 MiB and allowed completion. These figures are individual local runs. The hash table capacity, active row group and allocator overhead contribute to process memory beyond the logical budget.
