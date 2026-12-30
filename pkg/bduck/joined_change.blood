@@ -1,0 +1,46 @@
+namespace bduck
+
+// Read the FROM or USING inputs before changing any target rows. Keep their
+// original qualifiers and virtual columns until assignments have been bound.
+priv fn change_sources(db: Database, mut p: Parser, mut q: Query, target: str, params: [Value])
+    -> Batch needs { std.sys.Fs } fails { Error } {
+    let aliases: Set<str> = Set.new()
+    let _ = aliases.insert(std.text.ascii_lower_str(target))
+    for source in q.sources {
+        let alias = if source.alias.is_empty() { source.name.clone() } else { source.alias.clone() }
+        if !aliases.insert(std.text.ascii_lower_str(alias)) {
+            fail .Bind("Duplicate table alias '$alias' in mutation")
+        }
+    }
+    let scope: Vec<Relation> = []
+    let keys: Vec<SetKey> = []
+    let hidden: u64 = 0
+    execute_select(db, mut p, mut q, params, mut scope, 0, mut keys, mut hidden, true)?
+}
+
+priv fn joined_change(db: Database, mut p: Parser, mut table: Batch, mut ids: RowIds,
+    command: str, move change: Change, params: [Value], defaults: [Value], constraints: [Constraint])
+    -> Batch needs { std.sys.Fs } fails { Error } {
+    let sources = parse_sources(mut p)?
+    let star = append_expr(mut p, Expr { kind: .Star })?
+    let query = Query { sources: move sources, items: [Item { id: star }] }
+    // A star omits rowid. Include the actual operands in scan planning so
+    // qualified source IDs (and ambiguous bare IDs) use normal SQL binding.
+    for slot in change.assignments {
+        if slot is .Some(id) { query.outer_keys.push(id) }
+    }
+    let join = Source { join: .Cross }
+    if eat(mut p, "where") {
+        let id = parse_expr(mut p)?
+        query.outer_keys.push(id)
+        join.join = .Inner
+        join.on = .Some(id)
+    }
+    let incoming = change_sources(db, mut p, mut query, table.columns[0].qualifier, params)?
+    // The autocommit guard inspects the full statement arena, including
+    // named sources that did not need a nested SELECT.
+    let _ = append_query(mut p, move query)
+    let kind = if command == "update" { MergeKind.Update } else { MergeKind.Delete }
+    let clauses = [MergeClause { kind, scope: .Both, change: move change }]
+    apply_matches(db, mut p, mut table, mut ids, command, join, incoming, clauses, params, defaults, constraints)?
+}

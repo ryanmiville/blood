@@ -233,6 +233,8 @@ WHERE items.label = 'new' RETURNING id, label;
 
 With `BY NAME`, supply every target key column. Only supplied columns are visible through `excluded`. The first candidate for each matching key participates. Updates with `RETURNING` or a key assignment receive fresh row IDs. Partial index predicates and `ON CONSTRAINT` are unsupported.
 
+Use `UPDATE items AS t SET label = s.label FROM incoming AS s WHERE t.id = s.id` to update from other tables or derived queries. `DELETE FROM items AS t USING obsolete AS s WHERE t.id = s.id` removes each matched target once. `RETURNING` exposes target columns. A duplicate match can make the chosen update depend on join order. Use a unique join key for a deterministic result.
+
 Use `MERGE INTO` to apply the first applicable action per match, or to handle rows present on just one side. The source can be a table, a query or a `VALUES` clause. Use `ON` for a join condition or `USING (key)` for common key columns.
 
 ```sql

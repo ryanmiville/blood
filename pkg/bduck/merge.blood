@@ -102,9 +102,10 @@ priv struct MergeInput {
     priv positions: Vec<Value>,
     priv width: u64,
     priv hash_source: bool,
+    priv target_first: bool,
 }
 
-// Carry physical slots through the regular left join. The final private
+// Carry physical slots through the regular join. The final private
 // column distinguishes an absent target even when all its cells are NULL.
 priv fn merge_input(db: Database, nodes: [Expr], join: Source, source: Batch, mut target: Batch, ids: RowIds,
     clauses: [MergeClause], params: [Value]) -> MergeInput needs { std.sys.Fs } fails { Error } {
@@ -120,7 +121,7 @@ priv fn merge_input(db: Database, nodes: [Expr], join: Source, source: Batch, mu
     if validate_batch(target)? + target.rows * std.mem.size_of<Value>() > MAX_MATERIALIZED_BYTES {
         fail .Limit("MERGE target positions exceed the materialization limit")
     }
-    let slots = Column { name: "", ty: .Int, hidden: true, qualified_only: true }
+    let slots = Column { name: "position", ty: .Int, hidden: true, qualified_only: true }
     for i in 0..target.rows { slots.values.push(.Int(i.to_i64())) }
     target.columns.push(move slots)
     let input = join_batches(nodes, join, source, target, params, db.options)?
@@ -138,7 +139,8 @@ priv fn merge_input(db: Database, nodes: [Expr], join: Source, source: Batch, mu
     }
     let hash_source = source.rows <= target.rows && (!join.using.is_empty() ||
         (join.on is .Some(id) && !required_keys(nodes, id, input, source.columns.len())?.is_empty()))
-    MergeInput { batch: move input, positions: move positions, width: source.columns.len(), hash_source }
+    let target_first = join.join == .Cross && source.rows > target.rows
+    MergeInput { batch: move input, positions: move positions, width: source.columns.len(), hash_source, target_first }
 }
 
 // Match categories have different name scopes. A missing side cannot
@@ -161,13 +163,30 @@ priv fn merge_scope(input: MergeInput, clause: MergeClause, used: [bool], table:
     for row in 0..input.batch.rows {
         if !used[row] && (clause.scope == .Both) == (input.positions[row] is .Int) { eligible.push(row) }
     }
-    if clause.scope == .Both && input.hash_source {
-        // A DuckDB hash probe visits duplicate build rows newest first.
+    if clause.scope == .Both && (input.hash_source || input.target_first) {
+        // A cross product repeats the smaller side. Hash probes visit
+        // duplicate build rows newest first, one match per probe per pass.
         eligible.sort_by { a, b =>
             let .Int(i) = input.positions[a] else { fail Error.Invalid("Missing MERGE target") }
             let .Int(j) = input.positions[b] else { fail Error.Invalid("Missing MERGE target") }
-            if i == j { b.cmp(a) } else { i.cmp(j) }
+            if i == j && input.hash_source { b.cmp(a) } else { i.cmp(j) }
         }?
+        if input.hash_source {
+            let pass = Vec.filled(input.batch.rows, 0u64)
+            let prior: Option<i64> = .None
+            let depth: u64 = 0
+            let repeated = false
+            for row in eligible {
+                let .Int(slot) = input.positions[row] else { fail .Invalid("Missing MERGE target") }
+                if prior == .Some(slot) {
+                    depth += 1
+                    repeated = true
+                } else { depth = 0 }
+                pass[row] = depth
+                prior = .Some(slot)
+            }
+            if repeated { eligible.sort_by_key { row => pass[row] } }
+        }
     }
     let scope = take_rows(input.batch, eligible)
     if clause.scope == .SourceOnly { scope.columns.truncate(input.width) }
@@ -192,9 +211,19 @@ priv fn merge_rows(db: Database, mut p: Parser, mut table: Batch, mut ids: RowId
     let incoming = run_query(db, mut p, id, params)?
     qualify(mut incoming, alias, [])?
     let clauses = parse_merge_clauses(mut p, table, incoming)?
+    apply_matches(db, mut p, mut table, mut ids, "merge", join, incoming, clauses, params, defaults, constraints)?
+}
+
+// UPDATE FROM and DELETE USING each supply a single matched clause.
+// Only MERGE exposes an action column. DELETE can return the original ID.
+priv fn apply_matches(db: Database, mut p: Parser, mut table: Batch, mut ids: RowIds,
+    command: str, join: Source, incoming: Batch, clauses: [MergeClause], params: [Value],
+    defaults: [Value], constraints: [Constraint]) -> Batch needs { std.sys.Fs } fails { Error } {
     let returning = parse_returning(mut p)?
     let output = empty_like(table)
-    output.columns.push(Column { name: "merge_action", ty: .Text, hidden: true })
+    let return_id = command == "delete" && returning.any { item => needs_rowid(p.nodes, item.id) }
+    if return_id { append_rowid(mut output, ids)? }
+    if command == "merge" { output.columns.push(Column { name: "merge_action", ty: .Text, hidden: true }) }
     let items = expand_stars(mut p.nodes, returning, output, params)?
     let input = merge_input(db, p.nodes, join, incoming, mut table, ids, clauses, params)?
     let indexed = for rule in constraints {
@@ -266,8 +295,11 @@ priv fn merge_rows(db: Database, mut p: Parser, mut table: Batch, mut ids: RowId
             }
         }
         if !items.is_empty() {
-            let action = if clause.kind == .Insert { "INSERT" } else if clause.kind == .Update { "UPDATE" } else { "DELETE" }
-            image.columns.push(Column { name: "merge_action", ty: .Text, hidden: true, values: Vec.filled(count, Value.Text(action)) })
+            if return_id { append_rowid(mut image, ids, destinations)? }
+            if command == "merge" {
+                let action = if clause.kind == .Insert { "INSERT" } else if clause.kind == .Update { "UPDATE" } else { "DELETE" }
+                image.columns.push(Column { name: "merge_action", ty: .Text, hidden: true, values: Vec.filled(count, Value.Text(action)) })
+            }
             return_budget = return_budget.checked_sub(validate_batch(image)?) ?? fail .Limit("MERGE RETURNING exceeds the materialization limit")
             append_union(mut output, move image)
         }

@@ -1,0 +1,191 @@
+namespace bduck
+
+test "UPDATE FROM binds aliases and derived sources with parameters and reads original cells" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE items(id INT, price INT CHECK(price>=0), previous INT, label VARCHAR DEFAULT 'reset');
+            INSERT INTO items VALUES(1,10,NULL,'old'),(2,20,NULL,'old'),(3,30,NULL,'old');
+            CREATE TABLE deltas AS SELECT * FROM (VALUES(1,4),(2,8),(3,10)) d(k,amount)
+            """)?
+        let rows = db.query_params("""
+            UPDATE items i SET price=i.price+d.delta+?, previous=i.price, label=DEFAULT
+            FROM (SELECT k, amount*2 AS delta FROM deltas WHERE k<=?) AS d
+            WHERE d.k=i.id AND i.price>?
+            RETURNING i.*, price-previous AS gained
+            """, [.Int(1),.Int(2),.Int(10)])?
+        assert rows.changed == 1 && rows.rows == 1 && rows.columns.len() == 5
+        assert rows.columns[0].values[0] is .Int(2)
+        assert rows.columns[1].values[0] is .Int(37) && rows.columns[2].values[0] is .Int(20)
+        assert rows.columns[3].values[0] is .Text("reset") && rows.columns[4].values[0] is .Int(17)
+        let more = db.query("""
+            UPDATE items AS i SET price='44'
+            FROM deltas d JOIN (VALUES(1),(3)) pick(id) ON d.k=pick.id
+            WHERE d.k=i.id RETURNING i.id
+            """)?
+        assert more.changed == 2 && more.rows == 2
+        let after = db.query("SELECT rowid,price FROM items ORDER BY id")?
+        assert after.columns[0].values[1] is .Int(1)
+        assert after.columns[1].values[0] is .Int(44) && after.columns[1].values[2] is .Int(44)
+    }
+}
+
+test "joined mutations preserve row ID gaps and DELETE USING returns the original target once" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE target(id INT, n BIGINT);
+            INSERT INTO target VALUES(0,0),(1,10),(2,20);
+            DELETE FROM target WHERE id=0;
+            CREATE TABLE src(k INT);
+            INSERT INTO src VALUES(1),(0),(2);
+            DELETE FROM src WHERE k=0
+            """)?
+        let changed = db.query("""
+            UPDATE target AS t SET n=t.rowid*10+s.rowid FROM src s WHERE s.k=t.id RETURNING *
+            """)?
+        assert changed.rows == 2 && changed.columns.len() == 2
+        assert changed.columns[1].values[0] is .Int(10)
+        assert changed.columns[1].values[1] is .Int(22)
+        let deleted = db.query_params("""
+            DELETE FROM target t USING (VALUES (?),(?)) AS s(k)
+            WHERE t.id=s.k AND t.rowid>0 RETURNING t.rowid,t.*
+            """, [.Int(2),.Int(2)])?
+        assert deleted.changed == 1 && deleted.rows == 1 && deleted.columns.len() == 3
+        assert deleted.columns[0].values[0] is .Int(2) && deleted.columns[2].values[0] is .Int(22)
+        let _ = db.query("INSERT INTO target VALUES(3,30)")?
+        assert db.query("SELECT rowid FROM target WHERE id=3")?.columns[0].values[0] is .Int(3)
+        let self_read = db.query("UPDATE target t SET n=s.n FROM target s WHERE t.id<>s.id")?
+        assert self_read.changed == 2
+        let swapped = db.query("FROM target ORDER BY id")?
+        assert swapped.columns[1].values[0] is .Int(30) && swapped.columns[1].values[1] is .Int(10)
+    }
+}
+
+test "duplicate UPDATE FROM matches report every in-place image but store the first hash probe" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE t(id INT,v INT);
+            INSERT INTO t VALUES(1,1),(2,2),(3,3);
+            CREATE TABLE s(id INT,v INT);
+            INSERT INTO s VALUES(1,10),(1,20),(2,30)
+            """)?
+        let rows = db.query("UPDATE t SET v=s.v FROM s WHERE t.id=s.id RETURNING *")?
+        assert rows.rows == 3 && rows.changed == 3
+        assert rows.columns[1].values[0] is .Int(20)
+        assert rows.columns[1].values[1] is .Int(30)
+        assert rows.columns[1].values[2] is .Int(10)
+        assert db.query("SELECT v FROM t WHERE id=1")?.columns[0].values[0] is .Int(20)
+        let _ = db.query("DELETE FROM t WHERE id=3")?
+        let smaller = db.query("UPDATE t SET v=s.v FROM s WHERE t.id=s.id RETURNING *")?
+        assert smaller.rows == 3 && smaller.columns[1].values[0] is .Int(10)
+        assert db.query("SELECT v FROM t WHERE id=1")?.columns[0].values[0] is .Int(10)
+        let _ = db.query("CREATE TABLE keyed(id INT PRIMARY KEY,v INT); INSERT INTO keyed VALUES(1,1),(2,2)")?
+        let keyed = db.query("UPDATE keyed t SET v=s.v FROM s WHERE t.id=s.id RETURNING *")?
+        assert keyed.rows == 2 && keyed.changed == 2 && keyed.columns[1].values[0] is .Int(10)
+        assert db.query("SELECT rowid FROM keyed WHERE id=1")?.columns[0].values[0] is .Int(2)
+        let all = db.query("DELETE FROM keyed USING (VALUES(1),(2)) src(k) RETURNING rowid,*")?
+        assert all.rows == 2 && all.changed == 2
+        assert db.query("FROM keyed")?.rows == 0
+    }
+}
+
+test "joined mutation binding, check and foreign key failures leave all staged changes unpublished" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE parent(id INTEGER PRIMARY KEY);
+            CREATE TABLE child(id INTEGER PRIMARY KEY,pid INT REFERENCES parent, qty INT CHECK(qty>=0));
+            INSERT INTO parent VALUES (1),(2);
+            INSERT INTO child VALUES (1,1,10),(2,2,20);
+            CREATE TABLE src AS SELECT * FROM (VALUES(1,2),(2,9)) s(id,pid)
+            """)?
+        for sql in [
+            "UPDATE child t SET pid=s.pid FROM src s WHERE s.id=t.id RETURNING *",
+            "DELETE FROM parent p USING src s WHERE s.id=p.id RETURNING p.*",
+        ] {
+            assert (try db.query(sql)) is .Err(.ForeignKeyViolation)
+        }
+        for sql in [
+            "UPDATE child t SET qty=5-s.pid FROM src s WHERE s.id=t.id",
+            "UPDATE child SET qty=pid FROM src WHERE child.id=src.id",
+            "UPDATE child SET qty=1 FROM child WHERE child.id=1",
+            "UPDATE child SET qty=1 FROM src RETURNING src.id",
+            "UPDATE child SET qty=1 FROM src RETURNING rowid",
+            "UPDATE child SET qty=rowid FROM src WHERE src.id=child.id",
+            "UPDATE child SET qty=1 FROM src RETURNING merge_action",
+            "DELETE FROM child USING src WHERE child.id=src.id RETURNING src.pid",
+            "DELETE FROM child USING src WHERE child.id=src.id RETURNING CAST('x' AS INT)",
+            "UPDATE child SET qty=missing FROM (SELECT 1 AS i WHERE false) a",
+        ] {
+            assert (try db.query(sql)).is_err()
+        }
+        let rows = db.query("SELECT rowid,* FROM child ORDER BY id")?
+        assert rows.rows == 2 && rows.columns[0].values[1] is .Int(1)
+        assert rows.columns[2].values[0] is .Int(1) && rows.columns[3].values[1] is .Int(20)
+        assert db.query("FROM parent")?.rows == 2
+    }
+}
+
+test "joined mutations read attached snapshots without accepting qualified write targets" {
+    provide { std.sys.MemFs } {
+        let archive = Database.open("/archive.bduck")?
+        let _ = archive.query("""
+            CREATE TABLE items(id INT, amount INT);
+            INSERT INTO items VALUES(0,0),(2,14),(3,15);
+            DELETE FROM items WHERE id=0
+            """)?
+        let local = Database.open("/local.bduck")?
+        let _ = local.query("""
+            CREATE TABLE items(id INT, amount INT);
+            INSERT INTO items VALUES(1,1),(2,2),(3,3);
+            ATTACH '/archive.bduck' AS old (READ_ONLY)
+            """)?
+        let result = local.query("""
+            UPDATE items AS t SET amount=s.amount+s.rowid FROM old.main.items s
+            WHERE t.id=s.id RETURNING t.id, t.amount
+            """)?
+        assert result.changed == 2 && result.columns[1].values[0] is .Int(15)
+        local.begin()?
+        let removed = local.query("DELETE FROM items t USING old.items s WHERE t.id=s.id")?
+        assert removed.changed == 2
+        assert local.query("FROM items")?.rows == 1
+        local.rollback()?
+        assert local.query("FROM items")?.rows == 3
+        assert (try local.query("DELETE FROM old.items USING items")) is .Err(.Unsupported)
+        assert (try local.query("UPDATE old.items SET amount=0 FROM items")) is .Err(.Unsupported)
+        assert archive.query("FROM items ORDER BY id")?.columns[1].values[0] is .Int(14)
+        local.begin(.ReadOnly)?
+        assert (try local.query("DELETE FROM items USING old.items")) is .Err(.Unsupported)
+        local.rollback()?
+    }
+}
+
+test "joined autocommits guard direct and nested inputs, merge unrelated writes and preserve row IDs" {
+    provide { std.sys.MemFs } {
+        let writer = Database.open("/store")?
+        let _ = writer.query("""
+            CREATE TABLE t(id INT, n INT);
+            INSERT INTO t VALUES (1,1),(2,2);
+            CREATE TABLE src AS SELECT 1 AS id, 10 AS n;
+            CREATE TABLE other AS SELECT 1 AS id
+            """)?
+        let db = Database.open("/store")?
+        let _ = writer.query("UPDATE other SET id=3")?
+        let update = "UPDATE t SET n=s.n FROM src s WHERE s.id=t.id"
+        assert db.query(update)?.changed == 1
+        assert db.query("FROM other")?.columns[0].values[0] is .Int(3)
+        writer.refresh()?
+        let _ = writer.query("UPDATE src SET n=20")?
+        assert (try db.query(update)) is .Err(.Io)
+        let remove = "DELETE FROM t USING (SELECT id FROM src) s WHERE t.id=s.id RETURNING t.id"
+        assert (try db.query(remove)) is .Err(.Io)
+        assert db.query("FROM t")?.rows == 2
+        db.refresh()?
+        assert db.query(remove)?.changed == 1
+        let reader = Database.open("/store")?
+        let result = reader.query("SELECT rowid,n FROM t")?
+        assert result.rows == 1 && result.columns[0].values[0] is .Int(1)
+    }
+}

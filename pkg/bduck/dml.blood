@@ -52,8 +52,10 @@ priv fn mutate(mut db: Database, mut p: Parser, params: [Value]) -> Batch
     let defaults = if command == "insert" || command == "update" || command == "merge" {
         column_defaults(table, stored.constraints)?
     } else { [] }
-    let alias = if command == "merge" && peek(p) != "using" { parse_alias(mut p)? }
-        else if command != "truncate" && eat(mut p, "as") { identifier(mut p)? } else { name.clone() }
+    let alias = if command == "delete" || command == "merge" || (command == "update" && peek(p) != "set") {
+        let parsed = parse_alias(mut p)?
+        if parsed.is_empty() { name.clone() } else { move parsed }
+    } else if command == "insert" && eat(mut p, "as") { identifier(mut p)? } else { name.clone() }
     qualify(mut table, alias, [])?
     // Stage values and row IDs together so a failing expression or RETURNING
     // clause cannot consume an ID or leave a gap in the published table.
@@ -68,7 +70,7 @@ priv fn mutate(mut db: Database, mut p: Parser, params: [Value]) -> Batch
         table = empty_like(table)
         Batch { changed: count }
     } else {
-        change_rows(mut p, mut table, mut ids, command, params, defaults)?
+        change_rows(db, mut p, mut table, mut ids, command, params, defaults, stored.constraints)?
     }
     if result.changed != 0 {
         qualify(mut table, "", [])?
@@ -323,9 +325,13 @@ priv fn apply_assignments(nodes: [Expr], change: Change, original: Batch, rows: 
     }
 }
 
-priv fn change_rows(mut p: Parser, mut table: Batch, mut ids: RowIds, command: str, params: [Value], defaults: [Value]) -> Batch fails { Error } {
+priv fn change_rows(db: Database, mut p: Parser, mut table: Batch, mut ids: RowIds, command: str,
+    params: [Value], defaults: [Value], constraints: [Constraint]) -> Batch needs { std.sys.Fs } fails { Error } {
     let width = table.columns.len()
     let change = parse_change(mut p, table, command)?
+    if change.filter.is_none() && eat(mut p, if command == "update" { "from" } else { "using" }) {
+        return joined_change(db, mut p, mut table, mut ids, command, move change, params, defaults, constraints)?
+    }
     let returning = parse_returning(mut p)?
     if command == "delete" {
         for item in returning {

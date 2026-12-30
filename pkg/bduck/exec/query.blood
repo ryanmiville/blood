@@ -185,7 +185,7 @@ priv fn allow_vectors(q: Query, options: Options) -> bool {
 }
 
 priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value], mut scope: Vec<Relation>,
-    depth: u64, mut keys: Vec<SetKey>, mut hidden: u64)
+    depth: u64, mut keys: Vec<SetKey>, mut hidden: u64, input_only: bool = false)
     -> Batch needs { std.sys.Fs } fails { Error } {
     // A bare star contributes no values to EXISTS. Drop it before scan
     // planning so only filter, join and correlation columns are loaded.
@@ -196,7 +196,8 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
         && p.nodes[q.items[0].id].edits.is_empty() && !needs_grouping(p.nodes, q) {
         q.items.clear()
     }
-    let projected: Option<Batch> = if q.sources.len() == 2 && scope.is_empty() {
+    let projected: Option<Batch> = if input_only { .None }
+    else if q.sources.len() == 2 && scope.is_empty() {
         reduce_parquet_join(db, p.nodes, q, params)?
     } else if allow_vectors(q, db.options) { vector_query(p.nodes, q, params)? } else { .None }
     if move projected is .Some(batch) {
@@ -232,6 +233,14 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
                 move data
             },
             .Projected(result) => {
+                // A single-source vector scan can satisfy the bare star
+                // directly. It already applied aliases but dropped scope.
+                if input_only {
+                    let source: view Source = q.sources[i]
+                    let name = if source.alias.is_empty() { source.name.clone() } else { source.alias.clone() }
+                    qualify(mut result, name, [])?
+                    return move result
+                }
                 set_expressions(mut keys, p.nodes, q, hidden, result.columns.len(), result)
                 resolve_order(mut p.nodes, mut q)
                 return move result
@@ -249,6 +258,10 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
         optimize = false
         input = join_sources(sources, p.nodes, Batch {}, .None, params, .Names)?
     } else { sources.clear() }
+    // UPDATE FROM and DELETE USING pass a bare star with no filter.
+    // Retain the FROM scope, including qualifiers and hidden identifiers,
+    // until the mutation joins it to its target and binds the WHERE clause.
+    if input_only { return move input }
     if !optimize { bind_select_list(mut p.nodes, mut q, input, mut hidden, params)? }
     if q.receiver is .Some(receiver) && !optimize {
         prepare_correlation(mut p.nodes, mut q, receiver, input, params, move sources)?
