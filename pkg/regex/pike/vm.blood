@@ -957,6 +957,26 @@ priv fn pike_try_onepass_slots(prog: PikeProg, alpha: Alphabet, d: [u8], lo: u64
                         }
                         if ex_ok {
                             let lm: u64 = gl.loop_mask
+                            // A terminal run accepting every scalar, or every
+                            // scalar but LF, needs no per-scalar classification.
+                            // The top bit of all_mask represents EOF. Keep
+                            // the normal exit so trailing saves and anchors
+                            // still see the exact byte position.
+                            if gl.exit is .Terminal && lm != 0 && (lm == prog.non_lf_mask || lm == prog.all_mask >> 1) {
+                                let end = if lm == prog.non_lf_mask { std.bytes.find_byte(d, at, d.len(), 10) } else { d.len() }
+                                if !std.bytes.is_valid_utf8(d[at..end]) { return false }
+                                if end > at {
+                                    at = end
+                                    prev_cls = pike_prev_cls(alpha, d, at)
+                                    prev_dl = prev_cls
+                                    let ns = pike_onepass_decode(alpha, d, at, eof)
+                                    next_cls = ns.cls
+                                    next_w = ns.width
+                                }
+                                pc = second
+                                eps = 0
+                                continue
+                            }
                             while next_cls < eof && ((lm >> next_cls) & 1) != 0 {
                                 prev_cls = next_cls
                                 prev_dl = next_cls
@@ -1096,6 +1116,7 @@ priv fn pike_init_accel(mut prog: PikeProg, alpha: Alphabet) {
     let solo_nl: bool = pike_solo_ascii(alpha, 10u8, nl_cls)
     let flat_wide: bool = alpha.pages.len() == 0u64 && alpha.cells.len() <= 1u64
     let wide_cls: u64 = if alpha.cells.len() == 1u64 { alpha.cells.get(0).to_u64() } else { 255u64 }
+    if solo_nl && flat_wide && wide_cls != nl_cls { prog.non_lf_mask = all_no_nl }
     for i in 0..ops.len {
         let pc0: u32 = i.to_u32()
         let PikeOp.Loop { first, second, .. } = ops[i] else { continue }
