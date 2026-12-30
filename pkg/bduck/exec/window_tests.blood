@@ -47,6 +47,44 @@ test "window aggregates run through peers and reset on partition changes" {
     assert window_result("sum(x) over () - x", input)? == ["8", "NULL", "8", "9", "5"]
 }
 
+test "moving extrema respect partitions, peer groups, filters and empty frames" {
+    let input = window_input()
+    input.columns.push(Column { name: "i", ty: .Int, values: [.Int(0), .Int(1), .Int(2), .Int(3), .Int(4)] })
+    assert window_result("min(distinct x) filter(where x>1) over (partition by g order by i desc rows 1 preceding)", input)?
+        == ["2", "5", "2", "NULL", "5"]
+    assert window_result("max(x) over (rows between 1 following and 2 following)", input)?
+        == ["2", "2", "5", "5", "NULL"]
+    assert window_result("min(x) over (order by x desc nulls first groups between current row and 1 following)", input)?
+        == ["1", "5", "1", "1", "2"]
+    assert window_result("max(x) over (order by x desc range between 2 preceding and current row)", input)?
+        == ["2", "NULL", "2", "2", "5"]
+    assert window_result("avg(x) filter(where x<5) over (rows between 1 following and 2 following)", input)?
+        == ["2.0", "1.5", "1.0", "NULL", "NULL"]
+    assert window_result("count_if(x>1) over (rows between 1 following and 2 following)", input)?
+        == ["1", "1", "1", "1", "NULL"]
+}
+
+test "moving extrema rebuild when either bound retreats and skip gaps between frames" {
+    let input = Batch { rows: 6, columns: [
+        Column { name: "x", ty: .Int, values: [.Int(10), .Int(9), .Int(2), .Int(7), .Int(6), .Int(3)] },
+        Column { name: "n", ty: .Int, values: [.Int(0), .Int(1), .Int(0), .Int(2), .Int(0), .Int(5)] },
+    ] }
+    assert window_result("min(x) over (rows between current row and n following)", input)?
+        == ["10", "2", "2", "3", "6", "3"]
+    assert window_result("max(x) over (rows n preceding)", input)? == ["10", "10", "2", "9", "6", "10"]
+    assert window_result("max(x) over (rows between n following and n following)", input)?
+        == ["10", "2", "2", "3", "6", "NULL"]
+}
+
+test "moving extrema keep the last signed zero and sort NaN above finite values" {
+    let input = Batch { rows: 5, columns: [
+        Column { name: "x", ty: .Real, values: [.Real(-0.0), .Real(0.0), .Real(std.f64.NAN), .Null, .Real(2.0)] },
+    ] }
+    assert window_result("min(distinct x) over (rows 1 preceding)", input)? == ["-0.0", "0.0", "0.0", "nan", "2.0"]
+    assert window_result("max(x) over (rows 1 preceding)", input)? == ["-0.0", "0.0", "nan", "nan", "2.0"]
+    assert window_result("min(x) over (rows unbounded preceding)", input)? == ["-0.0", "0.0", "0.0", "0.0", "0.0"]
+}
+
 test "window navigation distinguishes missing rows from null values" {
     let input = window_input()
     assert window_result("lag(x, 1, -1) over (partition by g order by x nulls first)", input)? == ["1", "-1", "2", "-1", "NULL"]
@@ -480,6 +518,8 @@ test "wide unsigned windows retain exact prefix differences and navigation defau
     ] }
     let running = "sum(x) over (rows unbounded preceding exclude current row)"
     assert window_result(running, input)? == ["NULL", "18446744073709551615", "36893488147419103230"]
+    assert window_result("sum(x) over (rows 1 preceding)", input)?
+        == ["18446744073709551615", "36893488147419103230", "18446744073709551616"]
     assert window_result("lag(x, 1, 0) over ()", input)? == ["0", "18446744073709551615", "18446744073709551615"]
     assert (try window_result("lag(x, 1, -1) over ()", input)) is .Err(.Invalid)
     let wide = Batch { rows: 2, columns: [

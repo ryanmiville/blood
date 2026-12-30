@@ -302,7 +302,7 @@ priv fn window_totals(
     totals
 }
 
-priv fn excluded_total(agg: Aggregate, parts: FrameParts, totals: [FrameTotals]) -> Value fails { Error } {
+priv fn frame_total(agg: Aggregate, parts: FrameParts, totals: [FrameTotals]) -> Value fails { Error } {
     let state = Accumulator {}
     for part in [parts.before, parts.current, parts.after] {
         if part.start == part.end { continue }
@@ -313,6 +313,42 @@ priv fn excluded_total(agg: Aggregate, parts: FrameParts, totals: [FrameTotals])
         }
     }
     finish_aggregate(state, agg)?
+}
+
+priv struct FrameCandidate {
+    priv position: u64,
+    priv value: Value,
+}
+
+// In a forward-moving frame each candidate enters and leaves at most once.
+// A later value outlives every candidate it displaces, including ties.
+priv fn moving_extremum(
+    mut candidates: std.VecDeque<FrameCandidate>, previous: Option<FrameSpan>, span: FrameSpan,
+    agg: Aggregate, rows: [WindowRow], nodes: [Expr], input: Batch, params: [Value],
+) -> Value fails { Error } {
+    let next = span.start
+    if previous is .Some(old) {
+        if span.start < old.start || span.end < old.end {
+            // A row-dependent offset can bring discarded candidates back.
+            candidates.clear()
+        } else {
+            next = std.num.max(next, old.end)
+            while candidates.front() is .Some(first) && first.position < span.start {
+                let _ = candidates.pop_front()
+            }
+        }
+    }
+    let .Some(arg) = agg.arg else { fail .Bind("Expected an argument for MIN or MAX") }
+    for i in next..span.end {
+        let row = rows[i].source
+        let value = eval(nodes, arg, input, row, params)?
+        if !aggregate_accepts(agg.filter, nodes, input, row, params)? || value is .Null { continue }
+        while candidates.back() is .Some(last) && replaces_extremum(agg.kind, value, last.value)? {
+            let _ = candidates.pop_back()
+        }
+        candidates.push_back(FrameCandidate { position: i, value: move value })
+    }
+    if candidates.front() is .Some(first) { first.value.clone() } else { .Null }
 }
 
 priv fn frame_aggregate(
@@ -347,13 +383,15 @@ priv fn window_partition(
     let previous: Option<FrameSpan> = .None
     let value: Value = .Null
     let exclusion: Exclusion = if spec.frame is .Some(frame) { frame.exclusion ?? .NoOthers } else { .NoOthers }
+    let moving = spec.frame is .Some(frame) && frame.start != .UnboundedPreceding
+    let candidates: std.VecDeque<FrameCandidate> = std.VecDeque.new()
     let totals: Vec<FrameTotals> = []
     let order: Vec<u64> = []
     let last_parts: Option<FrameParts> = .None
     if aggregate is .Some(agg) {
         if !agg.order.is_empty() {
             order = argument_permutation(nodes, input, params, agg.order, rows.len()) { i => rows[i].source }?
-        } else if exclusion != .NoOthers { totals = window_totals(agg, rows, nodes, input, params)? }
+        } else if moving || exclusion != .NoOthers { totals = window_totals(agg, rows, nodes, input, params)? }
     }
     let start: u64 = 0
     let dense_rank: u64 = 0
@@ -378,27 +416,27 @@ priv fn window_partition(
         for i in start..end {
             if aggregate is .Some(agg) {
                 let span = frame_span(spec, i, peers, rows, nodes, input, params)?
-                if exclusion != .NoOthers || !order.is_empty() {
+                if exclusion != .NoOthers || !order.is_empty() || !totals.is_empty() {
                     let parts = frame_parts(span, peers, i, exclusion)
                     if last_parts != .Some(parts) {
                         value = if totals.is_empty() {
                             frame_aggregate(agg, parts, rows, nodes, input, params, order)?
-                        } else { excluded_total(agg, parts, totals)? }
+                        } else { frame_total(agg, parts, totals)? }
                         last_parts = .Some(parts)
                     }
-                    output.values[rows[i].source] = value.clone()
-                    continue
-                }
-                // Running frames reuse the accumulated prefix. A moving start
-                // or shrinking end requires a fresh state for this frame.
-                if previous != .Some(span) {
-                    let next = span.start
-                    if previous is .Some(old) {
-                        if old.start == span.start && old.end <= span.end { next = old.end }
-                        else { state = Accumulator {} }
+                } else if previous != .Some(span) {
+                    if moving && agg.kind is .Min | .Max {
+                        value = moving_extremum(mut candidates, previous, span, agg, rows, nodes, input, params)?
+                    } else {
+                        // Other reductions can extend a prefix but cannot remove rows.
+                        let next = span.start
+                        if previous is .Some(old) {
+                            if old.start == span.start && old.end <= span.end { next = old.end }
+                            else { state = Accumulator {} }
+                        }
+                        for j in next..span.end { accumulate(mut state, agg, nodes, input, rows[j].source, params)? }
+                        value = finish_aggregate(state, agg)?
                     }
-                    for j in next..span.end { accumulate(mut state, agg, nodes, input, rows[j].source, params)? }
-                    value = finish_aggregate(state, agg)?
                     previous = .Some(span)
                 }
                 output.values[rows[i].source] = value.clone()

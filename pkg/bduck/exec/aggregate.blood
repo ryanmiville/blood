@@ -205,7 +205,9 @@ priv fn plan_aggregate(nodes: [Expr], id: u64, input: Batch, params: [Value]) ->
             if kind == .Quantile && source is .Float | .Decimal { source } else { .Real }
         },
     }
-    let agg = Aggregate { kind, ty, source, source_precision, arg: .Some(arg), distinct: expr.distinct, filter }
+    // DuckDB ignores DISTINCT for MIN/MAX, including ties between signed zeros.
+    let distinct = expr.distinct && !(kind is .Min | .Max)
+    let agg = Aggregate { kind, ty, source, source_precision, arg: .Some(arg), distinct, filter }
     if !order_independent(kind, source) { agg.order = expr.argument_order.clone() }
     if ty is .Decimal {
         agg.precision = if kind == .Sum { .Some(decimal.Decimal128.MAX_PRECISION) } else { source_precision }
@@ -248,6 +250,16 @@ priv fn aggregate_accepts(
     truth(eval(nodes, id, input, row, params)?)?
 }
 
+// MIN/MAX take the later representation on ties. ARG_MIN/ARG_MAX keep
+// the first associated value for an equal ordering key.
+priv fn replaces_extremum(kind: Reduction, value: Value, best: Value) -> bool fails { Error } {
+    match compare(value, best)? {
+        .Less => kind is .Min | .ArgMin,
+        .Greater => kind is .Max | .ArgMax,
+        .Equal => kind is .Min | .Max,
+    }
+}
+
 priv fn accumulate(
     mut state: Accumulator, agg: Aggregate, nodes: [Expr], input: Batch, row: u64, params: [Value],
 ) fails { Error } {
@@ -282,11 +294,10 @@ priv fn accumulate(
             if state.count == 1 || agg.kind == .Last { state.value = move value }
         },
         .Min | .Max | .ArgMin | .ArgMax => {
-            let order: Ordering = if state.count == 1 { .Equal }
-                else if agg.by.is_some() { compare(by, state.best)? }
-                else { compare(value, state.value)? }
-            let target: Ordering = if agg.kind is .Min | .ArgMin { .Less } else { .Greater }
-            if state.count == 1 || order == target {
+            let replace = if state.count == 1 { true }
+                else if agg.by.is_some() { replaces_extremum(agg.kind, by, state.best)? }
+                else { replaces_extremum(agg.kind, value, state.value)? }
+            if replace {
                 state.value = move value
                 state.best = move by
             }

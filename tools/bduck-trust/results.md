@@ -241,3 +241,14 @@ On the full dataset, both follow-up runs matched the DuckDB output byte for byte
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 24 | 80.47 | 36.50 | 1.25 | 344 | 792 |
 | 34 | 117.56 | 87.82 | 5.88 | 748 | 3,460 |
+
+## Moving windows on 30 December 2026 UTC
+
+Two queries over `range(8192) t(i)` used the same frame for every expression, `ORDER BY i ROWS BETWEEN 1024 PRECEDING AND 1024 FOLLOWING`. An outer query summed each output column. Both sums of extrema and all three totals for the second query matched DuckDB 2.0.1. The measurements compare release builds of bduck before and after the window changes, on the same machine as above. Each `blood profile --bin` result is the median of three runs after one warmup. The profile checksums matched across builds.
+
+| Window functions | Instructions before | Instructions after | Median before | Median after | Peak RSS before → after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `min(i)`, `max(i)` | 7.789 billion | 53.15 million | 268.01 ms | 2.87 ms | 5.1 → 5.2 MiB |
+| `sum(i)`, `avg(i)`, `count(i)` | 14.194 billion | 80.19 million | 472.81 ms | 4.39 ms | 5.7 → 5.8 MiB |
+
+The extrema use a deque of candidates. The other query uses one prefix total per partition row. Both strategies trade extra memory for fewer repeated evaluations. A separate alternating run under heavier load had inconclusive wall-clock timings. These results apply to the two fixed frames tested here. Exclusions on extrema, retreating boundaries and order-sensitive reductions can still require repeated scans.
