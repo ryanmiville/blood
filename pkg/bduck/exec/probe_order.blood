@@ -11,7 +11,7 @@ priv fn probe_selection(probe: Probe, move output: Batch) -> Probe.Selection {
     if probe.projection is .Some(plan) {
         // Scalar cardinality can be checked by counting matches. Only the
         // first result after OFFSET needs to be retained.
-        keep = if probe.kind == .Scalar { 1 } else { plan.limit ?? std.u64.MAX }
+        keep = if probe.kind == .Scalar && !plan.relation { 1 } else { plan.limit ?? std.u64.MAX }
         if !plan.order.is_empty() { keep = keep.saturating_add(plan.offset) }
     }
     Probe.Selection { top: TopRows { keep, saved: move output } }
@@ -38,7 +38,7 @@ priv fn select_probe_row(mut selection: Probe.Selection, probe: Probe, plan: Cor
     if exists { return selection.count > plan.offset }
     let ordered = !plan.order.is_empty()
     if !ordered && selection.count <= plan.offset { return false }
-    if probe.kind == .Scalar && plan.limit != .Some(1) && selection.count > plan.offset.saturating_add(1) {
+    if probe.kind == .Scalar && !plan.relation && plan.limit != .Some(1) && selection.count > plan.offset.saturating_add(1) {
         fail .Invalid("Scalar subquery returned more than one row")
     }
     if ordered && probe.sort_rows > 0 && selection.top.saved.rows >= probe.sort_rows &&
@@ -50,12 +50,21 @@ priv fn select_probe_row(mut selection: Probe.Selection, probe: Probe, plan: Cor
 }
 
 priv fn finish_selection(move selection: Probe.Selection, kind: Quantifier, plan: CorrelatedProjection,
-    nodes: [Expr], expr: Expr, input: Batch, row: u64, params: [Value]) -> Value fails { Error } {
+    nodes: [Expr], expr: Expr, input: Batch, row: u64, params: [Value], mut rows: Batch) -> Value fails { Error } {
     if kind == .Exists { return .Bool(selection.count > plan.offset) }
     if selection.count <= plan.offset { return if kind == .Scalar { .Null } else { .Bool(kind == .All) } }
     let start = if plan.order.is_empty() { 0 } else { plan.offset }
     let top = move selection.top
     top.heap.sort_by({ a, b => compare_rank(plan.order, a, b)? })?
+    if plan.relation {
+        // Carry the entire ordered slice into the join. Hidden sort keys
+        // have served their purpose and are not part of its input schema.
+        let indices: Vec<u64> = []
+        for i in start..top.heap.len() { indices.push(top.heap[i].slot) }
+        top.saved.columns.truncate(plan.items.len() - plan.hidden)
+        rows = take_rows(top.saved, indices)
+        return .Null
+    }
     let column: view Column = top.saved.columns[0]
     if kind == .Scalar { return column.values[top.heap[start].slot].clone() }
     let (needle, left) = comparison_input(nodes, expr.args[0], input, row, params, column.ty)?

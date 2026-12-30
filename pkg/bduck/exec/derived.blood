@@ -1,0 +1,112 @@
+namespace bduck
+
+// A correlated FROM item contributes a schema at planning time. Its rows
+// belong to the enclosing probe, before that probe's outer joins extend
+// unmatched rows with NULLs.
+priv struct DerivedSource {
+    priv source: Source,
+    priv table: Batch = Batch {},
+    priv derived: Option<u64> = .None,
+    priv join_rows: u64,
+}
+
+// Resolve FROM subqueries first. A captured name may bind to a preceding
+// input, so its column has to survive scan projection in this scope too.
+priv fn stage_derived(db: Database, mut p: Parser, mut q: Query, params: [Value], mut scope: Vec<Relation>,
+    depth: u64) -> Vec<DerivedSource> needs { std.sys.Fs } fails { Error } {
+    let .Some(receiver) = q.receiver else { return [] }
+    if q.wrapped || !q.sources.any({ s => s.query.is_some() }) { return [] }
+    let sources: Vec<DerivedSource> = []
+    for source in mut q.sources {
+        let part = DerivedSource { source: source.clone(), join_rows: db.options.join_rows }
+        if source.query is .Some(id) {
+            let batch = read_derived(db, mut p, receiver, id, params, mut scope, depth, mut part.derived)?
+            let qualifier = if source.alias.is_empty() { std.text.ascii_lower_str(source.name) } else { source.alias.clone() }
+            qualify(mut batch, qualifier, source.columns)?
+            deduplicate_names(mut batch.columns)
+            part.table = move batch
+            if part.derived is .Some(node) { source.args = p.nodes[node].args.clone() }
+        }
+        sources.push(move part)
+    }
+    sources
+}
+
+priv fn read_derived(db: Database, mut p: Parser, receiver: Subquery, id: u64, params: [Value],
+    mut scope: Vec<Relation>, depth: u64, mut derived: Option<u64>) -> Batch needs { std.sys.Fs } fails { Error } {
+    let node = append_expr(mut p, Expr { kind: .Call })?
+    p.queries[id].receiver = .Some(Subquery { node, query: id, kind: .Scalar, relation: true })
+    let result = execute_query(db, mut p, id, params, mut scope, depth + 1)?
+    let pending = std.mem.take(mut p.nodes[node].probe)
+    let .Some(probe) = move pending else { return move result }
+    let indexed = index_probe(probe.take(), move result)?
+    indexed.sort_rows = db.options.sort_rows
+    let .Some(plan) = indexed.projection else { fail .Invalid("Missing derived projection") }
+    let schema = Batch {}
+    for item in plan.items {
+        if item.hidden { continue }
+        schema.columns.push(Column { name: item.alias.clone(), ty: .Null })
+    }
+    // Expose the same argument IDs to scan planning and outer binding.
+    let args = p.nodes[node].args.clone()
+    p.nodes[receiver.node].args.append_move(move args)
+    p.nodes[node].probe = .Some(Box.new(move indexed))
+    derived = .Some(node)
+    schema
+}
+
+@derive(Copy, Eq)
+priv enum Probe.Stage { Names, Bound }
+
+priv fn derived_table(part: DerivedSource, node: u64, nodes: [Expr], input: Batch, row: Option<u64>, params: [Value])
+    -> Batch fails { Error } {
+    let expr: view Expr = nodes[node]
+    let .Some(boxed) = expr.probe else { fail .Invalid("Missing derived input") }
+    let probe = boxed.view()
+    let .Some(plan) = probe.projection else { fail .Invalid("Missing derived projection") }
+    let bound = probe_schema(probe, nodes, expr, input, params)?
+    let table = project(nodes, plan.items, bound.context, params)?
+    if row is .Some(r) {
+        let _ = evaluate_probe(probe, nodes, expr, input, r, params, mut table)?
+        if plan.distinct && !sliced_projection(plan) { table = distinct_rows(table) }
+    }
+    table.columns.truncate(part.table.columns.len())
+    for i in 0..table.columns.len() {
+        table.columns[i].name = part.table.columns[i].name.clone()
+        table.columns[i].qualifier = part.table.columns[i].qualifier.clone()
+    }
+    table
+}
+
+priv fn join_sources(sources: [DerivedSource], nodes: [Expr], input: Batch, row: Option<u64>, params: [Value],
+    stage: Probe.Stage) -> Batch fails { Error } {
+    let joined = Batch {}
+    for i in 0..sources.len() {
+        let part: view DerivedSource = sources[i]
+        if stage == .Names && i != 0 && part.derived is .Some(node) {
+            for id in nodes[node].args {
+                if !outer_operand(nodes, id, joined)? {
+                    fail .Unsupported("Lateral reference to a preceding join input")
+                }
+            }
+        }
+        let table = if stage == .Bound && part.derived is .Some(node) {
+            derived_table(part, node, nodes, input, row, params)?
+        } else if row.is_none() { empty_like(part.table) }
+        else { part.table.clone() }
+        if i == 0 { joined = move table }
+        else {
+            provide { std.sys.Fs.Empty } {
+                // Evaluation is pure. Let the join enforce the configured
+                // memory limit without opening a scratch file in a probe.
+                joined = join_batches(nodes, part.source, joined, table, params, Options { join_rows: part.join_rows })?
+            }
+        }
+    }
+    joined
+}
+
+priv fn join_probe(probe: Probe, nodes: [Expr], input: Batch, row: Option<u64>, params: [Value]) -> Probe fails { Error } {
+    let table = join_sources(probe.sources, nodes, input, row, params, .Bound)?
+    Probe { kind: probe.kind, table: move table, projection: probe.projection.clone(), sort_rows: probe.sort_rows }
+}

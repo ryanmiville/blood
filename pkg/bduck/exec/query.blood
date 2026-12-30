@@ -193,8 +193,13 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
         if source.join != .Cross { optimize = false }
     }
     let inputs: Vec<Batch> = []
+    let sources = stage_derived(db, mut p, mut q, params, mut scope, depth)?
+    let joined = sources.any { s => s.derived.is_some() }
     for i in 0..q.sources.len() {
-        let scanned = read_source(db, mut p, q, q.sources[i], params, mut scope, depth, mut keys)?
+        let scanned = if !sources.is_empty() && q.sources[i].query.is_some() {
+            if joined { continue }
+            Scanned.Input(std.mem.replace(mut sources[i].table, Batch {}))
+        } else { read_source(db, mut p, q, q.sources[i], params, mut scope, depth, mut keys)? }
         let batch = match move scanned {
             .Input(data) => move data,
             .Expanded(data, expanded) => {
@@ -208,13 +213,18 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
                 return move result
             },
         }
-        if optimize { inputs.push(move batch) }
+        if joined { sources[i].table = move batch }
+        else if optimize { inputs.push(move batch) }
         else if i == 0 { input = move batch }
         else { input = join_batches(p.nodes, q.sources[i], input, batch, params, db.options)? }
     }
+    if joined {
+        optimize = false
+        input = join_sources(sources, p.nodes, Batch {}, .None, params, .Names)?
+    } else { sources.clear() }
     if !optimize { bind_select_list(mut p.nodes, mut q, input, mut hidden)? }
     if q.receiver is .Some(receiver) && !optimize {
-        prepare_correlation(mut p.nodes, mut q, receiver, input, params)?
+        prepare_correlation(mut p.nodes, mut q, receiver, input, params, move sources)?
     }
     let selected: Vec<u64> = []
     if optimize {

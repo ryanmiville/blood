@@ -141,7 +141,7 @@ For an uncorrelated subquery with multiple columns, use a row on the left of `IN
 
 Later select items and `WHERE` can reference earlier select aliases. Input columns take precedence over aliases. For example, `SELECT price * qty AS cost, cost * 2 AS doubled FROM sales WHERE doubled > 100` can reuse both names. The engine limits alias expansion to 65,536 expression nodes.
 
-`EXPLAIN` shows the logical plan. Correlated scalar aggregates can compare inner columns to outer expressions. Equality keys narrow the search. Without them, each outer row scans the filtered inner input. Correlated queries with explicit grouping, set operations or windows have restrictions. SQL coverage, type coercion and error behavior differ from upstream.
+`EXPLAIN` shows the logical plan. Correlated scalar aggregates can compare inner columns to outer expressions. Equality keys narrow the search. Without them, each outer row scans the filtered inner input. A derived table inside a correlated subquery can capture an outer column before joining. These joins respect `join_rows` and run in memory. Lateral references to preceding join inputs are unsupported. Correlated queries with explicit grouping, set operations or windows have restrictions. SQL coverage, type coercion and error behavior differ from upstream.
 
 Correlated scalar, `EXISTS` and comparison subqueries apply `ORDER BY`, `OFFSET` and `LIMIT` separately for each outer row. For example, `SELECT id, (SELECT amount FROM sales WHERE customer_id = c.id ORDER BY sold_at DESC LIMIT 1) FROM customers c` returns each customer's latest sale amount, or NULL if there is no match. These sorts run in memory. If a probe needs to retain more rows than a nonzero `sort_rows` budget allows, the query returns a limit error.
 

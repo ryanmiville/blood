@@ -20,6 +20,7 @@ priv struct CorrelatedProjection {
     priv group: Probe.Group = .Rows,
     priv calls: Vec<u64> = [],
     priv distinct: bool = false,
+    priv relation: bool = false,
     priv order: Vec<Sort> = [],
     priv limit: Option<u64> = .None,
     priv offset: u64 = 0,
@@ -45,6 +46,7 @@ priv struct Probe {
     priv integer_key: Option<u64> = .None,
     priv projection: Option<CorrelatedProjection> = .None,
     priv sort_rows: u64 = 0,
+    priv sources: Vec<DerivedSource> = [],
 }
 
 priv fn is_key(op: str) -> bool { op == "=" || op == "is not distinct from" }
@@ -82,15 +84,19 @@ priv fn correlated_term(nodes: [Expr], id: u64, input: Batch) -> Option<Correlat
 
 // Project the correlated columns alongside the inner result. Changing a
 // global aggregate to one group per key also requires its empty-input value.
-priv fn prepare_correlation(mut nodes: Vec<Expr>, mut q: Query, receiver: Subquery, input: Batch, params: [Value])
+priv fn prepare_correlation(mut nodes: Vec<Expr>, mut q: Query, receiver: Subquery, input: Batch, params: [Value],
+    move sources: Vec<DerivedSource> = [])
     fails { Error } {
     let terms: Vec<u64> = []
     if q.filter is .Some(filter) { conjuncts(nodes, filter, mut terms) }
     let keep: Vec<u64> = []
     let keys: Vec<u64> = []
-    let probe = Probe { kind: receiver.kind }
+    let joined = !sources.is_empty()
+    let probe = Probe { kind: receiver.kind, sources: move sources }
     let residual = false
     for term in terms {
+        // A deferred join has no table to index until the probe runs.
+        if joined { keep.push(term); continue }
         let .Some(condition) = correlated_term(nodes, term, input)? else {
             keep.push(term)
             continue
@@ -103,14 +109,16 @@ priv fn prepare_correlation(mut nodes: Vec<Expr>, mut q: Query, receiver: Subque
         probe.conditions.push(move condition)
     }
 
-    let scope = OuterCapture { node: receiver.node, start: nodes[receiver.node].args.len() }
+    let start = if joined && comparison_subquery(receiver.kind) { 1 }
+        else if joined { 0 } else { nodes[receiver.node].args.len() }
+    let scope = OuterCapture { node: receiver.node, start }
     let pending: Vec<u64> = []
     let local: Vec<u64> = []
     for id in keep {
         let before = nodes[receiver.node].args.len()
         bind_expr(mut nodes, id, input, .Some(scope))?
         if has_window(nodes, id) || aggregate_call(nodes, id) { fail .Bind("Unexpected window or aggregate in subquery filter") }
-        if nodes[receiver.node].args.len() > before { pending.push(id) }
+        if joined || nodes[receiver.node].args.len() > before { pending.push(id) }
         else { local.push(id) }
     }
     for item in q.items {
@@ -128,6 +136,12 @@ priv fn prepare_correlation(mut nodes: Vec<Expr>, mut q: Query, receiver: Subque
     }
     let captures = nodes[receiver.node].args.len() - scope.start
     if keys.is_empty() && captures == 0 { return }
+    if comparison_subquery(receiver.kind) {
+        let left: view Expr = nodes[nodes[receiver.node].args[0]]
+        if left.kind == .Call && left.name == "row" {
+            fail .Unsupported("Correlated comparisons with multiple columns")
+        }
+    }
     if !q.distinct_on.is_empty() { fail .Unsupported("Correlated DISTINCT ON with an inner source") }
     if q.qualify.is_some() { fail .Unsupported("Correlated subquery with QUALIFY") }
     if q.compound.is_some() || (!q.groups.is_empty() && !outer_group) || q.group_all || q.having.is_some() {
@@ -144,12 +158,12 @@ priv fn prepare_correlation(mut nodes: Vec<Expr>, mut q: Query, receiver: Subque
     let hidden: u64 = 0
     for item in q.items { if item.hidden { hidden += 1 } }
     let width = q.items.len() - hidden
-    if receiver.kind != .Exists && width != 1 {
+    if !receiver.relation && receiver.kind != .Exists && width != 1 {
         fail .Bind("Scalar and comparison subqueries require exactly one column")
     }
     q.filter = if local.is_empty() { .None } else { .Some(conjunction(mut nodes, local)) }
     let sliced = !q.order.is_empty() || q.limit.is_some() || q.offset != 0
-    if captures > 0 || sliced || (grouped && (residual || receiver.kind == .Exists)) {
+    if receiver.relation || captures > 0 || sliced || (grouped && (residual || receiver.kind == .Exists)) {
         let filter: Option<u64> = if pending.is_empty() { .None } else { .Some(conjunction(mut nodes, pending)) }
         if sliced {
             // The ordinary query tail must never slice the shared inner input.
@@ -158,7 +172,7 @@ priv fn prepare_correlation(mut nodes: Vec<Expr>, mut q: Query, receiver: Subque
             expand_order_all(mut nodes, mut q.order, width)
         }
         let plan = CorrelatedProjection {
-            items: std.mem.take(mut q.items), filter, distinct: q.distinct, hidden,
+            items: std.mem.take(mut q.items), filter, distinct: q.distinct, hidden, relation: receiver.relation,
             order: std.mem.take(mut q.order), limit: std.mem.take(mut q.limit), offset: q.offset,
         }
         q.offset = 0
@@ -243,6 +257,16 @@ priv fn row_matches(probe: Probe, outer: OuterRow, input: Batch, row: u64, index
 }
 
 priv fn probe_value(probe: Probe, nodes: [Expr], expr: Expr, input: Batch, row: u64, params: [Value]) -> Value fails { Error } {
+    let rows = Batch {}
+    evaluate_probe(probe, nodes, expr, input, row, params, mut rows)?
+}
+
+priv fn evaluate_probe(probe: Probe, nodes: [Expr], expr: Expr, input: Batch, row: u64, params: [Value],
+    mut rows: Batch) -> Value fails { Error } {
+    if !probe.sources.is_empty() {
+        let joined = join_probe(probe, nodes, input, .Some(row), params)?
+        return evaluate_probe(joined, nodes, expr, input, row, params, mut rows)?
+    }
     let args: [u64] = expr.args
     let comparison = comparison_subquery(probe.kind)
     let first: u64 = if comparison { 1 } else { 0 }
@@ -302,6 +326,7 @@ priv fn probe_value(probe: Probe, nodes: [Expr], expr: Expr, input: Batch, row: 
     let state = ComparisonSet { kind: probe.kind }
     let states = Vec.filled(bound.aggregates.len(), Accumulator {})
     let matched = false
+    let projected_text: u64 = 0
     while next is .Some(candidate) {
         next = if indexed { probe.index.next[candidate] }
             else if candidate + 1 < probe.table.rows { .Some(candidate + 1) } else { .None }
@@ -325,6 +350,11 @@ priv fn probe_value(probe: Probe, nodes: [Expr], expr: Expr, input: Batch, row: 
                 continue
             }
             if probe.kind == .Exists { return .Bool(true) }
+            if plan.relation {
+                let result = project(nodes, plan.items, context, params)?
+                append_pair(mut rows, mut projected_text, result, Batch {}, .Some(0), .None)?
+                continue
+            }
             projected = .Some(eval(nodes, plan.items[0].id, context, 0, params)?)
         }
         if probe.kind == .Exists { return .Bool(true) }
@@ -356,10 +386,14 @@ priv fn probe_value(probe: Probe, nodes: [Expr], expr: Expr, input: Batch, row: 
         for i in 0..states.len() {
             context.columns[start + i].values[0] = finish_aggregate(states[i], bound.aggregates[i])?
         }
+        if plan.relation {
+            rows = project(nodes, plan.items, context, params)?
+            return .Null
+        }
         return eval(nodes, plan.items[0].id, context, 0, params)?
     }
     if probe.projection is .Some(plan) && sliced_projection(plan) {
-        return finish_selection(move selection, probe.kind, plan, nodes, expr, input, row, params)?
+        return finish_selection(move selection, probe.kind, plan, nodes, expr, input, row, params, mut rows)?
     }
     if move found is .Some(hit) { return move hit }
     if probe.kind == .Scalar { return probe.empty.clone() }

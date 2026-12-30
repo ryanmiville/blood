@@ -1,0 +1,105 @@
+namespace bduck
+
+test "correlated derived inputs sort and trim their rows independently before joining" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let sql = """
+            SELECT i, (SELECT sum(x.k) FROM
+                (SELECT j AS k FROM range(5) t(j) WHERE j>=a.i ORDER BY -j LIMIT 2 OFFSET 1) x
+                JOIN range(5) d(k) ON d.k=x.k)
+            FROM range(6) a(i) ORDER BY i
+            """
+        let b = db.query(sql)?
+        assert b.rows == 6 && b.columns.len() == 2
+        for i in 0..3 { assert b.columns[1].values[i].format() == "5" }
+        assert b.columns[1].values[3].format() == "3"
+        assert b.columns[1].values[4] is .Null && b.columns[1].values[5] is .Null
+        let distinct = db.query("""
+            SELECT i, (SELECT count(*) FROM
+                (SELECT DISTINCT j%2 AS k FROM range(8) t(j) WHERE j>=a.i ORDER BY k DESC LIMIT 2 OFFSET 1) x
+                JOIN range(3) d(k) ON d.k=x.k)
+            FROM range(9) a(i) ORDER BY i
+            """)?
+        assert distinct.columns[1].values[6] is .Int(1) && distinct.columns[1].values[7] is .Int(0)
+        db.options.sort_rows = 2
+        assert (try db.query(sql)) is .Err(.Limit)
+        assert (try db.query("SELECT (a.i, a.i) IN (SELECT j, j FROM range(2) t(j) WHERE j=a.i) FROM range(3) a(i)")) is .Err(.Unsupported)
+    }
+}
+
+test "correlated inputs are filtered before either side of an outer join is extended" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let b = db.query("""
+            WITH s(i) AS (VALUES (1),(2),(3),(NULL))
+            SELECT i IN (SELECT x.i FROM (SELECT * FROM s WHERE i=a.i) x
+                         JOIN range(1,3) t(i) ON t.i=x.i),
+                   i IN (SELECT x.i FROM (SELECT * FROM s WHERE i=a.i) x
+                         RIGHT JOIN range(1,3) t(i) ON t.i=x.i),
+                   i IN (SELECT x.i FROM range(1,3) t(i)
+                         LEFT JOIN (SELECT * FROM s WHERE i=a.i) x ON t.i=x.i),
+                   i IN (SELECT x.i FROM (SELECT * FROM s WHERE i IS NOT DISTINCT FROM a.i) x
+                         LEFT JOIN range(1,3) t(i) ON t.i=x.i OR (t.i IS NULL AND x.i IS NULL))
+            FROM s a ORDER BY i NULLS LAST
+            """)?
+        assert b.rows == 4
+        for col in b.columns {
+            assert col.values[0] is .Bool(true)
+            assert col.values[1] is .Bool(true)
+        }
+        for i in 2..4 {
+            assert b.columns[0].values[i] is .Bool(false)
+            assert b.columns[1].values[i] is .Null
+            assert b.columns[2].values[i] is .Null
+        }
+        assert b.columns[3].values[2] is .Bool(true)
+        assert b.columns[3].values[3] is .Null
+    }
+}
+
+test "derived outer groups preserve empty groups and bind the outer key in ANY" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let b = db.query("""
+            SELECT 1 = ANY(SELECT 1 FROM range(1) t JOIN (SELECT count(*) GROUP BY a.i) x(n) ON TRUE),
+                   (SELECT x.n FROM range(1) t JOIN
+                       (SELECT count(*) FROM range(2) s(i) WHERE s.i=a.i GROUP BY a.i) x(n) ON TRUE)
+            FROM (VALUES (0),(2),(NULL)) a(i) ORDER BY i NULLS LAST
+            """)?
+        assert b.rows == 3
+        for value in b.columns[0].values { assert value is .Bool(true) }
+        assert b.columns[1].values[0] is .Int(1)
+        assert b.columns[1].values[1] is .Null
+        assert b.columns[1].values[2] is .Null
+    }
+}
+
+test "derived join projections bind both inputs and retain duplicated matches" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let b = db.query("""
+            WITH s(i) AS (VALUES (1),(1),(2))
+            SELECT (SELECT sum(x.v) FROM (SELECT i, a.i+1 FROM s WHERE i=a.i) x(k,v)
+                    JOIN (SELECT DISTINCT i FROM s WHERE i=a.i) y ON x.k=y.i WHERE a.i<3)
+            FROM range(1,4) a(i) ORDER BY i
+            """)?
+        assert b.rows == 3
+        assert b.columns[0].values[0].format() == "4"
+        assert b.columns[0].values[1].format() == "3"
+        assert b.columns[0].values[2] is .Null
+    }
+}
+
+test "derived captures validate empty inputs and refuse to bypass a nearer lateral binding" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let missing = try db.query("SELECT (SELECT b FROM (SELECT a.bad b) x) FROM range(0) a(i)")
+        assert missing is .Err(.Bind)
+        let _ = db.query("CREATE TABLE s(i INTEGER)")?
+        let lateral = try db.query("""
+            SELECT (SELECT count(*) FROM s a JOIN (SELECT 1 WHERE a.i=0) x ON TRUE)
+            FROM range(2) a(i)
+            """)
+        assert lateral is .Err(.Unsupported)
+    }
+}
