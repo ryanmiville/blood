@@ -974,11 +974,9 @@ priv fn plan_stored_vectors(
 ) -> Option<(IntPlan, Vec<arrow.PrimitiveView>)> from { bytes } fails { Error } {
     if !supports_vector_scan(nodes, q) || vector_lanes(slots.len()) == 0 { return .None }
     let columns: Vec<arrow.PrimitiveView> = []
-    for i in slots {
-        if !(layout.schema().fields[i].data_type is .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32) {
-            return .None
-        }
-        let data = layout.primitive_view(bytes, i) catch { e => fail arrow_error(e) }
+    for slot in 0..slots.len() {
+        if !integer_cell(schema.columns[slot].ty) { return .None }
+        let data = stored_primitive(layout, bytes, slots[slot])?
         if data.null_count() != 0 { return .None }
         columns.push(data)
     }
@@ -1008,7 +1006,7 @@ priv fn stored_integer_partition(
     while at < end && !plan.full() {
         let n = std.num.min(lanes, end - at)
         for i in 0..columns.len() {
-            match schema.columns[i].ty {
+            match integer_lane(schema.columns[i].ty, columns[i].byte_width())? {
                 .TinyInt => { for row in 0..n { batch.input[i][row] = columns[i].i8_at(at + row).to_i64() } },
                 .SmallInt => { for row in 0..n { batch.input[i][row] = columns[i].i16_at(at + row).to_i64() } },
                 .Integer => { for row in 0..n { batch.input[i][row] = columns[i].i32_at(at + row).to_i64() } },

@@ -66,6 +66,12 @@ priv const DECIMAL_EXTENSION: arrow.MetadataEntry = arrow.MetadataEntry {
     key: "ARROW:extension:name", value: "bduck.decimal",
 }
 
+// The SQL width survives narrowing. An unknown binary extension cannot
+// silently turn a BIGINT expression into TINYINT arithmetic on older readers.
+priv const INTEGER_EXTENSION: arrow.MetadataEntry = arrow.MetadataEntry {
+    key: "ARROW:extension:name", value: "bduck.integer",
+}
+
 // Native dates and timestamps reserve ticks for infinity. Native clocks
 // store elapsed ticks since midnight because Arrow Time64 excludes 24:00:00.
 priv const TEMPORAL_EXTENSION: arrow.MetadataEntry = arrow.MetadataEntry {
@@ -101,8 +107,9 @@ priv fn arrow_field_type(field: arrow.Field) -> (Type, Option<u8>) fails { Error
         else if field.metadata.contains(INTERVAL_EXTENSION) { .Some(.Interval) } else { .None }
     let temporal = temporal_encoding(field) == .Native
     let compact = field.metadata.contains(DECIMAL_EXTENSION)
+    let integer = field.metadata.contains(INTEGER_EXTENSION)
     let json = field.metadata.contains(JSON_EXTENSION)
-    if fixed.is_some() || temporal || compact || json {
+    if fixed.is_some() || temporal || compact || integer || json {
         let named = false
         let parameters: Option<view str> = .None
         for entry in field.metadata {
@@ -110,7 +117,7 @@ priv fn arrow_field_type(field: arrow.Field) -> (Type, Option<u8>) fails { Error
                 if named { fail .Invalid("Duplicate Arrow extension name for ${field.name}") }
                 named = true
             } else if entry.key == "ARROW:extension:metadata" {
-                if parameters.is_some() || (!compact && !entry.value.is_empty()) {
+                if parameters.is_some() || (!compact && !integer && !entry.value.is_empty()) {
                     fail .Invalid("Invalid Arrow extension metadata for ${field.name}")
                 }
                 parameters = .Some(entry.value)
@@ -123,10 +130,18 @@ priv fn arrow_field_type(field: arrow.Field) -> (Type, Option<u8>) fails { Error
             if !(ty is .Utf8 | .LargeUtf8) { fail .Invalid("Invalid Arrow JSON storage for ${field.name}") }
             return (.Json, .None)
         }
-        if compact {
-            let .FixedSizeBinary { byte_width } = field.data_type else { fail .Invalid("Expected binary decimal storage") }
+        if compact || integer {
+            let .FixedSizeBinary { byte_width } = field.data_type else { fail .Invalid("Expected fixed binary numeric storage") }
             if byte_width != 1 && byte_width != 2 && byte_width != 4 && byte_width != 8 {
-                fail .Invalid("Invalid decimal coefficient width")
+                fail .Invalid("Invalid compact numeric width")
+            }
+            if integer {
+                let .Some(spec) = parameters else { fail .Invalid("Missing integer type") }
+                if spec.len() > "usmallint".len() { fail .Invalid("Invalid integer metadata") }
+                let ty = parse_type(spec) ?? fail .Invalid("Invalid integer metadata")
+                if !integral_type(ty) || spec != std.text.ascii_lower_str(integer_name(ty)) ||
+                    byte_width.to_u64() * 8 >= integer_bits(ty)? { fail .Invalid("Invalid compact integer storage") }
+                return (ty, .None)
             }
             let .Some(spec) = parameters else { fail .Invalid("Missing decimal precision and scale") }
             if spec.len() > "decimal(38,38)".len() { fail .Invalid("Invalid decimal metadata") }
@@ -286,17 +301,35 @@ priv fn arrow_time(ty: arrow.DataType, values: arrow.PrimitiveView, row: u64, en
     }
 }
 
+// Only the load follows the physical width. Inference, arithmetic, result
+// cells and aggregation continue to use the declared SQL type.
+priv fn integer_lane(ty: Type, width: u64) -> Type fails { Error } {
+    let unsigned = unsigned_integer(ty)
+    match width {
+        1 => if unsigned { .UTinyInt } else { .TinyInt },
+        2 => if unsigned { .USmallInt } else { .SmallInt },
+        4 => if unsigned { .UInteger } else { .Integer },
+        8 => if unsigned { .UBigInt } else { .Int },
+        _ => fail .Invalid("Expected an Arrow integer width"),
+    }
+}
+
 priv fn arrow_integer(ty: Type, values: arrow.PrimitiveView, row: u64) -> Value fails { Error } {
-    match ty {
-        .TinyInt => .Int(values.i8_at(row).to_i64()),
-        .SmallInt => .Int(values.i16_at(row).to_i64()),
-        .Integer => .Int(values.i32_at(row).to_i64()),
-        .Int => .Int(values.i64_at(row)),
-        .UTinyInt => .Int(values.u8_at(row).to_i64()),
-        .USmallInt => .Int(values.u16_at(row).to_i64()),
-        .UInteger => .Int(values.u32_at(row).to_i64()),
-        .UBigInt => .UInt(values.u64_at(row)),
+    let word = match integer_lane(ty, values.byte_width())? {
+        .TinyInt => values.i8_at(row).to_i64(),
+        .SmallInt => values.i16_at(row).to_i64(),
+        .Integer => values.i32_at(row).to_i64(),
+        .Int | .UBigInt => values.i64_at(row),
+        .UTinyInt => values.u8_at(row).to_i64(),
+        .USmallInt => values.u16_at(row).to_i64(),
+        .UInteger => values.u32_at(row).to_i64(),
         _ => fail .Invalid("Expected an Arrow integer column"),
+    }
+    match ty {
+        .UBigInt => .UInt(word.to_u64()),
+        .HugeInt => .HugeInt(uint.I128.from_i64(word)),
+        .UHugeInt => .UHugeInt(uint.U128.from_u64(word.to_u64())),
+        _ => .Int(word),
     }
 }
 
@@ -381,6 +414,9 @@ priv fn arrow_value(ty: Type, precision: Option<u8>, array: arrow.Array, row: u6
         },
         .Dictionary(values) => arrow_value(ty, precision, values.values(), values.key_index(row), encoding, mut remaining, mode)?,
         .FixedSizeBinary(values) => {
+            if integral_type(ty) && values.view().byte_width() < 16 {
+                return arrow_integer(ty, values.view().primitive_view(), row)?
+            }
             if ty is .Decimal(scale) {
                 let d = compact_decimal(values.bytes_at(row), scale)?
                 check_decimal_precision(d, precision ?? fail .Invalid("Missing decimal precision"))?
@@ -527,21 +563,57 @@ priv fn read_arrow(data: [u8], names: [str] = []) -> Batch fails { Error } {
     move out
 }
 
-priv fn coefficient_width(values: [Value]) -> u64 {
+// Grow only when a new value exceeds the current width. Unsigned values
+// above i64.MAX fail all narrower fits and keep their full 64-bit pattern.
+priv fn compact_width(values: [Value], unsigned: bool, declared: u64) -> u64 {
     let width: u64 = 1
     for value in values {
-        let .Decimal(d) = value else { continue }
-        let n = d.coefficient().to_i64() ?? return 16
-        if width == 1 && !integer_fits(n, .TinyInt) { width = 2 }
-        if width == 2 && !integer_fits(n, .SmallInt) { width = 4 }
-        if width == 4 && !integer_fits(n, .Integer) { width = 8 }
+        let n = match value {
+            .Int(x) => x,
+            .UInt(x) => x.to_i64(),
+            .HugeInt(x) => x.to_i64() ?? return 16,
+            .UHugeInt(x) => (x.to_u64_checked() ?? return 16).to_i64(),
+            .Decimal(d) => d.coefficient().to_i64() ?? return 16,
+            .Null => continue,
+            _ => return declared,
+        }
+        if width == 1 && !integer_fits(n, if unsigned { .UTinyInt } else { .TinyInt }) { width = 2 }
+        if width == 2 && !integer_fits(n, if unsigned { .USmallInt } else { .SmallInt }) { width = 4 }
+        if width == 4 && !integer_fits(n, if unsigned { .UInteger } else { .Integer }) { width = 8 }
+        if width >= declared { return declared }
     }
     width
 }
 
-priv fn decimal_array(values: [Value], scale: u8, precision: u8, encoding: ArrowEncoding) -> arrow.Array fails { Error } {
-    let width = if encoding == .Native { coefficient_width(values) } else { 16 }
+priv fn compact_numbers(values: [Value], width: u64) -> arrow.Array fails { Error } {
     let bytes = Vec.with_capacity<u8>(values.len() * width)
+    let nulls = arrow.NullBuilder.with_capacity(values.len())
+    for value in values {
+        let word = match value {
+            .Int(x) => x.to_u64(),
+            .UInt(x) => x,
+            .HugeInt(x) => x.lo,
+            .UHugeInt(x) => x.low_u64(),
+            .Decimal(d) => d.coefficient().lo,
+            .Null => 0u64,
+            _ => fail .Invalid("Expected a compact numeric value"),
+        }
+        if value is .Null { nulls.append_null() } else { nulls.append_valid() }
+        bytes.items.push_le(word, width)
+    }
+    let buffer = arrow.Buffer.from_bytes(std.bytes.Bytes.from_vec(move bytes))
+    let array = arrow.FixedSizeBinaryArray.from_parts(
+        width.to_i32(), move buffer, nulls.finish(), 0, values.len()
+    ) catch { e => fail arrow_error(e) }
+    .FixedSizeBinary(move array)
+}
+
+priv fn decimal_array(values: [Value], scale: u8, precision: u8, encoding: ArrowEncoding) -> arrow.Array fails { Error } {
+    if encoding == .Native {
+        let width = compact_width(values, false, 16)
+        if width < 16 { return compact_numbers(values, width)? }
+    }
+    let bytes = Vec.with_capacity<u8>(values.len() * 16)
     let nulls = arrow.NullBuilder.with_capacity(values.len())
     for value in values {
         let (low, high): (u64, u64) = if value is .Decimal(d) {
@@ -551,20 +623,10 @@ priv fn decimal_array(values: [Value], scale: u8, precision: u8, encoding: Arrow
             nulls.append_null()
             (0, 0)
         }
-        if width == 16 {
-            bytes.push_u64_le(low)
-            bytes.push_u64_le(high)
-        } else {
-            bytes.items.push_le(low, width)
-        }
+        bytes.push_u64_le(low)
+        bytes.push_u64_le(high)
     }
     let buffer = arrow.Buffer.from_bytes(std.bytes.Bytes.from_vec(move bytes))
-    if width != 16 {
-        let array = arrow.FixedSizeBinaryArray.from_parts(
-            width.to_i32(), move buffer, nulls.finish(), 0, values.len()
-        ) catch { e => fail arrow_error(e) }
-        return .FixedSizeBinary(move array)
-    }
     let ty = arrow.DataType.Decimal128 { precision, scale: scale.to_i8() }
     let array = arrow.PrimitiveArray.from_parts(
         move ty, move buffer, nulls.finish(), 0, values.len()
@@ -619,6 +681,17 @@ priv fn integer_array<T: arrow.Primitive + std.Storable>(values: [Value], narrow
 
 priv fn arrow_array(column: Column, encoding: ArrowEncoding, mut padding: u64) -> arrow.Array fails { Error } {
     let n = column.values.len()
+    if encoding == .Native && integral_type(column.ty) {
+        let declared = integer_bits(column.ty)? / 8
+        // Both the schema message and the file footer carry the extension
+        // name and SQL type. Reserve 512 bytes before choosing a binary slot.
+        if ipc_padded(n * declared) > ipc_padded(n) + 512 {
+            let width = compact_width(column.values, unsigned_integer(column.ty), declared)
+            if ipc_padded(n * width) + 512 < ipc_padded(n * declared) {
+                return compact_numbers(column.values, width)?
+            }
+        }
+    }
     match column.ty {
         .Null => .Null(arrow.NullArray.new(n)),
         .Bool => {
@@ -787,13 +860,14 @@ priv fn arrow_column(column: Column, encoding: ArrowEncoding, mut padding: u64, 
         move dict
     } else { arrow_array(column, encoding, mut padding)? }
     let field = arrow.Field.new(column.name, array.data_type(), true)
-    if column.ty == .HugeInt { field.metadata.push(HUGEINT_EXTENSION.clone()) }
-    if column.ty == .UHugeInt { field.metadata.push(UHUGEINT_EXTENSION.clone()) }
+    let integer = integral_type(column.ty) && field.data_type is .FixedSizeBinary { byte_width } && byte_width < 16
+    if !integer && column.ty == .HugeInt { field.metadata.push(HUGEINT_EXTENSION.clone()) }
+    if !integer && column.ty == .UHugeInt { field.metadata.push(UHUGEINT_EXTENSION.clone()) }
     if column.ty == .Interval { field.metadata.push(INTERVAL_EXTENSION.clone()) }
     if column.ty == .NoCaseText { field.metadata.push(NOCASE_EXTENSION.clone()) }
     if column.ty == .Json { field.metadata.push(JSON_EXTENSION.clone()) }
-    if column.ty is .Decimal && field.data_type is .FixedSizeBinary {
-        field.metadata.push(DECIMAL_EXTENSION.clone())
+    if integer || (column.ty is .Decimal && field.data_type is .FixedSizeBinary) {
+        field.metadata.push(if integer { INTEGER_EXTENSION.clone() } else { DECIMAL_EXTENSION.clone() })
         field.metadata.push(arrow.MetadataEntry {
             key: "ARROW:extension:metadata", value: std.text.ascii_lower_str(sql_type_name(column.ty, column.precision)),
         })

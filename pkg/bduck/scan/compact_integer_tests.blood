@@ -1,0 +1,146 @@
+namespace bduck
+
+test "native integer slots preserve signed and unsigned limits, NULL, SQL type and interchange width" {
+    let cases: Vec<(Type, Value, Value, u64, arrow.DataType)> = [
+        (.SmallInt, .Int(-128), .Int(127), 1, .Int16),
+        (.Integer, .Int(-32768), .Int(32767), 2, .Int32),
+        (.Int, .Int(-2147483648), .Int(2147483647), 4, .Int64),
+        (.HugeInt, .HugeInt(uint.I128.from_i64(std.i64.MIN)), .HugeInt(uint.I128.from_i64(std.i64.MAX)),
+            8, .FixedSizeBinary { byte_width: 16 }),
+        (.USmallInt, .Int(0), .Int(255), 1, .UInt16),
+        (.UInteger, .Int(0), .Int(65535), 2, .UInt32),
+        (.UBigInt, .UInt(0), .UInt(4294967295), 4, .UInt64),
+        (.UHugeInt, .UHugeInt(uint.U128.ZERO), .UHugeInt(uint.U128.from_u64(std.u64.MAX)),
+            8, .FixedSizeBinary { byte_width: 16 }),
+    ]
+    for (ty, lo, hi, width, exported) in cases {
+        let cells = Vec.filled<Value>(1024, .Null)
+        cells[0] = lo.clone()
+        cells[1023] = hi.clone()
+        let source = Batch { rows: 1024, columns: [Column { name: "x", ty: ty.clone(), values: move cells }] }
+        let data = encode_arrow(source, .Native)?
+        let plain = encode_arrow(source, .Interchange)?
+        assert data.len() < plain.len()
+        let (layout, bytes) = inspect_arrow(data)?
+        let .Flat(flat) = layout else { assert false }
+        assert bytes == validate_batch(source)?
+        assert flat.schema().fields[0].metadata.contains(INTEGER_EXTENSION)
+        assert flat.fixed_size_binary_view(data, 0)?.byte_width() == width
+        let selected = load_stored(data, layout, ["x"], .Some([1023, 1, 0]))?
+        assert selected.columns[0].ty == ty
+        assert compare(selected.columns[0].values[0], hi)? == .Equal
+        assert selected.columns[0].values[1] is .Null
+        assert compare(selected.columns[0].values[2], lo)? == .Equal
+        let restored = load_stored(data, layout, [])?
+        check_vector_batch(restored, source)?
+        check_vector_batch(read_arrow(data)?, source)?
+        let record = restored.to_arrow()?
+        assert record.schema().fields[0].data_type == exported
+        assert !record.schema().fields[0].metadata.contains(INTEGER_EXTENSION)
+        let (original, _) = inspect_arrow(plain)?
+        check_vector_batch(load_stored(plain, original, [])?, source)?
+    }
+}
+
+test "nested and entirely null integer columns retain logical widths after native inspection" {
+    let ty = ListType.new(.Int)?
+    let values = Vec.filled<Value>(4096, .Int(-128))
+    values[42] = .Null
+    values[4095] = .Int(127)
+    let list = ListValue.new(ty, move values)?
+    let cells = Vec.filled<Value>(1024, .Null)
+    cells[0] = .List(move list)
+    let source = Batch { rows: 1024, columns: [
+        Column { name: "xs", ty: .List(move ty), values: move cells },
+        Column { name: "n", ty: .UBigInt, values: Vec.filled(1024, .Null) },
+    ] }
+    let data = encode_arrow(source, .Native)?
+    let (layout, bytes) = inspect_arrow(data)?
+    assert bytes == validate_batch(source)?
+    let .Nested { schema, .. } = layout else { assert false }
+    let .List { item } = schema.fields[0].data_type else { assert false }
+    assert item.view().metadata.contains(INTEGER_EXTENSION)
+    assert schema.fields[1].metadata.contains(INTEGER_EXTENSION)
+    check_vector_batch(load_stored(data, layout, [])?, source)?
+}
+
+test "native full-width outliers and tiny tables retain their ordinary carriers" {
+    for (ty, value) in [(Type.Int, Value.Int(std.i64.MIN)), (.UBigInt, .UInt(std.u64.MAX)),
+        (.HugeInt, .HugeInt(uint.I128.MIN)), (.UHugeInt, .UHugeInt(uint.U128.MAX))] {
+        let cells = Vec.filled<Value>(1024, .Null)
+        cells[1023] = value.clone()
+        let source = Batch { rows: 1024, columns: [Column { name: "x", ty: ty.clone(), values: move cells }] }
+        let data = encode_arrow(source, .Native)?
+        let (layout, _) = inspect_arrow(data)?
+        let .Flat(flat) = layout else { assert false }
+        assert !flat.schema().fields[0].metadata.contains(INTEGER_EXTENSION)
+        check_vector_batch(load_stored(data, layout, [])?, source)?
+    }
+    let tiny = Batch { rows: 1, columns: [Column { name: "x", ty: .Int, values: [.Int(1)] }] }
+    assert arrow_record(tiny, .Native)?.schema().fields[0].data_type == .Int64
+}
+
+test "compact integers require one canonical SQL type and a strictly narrower binary carrier" {
+    let field = arrow.Field.new("n", .FixedSizeBinary { byte_width: 2 }, true)
+    let name = INTEGER_EXTENSION.clone()
+    let params = arrow.MetadataEntry { key: "ARROW:extension:metadata", value: "bigint" }
+    let invalid: Vec<Vec<arrow.MetadataEntry>> = [
+        [name.clone()], [name.clone(), params.clone(), params.clone()], [name.clone(), name.clone(), params.clone()],
+        [name.clone(), DECIMAL_EXTENSION.clone(), params.clone()],
+    ]
+    for metadata in invalid {
+        field.metadata = metadata.clone()
+        assert (try arrow_field_type(field)) is .Err(.Invalid)
+    }
+    for spec in ["", "long", "BIGINT", "bigint.", "bigint123", "varchar", "decimal", "smallint", "utinyint"] {
+        field.metadata = [name.clone(), arrow.MetadataEntry { key: params.key.clone(), value: spec.clone() }]
+        assert (try arrow_field_type(field)) is .Err(.Invalid)
+    }
+    field.metadata = [move name, move params]
+    for ty in [arrow.DataType.Int8, .FixedSizeBinary { byte_width: 0 }, .FixedSizeBinary { byte_width: 3 },
+        .FixedSizeBinary { byte_width: 8 }, .FixedSizeBinary { byte_width: 16 }] {
+        field.data_type = ty.clone()
+        assert (try arrow_field_type(field)) is .Err(.Invalid)
+    }
+}
+
+test "narrowed primary probes, vectors and parallel grouping retain declared arithmetic after reopen" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let writer = Database.open("/narrow")?
+        let _ = writer.query("""
+            CREATE TABLE t(k BIGINT PRIMARY KEY, a INTEGER, b UINTEGER, c BIGINT);
+            INSERT INTO t SELECT 4095-i, i%256-128, i%256, CASE WHEN i%13=0 THEN NULL ELSE i END
+            FROM range(8192) r(i)
+            """)?
+        let db = Database.open("/narrow")?
+        let .Stored { layout: .Flat(flat), .. } = lookup_table(db, "t")?.data else { assert false }
+        for field in flat.schema().fields { assert field.metadata.contains(INTEGER_EXTENSION) }
+        let probe = "SELECT k,a,b,c FROM t WHERE k=?"
+        for n in [-4096i64, -257, -1, 0, 4095] {
+            let params = [Value.Int(n)]
+            assert stored_scan(db, probe, params)? is .Input(batch) && batch.rows == 1
+            check_vector_batch(db.query_params(probe, params)?, writer.query_params(probe, params)?)?
+        }
+        assert stored_scan(db, probe, [.Int(-4097)])? is .Input(empty) && empty.rows == 0
+        for sql in [
+            "SELECT sum(k+100000), min(a-1), max(b+1) FROM t WHERE k < 99",
+            "SELECT k%13, sum(k), min(a), max(b), count(*) FROM t GROUP BY 1 ORDER BY 1",
+        ] {
+            assert stored_scan(db, sql)? is .Projected
+            let expected = writer.query(sql)?
+            check_vector_batch(db.query(sql)?, expected)?
+            check_vector_batch(db.query_parallel(sql, [], 3)?, expected)?
+        }
+        let sql = "SELECT sum(c), count(c), max(k) FROM t WHERE a<0"
+        check_vector_batch(db.query_parallel(sql, [], 3)?, writer.query(sql)?)?
+        let _ = writer.query("UPDATE t SET k=9223372036854775807 WHERE k=-4096")?
+        db.refresh()?
+        assert db.query_params(probe, [.Int(std.i64.MAX)])?.rows == 1
+        db.checkpoint()?
+        let saved = Database.open("/narrow")?
+        let .Stored { layout: .Flat(layout), .. } = lookup_table(saved, "t")?.data else { assert false }
+        assert layout.schema().fields[0].data_type == .Int64
+        assert saved.query_params(probe, [.Int(-4096)])?.rows == 0
+        assert saved.query_params(probe, [.Int(std.i64.MAX)])?.rows == 1
+    }
+}

@@ -93,7 +93,6 @@ priv fn inspect_arrow(bytes: [u8]) -> (StoredLayout, u64) fails { Error } {
                     fail .Invalid("Invalid stored VARCHAR dictionary entries")
                 }
             },
-            // arrow_columns verified the 128-bit extensions and slot width.
             .Utf8 | .LargeUtf8 => {
                 native_field(field)?
                 if schema.columns[i].ty != .Json { continue }
@@ -107,6 +106,8 @@ priv fn inspect_arrow(bytes: [u8]) -> (StoredLayout, u64) fails { Error } {
             .Null | .Boolean | .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 |
                 .UInt32 | .UInt64 | .Float32 | .Float64 | .Binary => (),
             .FixedSizeBinary => {
+                // arrow_columns checked the tag and width. Only DECIMAL
+                // may exclude some of the slot's representable values.
                 let .Decimal(scale) = schema.columns[i].ty else { continue }
                 let precision = schema.columns[i].precision ?? fail .Invalid("Missing decimal precision")
                 let data = layout.fixed_size_binary_view(bytes, i) catch { e => fail arrow_error(e) }
@@ -204,13 +205,23 @@ priv fn flat_views(bytes: [u8], layout: arrow.BatchLayout, columns: [u64])
                 .Dictionary { data: move keys, words: move words }
             },
             .Utf8 | .LargeUtf8 | .Binary => .Binary(layout.binary_view(bytes, i) catch { e => fail arrow_error(e) }),
-            .FixedSizeBinary =>
+            .FixedSizeBinary if !field.metadata.contains(INTEGER_EXTENSION) =>
                 .Fixed(layout.fixed_size_binary_view(bytes, i) catch { e => fail arrow_error(e) }),
-            _ => .Primitive(layout.primitive_view(bytes, i) catch { e => fail arrow_error(e) }, temporal_encoding(field)),
+            _ => .Primitive(stored_primitive(layout, bytes, i)?, temporal_encoding(field)),
         }
         views.push(move data)
     }
     move views
+}
+
+// Projected reads and vector plans share the checked slots and validity
+// bitmap, including the integer extension's narrower physical lanes.
+priv fn stored_primitive(layout: arrow.BatchLayout, bytes: [u8], i: u64) -> arrow.PrimitiveView from { bytes } fails { Error } {
+    if layout.schema().fields[i].data_type is .FixedSizeBinary {
+        let fixed = layout.fixed_size_binary_view(bytes, i) catch { e => fail arrow_error(e) }
+        return fixed.primitive_view()
+    }
+    layout.primitive_view(bytes, i) catch { e => fail arrow_error(e) }
 }
 
 // The optional selection indexes physical rows in the original layout.

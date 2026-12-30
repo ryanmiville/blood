@@ -283,6 +283,8 @@ Each write checks the entire proposed table before publication. A violation reje
 The journal tags constrained tables, including those with defaults. Readers that predate constraints reject journals containing any tagged entry. Readers that recognize keys reject tables with a default or check they cannot decode. After dropping all constrained tables, run `CHECKPOINT` to remove their history before using an older reader.
 
 
+Native tables can store integer columns in narrower physical slots when the non-NULL values fit and the encoding saves space. The `bduck.integer` Arrow extension on FixedSizeBinary records the declared integer type. SQL and standard Arrow exports keep the original type and width. The reader accepts both native layouts. Older binaries reject files that use the extension.
+
 Native decimal columns store their signed coefficients in the smallest of 1, 2, 4 or 8 bytes that holds every non-null value. The `bduck.decimal` Arrow extension uses little-endian `FixedSizeBinary` slots and records the declared precision and scale as `decimal(p,s)` in the extension metadata. Wider coefficients use `Decimal128`. Readers without the extension reject tables with compact decimals. Arrow exports always use `Decimal128`.
 
 `db.begin(.ReadOnly)` and `BEGIN TRANSACTION READ ONLY` start a read-only transaction on the current snapshot, including an upstream checkpoint. The engine rejects changes to tables and Arrow registrations until commit or rollback. Read-only mode still allows file scans and exports through the supplied filesystem provider.
