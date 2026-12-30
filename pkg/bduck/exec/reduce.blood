@@ -1,0 +1,87 @@
+namespace bduck
+
+// Keep a single global group across every input vector. DISTINCT sets,
+// quantile samples and concatenated strings need storage that grows with
+// the input, so those plans still use the general grouping executor.
+priv struct GlobalGroup {
+    priv nodes: Vec<Expr>,
+    priv plan: GroupPlan,
+    priv grouped: Batch,
+    priv totals: DecimalTotals,
+    priv ordinary: Vec<u64>,
+    priv states: Vec<Accumulator>,
+    priv count: u64 = 0,
+}
+
+priv fn plan_global_group(nodes: [Expr], q: Query, params: [Value], schema: Batch) -> Option<GlobalGroup> fails { Error } {
+    if q.sources.len() != 1 || q.receiver.is_some() || q.group_all || !q.groups.is_empty() ||
+        q.qualify.is_some() || !q.order.is_empty() || !needs_grouping(nodes, q) || query_has_window(nodes, q) {
+        return .None
+    }
+    for item in q.items {
+        if nodes[item.id].kind == .Star { return .None }
+    }
+    let bound = nodes.to_vec()
+    if q.filter is .Some(id) {
+        bind_expr(mut bound, id, schema)?
+        let _ = infer(bound, id, schema, params)?
+    }
+    let plan = plan_groups(mut bound, q, schema, params)?
+    if plan.calls.is_empty() { return .None }
+    for agg in plan.aggregates {
+        if agg.distinct || agg.kind is .StringAgg | .Quantile { return .None }
+    }
+    let grouped = group_schema(bound, plan, schema, params)?
+    grouped.rows = 1
+    let totals = plan_decimal_totals(bound, plan, schema, params, 1)?
+    let decimal_outputs = Vec.filled(plan.aggregates.len(), false)
+    for reduction in totals.reductions {
+        for i in reduction.outputs { decimal_outputs[i] = true }
+    }
+    let ordinary: Vec<u64> = []
+    for i in 0..plan.aggregates.len() {
+        if !decimal_outputs[i] { ordinary.push(i) }
+    }
+    let states = Vec.filled(ordinary.len(), Accumulator {})
+    .Some(GlobalGroup {
+        nodes: move bound, plan: move plan, grouped: move grouped, totals: move totals,
+        ordinary: move ordinary, states: move states,
+    })
+}
+
+priv fn GlobalGroup.consume(mut group: GlobalGroup, q: Query, input: Batch, params: [Value]) fails { Error } {
+    let rows: Vec<u64> = if q.filter is .Some(id) { select_rows(group.nodes, id, input, params)? } else { [] }
+    let selection: Option<[u64]> = if q.filter.is_some() { .Some(rows.view_of()) } else { .None }
+    let n = if q.filter.is_some() { rows.len() } else { input.rows }
+    if n > std.i64.MAX.to_u64() - group.count { fail .Limit("COUNT exceeds BIGINT") }
+    group.count += n
+    update_decimal_totals(mut group.totals, group.nodes, input, params, [], selection)?
+    for i in 0..group.ordinary.len() {
+        let agg: view Aggregate = group.plan.aggregates[group.ordinary[i]]
+        if agg.kind == .Count && agg.arg.is_none() && agg.filter.is_none() {
+            group.states[i].count += n.to_i64()
+            continue
+        }
+        for pos in 0..n {
+            let row = if selection is .Some(ids) { ids[pos] } else { pos }
+            accumulate(mut group.states[i], agg, group.nodes, input, row, params)?
+        }
+    }
+}
+
+priv fn GlobalGroup.finish(move group: GlobalGroup, q: Query, params: [Value]) -> Batch fails { Error } {
+    finish_decimal_totals(group.totals, group.plan, mut group.grouped)?
+    for i in 0..group.ordinary.len() {
+        let index = group.ordinary[i]
+        group.grouped.columns[index].values.push(finish_aggregate(group.states[i], group.plan.aggregates[index])?)
+    }
+    project_groups(mut group.nodes, group.plan, q, move group.grouped, params)?
+}
+
+priv fn reduce_parquet(
+    nodes: [Expr], q: Query, params: [Value], file: ParquetPlan, read_group: (u64) -> Vec<parquet.Column> fails E,
+) -> Option<Batch> fails { Error, E } {
+    let .Some(group) = plan_global_group(nodes, q, params, file.schema)? else { return .None }
+    visit_parquet(file, read_group) { input => group.consume(q, input, params)? }?
+    .Some(group.finish(q, params)?)
+}

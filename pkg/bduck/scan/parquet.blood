@@ -259,6 +259,47 @@ priv fn read_local_group(file: ParquetPlan, fd: std.os.Fd, size: u64, rg: u64)
     }
 }
 
+// The decoder owns the row group. Only the current vector is expanded
+// into SQL values, with the same physical indices for every column.
+priv fn parquet_batch(file: ParquetPlan, cols: [parquet.Column], at: u64, n: u64) -> Batch fails { Error } {
+    let input = empty_like(file.schema)
+    input.rows = n
+    let remaining = check_batch_size(n, input.columns.len())?
+    for i in 0..cols.len() {
+        let temporal = file.meta.schema[file.indices[i] + 1].temporal
+        input.columns[i].values = Vec.with_capacity(n)
+        append_parquet(mut input.columns[i], cols[i], std.iter.range(at, at + n), temporal)?
+        if input.columns[i].ty == .Text {
+            for value in input.columns[i].values {
+                if value is .Text(s) {
+                    if s.len() > remaining { fail .Limit("Parquet exceeds the materialization limit") }
+                    remaining -= s.len()
+                }
+            }
+        }
+    }
+    input
+}
+
+// Global reductions and ordered limits inspect every matching row group
+// before returning an answer. The visitor borrows one decoded vector.
+priv fn visit_parquet(
+    file: ParquetPlan, read_group: (u64) -> Vec<parquet.Column> fails E, visit: (Batch) -> () fails E,
+) fails { Error, E } {
+    for rg in 0..file.meta.row_groups.len() {
+        let keep = parquet.row_group_can_match(file.meta, rg, file.preds) catch { e => fail Error.Invalid("Parquet: $e") }
+        if !keep { continue }
+        let rows = file.meta.row_groups[rg].num_rows.to_u64()
+        let columns = read_group(rg)?
+        let at: u64 = 0
+        while at < rows {
+            let n = std.num.min(rows - at, VECTOR_ROWS)
+            visit(parquet_batch(file, columns, at, n)?)?
+            at += n
+        }
+    }
+}
+
 priv fn scan_parquet_file(path: str, nodes: [Expr], q: Query, source: Source, params: [Value], options: Options)
     -> Scanned needs { std.sys.Fs } fails { Error } {
     let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { e => fail Error.Io("$e") }
@@ -269,6 +310,8 @@ priv fn scan_parquet_file(path: str, nodes: [Expr], q: Query, source: Source, pa
         let projected = vector_parquet(nodes, q, params, file) { rg => read_local_group(file, fd, size, rg)? }?
         if move projected is .Some(result) { return .Projected(move result) }
     }
+    let reduced = reduce_parquet(nodes, q, params, file) { rg => read_local_group(file, fd, size, rg)? }?
+    if move reduced is .Some(result) { return .Projected(move result) }
     let groups = file.matching_groups()?
     let schema = std.mem.replace(mut file.schema, Batch {})
     let batch = collect_parquet(file.meta, groups, file.indices, move schema) { rg => read_local_group(file, fd, size, rg)? }?

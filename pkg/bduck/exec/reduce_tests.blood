@@ -1,0 +1,95 @@
+namespace bduck
+
+priv fn reduction_file() -> Vec<u8> fails { parquet.Writer.Error } {
+    let writer = parquet.Writer.new([
+        parquet.Field { name: "amount", column_type: .Decimal64 { precision: 18, scale: 2 }, nullable: true },
+        parquet.Field { name: "units", column_type: .Int64 },
+        parquet.Field { name: "label", column_type: .String },
+    ])?
+    let bytes: Vec<u8> = []
+    let amounts = Vec.filled(2050, 1i64)
+    amounts[0] = 900719925474099300
+    let valid = Vec.filled(2050, true)
+    valid[2048] = false
+    writer.write_row_group([
+        parquet.Column { values: .Int64(move amounts), valid: .Some(move valid) },
+        parquet.Column { values: .Int64(Vec.filled(2050, 2i64)) },
+        parquet.Column { values: .String(Vec.filled(2050, "first")) },
+    ], mut bytes)?
+    writer.write_row_group([
+        parquet.Column { values: .Int64([-900719925474099300i64, 5, 6]), valid: .Some([true, true, false]) },
+        parquet.Column { values: .Int64([2, 3, 4]) },
+        parquet.Column { values: .String(["last", "final", "missing"]) },
+    ], mut bytes)?
+    writer.finish(mut bytes)?
+    bytes
+}
+
+test "streamed Parquet aggregates carry exact totals and filters across vectors and groups" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/orders.parquet", reduction_file()?)?
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE orders AS SELECT * FROM '/orders.parquet'")?
+        let result = db.query("SELECT sum(amount), avg(amount), count(*), count(amount) FROM '/orders.parquet'")?
+        assert result.columns[0].values[0].format() == "20.53"
+        assert result.columns[0].precision == .Some(38)
+        assert result.columns[1].values[0] is .Real(avg) && avg == 20.53 / 2051.0
+        assert result.columns[2].values[0] is .Int(2053)
+        assert result.columns[3].values[0] is .Int(2051)
+        for projection in [
+            "sum(amount * units), avg(amount * units), count(*) FILTER (amount IS NULL)",
+            "min(label), max(amount), count_if(units = 2), first(label), last(label)",
+            "sum(amount) FILTER (units = 3), bool_and(units >= 2), stddev_pop(units)",
+            "arg_min(label, amount), arg_max(label, amount), count(amount) + 1",
+        ] {
+            for bound in [1i64, 3i64, 4i64, 8i64] {
+                let params: Vec<Value> = [.Int(bound)]
+                let actual = db.query_params("SELECT $projection FROM read_parquet('/orders.parquet') WHERE units >= ?", params)?
+                let expected = db.query_params("SELECT $projection FROM orders WHERE units >= ?", params)?
+                check_vector_batch(actual, expected)?
+            }
+        }
+        let sql = "SELECT sum(a) AS s FROM '/orders.parquet' t(a, u, l) HAVING s > 100"
+        assert db.query(sql)?.rows == 0
+        assert (try db.query("SELECT sum(missing) FROM '/orders.parquet' WHERE units > 999")) is .Err(.Bind)
+        assert (try db.query("SELECT sum(amount) FROM '/orders.parquet' WHERE unknown_key > 9")) is .Err(.Bind)
+    }
+}
+
+test "unbounded Parquet reductions decline before reads and later group errors propagate once" {
+    let bytes = reduction_file()?
+    let file = plan_parquet(bytes, [], [])?
+    for item in ["sum(DISTINCT amount)", "median(amount)", "string_agg(label)", "row_number() OVER ()"] {
+        let p = Parser { tokens: tokenize("SELECT $item FROM read_parquet('orders.parquet')")? }
+        let id = parse_query(mut p)?
+        let reads: u64 = 0
+        let result = reduce_parquet(p.nodes, p.queries[id], [], file) { rg =>
+            reads += 1
+            parquet.read_row_group_slice(bytes, file.meta, rg, file.indices)?
+        }?
+        assert result.is_none() && reads == 0
+    }
+    let p = Parser { tokens: tokenize("SELECT sum(amount) FROM read_parquet('orders.parquet')")? }
+    let id = parse_query(mut p)?
+    let reads: u64 = 0
+    let result = try reduce_parquet(p.nodes, p.queries[id], [], file) { rg =>
+        reads += 1
+        if rg == 1 { fail Error.Io("second group") }
+        parquet.read_row_group_slice(bytes, file.meta, rg, file.indices) catch { e => fail Error.Invalid("$e") }
+    }
+    assert result is .Err(.Io)
+    assert reads == 2
+}
+
+test "streamed aggregate overflow in the last Parquet group reports an error" {
+    let writer = parquet.Writer.new([parquet.Field { name: "x", column_type: .Int64, nullable: true }])?
+    let data: Vec<u8> = []
+    writer.write_row_group([parquet.Column { values: .Int64([std.i64.MAX, 0]), valid: .Some([true, false]) }], mut data)?
+    writer.write_row_group([parquet.Column { values: .Int64([1]) }], mut data)?
+    writer.finish(mut data)?
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/overflow.parquet", data)?
+        let db = Database.memory()
+        assert (try db.query("SELECT sum(x) FROM '/overflow.parquet'")) is .Err(.Invalid)
+    }
+}

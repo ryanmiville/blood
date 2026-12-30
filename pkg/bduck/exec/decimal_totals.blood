@@ -74,12 +74,17 @@ priv struct DecimalReduction {
     priv outputs: Vec<u64> = [],
 }
 
+priv struct DecimalTotals {
+    priv terms: Vec<DecimalTerm>,
+    priv reductions: Vec<DecimalReduction>,
+    priv values: Vec<Option<decimal.Decimal>>,
+}
+
 /// SUM and AVG over the same decimal expression share one exact total and
 /// non-null count per group. Intermediate expressions live for one row only.
-priv fn decimal_totals(
-    nodes: [Expr], plan: GroupPlan, input: Batch, params: [Value], groups: [u64],
-    selection: Option<[u64]>, mut grouped: Batch,
-) fails { Error } {
+priv fn plan_decimal_totals(
+    nodes: [Expr], plan: GroupPlan, input: Batch, params: [Value], group_count: u64,
+) -> DecimalTotals fails { Error } {
     let terms: Vec<DecimalTerm> = []
     let reductions: Vec<DecimalReduction> = []
     for i in 0..plan.aggregates.len() {
@@ -92,28 +97,37 @@ priv fn decimal_totals(
             if reductions[j].slot == slot { break j }
         } else { reductions.len() }
         if result == reductions.len() {
-            reductions.push(DecimalReduction { slot, scale, sums: Vec.filled(grouped.rows, DecimalSum {}) })
+            reductions.push(DecimalReduction { slot, scale, sums: Vec.filled(group_count, DecimalSum {}) })
         }
         reductions[result].outputs.push(i)
     }
-    if reductions.is_empty() { return }
     let values = Vec.filled<Option<decimal.Decimal>>(terms.len(), .None)
+    DecimalTotals { terms: move terms, reductions: move reductions, values: move values }
+}
+
+priv fn update_decimal_totals(
+    mut totals: DecimalTotals, nodes: [Expr], input: Batch, params: [Value], groups: [u64], selection: Option<[u64]>,
+) fails { Error } {
+    if totals.reductions.is_empty() { return }
     let count = if selection is .Some(rows) { rows.len() } else { input.rows }
     for pos in 0..count {
         let row = if selection is .Some(rows) { rows[pos] } else { pos }
         let group: u64 = if groups.is_empty() { 0 } else { groups[pos] }
-        for i in 0..terms.len() {
-            values[i] = eval_decimal_term(terms[i], nodes, input, row, params, values)?
+        for i in 0..totals.terms.len() {
+            totals.values[i] = eval_decimal_term(totals.terms[i], nodes, input, row, params, totals.values)?
         }
-        for reduction in mut reductions {
-            let .Some(value) = values[reduction.slot] else { continue }
+        for reduction in mut totals.reductions {
+            let .Some(value) = totals.values[reduction.slot] else { continue }
             let previous = reduction.sums[group]
             let total = if previous.count == 0 { value }
                 else { decimal_operation("+", previous.total, value, reduction.scale)? }
             reduction.sums[group] = DecimalSum { count: previous.count + 1, total }
         }
     }
-    for reduction in reductions {
+}
+
+priv fn finish_decimal_totals(totals: DecimalTotals, plan: GroupPlan, mut grouped: Batch) fails { Error } {
+    for reduction in totals.reductions {
         for i in reduction.outputs {
             let column: Vec<Value> = Vec.with_capacity(grouped.rows)
             for sum in reduction.sums {

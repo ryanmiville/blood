@@ -86,7 +86,9 @@ The engine handles CTEs, joins, scalar and correlated subqueries, grouped reduct
 
 `EXPLAIN` shows the logical plan. Correlated aggregates require equality keys. Correlated queries with explicit grouping, ordering, limits, set operations or windows have restrictions. SQL coverage, type coercion and error behavior differ from upstream.
 
-SQL integers use signed 64-bit storage. Dates, times and timestamps use text. Arrow and Parquet imports reject timestamps with time zones or UTC adjustment. Fixed-point values have a 96-bit mantissa and scale up to 28. SQL declarations support precision up to 28. Imported wider decimal metadata and widened sum metadata do not increase arithmetic capacity. Overflow can therefore occur earlier than in upstream DuckDB.
+SQL integers use signed 64-bit storage. Integer `avg` accumulates a signed 128-bit total across batches and workers before converting to double. Integer `sum` can still overflow at 64 bits. Fixed-point values have a 96-bit mantissa and scale up to 28. SQL declarations support precision up to 28. Imported wider decimal metadata and widened sum metadata do not increase arithmetic capacity. Overflow can therefore occur earlier than in upstream DuckDB.
+
+Dates, times and timestamps use text. Clock extraction, truncation and differences use local time, without shifting the clock for a supplied offset. Arrow and Parquet imports reject timestamps with time zones or UTC adjustment. `regexp_replace` uses Blood's regex engine. Its syntax differs from DuckDB's in some cases. The translated pattern is limited to 4,096 bytes, with up to 64 captures and a 16 MiB output limit per replacement result.
 
 Eligible integer scans run in vectors. On native files the engine reads projected non-null integer columns directly from the Arrow snapshot for supported queries. A single-table scan can also use leading text comparisons in `WHERE` to skip rows before decoding projected columns. It evaluates the full condition on the remaining rows. `query_parallel` uses `std.tasks.Tasks` for supported sequence reductions. The regular session API runs serially. `Database.query_batches` delivers up to 2,048 rows per Arrow batch and stops when the consumer returns false. Simple unordered projections and filters on sequences and Parquet stream directly. Other plans materialize first.
 
@@ -98,7 +100,9 @@ Set `db.options.scratch` to an existing private directory before setting the fol
 | `join_rows` | Hash buckets, chains and match flags for large joins |
 | `group_rows` | Sorted row IDs and per-row markers for distinct reductions |
 
-Inputs and results stay resident. A single group's strings or quantile samples can still grow with the group. These settings do not impose a process memory limit.
+Local Parquet scans can compute global aggregates such as `sum`, `avg`, `count`, `min` and `max` across row groups. Eligible queries retain the footer, one projected row group, a vector of SQL values and the aggregate states. The scan can handle an expanded input larger than the batch limit. Grouping keys, aggregate `DISTINCT`, quantiles, string aggregation, windows and ordered results can require materialization.
+
+Spill operators keep their input and output batches resident. A single group's strings or quantile samples can still grow with the group. These settings do not impose a process memory limit.
 
 ## Embedding and verification
 
