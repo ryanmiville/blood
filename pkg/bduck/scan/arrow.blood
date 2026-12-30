@@ -66,6 +66,12 @@ priv const UHUGEINT_EXTENSION: arrow.MetadataEntry = arrow.MetadataEntry {
     key: "ARROW:extension:name", value: "bduck.uhugeint",
 }
 
+// A binary carrier keeps readers without this extension from silently
+// interpreting the coefficient as a SQL integer.
+priv const DECIMAL_EXTENSION: arrow.MetadataEntry = arrow.MetadataEntry {
+    key: "ARROW:extension:name", value: "bduck.decimal",
+}
+
 // Native dates and timestamps reserve ticks for infinity. Native clocks
 // store elapsed ticks since midnight because Arrow Time64 excludes 24:00:00.
 priv const TEMPORAL_EXTENSION: arrow.MetadataEntry = arrow.MetadataEntry {
@@ -83,17 +89,31 @@ priv fn arrow_field_type(field: arrow.Field) -> (Type, Option<u8>) fails { Error
     let hugeint: Option<Type> = if field.metadata.contains(HUGEINT_EXTENSION) { .Some(.HugeInt) }
         else if field.metadata.contains(UHUGEINT_EXTENSION) { .Some(.UHugeInt) } else { .None }
     let temporal = temporal_encoding(field) == .Native
-    if hugeint.is_some() || temporal {
+    let compact = field.metadata.contains(DECIMAL_EXTENSION)
+    if hugeint.is_some() || temporal || compact {
         let named = false
-        let parameters = false
+        let parameters: Option<view str> = .None
         for entry in field.metadata {
             if entry.key == HUGEINT_EXTENSION.key {
                 if named { fail .Invalid("Duplicate Arrow extension name for ${field.name}") }
                 named = true
             } else if entry.key == "ARROW:extension:metadata" {
-                if parameters || !entry.value.is_empty() { fail .Invalid("Invalid Arrow extension metadata for ${field.name}") }
-                parameters = true
+                if parameters.is_some() || (!compact && !entry.value.is_empty()) {
+                    fail .Invalid("Invalid Arrow extension metadata for ${field.name}")
+                }
+                parameters = .Some(entry.value)
             }
+        }
+        if compact {
+            let .FixedSizeBinary { byte_width } = field.data_type else { fail .Invalid("Expected binary decimal storage") }
+            if byte_width != 1 && byte_width != 2 && byte_width != 4 && byte_width != 8 {
+                fail .Invalid("Invalid decimal coefficient width")
+            }
+            let .Some(spec) = parameters else { fail .Invalid("Missing decimal precision and scale") }
+            if spec.len() > "decimal(38,38)".len() { fail .Invalid("Invalid decimal metadata") }
+            let (ty, precision) = local_decimal(spec) ?? fail .Invalid("Invalid decimal metadata")
+            if spec != std.text.ascii_lower_str(sql_type_name(ty, precision)) { fail .Invalid("Invalid decimal metadata") }
+            return (ty, precision)
         }
     }
     if temporal {
@@ -254,7 +274,20 @@ priv fn arrow_hugeint(ty: Type, bytes: [u8]) -> Value fails { Error } {
     .HugeInt(n)
 }
 
-priv fn arrow_value(ty: Type, array: arrow.Array, row: u64, encoding: ArrowEncoding, mut remaining: u64) -> Value fails { Error } {
+@inline
+priv fn compact_decimal(bytes: [u8], scale: u8) -> decimal.Decimal128 fails { Error } {
+    let coefficient = match bytes.len() {
+        1 => bytes[0].to_i8().to_i64(),
+        2 => std.bytes.load_i16_le(bytes, 0).to_i64(),
+        4 => std.bytes.load_i32_le(bytes, 0).to_i64(),
+        8 => std.bytes.load_i64_le(bytes, 0),
+        _ => fail .Invalid("Invalid decimal coefficient width"),
+    }
+    decimal.Decimal128.from_i64_scale(coefficient, scale) ?? fail .Invalid("Invalid decimal scale")
+}
+
+priv fn arrow_value(ty: Type, precision: Option<u8>, array: arrow.Array, row: u64, encoding: ArrowEncoding,
+    mut remaining: u64) -> Value fails { Error } {
     if array.is_null(row) { return .Null }
     match array {
         .Null => .Null,
@@ -269,8 +302,15 @@ priv fn arrow_value(ty: Type, array: arrow.Array, row: u64, encoding: ArrowEncod
             }
             .Text(move s)
         },
-        .Dictionary(values) => arrow_value(ty, values.values(), values.key_index(row), encoding, mut remaining)?,
-        .FixedSizeBinary(values) => arrow_hugeint(ty, values.bytes_at(row))?,
+        .Dictionary(values) => arrow_value(ty, precision, values.values(), values.key_index(row), encoding, mut remaining)?,
+        .FixedSizeBinary(values) => {
+            if ty is .Decimal(scale) {
+                let d = compact_decimal(values.bytes_at(row), scale)?
+                check_decimal_precision(d, precision ?? fail .Invalid("Missing decimal precision"))?
+                return .Decimal(d)
+            }
+            arrow_hugeint(ty, values.bytes_at(row))?
+        },
         .List | .FixedSizeList | .Struct => fail .Unsupported("nested Arrow column"),
     }
 }
@@ -290,9 +330,10 @@ priv fn append_arrow(mut out: Batch, batch: arrow.RecordBatch, mut remaining: u6
         let idx = if indices.is_empty() { i } else { indices[i] }
         let array = batch.column(idx)
         let ty = out.columns[i].ty
+        let precision = out.columns[i].precision
         let encoding = temporal_encoding(batch.schema().fields[idx])
         for row in 0..batch.num_rows() {
-            out.columns[i].values.push(arrow_value(ty, array, row, encoding, mut remaining)?)
+            out.columns[i].values.push(arrow_value(ty, precision, array, row, encoding, mut remaining)?)
         }
     }
 }
@@ -304,6 +345,8 @@ priv fn append_arrow(mut out: Batch, batch: arrow.RecordBatch, mut remaining: u6
 /// Standard Arrow dates and timestamps that collide with SQL infinity fail.
 /// Native bduck.temporal fields carry Date32 or Timestamp with SQL infinity
 /// sentinels, or Duration in microseconds or nanoseconds since midnight.
+/// A bduck.decimal extension carries signed little-endian coefficients
+/// in 1, 2, 4 or 8 bytes and decimal(p,s) as extension metadata.
 /// Value slots and expanded UTF-8 payloads together must fit within 512 MiB.
 pub fn Batch.from_arrow(batch: arrow.RecordBatch) -> Batch fails { Error } {
     let remaining = check_batch_size(batch.num_rows(), batch.num_columns())?
@@ -336,24 +379,47 @@ priv fn read_arrow(data: [u8], names: [str] = []) -> Batch fails { Error } {
     move out
 }
 
-priv fn decimal_array(values: [Value], scale: u8, precision: u8) -> arrow.Array fails { Error } {
-    let bytes = std.bytes.Bytes.with_capacity(values.len() * 16)
+priv fn coefficient_width(values: [Value]) -> u64 {
+    let width: u64 = 1
+    for value in values {
+        let .Decimal(d) = value else { continue }
+        let n = d.coefficient().to_i64() ?? return 16
+        if width == 1 && !integer_fits(n, .TinyInt) { width = 2 }
+        if width == 2 && !integer_fits(n, .SmallInt) { width = 4 }
+        if width == 4 && !integer_fits(n, .Integer) { width = 8 }
+    }
+    width
+}
+
+priv fn decimal_array(values: [Value], scale: u8, precision: u8, encoding: ArrowEncoding) -> arrow.Array fails { Error } {
+    let width = if encoding == .Native { coefficient_width(values) } else { 16 }
+    let bytes = Vec.with_capacity<u8>(values.len() * width)
     let nulls = arrow.NullBuilder.with_capacity(values.len())
     for value in values {
-        if value is .Decimal(d) {
-            let (low, high) = decimal_words(d)
+        let (low, high): (u64, u64) = if value is .Decimal(d) {
+            nulls.append_valid()
+            decimal_words(d)
+        } else {
+            nulls.append_null()
+            (0, 0)
+        }
+        if width == 16 {
             bytes.push_u64_le(low)
             bytes.push_u64_le(high)
-            nulls.append_valid()
         } else {
-            bytes.push_u64_le(0)
-            bytes.push_u64_le(0)
-            nulls.append_null()
+            bytes.items.push_le(low, width)
         }
+    }
+    let buffer = arrow.Buffer.from_bytes(std.bytes.Bytes.from_vec(move bytes))
+    if width != 16 {
+        let array = arrow.FixedSizeBinaryArray.from_parts(
+            width.to_i32(), move buffer, nulls.finish(), 0, values.len()
+        ) catch { e => fail arrow_error(e) }
+        return .FixedSizeBinary(move array)
     }
     let ty = arrow.DataType.Decimal128 { precision, scale: scale.to_i8() }
     let array = arrow.PrimitiveArray.from_parts(
-        move ty, arrow.Buffer.from_bytes(move bytes), nulls.finish(), 0, values.len()
+        move ty, move buffer, nulls.finish(), 0, values.len()
     ) catch { e => fail arrow_error(e) }
     .Primitive(move array)
 }
@@ -455,7 +521,7 @@ priv fn arrow_array(column: Column, encoding: ArrowEncoding) -> arrow.Array fail
             }
             builder.finish()
         },
-        .Decimal(scale) => decimal_array(column.values, scale, column.precision ?? decimal.Decimal128.MAX_PRECISION)?,
+        .Decimal(scale) => decimal_array(column.values, scale, column.precision ?? decimal.Decimal128.MAX_PRECISION, encoding)?,
         .Temporal(unit) => temporal_array(column.values, unit, encoding)?,
         .Text => {
             let builder = arrow.StringBuilder.with_capacity(n, 0)
@@ -473,6 +539,7 @@ priv fn arrow_array(column: Column, encoding: ArrowEncoding) -> arrow.Array fail
 
 /// Export columns in order, preserving nulls and row counts even for zero columns.
 /// FLOAT uses Float32. Each non-NaN cell must already fit exactly in f32.
+/// All decimal columns use Decimal128 with their declared precision and scale.
 /// HUGEINT and UHUGEINT use `bduck.hugeint` and `bduck.uhugeint` respectively
 /// on FixedSizeBinary(16), with little-endian two's-complement or unsigned
 /// values and no extension parameters.
@@ -491,6 +558,12 @@ priv fn arrow_record(batch: Batch, encoding: ArrowEncoding, gaps: [RowGap] = [],
         let field = arrow.Field.new(column.name, array.data_type(), true)
         if column.ty == .HugeInt { field.metadata.push(HUGEINT_EXTENSION.clone()) }
         if column.ty == .UHugeInt { field.metadata.push(UHUGEINT_EXTENSION.clone()) }
+        if column.ty is .Decimal && field.data_type is .FixedSizeBinary {
+            field.metadata.push(DECIMAL_EXTENSION.clone())
+            field.metadata.push(arrow.MetadataEntry {
+                key: "ARROW:extension:metadata", value: std.text.ascii_lower_str(sql_type_name(column.ty, column.precision)),
+            })
+        }
         if encoding == .Native && column.ty is .Temporal { field.metadata.push(TEMPORAL_EXTENSION.clone()) }
         fields.push(move field)
         arrays.push(move array)

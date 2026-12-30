@@ -13,13 +13,27 @@ priv fn inspect_arrow(bytes: [u8]) -> (arrow.BatchLayout, u64) fails { Error } {
     let reader = arrow.FileReader.new(bytes) catch { e => fail arrow_error(e) }
     if reader.num_batches() != 1 { fail .Invalid("Expected one Arrow record batch per table") }
     let layout = reader.read_batch_layout(bytes, 0) catch { e => fail arrow_error(e) }
-    let _ = check_table(arrow_columns(layout.schema(), 0)?)?
+    let schema = arrow_columns(layout.schema(), 0)?
+    let _ = check_table(schema)?
     let remaining = check_batch_size(layout.num_rows(), layout.num_columns())?
     for i in 0..layout.num_columns() {
         match layout.schema().fields[i].data_type {
             // arrow_columns verified the 128-bit extensions and slot width.
             .Null | .Boolean | .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 |
-                .UInt32 | .UInt64 | .Float32 | .Float64 | .Utf8 | .FixedSizeBinary => (),
+                .UInt32 | .UInt64 | .Float32 | .Float64 | .Utf8 => (),
+            .FixedSizeBinary => {
+                let .Decimal(scale) = schema.columns[i].ty else { continue }
+                let precision = schema.columns[i].precision ?? fail .Invalid("Missing decimal precision")
+                let data = layout.fixed_size_binary_view(bytes, i) catch { e => fail arrow_error(e) }
+                // The most negative signed coefficient has the largest
+                // magnitude. If it fits, so does every possible slot.
+                let minimum = std.i64.MIN >> (64 - 8 * data.byte_width().to_i64())
+                if decimal.Decimal128.from_i64(minimum).fits(precision) { continue }
+                for row in 0..data.len() {
+                    if !data.nulls().is_valid(row) { continue }
+                    check_decimal_precision(compact_decimal(data.bytes_at(row), scale)?, precision)?
+                }
+            },
             .Date32 | .Time64 | .Duration | .Timestamp => {
                 let values = layout.primitive_view(bytes, i) catch { e => fail arrow_error(e) }
                 let field: view arrow.Field = layout.schema().fields[i]
@@ -81,6 +95,14 @@ priv fn load_stored(bytes: [u8], layout: arrow.BatchLayout, names: [str], select
                 for pos in 0..out.rows {
                     let row = if selection is .Some(rows) { rows[pos] } else { pos }
                     values.push(if data.nulls().is_valid(row) { arrow_hugeint(ty, data.bytes_at(row))? } else { Value.Null })
+                }
+            },
+            .Decimal(scale) if field.data_type is .FixedSizeBinary => {
+                let data = layout.fixed_size_binary_view(bytes, i) catch { e => fail arrow_error(e) }
+                for pos in 0..out.rows {
+                    let row = if selection is .Some(rows) { rows[pos] } else { pos }
+                    if !data.nulls().is_valid(row) { values.push(.Null); continue }
+                    values.push(.Decimal(compact_decimal(data.bytes_at(row), scale)?))
                 }
             },
             .TinyInt | .SmallInt | .Integer | .Int | .UTinyInt | .USmallInt | .UInteger | .UBigInt |

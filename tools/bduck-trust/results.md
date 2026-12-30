@@ -97,6 +97,12 @@ SELECT k, count(*), sum(id) FROM numbers WHERE id >= 1000 GROUP BY k ORDER BY k;
 
 Both builds returned identical output. The profiler counted 179 allocations in the updated build, down from 203. Buffer copies increased from seven to nine. The vector planner binds a private copy of the expressions so unsupported plans can fall back to the original query. The updated release executable was 2,871,874 bytes.
 
+### Compact decimals on 30 December 2026 UTC
+
+At TPC-H scale factor 0.1, storing each decimal column in the narrowest signed slots that hold its coefficients reduced the native file from 142,482,689 to 105,661,289 bytes. That saves 25.8%. DuckDB stored the same input in 29,372,416 bytes. All 22 queries matched DuckDB on both bduck versions. Exporting the four decimal columns in `lineitem` to Arrow produced identical 38,437,794-byte files across the two builds.
+
+For a fresh CLI opening the native file and running `SELECT 1`, peak RSS fell from 139.3 to 104.3 MiB. Eight alternating runs per build with `blood profile --against` measured medians of 81.16 and 52.37 ms. The profiler flagged the timing as inconclusive because the host load was high. The comparison used the release build just before this change and its replacement, each with a database written in its own format. Older readers reject compact decimal fields.
+
 ## Streaming Parquet scans on 30 December 2026 UTC
 
 The [streaming revision](https://github.com/ryanmiville/blood/commit/32a11785a5123c23a3e95f258e3086ed6977a7e9) built a 3,468,386-byte CLI. The DuckDB 2.0.1 executable was 59,709,960 bytes. The two executables have different feature coverage. Both used one execution thread for the queries below on a Mac with 24 GiB of physical RAM. File generation ran separately in DuckDB.

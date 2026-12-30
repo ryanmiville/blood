@@ -1,0 +1,112 @@
+namespace bduck
+
+test "native decimal coefficients use the narrowest signed slots without changing Arrow exports" {
+    let limits: [(i64, i64); 4] = [
+        (-128, 127), (-32768, 32767), (-2147483648, 2147483647), (std.i64.MIN, std.i64.MAX),
+    ]
+    for i in 0..limits.len() {
+        let (low, high) = limits[i]
+        let a = decimal.Decimal128.from_i64_scale(low, 19)?
+        let b = decimal.Decimal128.from_i64_scale(high, 19)?
+        let source = Batch { rows: 3, columns: [
+            Column { name: "amount", ty: .Decimal(19), precision: .Some(19), values: [.Decimal(a), .Null, .Decimal(b)] },
+        ] }
+        let exported = source.to_arrow()?
+        let field = exported.schema().fields[0]
+        assert field.data_type == arrow.DataType.Decimal128 { precision: 19, scale: 19 }
+        assert field.metadata.is_empty()
+        let data = encode_arrow(source, .Native)?
+        let (layout, bytes) = inspect_arrow(data)?
+        assert bytes == validate_batch(source)?
+        assert layout.fixed_size_binary_view(data, 0)?.byte_width() == 1u64 << i
+        let selected = load_stored(data, layout, ["amount"], .Some([2, 1, 0]))?
+        assert selected.columns[0].ty == .Decimal(19)
+        assert selected.columns[0].precision == .Some(19)
+        assert selected.columns[0].values[0] is .Decimal(x) && x.exact_eq(b)
+        assert selected.columns[0].values[1] is .Null
+        assert selected.columns[0].values[2] is .Decimal(x) && x.exact_eq(a)
+        let imported = read_arrow(data)?
+        assert imported.columns[0].values[0] is .Decimal(x) && x.exact_eq(a)
+        assert imported.columns[0].values[1] is .Null
+        assert imported.columns[0].values[2] is .Decimal(x) && x.exact_eq(b)
+    }
+}
+
+test "native decimals widen on a committed update and retain full precision on refresh and checkpoint" {
+    provide { std.sys.MemFs } {
+        let writer = Database.open("/decimal")?
+        let _ = writer.query("CREATE TABLE t(n DECIMAL(38,2) UNIQUE); INSERT INTO t VALUES (1.27),(NULL)")?
+        let reader = Database.open("/decimal")?
+        writer.begin()?
+        assert (try writer.query("UPDATE t SET n = -1.29")) is .Err(.UniqueViolation)
+        writer.rollback()?
+        let _ = writer.query("BEGIN; UPDATE t SET n = -1.29 WHERE n IS NOT NULL; COMMIT")?
+        assert reader.query("SELECT n FROM t WHERE n IS NOT NULL")?.columns[0].values[0].format() == "1.27"
+        reader.refresh()?
+        assert reader.query("SELECT n FROM t WHERE n IS NOT NULL")?.columns[0].values[0].format() == "-1.29"
+        let reopened = Database.open("/decimal")?
+        let _ = reopened.query("INSERT INTO t VALUES ('92233720368547758.08'); CHECKPOINT")?
+        let saved = Database.open("/decimal")?
+        let result = saved.query("SELECT n FROM t ORDER BY n")?
+        assert result.columns[0].precision == .Some(38)
+        assert result.columns[0].ty == .Decimal(2)
+        assert result.columns[0].values[0].format() == "-1.29"
+        assert result.columns[0].values[1].format() == "92233720368547758.08"
+        assert result.columns[0].values[2] is .Null
+    }
+}
+
+test "native decimal inspection rejects invalid coefficients in valid slots before projection" {
+    for (width, precision, n) in [(1u64, 2u8, 100i64), (2, 4, -10000), (4, 9, 1000000000), (8, 18, std.i64.MIN)] {
+        let field = arrow.Field.new("n", .FixedSizeBinary { byte_width: width.to_i32() }, true)
+        field.metadata = [
+            DECIMAL_EXTENSION.clone(),
+            arrow.MetadataEntry { key: "ARROW:extension:metadata", value: "decimal($precision,0)" },
+        ]
+        for valid in [true, false] {
+            let raw: Vec<u8> = []
+            raw.items.push_le(1, width)
+            raw.items.push_le(n.to_u64(), width)
+            let validity = arrow.NullBuilder.new()
+            validity.append_valid()
+            if valid { validity.append_valid() } else { validity.append_null() }
+            let values = arrow.FixedSizeBinaryArray.from_parts(
+                width.to_i32(), arrow.Buffer.from_slice(raw), validity.finish(), 0, 2
+            )?
+            let record = arrow.RecordBatch.new(arrow.Schema.new([field.clone()]), [.FixedSizeBinary(move values)])?
+            let file = arrow.write_file(record.schema(), [record.clone()])?
+            if valid {
+                assert (try inspect_arrow(file)) is .Err(.Invalid)
+                assert (try Batch.from_arrow(record)) is .Err(.Invalid)
+            } else {
+                let (layout, _) = inspect_arrow(file)?
+                assert load_stored(file, layout, [])?.columns[0].values[1] is .Null
+                assert Batch.from_arrow(record)?.columns[0].values[1] is .Null
+            }
+        }
+    }
+}
+
+test "compact decimal metadata requires one exact type and a valid carrier even for empty tables" {
+    let field = arrow.Field.new("amount", .FixedSizeBinary { byte_width: 2 }, true)
+    let params = arrow.MetadataEntry { key: "ARROW:extension:metadata", value: "decimal(4,2)" }
+    let name = DECIMAL_EXTENSION.clone()
+    let invalid: Vec<Vec<arrow.MetadataEntry>> = [
+        [name.clone()], [name.clone(), params.clone(), params.clone()], [name.clone(), name.clone(), params.clone()],
+        [name.clone(), HUGEINT_EXTENSION.clone(), params.clone()],
+    ]
+    for metadata in invalid {
+        field.metadata = metadata.clone()
+        assert (try arrow_field_type(field)) is .Err(.Invalid)
+    }
+    for spec in ["", "decimal(0,0)", "decimal(4,5)", "decimal(39,0)", "decimal(01,0)", "decimal(1,0)extra"] {
+        field.metadata = [name.clone(), arrow.MetadataEntry { key: params.key.clone(), value: spec.clone() }]
+        assert (try arrow_field_type(field)) is .Err(.Invalid)
+    }
+    field.metadata = [move name, move params]
+    for ty in [arrow.DataType.Int8, .FixedSizeBinary { byte_width: 0 }, .FixedSizeBinary { byte_width: 3 },
+        .FixedSizeBinary { byte_width: 16 }] {
+        field.data_type = ty.clone()
+        assert (try arrow_field_type(field)) is .Err(.Invalid)
+    }
+}

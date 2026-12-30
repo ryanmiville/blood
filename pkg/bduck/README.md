@@ -86,7 +86,9 @@ With `BY NAME`, supply every target key column. Only supplied columns are visibl
 
 Each write checks the entire proposed table before publication. A violation rejects the statement and leaves earlier changes in place. Duplicate keys raise `Error.UniqueViolation` and missing required values raise `Error.NotNullViolation`. Open and refresh validate stored rows in new or changed constrained tables. Each key check sorts a temporary row permutation. There is no persistent index. `CREATE TABLE AS` copies data without constraints.
 
-The journal tags constrained tables, including those with defaults. Readers that predate constraints reject journals containing any tagged entry. Readers that recognize keys but predate defaults reject tables with a default. After dropping all constrained tables, run `CHECKPOINT` to remove their history before using an older reader. Unconstrained tables retain their existing format.
+The journal tags constrained tables, including those with defaults. Readers that predate constraints reject journals containing any tagged entry. Readers that recognize keys but predate defaults reject tables with a default. After dropping all constrained tables, run `CHECKPOINT` to remove their history before using an older reader.
+
+Native decimal columns store their signed coefficients in the smallest of 1, 2, 4 or 8 bytes that holds every non-null value. The `bduck.decimal` Arrow extension uses little-endian `FixedSizeBinary` slots and records the declared precision and scale as `decimal(p,s)` in the extension metadata. Wider coefficients use `Decimal128`. Readers without the extension reject tables with compact decimals. Arrow exports always use `Decimal128`.
 
 `db.begin(.ReadOnly)` and `BEGIN TRANSACTION READ ONLY` start a read-only transaction on the current snapshot, including an upstream checkpoint. The engine rejects changes to tables and Arrow registrations until commit or rollback. Read-only mode still allows file scans and exports through the supplied filesystem provider.
 
