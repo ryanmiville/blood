@@ -332,3 +332,112 @@ test "local names, constants and ambiguous columns are not lifted into an outer 
         assert invalid is .Err(.Bind(_))
     }
 }
+
+test "mixed filters combine string captures with NULL tests and outer-only predicates" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            WITH s(v) AS (VALUES ('a'),('b'),(NULL))
+            SELECT (SELECT v FROM s WHERE v=o.v OR (v='b' AND o.v IS NULL)),
+                   EXISTS(SELECT * FROM s WHERE o.v='b'),
+                   EXISTS(SELECT NULL, o.v, CAST('bad' AS INT)),
+                   (SELECT v FROM s WHERE o.v='missing') IS NULL
+            FROM s o ORDER BY o.v NULLS LAST
+            """)?
+        assert b.rows == 3
+        assert b.columns[0].values[0] is .Text("a")
+        assert b.columns[0].values[1] is .Text("b")
+        assert b.columns[0].values[2] is .Text("b")
+        for i in 0..3 {
+            assert b.columns[1].values[i] is .Bool(v) && v == (i == 1)
+            assert b.columns[2].values[i] is .Bool(true)
+            assert b.columns[3].values[i] is .Bool(true)
+        }
+    }
+}
+
+test "mixed aggregate projections preserve group cardinality and per-row captures" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            WITH s(k,v) AS (VALUES ('a',1),('a',2),('b',NULL))
+            SELECT (SELECT o.x+o.y+sum(v) FROM s WHERE s.k=o.k),
+                   (SELECT sum(o.x+v) FROM s WHERE s.k=o.k),
+                   (SELECT count(*) FROM s WHERE s.k=o.k AND (v>o.x OR v IS NULL)),
+                   (SELECT count(v) FROM s WHERE s.k=o.k GROUP BY o.x),
+                   EXISTS(SELECT count(*) FROM s WHERE s.k=o.k),
+                   EXISTS(SELECT count(*) FROM s WHERE s.k=o.k GROUP BY o.x)
+            FROM (VALUES ('a',1,9),('b',3,4),('c',5,6)) o(k,x,y) ORDER BY k
+            """)?
+        assert b.rows == 3
+        assert b.columns[0].values[0].format() == "13"
+        assert b.columns[1].values[0].format() == "5"
+        for i in 1..3 {
+            assert b.columns[0].values[i] is .Null
+            assert b.columns[1].values[i] is .Null
+        }
+        assert b.columns[2].values[0] is .Int(1)
+        assert b.columns[2].values[1] is .Int(1)
+        assert b.columns[2].values[2] is .Int(0)
+        assert b.columns[3].values[0] is .Int(2)
+        assert b.columns[3].values[1] is .Int(0)
+        assert b.columns[3].values[2] is .Null
+        for i in 0..3 {
+            assert b.columns[4].values[i] is .Bool(true)
+            assert b.columns[5].values[i] is .Bool(v) && v == (i < 2)
+        }
+        let grouped = db.query("""
+            SELECT (SELECT count(*) FROM range(3) s(i) GROUP BY o.i),
+                   (SELECT count(*) FROM range(0) s(i) GROUP BY o.i)
+            FROM range(1) o(i)
+            """)?
+        assert grouped.columns[0].values[0] is .Int(3)
+        assert grouped.columns[1].values[0] is .Null
+    }
+}
+
+test "nested probes capture a grandparent while resolving shadowed local names" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            WITH s(i) AS (VALUES (1),(2),(3),(NULL))
+            SELECT (SELECT i FROM s b WHERE i=(SELECT sum(i) FROM s b WHERE b.i>a.i)),
+                   (SELECT CASE WHEN (SELECT count(*) FROM s b WHERE b.i>a.i)=0 THEN 1 ELSE 0 END)
+            FROM s a ORDER BY i NULLS LAST
+            """)?
+        assert b.rows == 4
+        assert b.columns[0].values[0] is .Null
+        assert b.columns[0].values[1] is .Int(3)
+        for i in 2..4 { assert b.columns[0].values[i] is .Null }
+        for i in 0..4 {
+            assert b.columns[1].values[i] is .Int(n) && n == (if i < 2 { 0 } else { 1 })
+        }
+        let lifted = db.query("""
+            WITH s(i) AS (VALUES (1),(2))
+            SELECT EXISTS(SELECT i+min(a.i) FROM s WHERE i=1),
+                   EXISTS(SELECT i+min(a.i) FROM s WHERE i=3) FROM s a
+            """)?
+        assert lifted.rows == 1
+        assert lifted.columns[0].values[0] is .Bool(true)
+        assert lifted.columns[1].values[0] is .Bool(false)
+    }
+}
+
+test "deferred scalar results enforce DISTINCT and cardinality and validate empty inputs" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("SELECT (SELECT DISTINCT o.x FROM range(3)) FROM (VALUES (NULL::DECIMAL(5,2)),(1.25)) o(x)")?
+        assert b.columns[0].ty == .Decimal(2)
+        assert b.columns[0].precision == .Some(5)
+        assert b.columns[0].values[0] is .Null
+        assert b.columns[0].values[1].format() == "1.25"
+        let many = try db.query("SELECT (SELECT o.x FROM range(2)) FROM range(1) o(x)")
+        assert many is .Err(.Invalid(_))
+        let bad = try db.query("SELECT EXISTS (SELECT NULL, o.missing FROM range(0)) FROM range(0) o(x)")
+        assert bad is .Err(.Bind(_))
+        let bare = try db.query("SELECT (SELECT i+sum(i)+o.x FROM range(3) s(i)) FROM range(1) o(x)")
+        assert bare is .Err(.Bind(_))
+        let groups = try db.query("SELECT (SELECT count(*) FROM range(3) s(i) WHERE i>o.x GROUP BY i) FROM range(1) o(x)")
+        assert groups is .Err(.Unsupported(_))
+    }
+}

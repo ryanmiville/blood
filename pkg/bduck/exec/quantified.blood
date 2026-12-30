@@ -1,7 +1,6 @@
 namespace bduck
 
-priv fn capture_column(mut nodes: Vec<Expr>, id: u64, input: Batch, scope: OuterCapture) -> u64 fails { Error } {
-    if find_column(input, nodes[id].qualifier, nodes[id].name)? is .Some(slot) { return slot }
+priv fn capture_operand(mut nodes: Vec<Expr>, id: u64, input: Batch, scope: OuterCapture) -> u64 {
     let slot = input.columns.len() + nodes[scope.node].args.len() - scope.start
     let outer = nodes[id].clone()
     let index = nodes.len()
@@ -10,35 +9,61 @@ priv fn capture_column(mut nodes: Vec<Expr>, id: u64, input: Batch, scope: Outer
     slot
 }
 
-priv fn captures_outer_columns(mut nodes: Vec<Expr>, q: Query, receiver: Subquery, input: Batch, terms: [u64])
-    -> bool fails { Error } {
-    if q.items.len() != 1 || has_window(nodes, q.items[0].id) { return false }
-    let scope = OuterCapture { node: receiver.node, start: nodes[receiver.node].args.len() }
-    let value = q.items[0].id
-    bind_expr(mut nodes, value, input, .Some(scope))?
-    for id in terms {
-        if has_window(nodes, id) || aggregate_call(nodes, id) { fail .Bind("Unexpected window or aggregate in subquery filter") }
-        bind_expr(mut nodes, id, input, .Some(scope))?
+// For a single probe all captured values are constants. Group binding
+// still rejects a bare inner column and shares repeated aggregate calls.
+// Preserve each original call until the outer schema is available.
+priv fn bind_probe_groups(mut nodes: Vec<Expr>, mut projection: CorrelatedProjection, width: u64, captures: u64)
+    fails { Error } {
+    let plan = GroupPlan { keys: [], items: [] }
+    for i in 0..captures {
+        plan.keys.push(nodes.len())
+        nodes.push(Expr { kind: .Column, args: [width + i] })
     }
-    nodes[receiver.node].args.len() > scope.start
+    for item in projection.items { group_slots(mut plan, nodes, item.id)? }
+    for id in plan.calls {
+        let call = nodes[id].clone()
+        projection.calls.push(nodes.len())
+        nodes.push(move call)
+    }
+    plan.slots.for_each { site, slot =>
+        if slot >= captures { nodes[site] = Expr { kind: .Column, args: [width + slot] } }
+    }
 }
 
-priv fn comparison_schema(probe: Probe, nodes: [Expr], expr: Expr, input: Batch, params: [Value])
-    -> (Batch, Type) fails { Error } {
-    let .Some(plan) = probe.projection else { return (Batch {}, probe.table.columns[0].ty) }
-    let schema = empty_like(probe.table)
-    for i in 1 + probe.conditions.len()..expr.args.len() {
+priv struct Probe.Bound {
+    priv context: Batch = Batch {},
+    priv aggregates: Vec<Aggregate> = [],
+    priv ty: Type = .Bool,
+    priv precision: Option<u8> = .None,
+}
+
+priv fn probe_schema(probe: Probe, nodes: [Expr], expr: Expr, input: Batch, params: [Value])
+    -> Probe.Bound fails { Error } {
+    let .Some(plan) = probe.projection else {
+        if probe.kind == .Exists { return Probe.Bound {} }
+        let column: view Column = probe.table.columns[0]
+        return Probe.Bound { ty: column.ty, precision: column.precision }
+    }
+    let bound = Probe.Bound { context: empty_like(probe.table) }
+    let first: u64 = if comparison_subquery(probe.kind) { 1 } else { 0 }
+    for i in first + probe.conditions.len()..expr.args.len() {
         let (ty, precision) = infer_info(nodes, expr.args[i], input, params)?
-        schema.columns.push(Column { name: "", ty, precision })
+        bound.context.columns.push(Column { name: "", ty, precision })
     }
-    if plan.filter is .Some(id) { let _ = infer(nodes, id, schema, params)? }
-    let ty = infer(nodes, plan.value, schema, params)?
-    (move schema, ty)
-}
-
-priv fn projected_candidate(plan: CorrelatedProjection, nodes: [Expr], table: Batch, row: u64,
-    mut context: Batch, params: [Value]) -> Option<Value> fails { Error } {
-    for i in 0..table.columns.len() { context.columns[i].values[0] = table.columns[i].values[row].clone() }
-    if plan.filter is .Some(id) && !truth(eval(nodes, id, context, 0, params)?)? { return .None }
-    .Some(eval(nodes, plan.value, context, 0, params)?)
+    if plan.filter is .Some(id) { let _ = infer(nodes, id, bound.context, params)? }
+    for id in plan.calls {
+        let agg = plan_aggregate(nodes, id, bound.context, params)?
+        if !agg.order.is_empty() { fail .Unsupported("Ordered aggregate with a residual correlation") }
+        if agg.kind == .Avg && agg.source is .Decimal {
+            agg.avg_via_sum = decimal_average_uses_sum(nodes, GroupPlan { keys: [], items: [] }, agg)
+        }
+        bound.context.columns.push(Column { name: "", ty: agg.ty, precision: agg.precision })
+        bound.aggregates.push(move agg)
+    }
+    for item in plan.items {
+        let (ty, precision) = infer_info(nodes, item.id, bound.context, params)?
+        bound.ty = ty
+        bound.precision = precision
+    }
+    bound
 }

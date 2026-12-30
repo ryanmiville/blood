@@ -333,11 +333,12 @@ priv fn call_info(nodes: [Expr], expr: Expr, input: Batch, params: [Value]) -> (
         args.push(ty)
     }
     if expr.probe is .Some(probe) {
+        let bound = probe_schema(probe.view(), nodes, expr, input, params)?
         if comparison_subquery(probe.view().kind) {
-            let (_, ty) = comparison_schema(probe.view(), nodes, expr, input, params)?
-            check_member_types(nodes[expr.args[0]], args[0], ty)?
+            check_member_types(nodes[expr.args[0]], args[0], bound.ty)?
         }
-        return (probe.view().ty, .None)
+        if probe.view().kind == .Scalar { return (bound.ty, bound.precision) }
+        return (.Bool, .None)
     }
     if expr.members is .Some(members) {
         check_member_types(nodes[expr.args[0]], args[0], members.view().column.ty)?
@@ -569,10 +570,18 @@ priv fn binary_value(op: str, a: Value, b: Value) -> Value fails { Error } {
 /// The parser bounds tree height. In a bound column the argument is a physical
 /// slot, so repeated binding must stop before traversing its argument list.
 priv fn bind_expr(mut nodes: Vec<Expr>, id: u64, input: Batch, capture: Option<OuterCapture> = .None) fails { Error } {
+    // A reduction whose operands all belong to an enclosing scope must
+    // participate in that scope's grouping, even inside an EXISTS list.
+    if capture is .Some(scope) && nodes[id].kind == .Call && is_aggregate(nodes[id].name)
+        && references_column(nodes, id) && outer_operand(nodes, id, input)? {
+        let slot = capture_operand(mut nodes, id, input, scope)
+        nodes[id] = Expr { kind: .Column, args: [slot] }
+        return
+    }
     if nodes[id].kind == .Column {
         if nodes[id].args.is_empty() {
             let slot = if capture is .Some(scope) {
-                capture_column(mut nodes, id, input, scope)?
+                find_column(input, nodes[id].qualifier, nodes[id].name)? ?? capture_operand(mut nodes, id, input, scope)
             } else { resolve_column(input, nodes[id])? }
             nodes[id].args.push(slot)
         }
