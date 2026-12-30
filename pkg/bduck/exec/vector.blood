@@ -498,6 +498,8 @@ priv struct IntGroups {
     priv index: Map<i64, u64> = Map.new(),
     priv counts: Vec<i64> = [],
     priv null_id: Option<u64> = .None,
+    priv state_bytes: u64 = 0,
+    priv remaining: u64 = MAX_MATERIALIZED_BYTES,
 }
 
 priv fn IntGroups.intern(mut groups: IntGroups, key: i64) -> u64 {
@@ -526,11 +528,21 @@ priv fn IntGroups.key(groups: IntGroups, id: u64) -> Option<i64> {
     .Some(groups.index.keys_view()[id])
 }
 
-priv fn index_vector(mut groups: IntGroups, keys: IntVector, mut ids: Vec<u64>) {
+priv fn index_vector(mut groups: IntGroups, keys: IntVector, mut ids: Vec<u64>) fails { Error } {
+    let start = groups.counts.len()
     for i in 0..keys.values.len() {
         let id = if vector_present(keys, i) { groups.intern(keys.values[i]) } else { groups.intern_null() }
         groups.counts[id] += 1
         ids[i] = id
+    }
+    // Checkpoint scans replace a streaming GroupedScan. Keep its original
+    // state and encoded key budget before allocating aggregate arrays.
+    if groups.state_bytes != 0 {
+        let width = groups.state_bytes
+        for i in start..groups.counts.len() {
+            let value = if groups.key(i) is .Some(n) { Value.Int(n) } else { Value.Null }
+            charge_group(mut groups.remaining, width + key(value).len())?
+        }
     }
 }
 
@@ -594,7 +606,7 @@ priv fn vector_value(value: i64, ty: Type) -> Value fails { Error } {
 priv fn consume_vector(mut plan: IntPlan, mut groups: IntGroups, mut batch: IntBatch, n: u64) fails { Error } {
     if plan.key is .Some(program) {
         let keys = evaluate_vector(program, batch.input, batch.masks, n, mut batch.left)?
-        index_vector(mut groups, keys, mut batch.groups)
+        index_vector(mut groups, keys, mut batch.groups)?
         plan.result.rows = groups.counts.len()
     } else if plan.grouped {
         for i in 0..n { batch.groups[i] = 0 }
@@ -805,6 +817,11 @@ priv fn scan_partitions(move plan: IntPlan, source: VectorSource, units: u64, th
             else { partition_range(units, workers, worker) }
         try read_partition(plan.clone(), source, offset, count)
     }
+    merge_partitions(move plan, move results)?
+}
+
+priv fn merge_partitions(move plan: IntPlan, move results: Vec<std.Result<IntPartition, Error>>)
+    -> IntPartition fails { Error } {
     let groups = initial_groups(mut plan)
     for result in move results {
         match move result {
@@ -849,7 +866,10 @@ pub fn query_parallel(sql: str, params: [Value], threads: u64) -> Batch needs { 
 }
 
 /// Run one SELECT over a sequence, a flat native table in a journal snapshot,
-/// a local Parquet file or a temporary Parquet view. Native tables support
+/// a local Parquet file, a temporary Parquet view, or an integer aggregate
+/// over read_duckdb. Checkpoint workers share the locked input and process
+/// contiguous ranges of row groups, applying deletes before WHERE.
+/// Native tables support
 /// multiple group keys, counts, sums and averages of up to 64-bit integers,
 /// unfiltered DECIMAL sums and averages, and integer, boolean or DECIMAL
 /// extrema. Workers borrow the same checked Arrow views, including text
@@ -888,7 +908,9 @@ priv fn parallel_select(db: Option<view Database>, sql: str, params: [Value], th
         let source = VectorSource.Sequence { start: seq.start, step: seq.step }
         finish_partition(scan_partitions(move plan, source, seq.count, threads)?)?
     } else if db is .Some(session) {
-        if parallel_stored(session, p.nodes, q, params, threads)? is .Some(batch) {
+        if q.sources[0].function && q.sources[0].name == "read_duckdb" {
+            parallel_checkpoint(p.nodes, q, params, options, threads)?
+        } else if parallel_stored(session, p.nodes, q, params, threads)? is .Some(batch) {
             move batch
         } else {
             finish_partition(parallel_parquet(session, p.nodes, q, params, threads)?)?
@@ -1019,14 +1041,17 @@ priv fn plan_parquet_vectors(nodes: [Expr], q: Query, params: [Value], scan: Par
     let .Some(plan) = plan_vectors(nodes, q, scan.schema, params, projection)? else { return .None }
     // A scan without projected data may use footer counts only. Do not
     // evaluate constant expressions once per untrusted metadata row.
-    if projection.is_empty() {
-        if !plan.grouped || plan.key.is_some() || !plan.predicates.is_empty() { return .None }
-        for output in plan.outputs {
-            let .Some(agg) = output.aggregate else { return .None }
-            if agg.kind != .Count || agg.arg.is_some() { return .None }
-        }
-    }
+    if projection.is_empty() && !counts_only(plan) { return .None }
     .Some((move plan, move projection))
+}
+
+priv fn counts_only(plan: IntPlan) -> bool {
+    if !plan.grouped || plan.key.is_some() || !plan.predicates.is_empty() { return false }
+    for output in plan.outputs {
+        let .Some(agg) = output.aggregate else { return false }
+        if agg.kind != .Count || agg.arg.is_some() { return false }
+    }
+    true
 }
 
 priv fn vector_parquet(

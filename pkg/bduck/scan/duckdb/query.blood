@@ -15,9 +15,99 @@ priv fn checkpoint_input(table: StoredTable, scan: Scan, source: Source) -> (Bat
     (move input, move indices)
 }
 
+priv fn checkpoint_vectors(nodes: [Expr], q: Query, params: [Value], input: Batch, reduction: BoundReduction)
+    -> Option<IntPlan> {
+    if !supports_vector_scan(nodes, q) || vector_lanes(input.columns.len()) == 0 ||
+        reduction.plan.keys.len() > 1 { return .None }
+    let candidate = plan_vectors(nodes, q, input, params) ?? .None
+    let .Some(plan) = move candidate else { return .None }
+    if !plan.grouped || (input.columns.is_empty() && !counts_only(plan)) { return .None }
+    // A NULL comparison still evaluates a later AND operand. Compacting
+    // NULLs early is safe only if the following comparisons cannot fail.
+    for i in 1..plan.predicates.len() {
+        let predicate: view IntPredicate = plan.predicates[i]
+        if !predicate.left.ops.is_empty() ||
+            (predicate.comparison is .Some((right, _)) && !right.ops.is_empty()) { return .None }
+    }
+    .Some(move plan)
+}
+
+// Each row group arrives validated and compacted by the checkpoint reader.
+// Build a validity vector only when a NULL is encountered. The input lanes
+// are writable because predicate compaction moves surviving rows in place.
+priv fn consume_checkpoint_vectors(
+    input: Batch, mut batch: IntBatch, mut plan: IntPlan, mut groups: IntGroups,
+) fails { Error } {
+    if input.columns.is_empty() {
+        groups.counts[0] += input.rows.to_i64()
+        return
+    }
+    let lanes = vector_lanes(input.columns.len())
+    let at: u64 = 0
+    while at < input.rows {
+        let n = std.num.min(input.rows - at, lanes)
+        if batch.input.is_empty() || batch.input[0].len() < n { batch.input = vector_inputs(input.columns.len(), n) }
+        for slot in 0..input.columns.len() {
+            let values = input.columns[slot].values.view_of()[at..at + n]
+            let nullable = false
+            for i in 0..n {
+                if values[i] is .Int(x) { batch.input[slot][i] = x }
+                else {
+                    if !(values[i] is .Null) { fail .Invalid("Expected integer checkpoint column") }
+                    batch.input[slot][i] = 0
+                    nullable = true
+                }
+            }
+            if nullable {
+                if batch.masks.is_empty() { batch.masks = Vec.filled(input.columns.len(), []) }
+                batch.masks[slot].clear()
+                for value in values { batch.masks[slot].push(!(value is .Null)) }
+            } else if !batch.masks.is_empty() { batch.masks[slot].clear() }
+        }
+        run_vector(mut plan, mut groups, mut batch, n)?
+        at += n
+    }
+}
+
+priv struct CheckpointVectors {
+    priv bytes: [u8],
+    priv table: view StoredTable,
+    priv input: view Batch,
+    priv indices: [u64],
+    priv directory: [u8],
+    priv width: u64,
+}
+
+priv fn checkpoint_partition(
+    mut db: Checkpoint, source: CheckpointVectors, range: CheckpointRange, move plan: IntPlan, budget: u64,
+) -> IntPartition fails { Error } {
+    let groups = initial_groups(mut plan)
+    groups.state_bytes = source.width
+    groups.remaining = budget
+    let batch = IntBatch { input: [] }
+    let input = empty_like(source.input)
+    let remaining: u64 = 0
+    let _ = read_checkpoint_range(mut db, source.bytes, source.table, source.indices, mut input,
+        mut remaining, .Stream, source.directory, range) { rows =>
+        consume_checkpoint_vectors(rows, mut batch, mut plan, mut groups)?
+        true
+    }?
+    IntPartition { plan: move plan, groups: move groups }
+}
+
 priv fn query_checkpoint_table(
     bytes: [u8], relation: str, scan: Scan, nodes: [Expr], q: Query, source: Source, params: [Value], options: Options,
 ) -> Scanned fails { Error } {
+    execute_checkpoint(bytes, relation, scan, nodes, q, source, params, options, false) {
+        mut db, vectors, range, move plan, budget =>
+        checkpoint_partition(mut db, vectors, range, move plan, budget)?
+    }?
+}
+
+priv fn execute_checkpoint(
+    bytes: [u8], relation: str, scan: Scan, nodes: [Expr], q: Query, source: Source, params: [Value], options: Options,
+    vectors_only: bool, run: (mut Checkpoint, CheckpointVectors, CheckpointRange, move IntPlan, u64) -> IntPartition fails E,
+) -> Scanned fails { Error, E } {
     let db = decode_checkpoint(bytes)?
     let table = checkpoint_relation(mut db, bytes, relation)?
     if q.sources.len() == 1 && allow_vectors(q, options) && needs_grouping(nodes, q) {
@@ -25,6 +115,14 @@ priv fn query_checkpoint_table(
         let candidate = prepare_reduction(nodes, q, params, input, options.group_rows == 0)?
         if move candidate is .Some(reduction) {
             let groups = group_scan(reduction.bound, reduction.plan, input, params)?
+            if checkpoint_vectors(nodes, q, params, input, reduction) is .Some(plan) {
+                let (directory, range) = checkpoint_directory(mut db, bytes, table)?
+                let vectors = CheckpointVectors {
+                    bytes, table, input, indices, directory, width: group_state_bytes(groups, reduction.plan.keys.len()),
+                }
+                return .Projected(finish_partition(run(mut db, vectors, range, move plan, groups.remaining)?)?)
+            }
+            if vectors_only { fail .Unsupported("Expected an integer reduction over read_duckdb") }
             let remaining: u64 = 0
             let _ = read_checkpoint_groups(mut db, bytes, table, indices, mut input, mut remaining, .Stream) { batch =>
                 consume_groups(mut groups, reduction.bound, reduction.plan, reduction.query.filter, batch, params)?
@@ -33,5 +131,44 @@ priv fn query_checkpoint_table(
             return .Projected(project_reduction(move reduction, move groups, params)?)
         }
     }
+    if vectors_only { fail .Unsupported("Expected a reduction over read_duckdb") }
     .Input(scan_checkpoint_table(mut db, bytes, table, scan)?)
+}
+
+priv fn parallel_checkpoint(nodes: [Expr], q: Query, params: [Value], options: Options, threads: u64)
+    -> Batch needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let source: view Source = q.sources[0]
+    let path = scan_path(nodes, source, params)?
+    let (relation, immutable, scan) = checkpoint_arguments(nodes, q, source, params)?
+    with_checkpoint_file<Batch>(path, immutable) { bytes =>
+        let result = execute_checkpoint(bytes, relation, scan, nodes, q, source, params, options, true) {
+            mut db, vectors, range, move plan, budget =>
+            checkpoint_partitions(mut db, vectors, range, move plan, budget, threads)?
+        }?
+        let .Projected(batch) = move result else { fail Error.Unsupported("Expected a reduction over read_duckdb") }
+        move batch
+    }?
+}
+
+priv fn checkpoint_partitions(
+    mut db: Checkpoint, source: CheckpointVectors, range: CheckpointRange, move plan: IntPlan, budget: u64, threads: u64,
+) -> IntPartition needs { std.tasks.Tasks } fails { Error } {
+    let workers = partition_count(threads, range.groups)
+    // Preflight errors belong to the ordinary reader. An earlier row group's
+    // data or expression error may precede a later malformed directory entry.
+    if workers > 1 && (checkpoint_ranges(db, source, range, workers) ?? .None) is .Some(ranges) {
+        let results = std.tasks.run_workers<std.Result<IntPartition, Error>>(workers) { worker =>
+            let local = db.clone()
+            local.budget /= workers
+            local.compressed_remaining /= workers
+            // Half the state budget remains available to the ordered merge.
+            try checkpoint_partition(mut local, source, ranges[worker], plan.clone(), budget / 2 / workers)
+        }
+        // A skewed partition may exceed its share while the table still fits.
+        // Release all worker state before retrying with the original budgets.
+        if !results.view_of().any({ result => result is .Err(.Limit) }) {
+            return merge_partitions(move plan, move results)?
+        }
+    }
+    checkpoint_partition(mut db, source, range, move plan, budget)?
 }

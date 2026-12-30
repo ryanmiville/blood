@@ -1,5 +1,118 @@
 namespace bduck
 
+test "checkpoint integer reductions compact deletes before filtering and merge groups in source order" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let sample = deletion_sample()?
+        std.sys.Fs.write("/orders", sample[0..143360].to_vec())?
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE expected AS SELECT * FROM read_duckdb('/orders','t')")?
+        for (select, tail) in [
+            ("count(*)", ""),
+            ("count(*),sum(a.k),min(k),max(k),avg(k)", "WHERE k%5<>4"),
+            ("a.k%11 AS v,count(*),sum(a.k)", "WHERE k>3 GROUP BY v"),
+            ("k%3 AS v, count(*),sum(k)", "GROUP BY 1 ORDER BY 1 DESC LIMIT 1 OFFSET 1"),
+            ("sum(k),count(k),avg(k),min(k),max(k)", "WHERE k=2"),
+            ("sum(k),count(*)", "WHERE k>=16384"),
+        ] {
+            let sql = "SELECT $select FROM read_duckdb(?,?) a(k) $tail"
+            let expected = db.query("SELECT $select FROM expected a(k) $tail")?
+            let params: Vec<Value> = [.Text("/orders"),.Text("t")]
+            check_vector_batch(db.query_params(sql, params)?, expected)?
+            for workers in [1u64,4] {
+                check_vector_batch(db.query_parallel(sql, params, workers)?, expected)?
+            }
+        }
+        let distinct = "SELECT count(DISTINCT id%7) FROM read_duckdb('/orders','t')"
+        assert db.query(distinct)?.columns[0].values[0] is .Int(7)
+        assert (try db.query_parallel(distinct, [], 2)) is .Err(.Unsupported)
+        db.options.group_rows = 1
+        assert (try db.query_parallel("SELECT count(*) FROM read_duckdb('/orders','t') GROUP BY id", [], 2)) is .Err(.Unsupported)
+    }
+}
+
+test "checkpoint integer lanes reset nullable masks and merge all-null and missing groups" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE t AS SELECT
+                CASE WHEN i%7=0 THEN NULL ELSE i%5 END AS k,
+                CASE WHEN i<2048 OR i%5=2 OR (i>8192 AND i%3=0) THEN NULL ELSE i END AS x
+            FROM range(125001) r(i)
+            """)?
+        std.sys.Fs.write("/t", db.encode_duckdb()?)?
+        for (select, tail) in [
+            ("k,count(*),count(x),sum(x),min(x),max(x),avg(x)", "GROUP BY k"),
+            ("k%3 AS v,sum(k+x),count(x)", "WHERE x%5<>1 GROUP BY 1 ORDER BY 1"),
+            ("count(*),sum(k),min(x),max(x)", "WHERE k IS NULL AND x IS NOT NULL"),
+            ("min(k),max(x),sum(x+1),sum(x-1)", "WHERE x IS NULL"),
+        ] {
+            let expected = db.query("SELECT $select FROM t $tail")?
+            let sql = "SELECT $select FROM read_duckdb('/t','t') $tail"
+            check_vector_batch(db.query(sql)?, expected)?
+            check_vector_batch(db.query_parallel(sql, [], 4)?, expected)?
+        }
+        let bad = "SELECT count(*) FROM read_duckdb('/t','t') WHERE x<0 AND k%0=1"
+        assert (try db.query(bad)) is .Err(.Invalid)
+        assert (try db.query_parallel(bad, [], 4)) is .Err(.Unsupported)
+    }
+}
+
+test "parallel immutable checkpoint reductions retain the sidecar and locking checks" {
+    if !std.os.macos() && !std.os.linux() { return }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let sample = deletion_sample()?
+        std.sys.Fs.write("/orders", sample[0..143360].to_vec())?
+        let db = Database.memory()
+        let sql = "SELECT count(*),sum(id) FROM read_duckdb('/orders','t',immutable=true)"
+        let result = db.query_parallel(sql, [], 3)?
+        assert result.columns[0].values[0] is .Int(8806)
+        assert result.columns[1].values[0].format() == "85747821"
+        assert_checkpoint_unlocked("/orders")?
+        {
+            let fd = std.sys.Fs.open("/orders", .ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.lock(fd, .RangeExclusive { start: 0, len: 1 })?
+            assert (try db.query_parallel(sql, [], 3)) is .Err(.Io)
+        }
+        let bad = "SELECT sum(id%0) FROM read_duckdb('/orders','t',immutable=true)"
+        assert (try db.query_parallel(bad, [], 3)) is .Err(.Invalid)
+        assert_checkpoint_unlocked("/orders")?
+        std.sys.Fs.write("/orders.wal", [1])?
+        assert (try db.query_parallel(sql, [], 3)) is .Err(.Unsupported)
+        assert (try db.query_parallel("SELECT sum(id) FROM read_duckdb('/orders','t',immutable=?)",
+            [.Bool(true)], 3)) is .Err(.Bind)
+    }
+}
+
+test "checkpoint workers can retry uneven shares without multiplying group or metadata budgets" {
+    provide { std.tasks.PoolTasks } {
+        let sample = deletion_sample()?
+        let bytes = sample[0..143360]
+        let sql = "SELECT id%2 AS parity, count(*) FROM read_duckdb('/orders','t') GROUP BY 1"
+        let p = Parser { tokens: tokenize(sql)? }
+        let id = parse_query(mut p)?
+        let q: view Query = p.queries[id]
+        let scan = Scan { all: true }
+        let result = execute_checkpoint(bytes, "t", scan, p.nodes, q, q.sources[0], [], Options {}, true) {
+            mut db, vectors, range, move plan, _ =>
+            let ranges = checkpoint_ranges(db, vectors, range, 2)? ?? fail Error.Invalid("Expected two ranges")
+            assert ranges.len() == 2 && ranges[0].start == 0 && ranges[1].start == 16384 && ranges[1].end == 17000
+            let exact = vectors.width * 2 + key(.Int(0)).len() + key(.Int(1)).len()
+            let serial = db.clone()
+            let _ = checkpoint_partition(mut serial, vectors, range, plan.clone(), exact)?
+            let used = db.budget - serial.budget
+            let short = db.clone()
+            short.budget = used - 1
+            assert (try checkpoint_partitions(mut short, vectors, range, plan.clone(), exact, 2)) is .Err(.Limit)
+            let small = db.clone()
+            assert (try checkpoint_partitions(mut small, vectors, range, plan.clone(), exact - 1, 2)) is .Err(.Limit)
+            db.budget = used
+            checkpoint_partitions(mut db, vectors, range, move plan, exact, 2)?
+        }?
+        assert result is .Projected(batch) && batch.rows == 2
+    }
+}
+
 test "checkpoint streams compact delete masks before filtering and offset across groups" {
     provide { std.sys.MemFs } {
         let sample = deletion_sample()?

@@ -108,7 +108,7 @@ priv fn charge_distinct(mut remaining: u64, bytes: u64) fails { Error } {
 
 // Charge new keys once, including both the encoded lookup key and the
 // projected values. Reserve space for the result alongside live states.
-priv fn grow_groups(mut scan: GroupedScan, start: u64, keys: u64) fails { Error } {
+priv fn group_state_bytes(scan: GroupedScan, keys: u64) -> u64 {
     let width = scan.grouped.columns.len() * std.mem.size_of<Value>() +
         scan.totals.reductions.len() * std.mem.size_of<DecimalSum>()
     // Direct text groups charge each word when it is interned. Pairs
@@ -116,6 +116,16 @@ priv fn grow_groups(mut scan: GroupedScan, start: u64, keys: u64) fails { Error 
     if scan.text.is_none() { width += std.mem.size_of<str>() + std.mem.size_of<u64>() }
     else if keys == 2 { width += std.mem.size_of<(u64, u64, bool)>() + std.mem.size_of<bool>() }
     for reduction in scan.ordinary { width += reduction.storage.extra_bytes() }
+    width
+}
+
+priv fn charge_group(mut remaining: u64, bytes: u64) fails { Error } {
+    if bytes > remaining { fail .Limit("GROUP BY exceeds the materialization limit") }
+    remaining -= bytes
+}
+
+priv fn grow_groups(mut scan: GroupedScan, start: u64, keys: u64) fails { Error } {
+    let width = group_state_bytes(scan, keys)
     let encoded: [str] = scan.index.keys_view()
     for group in start..scan.grouped.rows {
         let bytes = width
@@ -128,8 +138,7 @@ priv fn grow_groups(mut scan: GroupedScan, start: u64, keys: u64) fails { Error 
                 bytes += payload_bytes(scan.grouped.columns[i].values[group])
             }
         }
-        if bytes > scan.remaining { fail .Limit("GROUP BY exceeds the materialization limit") }
-        scan.remaining -= bytes
+        charge_group(mut scan.remaining, bytes)?
     }
     for reduction in mut scan.totals.reductions {
         reduction.sums.reserve(scan.grouped.rows - start)

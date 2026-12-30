@@ -1351,6 +1351,55 @@ priv fn checkpoint_projection(table: StoredTable, scan: Scan) -> (Batch, Vec<u64
 @derive(Copy)
 priv enum CheckpointDelivery { Snapshot, Replay, Stream }
 
+@derive(Copy)
+priv struct CheckpointRange {
+    priv at: u64,
+    priv groups: u64,
+    priv start: u64,
+    priv end: u64,
+}
+
+priv fn checkpoint_directory(mut db: Checkpoint, bytes: [u8], table: StoredTable)
+    -> (Vec<u8>, CheckpointRange) fails { Error } {
+    let .Some(pointer) = table.pointer else {
+        return ([], CheckpointRange { at: 0, groups: 0, start: 0, end: 0 })
+    }
+    let data = db.metadata(bytes, pointer)?
+    let r = Metadata { data, version: db.version }
+    r.table_stats(table.columns)?
+    let groups = r.fixed(8)?
+    let range = CheckpointRange { at: r.at, groups, start: 0, end: table.rows }
+    (move data, range)
+}
+
+// Record one cursor per worker. Walk the directory without touching column
+// or delete pages. If a group cannot fit its share of the decoded row budget,
+// the serial reader retains the whole budget and normal error order.
+priv fn checkpoint_ranges(db: Checkpoint, source: CheckpointVectors, full: CheckpointRange, workers: u64)
+    -> Option<Vec<CheckpointRange>> fails { Error } {
+    let r = Metadata { data: source.directory, version: db.version, at: full.at }
+    let ranges: Vec<CheckpointRange> = []
+    let start = full.start
+    let budget = MAX_MATERIALIZED_BYTES / workers
+    if db.verified.len() > budget { return .None }
+    for worker in 0..workers {
+        let (_, groups) = partition_range(full.groups, workers, worker)
+        let at = r.at
+        let end = start
+        for _ in 0..groups {
+            let (rows, _, deletes) = r.group(end, full.end - end, source.table.columns.len())?
+            let cost = std.mem.size_of<Value>() * std.num.max(1, source.indices.len())
+            if !deletes.is_empty() { cost += std.mem.size_of<bool>() }
+            if rows > (budget - db.verified.len()) / cost { return .None }
+            end += rows
+        }
+        ranges.push(CheckpointRange { at, start, end, groups })
+        start = end
+    }
+    if start != full.end { return .None }
+    .Some(move ranges)
+}
+
 // A materialized snapshot retains physical row IDs for WAL replay. A
 // streaming reader instead applies each group's delete mask immediately,
 // before publishing the group, and recycles its own payload budget.
@@ -1358,16 +1407,21 @@ priv fn read_checkpoint_groups(
     mut db: Checkpoint, bytes: [u8], table: StoredTable, indices: [u64], mut batch: Batch,
     mut remaining: u64, delivery: CheckpointDelivery, visit: (Batch) -> bool fails E,
 ) -> CheckpointLayout fails { Error, E } {
-    let .Some(pointer) = table.pointer else { return CheckpointLayout {} }
-    let data = db.metadata(bytes, pointer)?
-    let r = Metadata { data, version: db.version }
-    r.table_stats(table.columns)?
-    let groups = r.fixed(8)?
+    let (data, range) = checkpoint_directory(mut db, bytes, table)?
+    read_checkpoint_range(mut db, bytes, table, indices, mut batch, mut remaining, delivery, data, range, visit)?
+}
+
+priv fn read_checkpoint_range(
+    mut db: Checkpoint, bytes: [u8], table: StoredTable, indices: [u64], mut batch: Batch,
+    mut remaining: u64, delivery: CheckpointDelivery, data: [u8], range: CheckpointRange,
+    visit: (Batch) -> bool fails E,
+) -> CheckpointLayout fails { Error, E } {
+    let r = Metadata { data, version: db.version, at: range.at }
     let layout = CheckpointLayout {}
-    let physical: u64 = 0
+    let physical = range.start
     let streaming = delivery is .Stream
-    for _ in 0..groups {
-        let (rows, pointers, deletes) = r.group(physical, table.rows - physical, table.columns.len())?
+    for _ in 0..range.groups {
+        let (rows, pointers, deletes) = r.group(physical, range.end - physical, table.columns.len())?
         physical += rows
         if streaming { remaining = check_batch_size(rows, indices.len())? }
         if delivery is .Replay { layout.starts.push(batch.rows) }
@@ -1393,7 +1447,7 @@ priv fn read_checkpoint_groups(
             batch = empty_like(batch)
         }
     }
-    if physical != table.rows { fail .Invalid("DuckDB table row count mismatch") }
+    if physical != range.end { fail .Invalid("DuckDB table row count mismatch") }
     move layout
 }
 
