@@ -311,6 +311,17 @@ priv fn accumulate(
         if aggregate_accepts(agg.filter, nodes, input, row, params)? { state.count += 1 }
         return
     }
+    // JSON grouping accepts no FILTER, DISTINCT or argument ordering.
+    // A direct constructor can supply its document before it becomes text.
+    if agg.kind is .JsonArray | .JsonObject {
+        let expr: view Expr = nodes[arg]
+        if expr.kind == .Call && expr.probe.is_none() && json_container(expr.name) is .Some(call) {
+            let member = json_constructor(call, nodes, expr, input, row, params, 1)?
+            let key: Value = if agg.by is .Some(index) { eval(nodes, index, input, row, params)? } else { .Null }
+            state.count += 1
+            return append_json_group(mut state, agg, move member, key, limit)?
+        }
+    }
     let value = eval(nodes, arg, input, row, params)?
     let by: Value = if agg.by is .Some(index) { eval(nodes, index, input, row, params)? } else { .Null }
     if double_arguments(agg.kind) {
@@ -323,10 +334,7 @@ priv fn accumulate(
     }
     if !aggregate_accepts(agg.filter, nodes, input, row, params)? { return }
     if value is .Null && !(agg.kind is .First | .Last | .List | .JsonArray | .JsonObject) { return }
-    if agg.by.is_some() && by is .Null {
-        if agg.kind == .JsonObject { fail .Invalid("json_group_object key cannot be NULL") }
-        return
-    }
+    if agg.by.is_some() && by is .Null && agg.kind != .JsonObject { return }
     if agg.distinct {
         let encoded = key(value, agg.source)
         if agg.by.is_some() { encoded.push(key(by, agg.by_type)) }
@@ -372,7 +380,10 @@ priv fn accumulate(
             if state.count == 1 { state.total = x } else { state.total *= x }
         },
         .Skewness | .Kurtosis | .KurtosisPop => add_higher_moments(mut state, scalar_real(value)?),
-        .JsonArray | .JsonObject => append_json_group(mut state, agg, value, by, limit)?,
+        .JsonArray | .JsonObject => {
+            let member = to_json_value(value, agg.source, agg.source_precision, 1)?
+            append_json_group(mut state, agg, move member, by, limit)?
+        },
         .StringAgg => {
             let .Text(separator) = agg.separator else { return }
             let text = value.format(agg.source_precision, agg.source)

@@ -686,6 +686,14 @@ Both builds used 38.1 MiB median peak RSS and measured 5,890,342 bytes.
 All 24 measured outputs matched the 9,539,015-byte single-thread DuckDB
 reference. DuckDB 2.0.1 took 0.05 s at 128 MiB in that single reference run.
 
+Passing a constructed JSON object or array straight to the enclosing
+aggregate avoids encoding and parsing an intermediate document. Against
+[the inference change](https://github.com/ryanmiville/blood/commit/ee7fedfb5),
+the median in a fresh set of 12 alternating pairs fell from 158.39 to
+138.62 ms. All 24 outputs matched the same reference. The new CLI grew by
+16 bytes. The enclosing aggregate and constructor both count toward the
+JSON nesting limit.
+
 ### Embedded Blood and Arrow IPC
 
 * The [JSON merge build](https://github.com/ryanmiville/blood/commit/c11b5ce88) matched DuckDB 2.0.1 on all 1,728 ordered triples of 12 input documents and a separate numeric array. A typed Blood app updated a JSON document twice beside a DuckDB checkpoint. DuckDB replayed the 690-byte WAL and returned `{"paid":true}`, JSON `null` and SQL `NULL` in id order, unchanged after checkpoint and read-only reopen. The full-LTO CLI was 5,627,349 bytes. The full-LTO and size-optimized WebAssembly builds were 3,922,815 and 2,922,314 bytes. Both returned byte-identical Arrow IPC to reference queries for JSON extraction, merging, scalar key conversion, quantified comparisons and ordered correlated aggregation.

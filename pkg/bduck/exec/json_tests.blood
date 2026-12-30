@@ -1,5 +1,20 @@
 namespace bduck
 
+test "grouped JSON constructors preserve typed children and count both enclosing containers" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let sql = "SELECT json_group_array(json_object('item',?::JSON)), json_group_object('k',json_array(?::JSON,NULL))"
+        let nested = "0"
+        for _ in 0..std.json.MAX_DEPTH - 2 { nested = "[$nested]" }
+        let rows = db.query_params(sql, [.Text(nested.clone()), .Text(nested.clone())])?
+        assert rows.columns[0].values[0] is .Text(a) && a == "[{\"item\":$nested}]"
+        assert rows.columns[1].values[0] is .Text(b) && b == "{\"k\":[$nested,null]}"
+        assert (try db.query_params(sql, [.Text("[$nested]"), .Text("0")])) is .Err(.Invalid)
+        assert (try db.query_params(sql, [.Text("0"), .Text("bad")])) is .Err(.Invalid)
+        assert (try db.query("SELECT json_group_object(NULL, json_array(1))")) is .Err(.Invalid)
+    }
+}
+
 test "bound JSON patches update a document and preserve it on invalid input" {
     provide { std.sys.MemFs } {
         let db = Database.memory()

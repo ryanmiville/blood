@@ -2,8 +2,9 @@ namespace bduck
 
 // Retain only the encoded members so windows can finish multiple frames
 // without consuming the accumulator. Reserve both delimiters from row one.
-priv fn append_json_group(mut state: Accumulator, agg: Aggregate, value: Value, key: Value, limit: u64) fails { Error } {
-    let child = render_json_numbers(to_json_value(value, agg.source, agg.source_precision, 1)?)
+priv fn append_json_group(mut state: Accumulator, agg: Aggregate, move member: std.json.Value, key: Value, limit: u64) fails { Error } {
+    if agg.kind == .JsonObject && key is .Null { fail .Invalid("json_group_object key cannot be NULL") }
+    let child = render_json_numbers(move member)
     let name = if agg.kind == .JsonObject { key.format(.None, agg.by_type) } else { "" }
     let prefix = if agg.kind == .JsonObject { std.json.str_encoded_len(name) + 1 } else { 0 }
     let used = state.text.len() + prefix + (if state.count > 1 { 3 } else { 2 })
@@ -35,9 +36,15 @@ priv fn json_call(name: str) -> Option<JsonCall> {
         "json_keys" => .Some(.Keys),
         "json_array_length" => .Some(.Length),
         "to_json" | "json_quote" | "array_to_json" | "row_to_json" => .Some(.Encode),
+        "json_merge_patch" => .Some(.MergePatch),
+        _ => json_container(name),
+    }
+}
+
+priv fn json_container(name: str) -> Option<JsonCall> {
+    match name {
         "json_object" => .Some(.Object),
         "json_array" => .Some(.Array),
-        "json_merge_patch" => .Some(.MergePatch),
         _ => .None,
     }
 }
@@ -194,32 +201,42 @@ priv fn json_paths(call: JsonCall, root: std.json.Value, path: Value, dynamic: b
     .List(ListValue.new(ListType.new(json_result_type(call)?)?, move out.values)?)
 }
 
+// Keep a constructed object or array in memory until the outermost
+// consumer encodes it. Evaluate all arguments before interpreting keys.
+priv fn json_constructor(
+    call: JsonCall, nodes: [Expr], expr: Expr, input: Batch, row: u64, params: [Value], depth: u64,
+) -> std.json.Value fails { Error } {
+    check_scalar_call(expr)?
+    let args: Vec<Value> = Vec.with_capacity(expr.args.len())
+    for arg in expr.args { args.push(eval(nodes, arg, input, row, params)?) }
+    let keys = std.buf.new<str>()
+    let array = std.buf.new<std.json.Value>()
+    for i in 0..args.len() {
+        if call == .Object && i % 2 == 0 { continue }
+        // Binding checked the expression already. Integer width and
+        // boolean metadata cannot change the JSON token for these cells.
+        let (ty, precision) = if args[i] is .Int | .Bool | .Null { (type_of(args[i]), Option<u8>.None) }
+            else { infer_info(nodes, expr.args[i], input, params)? }
+        let child = to_json_value(args[i], ty, precision, depth + 1)?
+        if call == .Object {
+            let .Text(key) = args[i - 1] else { fail .Invalid("JSON key cannot be NULL") }
+            keys.push(key.clone())
+        }
+        array.push(move child)
+    }
+    if call == .Object { return .Object { keys: move keys, values: move array } }
+    .List { items: move array }
+}
+
 priv fn json_scalar(
     call: JsonCall, args: [Value], nodes: [Expr], expr: Expr, input: Batch, params: [Value],
 ) -> Value fails { Error } {
     if call == .MergePatch { return json_merge_patch(args)? }
-    if call is .Object | .Array | .Encode {
-        let keys = std.buf.new<str>()
-        let array = std.buf.new<std.json.Value>()
-        for i in 0..args.len() {
-            if call == .Object && i % 2 == 0 { continue }
-            if call == .Encode && args[i] is .Null { return .Null }
-            // Binding checked the expression already. Integer width and
-            // boolean metadata cannot change the JSON token for these cells.
-            let (ty, precision) = if args[i] is .Int | .Bool | .Null { (type_of(args[i]), Option<u8>.None) }
-                else { infer_info(nodes, expr.args[i], input, params)? }
-            let child = to_json_value(args[i], ty, precision, if call == .Encode { 0 } else { 1 })?
-            if call == .Encode { return json_text(child) }
-            if call == .Object {
-                let .Text(key) = args[i - 1] else { fail .Invalid("JSON key cannot be NULL") }
-                keys.push(key.clone())
-            }
-            array.push(move child)
-        }
-        if call == .Object { return json_text(.Object { keys: move keys, values: move array }) }
-        return json_text(.List { items: move array })
-    }
     if args[0] is .Null || args.len() == 2 && args[1] is .Null { return .Null }
+    if call == .Encode {
+        let (ty, precision) = infer_info(nodes, expr.args[0], input, params)?
+        return json_text(to_json_value(args[0], ty, precision)?)
+    }
     let .Text(text) = args[0] else { fail .Bind("Expected JSON text") }
     if call == .Valid {
         let valid: Value = match try validate_json(text) {
