@@ -217,10 +217,17 @@ test "UTF-8 length validation follows referenced codes across plain pages and di
     file.push_str("PAR1")
     let meta = read_metadata_slice(file)?
     assert text_lengths(file, meta)? == Column { values: .Int64([1, 1, 2, 3]) }
+    let budget = ProjectionBudget { block_rows: 2 }
+    let _ = sparse_values(file, meta, 0, [], mut budget)?
+    assert budget.byte_totals == [2, 5]
     file[first_code] = 1
     assert (try text_lengths(file, meta)) is .Err(.InvalidPage)
+    budget = ProjectionBudget {}
+    assert (try sparse_values(file, meta, 0, [], mut budget)) is .Err(.InvalidPage)
     file[first_code] = 2
     assert (try text_lengths(file, meta)) is .Err(.InvalidDictionary)
+    budget = ProjectionBudget {}
+    assert (try sparse_values(file, meta, 0, [], mut budget)) is .Err(.InvalidDictionary)
     file[first_code] = 0
     file[plain] = 3
     assert (try text_lengths(file, meta)) is .Err(.Truncated)
@@ -230,6 +237,8 @@ test "UTF-8 length validation follows referenced codes across plain pages and di
     file[plain + 5] = 169
     file[replacement + 4] = 255
     assert (try text_lengths(file, meta)) is .Err(.InvalidPage)
+    budget = ProjectionBudget {}
+    assert (try sparse_values(file, meta, 0, [], mut budget)) is .Err(.InvalidPage)
 }
 
 test "UTF-8 byte lengths charge only output slots for a dictionary expanding past one GiB" {
@@ -245,6 +254,8 @@ test "UTF-8 byte lengths charge only output slots for a dictionary expanding pas
     let out = text_lengths(file, meta)?
     assert out.values == .Int64(Vec.filled(16385, 65536i64))
     assert out.valid.is_none()
+    let budget = ProjectionBudget {}
+    assert (try sparse_values(file, meta, 0, [], mut budget)) is .Err(.SizeLimit)
 }
 
 priv fn sparse_values(
@@ -309,4 +320,64 @@ test "sparse projections validate malformed pages without selected rows" {
     data[body + 9] = 255
     budget = ProjectionBudget {}
     assert (try sparse_values(data, meta, 0, [0], mut budget)) is .Err(.InvalidPage)
+}
+
+test "sparse integer ranges include only referenced dictionary values with the original signedness" {
+    // Two rows reference only the first entry. The same physical bits
+    // represent -1 in a signed column and UINT32_MAX in an unsigned one.
+    let data = build_minimal_parquet("n", 1, 0, 0, 8, 2, [1, 4, 0], 3,
+        false, 0, 0, false, [255, 255, 255, 255, 0, 1, 0, 0], 2, 8, false, 0, 0)
+    let meta = read_metadata_slice(data)?
+    meta.schema[1].integer_width = .Some(8)
+    let budget = ProjectionBudget {}
+    let _ = sparse_values(data, meta, 0, [], mut budget)?
+    assert budget.narrow_ranges == [(0, -1, -1)]
+    meta.leaves[0].is_unsigned = true
+    let _ = sparse_values(data, meta, 0, [], mut budget)?
+    assert budget.narrow_ranges == [(0, 4294967295, 4294967295)]
+}
+
+test "sparse integer bounds span unselected pages and skip null slots" {
+    let fields = [
+        Field { name: "small", column_type: .Int16, nullable: true },
+        Field { name: "tiny", column_type: .Uint8 },
+        Field { name: "empty", column_type: .Int8, nullable: true },
+    ]
+    let small = Vec.filled(256, 7i32)
+    let tiny = Vec.filled(256, 99u32)
+    let present = Vec.filled(256, true)
+    small[0] = 32767
+    small[255] = -32768
+    tiny[3] = 255
+    tiny[254] = 0
+    present[122] = false
+    let cols = [
+        Column { values: .Int32(move small), valid: .Some(move present) },
+        Column { values: .Uint32(move tiny) },
+        Column { values: .Int32(Vec.filled(256, 0i32)), valid: .Some(Vec.filled(256, false)) },
+    ]
+    for dictionary in [false, true] {
+        let data = encode(fields, cols, Writer.Options { dictionary, max_page_bytes: 64 })?
+        let meta = read_metadata_slice(data)?
+        let rows = [22u64, 122]
+        let budget = ProjectionBudget {}
+        let got = read_selected_with(data.len(), meta, 0, [.Value(1), .Value(2), .Value(0)], .Some(rows), mut budget) { at, len =>
+            data.slice(at, at + len)
+        }?
+        assert got[0].values == .Uint32([99, 99])
+        assert got[2].valid == .Some([true, false])
+        assert budget.narrow_ranges == [(0, 0, 255), (2, -32768, 32767)]
+    }
+}
+
+test "unselected UTF-8 dictionary runs charge each block across page boundaries" {
+    let xs = Vec.filled(257, "é")
+    xs[63] = ""
+    xs[99] = "abc"
+    let file = encode([Field { name: "s", column_type: .String }], [Column { values: .String(move xs) }],
+        Writer.Options { dictionary: true, max_page_bytes: 64 })?
+    let meta = read_metadata_slice(file)?
+    let budget = ProjectionBudget { block_rows: 63 }
+    let _ = sparse_values(file, meta, 0, [], mut budget)?
+    assert budget.byte_totals == [126, 125, 126, 126, 10]
 }

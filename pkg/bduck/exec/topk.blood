@@ -97,7 +97,7 @@ priv fn finish_top_rows(move top: TopRows) -> Batch {
 // Deferred columns have placeholder NULLs in the saved rows until the
 // decoder has validated the group and returned its winners in row order.
 priv fn save_top_payload(
-    mut top: TopRows, winners: [(u64, u64)], outputs: [u64], values: [parquet.Column],
+    mut top: TopRows, winners: [(u64, u64)], outputs: [u64], mut values: [parquet.Column],
 ) fails { Error } {
     if winners.is_empty() { return }
     for i in 0..outputs.len() {
@@ -109,7 +109,7 @@ priv fn save_top_payload(
             }
         }
         let col = Column { name: "", ty: top.saved.columns[index].ty }
-        append_parquet(mut col, values[i], std.iter.range(0, winners.len()), .None)?
+        append_parquet(mut col, mut values[i], std.iter.range(0, winners.len()), .None)?
         for j in 0..winners.len() {
             let slot = winners[j].1
             top.saved.columns[index].values[slot] = std.mem.replace(mut col.values[j], Value.Null)
@@ -167,10 +167,7 @@ priv fn topk_parquet(
     let payload: Vec<parquet.Projection> = []
     let outputs: Vec<u64> = []
     for i in 0..file.indices.len() {
-        let index = file.indices[i]
-        // Every fallible SQL conversion must run even on rows outside the heap.
-        let narrow = file.meta.schema[index + 1].integer_width is .Some(8) | .Some(16)
-        if eager[i] || narrow || file.schema.columns[i].ty is .Temporal | .Decimal {
+        if eager[i] || file.schema.columns[i].ty is .Temporal | .Decimal {
             keys.push(all[i])
             slots.push(i)
         } else {
@@ -189,7 +186,7 @@ priv fn topk_parquet(
         let positions: [u64] = if sparse { slots.view_of() } else { [] }
         let columns = read_group(rg, requested, .None, mut budget)?
         let start = top.seen
-        visit_group_vectors(file, rows, columns, positions) { input =>
+        visit_group_vectors(file, rows, mut columns, positions) { input =>
             keep_top_rows(mut top, plan, input, q.filter)?
         }?
         if !sparse { continue }
@@ -202,13 +199,20 @@ priv fn topk_parquet(
         for (row, _) in winners { ids.push(row) }
         // Even an empty selection reads and validates every payload page.
         let values = read_group(rg, payload, .Some(ids.view_of()), mut budget)?
+        // Integer ranges are contiguous. Check both extrema from the
+        // decoded page contents, including rows that never won a slot.
+        for (i, low, high) in budget.narrow_ranges {
+            let ty = file.schema.columns[outputs[i]].ty
+            let _ = checked_integer(low, ty)?
+            let _ = checked_integer(high, ty)?
+        }
         for block in 0..budget.byte_totals.len() {
             let n = std.num.min(rows - block * VECTOR_ROWS, VECTOR_ROWS)
             if budget.byte_totals[block] > check_batch_size(n, file.indices.len())? {
                 fail Error.Limit("Parquet exceeds the materialization limit")
             }
         }
-        save_top_payload(mut top, winners, outputs, values)?
+        save_top_payload(mut top, winners, outputs, mut values)?
     }
     .Some(finish_top_rows(move top))
 }

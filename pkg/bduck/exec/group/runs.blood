@@ -14,6 +14,7 @@ priv struct GroupRuns {
     // Physical sort slots, ascending NULLS LAST. The last slot is the
     // unique source ordinal, preserving ties through every merge pass.
     priv order: Vec<u64>,
+    priv prefix: Option<u64> = .None,
     priv pending: Batch = Batch {},
     priv bytes: u64 = 0,
     priv page_limit: u64 = GROUP_PAGE_BYTES,
@@ -66,12 +67,38 @@ priv fn write_group_page(fd: std.os.Fd, at: u64, page: Batch) -> u64
     end
 }
 
-// Charge the row permutation with the run. Only the permutation is sorted,
-// so repeated comparisons never allocate copies of long text keys.
-priv fn sort_group_run(order: [u64], input: Batch) -> Vec<u64> fails { Error } {
-    let ids: Vec<u64> = Vec.with_capacity(input.rows)
-    for i in 0..input.rows { ids.push(i) }
-    ids.sort_by({ a, b => compare_group_rows(order, input, a, input, b)? })?
+// A group only needs to be contiguous. Order groups by a scalar prefix,
+// falling back to the full SQL order on ties (including hash collisions).
+// The final ranking uses the original ordinal, never the prefix.
+priv fn group_prefix(value: Value) -> u32 {
+    let tag = if value is .Text(s) { std.Hash.hash(s) }
+        else if value is .Int(i) { i.to_u64() }
+        else if value is .UInt(i) { i }
+        else { 0u64 }
+    (tag ^ (tag >> 32)).to_u32()
+}
+
+// Every run is bounded by GROUP_RUN_BYTES, so a local row index fits u32.
+priv fn sort_group_run(order: [u64], prefix: Option<u64>, input: Batch) -> Vec<u32> fails { Error } {
+    let ids: Vec<u32> = Vec.with_capacity(input.rows)
+    for i in 0..input.rows { ids.push(i.to_u32()) }
+    let .Some(slot) = prefix else {
+        ids.sort_by({ a, b => compare_group_rows(order, input, a.to_u64(), input, b.to_u64())? })?
+        return ids
+    }
+    let tags: Vec<u32> = Vec.with_capacity(input.rows)
+    for value in input.columns[slot].values { tags.push(group_prefix(value)) }
+    ids.sort_by_key { row => tags[row.to_u64()] }
+    let start: u64 = 0
+    while start < ids.len() {
+        let end = start + 1
+        while end < ids.len() && tags[ids[end].to_u64()] == tags[ids[start].to_u64()] { end += 1 }
+        if end > start + 1 {
+            let tied = ids.items.slice_mut(start, end)
+            tied.sort_by({ a, b => compare_group_rows(order, input, a.to_u64(), input, b.to_u64())? })?
+        }
+        start = end
+    }
     ids
 }
 
@@ -79,34 +106,50 @@ priv fn full_group_page(rows: u64, bytes: u64, next: u64) -> bool {
     rows == VECTOR_ROWS || (rows != 0 && bytes + next > GROUP_PAGE_BYTES)
 }
 
-priv fn visit_sorted_group_run(order: [u64], input: Batch, visit: (Batch) -> () fails E)
+// Each source row is consumed exactly once, including when a permutation
+// scatters the rows over several pages. Transfer long strings with the row.
+priv fn move_group_row(mut out: Batch, mut input: Batch, row: u64) {
+    for slot in 0..out.columns.len() {
+        let value = std.mem.replace(mut input.columns[slot].values[row], Value.Null)
+        out.columns[slot].values.push(move value)
+    }
+    out.rows += 1
+}
+
+priv fn clear_group_page(mut page: Batch) {
+    for column in mut page.columns { column.values.clear() }
+    page.rows = 0
+}
+
+priv fn visit_sorted_group_run(order: [u64], prefix: Option<u64>, mut input: Batch, visit: (Batch) -> () fails E)
     fails { Error, E } {
-    let ids = sort_group_run(order, input)?
-    let first: u64 = 0
+    let ids = sort_group_run(order, prefix, input)?
+    let page = empty_like(input)
     let bytes: u64 = 0
-    for i in 0..ids.len() {
-        let next = group_row_bytes(input, ids[i])?
-        if full_group_page(i - first, bytes, next) {
-            visit(take_rows(input, ids[first..i]))?
-            first = i
+    for id in ids {
+        let row = id.to_u64()
+        let next = group_row_bytes(input, row)?
+        if full_group_page(page.rows, bytes, next) {
+            visit(page)?
+            clear_group_page(mut page)
             bytes = 0
         }
+        move_group_row(mut page, mut input, row)
         bytes += next
     }
-    visit(take_rows(input, ids[first..ids.len()]))?
+    visit(page)?
 }
 
 priv fn flush_group_run(mut runs: GroupRuns, fd: std.os.Fd) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let start = runs.end
     let at = group_extent(start, GROUP_HEADER)?
-    visit_sorted_group_run(runs.order, runs.pending) { page =>
+    visit_sorted_group_run(runs.order, runs.prefix, mut runs.pending) { page =>
         at = write_group_page(fd, at, page)?
     }?
     write_group_header(fd, start, at - start - GROUP_HEADER, runs.pending.rows)?
     runs.end = at
     runs.count += 1
-    for column in mut runs.pending.columns { column.values.clear() }
-    runs.pending.rows = 0
+    clear_group_page(mut runs.pending)
     runs.bytes = 0
 }
 
@@ -122,7 +165,7 @@ priv fn check_group_schema(schema: Batch, input: Batch, stored: bool) fails { Er
     }
 }
 
-priv fn push_group_rows(mut runs: GroupRuns, fd: std.os.Fd, input: Batch)
+priv fn push_group_rows(mut runs: GroupRuns, fd: std.os.Fd, move input: Batch)
     needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     if input.rows == 0 { return }
     if runs.rows_per_run == 0 || runs.order.is_empty() { fail .Invalid("Missing GROUP BY run size or sort keys") }
@@ -130,6 +173,7 @@ priv fn push_group_rows(mut runs: GroupRuns, fd: std.os.Fd, input: Batch)
         for slot in runs.order {
             if slot >= input.columns.len() { fail .Invalid("Invalid GROUP BY run sort slot") }
         }
+        if runs.prefix is .Some(slot) && !runs.order.contains(slot) { fail .Invalid("Invalid GROUP BY run prefix") }
         runs.pending = empty_like(input)
         let _ = check_table(runs.pending)?
     }
@@ -139,16 +183,15 @@ priv fn push_group_rows(mut runs: GroupRuns, fd: std.os.Fd, input: Batch)
         if !(input.columns[ordinal].values[row] is .Int) { fail .Invalid("Expected GROUP BY source ordinal") }
         let size = group_row_bytes(input, row)?
         runs.page_limit = std.num.max(runs.page_limit, size)
-        // The stable slice sort uses two u32 index planes in addition
-        // to the permutation itself.
-        let bytes = size + std.mem.size_of<u64>() + 2 * std.mem.size_of<u32>()
+        // The radix sort holds tags and two (tag, row) planes alongside
+        // the permutation. The comparison sort needs two u32 planes.
+        let indexes = if runs.prefix.is_some() { 6 * std.mem.size_of<u32>() }
+            else { 3 * std.mem.size_of<u32>() }
+        let bytes = size + indexes
         if runs.pending.rows == runs.rows_per_run || runs.bytes + bytes > GROUP_RUN_BYTES {
             flush_group_run(mut runs, fd)?
         }
-        for i in 0..input.columns.len() {
-            runs.pending.columns[i].values.push(input.columns[i].values[row].clone())
-        }
-        runs.pending.rows += 1
+        move_group_row(mut runs.pending, mut input, row)
         runs.bytes += bytes
     }
 }
@@ -161,6 +204,11 @@ priv struct GroupCursor {
     priv remaining: u64,
     priv page: Batch = Batch {},
     priv row: u64 = 0,
+    priv tag: u32 = 0,
+}
+
+priv fn GroupCursor.update_tag(mut cursor: GroupCursor, prefix: Option<u64>) {
+    if prefix is .Some(slot) { cursor.tag = group_prefix(cursor.page.columns[slot].values[cursor.row]) }
 }
 
 priv fn read_group_extent(fd: std.os.Fd, at: u64, end: u64) -> GroupCursor
@@ -200,6 +248,7 @@ priv fn next_group_page(mut cursor: GroupCursor, fd: std.os.Fd, schema: Batch, l
 }
 
 priv fn cursor_before(a: GroupCursor, b: GroupCursor, order: [u64]) -> bool fails { Error } {
+    if a.tag != b.tag { return a.tag < b.tag }
     compare_group_rows(order, a.page, a.row, b.page, b.row)? == .Less
 }
 
@@ -232,6 +281,7 @@ priv fn merge_group_pass(
             let reader = read_group_extent(fd, pos, runs.end)?
             pos = reader.end
             let _ = next_group_page(mut reader, fd, runs.pending, runs.page_limit)?
+            reader.update_tag(runs.prefix)
             heap.push(move reader)
         }
         let i = heap.len() / 2
@@ -250,21 +300,16 @@ priv fn merge_group_pass(
             if full_group_page(out.rows, bytes, size) {
                 if final_pass { visit(out)? }
                 else { dest = write_group_page(fd, dest, out)? }
-                for col in mut out.columns { col.values.clear() }
-                out.rows = 0
+                clear_group_page(mut out)
                 bytes = 0
             }
-            for slot in 0..out.columns.len() {
-                let value = std.mem.replace(mut heap[0].page.columns[slot].values[row], Value.Null)
-                out.columns[slot].values.push(move value)
-            }
-            out.rows += 1
+            move_group_row(mut out, mut heap[0].page, row)
             bytes += size
             rows += 1
             heap[0].row += 1
             if heap[0].row == heap[0].page.rows && !next_group_page(mut heap[0], fd, runs.pending, runs.page_limit)? {
                 let _ = heap.swap_remove(0) ?? fail Error.Io("Missing GROUP BY run")
-            }
+            } else { heap[0].update_tag(runs.prefix) }
             sift_group_runs(mut heap, runs.order, 0)?
         }
         if final_pass { visit(out)? }
@@ -297,7 +342,7 @@ priv fn visit_group_runs(move runs: GroupRuns, fd: std.os.Fd, visit: (Batch) -> 
     needs { std.sys.Fs } fails { Error, std.sys.IoError, E } {
     if runs.pending.rows == 0 { return }
     if runs.count == 0 {
-        visit_sorted_group_run(runs.order, runs.pending, visit)?
+        visit_sorted_group_run(runs.order, runs.prefix, mut runs.pending, visit)?
         return
     }
     flush_group_run(mut runs, fd)?

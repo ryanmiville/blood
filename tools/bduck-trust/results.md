@@ -227,3 +227,17 @@ Use `CREATE TEMP VIEW hits AS SELECT * FROM read_parquet('typedfull.parquet')` i
 | 41 | 0.38 | 0.61 | 267 | 353 | `URLHash, EventDate` |
 | 42 | 0.37 | 0.62 | 260 | 349 | `WindowClientWidth, WindowClientHeight` |
 | 43 | 0.41 | 0.60 | 257 | 347 | — |
+
+### Follow-up on wide projections and grouped spills
+
+The next two changes were measured separately on the unsigned build with the same typed data and sort keys. The integrated build matched all 43 queries on the first million rows both with default settings and with `--spill-rows 65536`.
+
+* Q24 used the minimum and maximum of decoded narrow integers to validate rows outside the final selection, counted repeated text dictionary entries in runs and transferred selected strings to the SQL batch. In five-run Blood profiles on one million rows, median time fell from 644 to 308 ms. Peak RSS fell from 26.7 to 20.8 MiB. Allocations fell from 2.07 million to 1.06 million.
+* Q33–35 used 32-bit group tags for the initial sort and merge, full SQL comparisons on collisions and the original ordinal to break ties. The changes also transferred strings into sorted pages and skipped copies for an unchanged output projection. With 524,288 rows per run, three-run medians on one million rows fell from 584 to 367 ms for Q33, 1,089 to 424 ms for Q34 and 1,069 to 606 ms for Q35. The logical cost of the sort indexes increased from 16 to 24 bytes per row within the 128 MiB run limit.
+
+On the full dataset, both follow-up runs matched the DuckDB output byte for byte. Q34 used at least 20.55 GB of scratch space, sampled every 300 ms. The earlier full run above used the signed build. These single runs include competing work on the machine.
+
+| Query | Earlier bduck s | Updated bduck s | DuckDB s in follow-up | Updated bduck MiB | DuckDB MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 24 | 80.47 | 36.50 | 1.25 | 344 | 792 |
+| 34 | 117.56 | 87.82 | 5.88 | 748 | 3,460 |

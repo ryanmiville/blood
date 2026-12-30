@@ -85,15 +85,19 @@ priv fn parquet_predicate(filter: ScanFilter, leaf: parquet.LeafColumn, ty: Type
     .Some(parquet.Predicate { col_index: leaf.col_index, op, value: move value })
 }
 
-priv fn append_values<T>(mut out: Column, input: [T], valid: Option<Vec<bool>>, rows: std.Range, convert: (T) -> Value fails E) fails E {
+priv fn append_present(mut out: Column, valid: Option<Vec<bool>>, rows: std.Range, value: (u64) -> Value fails E) fails E {
     if valid is .Some(mask) {
         for i in rows.cur..rows.end {
-            if mask[i] { out.values.push(convert(input[i])?) }
+            if mask[i] { out.values.push(value(i)?) }
             else { out.values.push(.Null) }
         }
     } else {
-        for i in rows.cur..rows.end { out.values.push(convert(input[i])?) }
+        for i in rows.cur..rows.end { out.values.push(value(i)?) }
     }
+}
+
+priv fn append_values<T>(mut out: Column, input: [T], valid: Option<Vec<bool>>, rows: std.Range, convert: (T) -> Value fails E) fails E {
+    append_present(mut out, valid, rows) { i => convert(input[i])? }?
 }
 
 priv fn parquet_decimal(bytes: [u8], scale: u8, precision: u8) -> Value fails { Error } {
@@ -128,7 +132,7 @@ priv fn append_parquet_decimal(mut out: Column, col: parquet.Column, rows: std.R
 }
 
 priv fn append_parquet(
-    mut out: Column, col: parquet.Column, rows: std.Range, temporal: Option<parquet.Temporal>,
+    mut out: Column, mut col: parquet.Column, rows: std.Range, temporal: Option<parquet.Temporal>,
 ) fails { Error } {
     if temporal is .Some(annotation) {
         let .Temporal(unit) = out.ty else { fail .Invalid("Missing Parquet temporal type") }
@@ -166,7 +170,14 @@ priv fn append_parquet(
         .Uint64(xs) => append_values(mut out, xs, col.valid, rows) { v => Value.UInt(v) }
         .Float(xs) => append_values(mut out, xs, col.valid, rows) { v => Value.Real(v.to_f64()) }
         .Double(xs) => append_values(mut out, xs, col.valid, rows) { v => Value.Real(v) }
-        .String(xs) => append_values(mut out, xs, col.valid, rows) { v => Value.Text(v.clone()) }
+        .String => {
+            // A scanner consumes each row once. Transfer its string into
+            // the SQL batch, leaving later vectors in the decoded column.
+            let values = std.mem.replace(mut col.values, .String([]))
+            let .String(xs) = move values else { fail .Invalid("Missing Parquet text") }
+            append_present(mut out, col.valid, rows) { i => Value.Text(std.mem.replace(mut xs[i], "")) }
+            col.values = .String(move xs)
+        }
         .Binary => fail .Unsupported("Parquet binary column")
     }
 }
@@ -296,7 +307,7 @@ priv fn read_local_rows(
 
 // The decoder owns the row group. Only the current vector is expanded
 // into SQL values, with the same physical indices for every column.
-priv fn parquet_batch(file: ParquetPlan, cols: [parquet.Column], at: u64, n: u64, slots: [u64] = []) -> Batch fails { Error } {
+priv fn parquet_batch(file: ParquetPlan, mut cols: [parquet.Column], at: u64, n: u64, slots: [u64] = []) -> Batch fails { Error } {
     let input = empty_like(file.schema)
     input.rows = n
     let remaining = check_batch_size(n, input.columns.len())?
@@ -308,7 +319,7 @@ priv fn parquet_batch(file: ParquetPlan, cols: [parquet.Column], at: u64, n: u64
             input.columns[i].ty = .Int
         }
         input.columns[i].values = Vec.with_capacity(n)
-        append_parquet(mut input.columns[i], cols[j], std.iter.range(at, at + n), temporal)?
+        append_parquet(mut input.columns[i], mut cols[j], std.iter.range(at, at + n), temporal)?
         if input.columns[i].ty == .Text {
             for value in input.columns[i].values {
                 if value is .Text(s) {
@@ -331,17 +342,17 @@ priv fn visit_parquet(
         if !keep { continue }
         let rows = file.meta.row_groups[rg].num_rows.to_u64()
         let columns = read_group(rg)?
-        visit_group_vectors(file, rows, columns, [], visit)?
+        visit_group_vectors(file, rows, mut columns, [], visit)?
     }
 }
 
 priv fn visit_group_vectors(
-    file: ParquetPlan, rows: u64, columns: [parquet.Column], slots: [u64], visit: (Batch) -> () fails E,
+    file: ParquetPlan, rows: u64, mut columns: [parquet.Column], slots: [u64], visit: (Batch) -> () fails E,
 ) fails { Error, E } {
     let at: u64 = 0
     while at < rows {
         let n = std.num.min(rows - at, VECTOR_ROWS)
-        visit(parquet_batch(file, columns, at, n, slots)?)?
+        visit(parquet_batch(file, mut columns, at, n, slots)?)?
         at += n
     }
 }
@@ -402,7 +413,7 @@ priv fn collect_parquet(
         for i in 0..cols.len() {
             let start = out.columns[i].values.len()
             let temporal = meta.schema[columns[i] + 1].temporal
-            append_parquet(mut out.columns[i], cols[i], std.iter.range(0, rows), temporal)?
+            append_parquet(mut out.columns[i], mut cols[i], std.iter.range(0, rows), temporal)?
             if out.columns[i].ty == .Text {
                 for row in start..out.columns[i].values.len() {
                     let .Text(s) = out.columns[i].values[row] else { continue }

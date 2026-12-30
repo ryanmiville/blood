@@ -92,16 +92,24 @@ priv fn spill_parquet_groups(
     let .Some(output) = group_output(bound, query, plan, schema, params)? else { return .None }
     let columns = lower_lengths(mut bound, plan, file, q.filter)
     let fields = group_fields(mut bound, mut plan)
+    // A bound source column has one physical type across all runs. Only
+    // grouping columns may lead the sort, never an aggregate argument.
+    let prefix = for i in 0..plan.keys.len() {
+        let ty = schema.columns[i].ty
+        if bound[plan.keys[i]].kind == .Column && (integer_cell(ty) || ty is .UBigInt | .Text) {
+            break Option.Some(fields.keys[i])
+        }
+    } else { Option.None }
     let order = fields.keys.clone()
     if fields.distinct is .Some(slot) { order.push(slot) }
     order.push(fields.items.len())
     let started = false
     with_scratch(options.scratch) { fd =>
         started = true
-        let runs = GroupRuns { rows_per_run: options.group_rows, order: order.clone() }
+        let runs = GroupRuns { rows_per_run: options.group_rows, order: order.clone(), prefix }
         visit_parquet(file, { rg => read_group(rg, columns)? }) { input =>
             let rows = fields.rows(bound, q.filter, input, params)?
-            if rows.rows != 0 { push_group_rows(mut runs, fd, rows)? }
+            push_group_rows(mut runs, fd, move rows)?
         }?
         let fold = GroupFold { grouped: empty_like(schema), keys: fields.keys.clone(), distinct: fields.distinct }
         visit_group_runs(move runs, fd) { input =>

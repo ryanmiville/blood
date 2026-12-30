@@ -209,3 +209,32 @@ test "sparse Parquet projection rejects narrow integer overflow on a losing row"
         assert result is .Err(.Invalid)
     }
 }
+
+test "ordered scans validate unsigned narrow dictionaries in groups that supply no winners" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        for ty in [parquet.ColumnType.Uint8, parquet.ColumnType.Uint16] {
+            let writer = parquet.Writer.new([
+                parquet.Field { name: "k", column_type: .Int64 },
+                parquet.Field { name: "payload", column_type: ty },
+            ], parquet.Writer.Options { codec: .Uncompressed, statistics: false })?
+            let bytes: Vec<u8> = []
+            for key in [1i64, 2i64] {
+                writer.write_row_group([
+                    parquet.Column { values: .Int64(Vec.filled(128, key)) },
+                    parquet.Column { values: .Uint32(Vec.filled(128, 17u32)) },
+                ], mut bytes)?
+            }
+            writer.finish(mut bytes)?
+            let meta = parquet.read_metadata_slice(bytes)?
+            let .Some(cm) = meta.row_groups[1].columns[1].meta_data else { fail Error.Invalid("Missing column") }
+            assert cm.dictionary_page_offset.is_some()
+            // The final four bytes before the data page are the one
+            // uncompressed dictionary entry referenced by the losing rows.
+            std.bytes.store_u32_le(mut bytes.items, cm.data_page_offset.to_u64() - 4, std.u32.MAX)
+            std.sys.Fs.write("/narrow.parquet", bytes)?
+            let result = try db.query("SELECT * FROM '/narrow.parquet' ORDER BY k LIMIT 1")
+            assert result is .Err(.Invalid(msg)) && msg.contains("out of range")
+        }
+    }
+}

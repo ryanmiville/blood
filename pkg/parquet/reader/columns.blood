@@ -19,6 +19,10 @@ pub struct ProjectionBudget {
     pub remaining: u64 = MAX_PROJECTION_BYTES,
     pub block_rows: u64 = 0,
     pub byte_totals: Vec<u64> = [],
+    /// Exact (projection position, minimum, maximum) for 8- and 16-bit
+    /// integers in the last sparse read. Includes non-selected rows,
+    /// excludes all-null columns, and respects the declared signedness.
+    pub narrow_ranges: Vec<(u64, i64, i64)> = [],
 }
 
 priv struct ColumnDecoder {
@@ -27,6 +31,15 @@ priv struct ColumnDecoder {
     priv rows: u64,
     priv budget: ProjectionBudget,
     priv valid: Vec<bool>,
+    priv narrow: bool,
+    priv low: i64 = std.i64.MAX,
+    priv high: i64 = std.i64.MIN,
+}
+
+priv fn ColumnDecoder.observe(mut d: ColumnDecoder, value: i32, unsigned: bool) {
+    let n = if unsigned { value.to_u32().to_i64() } else { value.to_i64() }
+    d.low = std.num.min(d.low, n)
+    d.high = std.num.max(d.high, n)
 }
 
 /// Read the requested leaf indices in order, including duplicates, from one row group.
@@ -118,6 +131,7 @@ priv fn project_columns(
     }
     let out: Vec<Column> = []
     let sc = QueryScratch.new()
+    budget.narrow_ranges.clear()
     for i in 0..count {
         let projection = select(i)
         let ci = match projection { .Value(index) | .Utf8ByteLength(index) => index }
@@ -128,8 +142,11 @@ priv fn project_columns(
         }
         let (codec, rows, start, len) = resolve_chunk_loc(meta, rg_idx, ci, file_len)?
         let limits = std.mem.replace(mut budget, ProjectionBudget { remaining: 0 })
-        let d = ColumnDecoder { codec, projection, rows, budget: move limits, valid: [] }
+        let narrow = selected.is_some() && leaf.phys_type == .Int32 && ci + 1 < meta.schema.len() &&
+            meta.schema[ci + 1].integer_width is .Some(8) | .Some(16)
+        let d = ColumnDecoder { codec, projection, rows, budget: move limits, valid: [], narrow }
         out.push(decode(mut d, leaf, start, len, mut sc)?)
+        if d.low <= d.high { d.budget.narrow_ranges.push((i, d.low, d.high)) }
         budget = move d.budget
     }
     out
@@ -260,6 +277,41 @@ priv fn value_bytes(
     (entry, .None)
 }
 
+// Validate only referenced dictionary entries, once per dictionary.
+priv fn validate_projection_text(bytes: [u8], code: Option<u64>, mut validated: Vec<u64>) fails { Error } {
+    if code is .Some(index) && bitset_test(validated, index) { return }
+    std.bytes.validate_utf8(bytes) catch { std.Malformed { .. } => fail .InvalidPage }
+    if code is .Some(index) { bitset_set(mut validated, index) }
+}
+
+// A dense page with no winners still contributes to the full UTF-8 budget.
+// Charge runs of matching dictionary entries within each output block.
+priv fn ColumnDecoder.skip_strings(
+    mut d: ColumnDecoder, sc: QueryScratch, mut validated: Vec<u64>, base: u64, count: u64, len: u64,
+) fails { Error } {
+    let i: u64 = 0
+    let width = d.budget.block_rows
+    while i < count {
+        let end = if width == 0 { count } else { i + std.num.min(count - i, width - (base + i) % width) }
+        let total: u64 = 0
+        while i < end {
+            let code = dictionary_index(sc, i, len)?
+            let start = sc.dict_str_off[code]
+            let stop = sc.dict_str_off[code + 1]
+            validate_projection_text(sc.dict_str_data[start..stop], .Some(code), mut validated)?
+            let first = i
+            i += 1
+            while i < end && sc.codes[i].to_u64() == code { i += 1 }
+            // Even before charging the budget, the product is bounded by
+            // MAX_PAGE_VALUES times MAX_PAGE_BYTES.
+            total += (i - first) * (stop - start)
+        }
+        if total > d.budget.remaining { fail .SizeLimit }
+        d.budget.remaining -= total
+        if width != 0 { d.budget.byte_totals[(base + end - 1) / width] += total }
+    }
+}
+
 priv fn ColumnDecoder.read<T>(
     mut d: ColumnDecoder,
     chunk: [u8],
@@ -291,19 +343,31 @@ priv fn ColumnDecoder.read<T>(
         let body = chunk[start..end]
         let page = prepare_data_page(hdr, body, d.codec, optional, mut sc)?
         let pay = page_payload(page, body, sc.page_buf.view_of())
-        let src = prepare_values(page, pay, leaf, scan.dict_len, mut sc.codes, mut sc.delta_vals)?
-        // Plain and delta pages were bounds checked by prepare_values. Code
-        // streams still need validation even when no value will be retained.
-        if !binary && selected is .Some(ids) && (out.len() == wanted || ids[out.len()] >= seen) {
-            let limit = match src {
-                .Dictionary { len } => len,
-                .RleBoolean => 2,
-                _ => continue,
+        let skipped = selected is .Some(ids) && (out.len() == wanted || ids[out.len()] >= seen)
+        // A skipped dictionary page still has to reference valid entries.
+        // Inspect each used value once without expanding runs to code vectors.
+        if skipped && !binary && page.non_null > 0 && page.encoding is .PlainDictionary | .RleDictionary {
+            let len = scan.dict_len ?? fail .InvalidDictionary
+            if len == 0 { fail .InvalidDictionary }
+            bitset_reset(mut sc.sel_bits, len, false)?
+            mark_rle_dict_seen(pay, page.non_null, len, mut sc.sel_bits)?
+            if d.narrow {
+                for word in 0..sc.sel_bits.len() {
+                    let bits = sc.sel_bits[word]
+                    while bits != 0 {
+                        let code = word * 64 + bits.trailing_zeros()
+                        d.observe(sc.dict_i32[code], leaf.is_unsigned)
+                        bits &= bits - 1
+                    }
+                }
             }
-            for code in sc.codes[0..page.non_null] {
-                if code.to_u64() >= limit {
-                    if src is .RleBoolean { fail Error.InvalidRle }
-                    fail Error.InvalidDictionary
+            continue
+        }
+        let src = prepare_values(page, pay, leaf, scan.dict_len, mut sc.codes, mut sc.delta_vals)?
+        if skipped && !binary && !d.narrow {
+            if src is .RleBoolean {
+                for code in sc.codes[0..page.non_null] {
+                    if code > 1 { fail .InvalidRle }
                 }
             }
             continue
@@ -311,6 +375,10 @@ priv fn ColumnDecoder.read<T>(
         if check_text && generation != scan.dict_gen && src is .Dictionary { len } {
             bitset_reset(mut validated, len, false)?
             generation = scan.dict_gen
+        }
+        if skipped && page.all_valid && pt == .ByteArray && leaf.is_utf8 && !lengths && src is .Dictionary { len } {
+            d.skip_strings(sc, mut validated, base, n, len)?
+            continue
         }
         let pos: u64 = 0
         let i: u64 = 0
@@ -324,13 +392,7 @@ priv fn ColumnDecoder.read<T>(
             }
             if binary {
                 let (bytes, code) = value_bytes(leaf, src, pay, sc, i, mut pos)?
-                if check_text {
-                    // Match string decoding: unused dictionary entries need not be valid.
-                    if !(code is .Some(index) && bitset_test(validated, index)) {
-                        std.bytes.validate_utf8(bytes) catch { std.Malformed { .. } => fail Error.InvalidPage }
-                        if code is .Some(index) { bitset_set(mut validated, index) }
-                    }
-                }
+                if check_text { validate_projection_text(bytes, code, mut validated)? }
                 if !lengths {
                     if bytes.len() > d.budget.remaining { fail .SizeLimit }
                     d.budget.remaining -= bytes.len()
@@ -339,6 +401,7 @@ priv fn ColumnDecoder.read<T>(
                 if retain { out.push(decode(0, bytes)?) }
             } else {
                 let bits = numeric_bits(pt, src, pay, sc, i)?
+                if d.narrow { d.observe(bits.to_i32(), leaf.is_unsigned) }
                 if retain { out.push(decode(bits, b"")?) }
             }
             i += 1
