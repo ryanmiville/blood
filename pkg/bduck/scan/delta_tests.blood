@@ -2,12 +2,16 @@ namespace bduck
 
 priv const DELTA_TEST_SCHEMA: str = r#"{"type":"struct","fields":[{"name":"id","type":"long","nullable":false,"metadata":{}},{"name":"city","type":"string","nullable":true,"metadata":{}}]}"#
 
-priv fn delta_header(schema: str = DELTA_TEST_SCHEMA, partitions: Vec<str> = []) -> str {
+priv fn delta_test_metadata(schema: str, partitions: Vec<str> = []) -> str {
     let encoded = std.json.encode(schema)
     let columns = std.json.encode(partitions)
+    "{\"metaData\":{\"id\":\"b4aa88b5-cb03-409a-8d3f-9a69e646c52c\",\"format\":{\"provider\":\"parquet\",\"options\":{}},\"schemaString\":$encoded,\"partitionColumns\":$columns,\"configuration\":{}}}\n"
+}
+
+priv fn delta_header(schema: str = DELTA_TEST_SCHEMA, partitions: Vec<str> = []) -> str {
     let log = r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}"#
     log.push("\n")
-    log.push("{\"metaData\":{\"id\":\"b4aa88b5-cb03-409a-8d3f-9a69e646c52c\",\"format\":{\"provider\":\"parquet\",\"options\":{}},\"schemaString\":$encoded,\"partitionColumns\":$columns,\"configuration\":{}}}\n")
+    log.push(delta_test_metadata(schema, partitions))
     log
 }
 
@@ -109,7 +113,7 @@ test "Delta preserves the declared schema when no files remain" {
     }
 }
 
-test "Delta refuses gaps, checkpoints and schema changes" {
+test "Delta refuses gaps, malformed metadata and malformed checkpoint hints" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/t/_delta_log")?
         std.sys.write_text("/t/_delta_log/00000000000000000000.json", delta_header())?
@@ -117,9 +121,10 @@ test "Delta refuses gaps, checkpoints and schema changes" {
         assert (try read_delta("/t")) is .Err(.Invalid)
         std.sys.Fs.remove("/t/_delta_log/00000000000000000002.json")?
         std.sys.write_text("/t/_delta_log/00000000000000000001.json", r#"{"metaData":{}}"#)?
-        assert (try read_delta("/t")) is .Err(.Unsupported)
+        assert (try read_delta("/t")) is .Err(.Invalid)
+        std.sys.Fs.remove("/t/_delta_log/00000000000000000001.json")?
         std.sys.write_text("/t/_delta_log/_last_checkpoint", "{}")?
-        assert (try read_delta("/t")) is .Err(.Unsupported)
+        assert (try read_delta("/t")) is .Err(.Invalid)
     }
 }
 
@@ -398,10 +403,11 @@ test "Delta pins the requested commit and ignores later files and unsupported ac
         let both = db.query_params(query, [.Text("/t"), .Int(1)])?
         assert both.rows == 2 && both.columns[0].values[0] is .Text(s) && s == "Paris"
         assert both.columns[0].values[1] is .Text(s) && s == "Tokyo"
-        std.sys.write_text("/t/_delta_log/00000000000000000003.json", r#"{"metaData":{}}"#)?
+        let changed = delta_test_metadata(DELTA_TEST_SCHEMA.replace("long", "integer"), ["city"])
+        std.sys.write_text("/t/_delta_log/00000000000000000003.json", changed)?
         assert (try db.query("FROM delta_scan('/t', version => 3)")) is .Err(.Unsupported)
         std.sys.write_text("/t/_delta_log/00000000000000000005.json", "invalid")?
-        std.sys.write_text("/t/_delta_log/_last_checkpoint", "{}")?
+        std.sys.write_text("/t/_delta_log/_last_checkpoint", r#"{"version":5,"size":12}"#)?
         std.sys.Fs.remove("/t/b.parquet")?
         for op in ["=>", ":=", "="] {
             let pinned = db.query("FROM delta_scan('/t', version $op 0)")?
@@ -433,5 +439,87 @@ test "Delta rejects missing history and refuses to coerce invalid version argume
         assert (try db.query("FROM delta_scan('/t', version => )")) is .Err(.Syntax)
         let empty = db.query("FROM delta_scan('/t', version => 0)")?
         assert empty.rows == 0 && empty.columns.len() == 2
+    }
+}
+
+test "Delta replays retained JSON beside a classic checkpoint and refuses a truncated history" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/t/_delta_log")?
+        let first = "/t/_delta_log/00000000000000000000.json"
+        let marker = "/t/_delta_log/_last_checkpoint"
+        std.sys.write_text(first, delta_header())?
+        std.sys.write_text("/t/_delta_log/00000000000000000001.json", r#"{"commitInfo":{}}"#)?
+        // The checkpoint payload must never be opened when JSON suffices.
+        std.sys.write_text("/t/_delta_log/00000000000000000001.checkpoint.parquet", "unused")?
+        std.sys.write_text("/t/_delta_log/.00000000000000000001.checkpoint.parquet.crc", "crc")?
+        assert read_delta("/t")?.columns.len() == 2
+        std.sys.write_text(marker, r#"{"version":1,"size":2}"#)?
+        assert read_delta("/t")?.columns.len() == 2
+        std.sys.write_text(marker, r#"{"version":2,"size":4}"#)?
+        assert (try read_delta("/t")) is .Err(.Unsupported)
+        assert read_delta("/t", .Some(0))?.columns.len() == 2
+        std.sys.Fs.remove(marker)?
+        std.sys.Fs.remove(first)?
+        assert (try read_delta("/t")) is .Err(.Unsupported)
+        assert (try read_delta("/t", .Some(1))) is .Err(.Invalid)
+    }
+}
+
+test "Delta appends nullable data columns while retaining old files and binary partitions" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/t/_delta_log")?
+        let old = DELTA_TEST_SCHEMA.replace("string", "binary")
+        let next = old.replace("]}", r#",{"name":"extra","type":"binary","nullable":true,"metadata":{}}]}"#)
+        let first = delta_header(old, ["city"])
+        let parts = r#"{"city":"a\u0000b"}"#
+        let file = parquet.encode([parquet.Field { name: "id", column_type: .Int64 }],
+            [parquet.Column { values: .Int64([10, 20]) }])?
+        first.push(delta_add("a.parquet", file.len(), parts))
+        std.sys.Fs.write("/t/a.parquet", file)?
+        let added = parquet.encode([
+            parquet.Field { name: "id", column_type: .Int64 },
+            parquet.Field { name: "extra", column_type: .Binary },
+        ], [
+            parquet.Column { values: .Int64([30]) },
+            parquet.Column { values: .Binary([[0u8, 255u8]]) },
+        ])?
+        std.sys.Fs.write("/t/b.parquet", added)?
+        let second = delta_add("b.parquet", added.len(), parts)
+        second.push(delta_test_metadata(next, ["city"]))
+        std.sys.write_text("/t/_delta_log/00000000000000000000.json", first)?
+        std.sys.write_text("/t/_delta_log/00000000000000000001.json", second)?
+        let before = read_delta("/t", .Some(0))?
+        assert before.columns.len() == 2 && before.rows == 2
+        let after = read_delta("/t")?
+        assert after.columns.len() == 3 && after.rows == 3
+        assert after.columns[1].values[2] is .Blob(b) && b == [97u8, 0u8, 98u8]
+        assert after.columns[2].ty == .Blob
+        assert after.columns[2].values[0] is .Null
+        assert after.columns[2].values[1] is .Null
+        assert after.columns[2].values[2] is .Blob(b) && b == [0u8, 255u8]
+        let bad = delta_add("c.parquet", file.len(), parts)
+        std.sys.Fs.write("/t/c.parquet", file)?
+        std.sys.write_text("/t/_delta_log/00000000000000000002.json", bad)?
+        assert (try read_delta("/t")) is .Err(.Invalid)
+    }
+}
+
+test "Delta rejects incompatible changes even on an empty snapshot" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/t/_delta_log")?
+        let initial = DELTA_TEST_SCHEMA
+        std.sys.write_text("/t/_delta_log/00000000000000000000.json", delta_header())?
+        let log = "/t/_delta_log/00000000000000000001.json"
+        let required = initial.replace("]}", r#",{"name":"x","type":"long","nullable":false,"metadata":{}}]}"#)
+        for changed in [initial.replace("long", "integer"), initial.replace("city", "renamed"), required] {
+            std.sys.write_text(log, delta_test_metadata(changed))?
+            assert (try read_delta("/t")) is .Err(.Unsupported)
+        }
+        std.sys.write_text(log, delta_test_metadata(initial, ["city"]))?
+        assert (try read_delta("/t")) is .Err(.Unsupported)
+        let duplicate = delta_test_metadata(initial)
+        duplicate.push(delta_test_metadata(initial))
+        std.sys.write_text(log, duplicate)?
+        assert (try read_delta("/t")) is .Err(.Invalid)
     }
 }
