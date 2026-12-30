@@ -167,9 +167,58 @@ priv fn compact_vector(mut batch: IntBatch, rows: u64, predicates: [IntPredicate
     n
 }
 
+// Only a single constant shift preserves every intermediate overflow
+// check. More complex expressions run through evaluate_vector as usual.
+priv fn shifted_input(program: IntProgram) -> Option<(u64, i64)> {
+    let .Input(slot) = program.first else { return .None }
+    if program.ops.is_empty() { return .Some((slot, 0)) }
+    if program.ops.len() != 1 { return .None }
+    match program.ops[0] {
+        .Add(.Scalar(n)) => .Some((slot, n)),
+        .Subtract(.Scalar(n)) if n != std.i64.MIN => .Some((slot, -n)),
+        _ => .None,
+    }
+}
+
+@derive(Copy)
+priv struct VectorSum {
+    priv uses: u64 = 0,
+    priv total: uint.I128 = uint.I128.ZERO,
+    priv low: i64 = std.i64.MAX,
+    priv high: i64 = std.i64.MIN,
+}
+
+priv fn VectorSum.reduce(mut sum: VectorSum, values: [i64]) {
+    let next = VectorSum { uses: sum.uses }
+    // Flush a partial total before its next addition would overflow.
+    // SUM itself is exact even when an intermediate exceeds BIGINT.
+    let partial: i64 = 0
+    for value in values {
+        partial = partial.checked_add(value) catch {
+            std.Overflow => { next.total.add_i64(partial); value }
+        }
+        next.low = std.num.min(next.low, value)
+        next.high = std.num.max(next.high, value)
+    }
+    next.total.add_i64(partial)
+    sum = next
+}
+
+// A shift is monotone. Check the extreme that could overflow on the
+// surviving lanes, and defer to the original operation for its error.
+priv fn VectorSum.shifted(sum: VectorSum, delta: i64, n: u64) -> Option<uint.I128> {
+    if sum.uses < 2 { return .None }
+    let bound = if delta < 0 { sum.low } else { sum.high }
+    if (try bound.checked_add(delta)) is .Err { return .None }
+    let total = sum.total
+    total.add_assign(uint.I128.mul_wide(delta, n))
+    .Some(total)
+}
+
 priv struct IntOutput {
     priv program: IntProgram = IntProgram {},
     priv aggregate: Option<Aggregate> = .None,
+    priv shift: Option<(u64, i64)> = .None,
     priv states: Vec<i64> = [],
     priv totals: Vec<uint.I128> = [],
 }
@@ -178,6 +227,7 @@ priv struct IntPlan {
     priv predicates: Vec<IntPredicate> = [],
     priv key: Option<IntProgram> = .None,
     priv outputs: Vec<IntOutput> = [],
+    priv sums: Vec<VectorSum> = [],
     priv grouped: bool = false,
     priv max_rows: Option<u64> = .None,
     priv result: Batch = Batch {},
@@ -189,7 +239,7 @@ priv fn plan_vectors(
     if q.having.is_some() || q.qualify.is_some() || q.groups.len() > 1 { return .None }
     // The general executor binds outer columns and skips unused EXISTS projections.
     if q.receiver is .Some(receiver) && (q.filter.is_some() || receiver.kind == .Exists) { return .None }
-    // A physical INT64 can carry a scaled DECIMAL mantissa.
+    // Physical integers can also encode DECIMAL or temporal columns.
     for i in 0..schema.columns.len() {
         if !projection.is_empty() && projection[i] is .Utf8ByteLength { continue }
         if schema.columns[i].ty != .Int { return .None }
@@ -231,6 +281,12 @@ priv fn plan_vectors(
             if !(agg.kind is .Count | .Sum | .Avg | .Min | .Max) { return .None }
             if agg.arg is .Some(arg) {
                 let .Some(program) = int_program(bound, arg, params, projection)? else { return .None }
+                if keys.is_empty() && items.len() > 1 && (agg.kind is .Sum | .Avg)
+                    && shifted_input(program) is .Some((slot, delta)) {
+                    if plan.sums.is_empty() { plan.sums = Vec.filled(schema.columns.len(), VectorSum {}) }
+                    plan.sums[slot].uses += 1
+                    output.shift = .Some((slot, delta))
+                }
                 output.program = move program
             }
             ty = agg.ty
@@ -306,10 +362,18 @@ priv fn consume_vector(mut plan: IntPlan, mut groups: IntGroups, mut batch: IntB
         plan.result.rows += n
     }
     let _ = check_batch_size(plan.result.rows, plan.outputs.len())?
+    for slot in 0..plan.sums.len() {
+        if plan.sums[slot].uses > 1 { plan.sums[slot].reduce(batch.input[slot].view_of()[0..n]) }
+    }
     for i in 0..plan.outputs.len() {
         if plan.outputs[i].aggregate is .Some(agg) {
             // COUNT(*) uses the group counts, including on a zero-column scan.
             if agg.arg.is_none() { continue }
+            if plan.outputs[i].shift is .Some((slot, delta)) && plan.sums[slot].shifted(delta, n) is .Some(total) {
+                extend_totals(mut plan.outputs[i].totals, 1)
+                plan.outputs[i].totals[0].add_assign(total)
+                continue
+            }
             let values = evaluate_vector(plan.outputs[i].program, batch.input, n, mut batch.left)?
             if agg.kind is .Sum | .Avg {
                 extend_totals(mut plan.outputs[i].totals, plan.result.rows)
@@ -568,7 +632,7 @@ priv fn vector_parquet(
     for column in projection {
         if column is .Value(index) {
             let leaf: view parquet.LeafColumn = scan.meta.leaves[index]
-            if leaf.phys_type != .Int64 || leaf.is_unsigned { return .None }
+            if !(leaf.phys_type is .Int32 | .Int64) || leaf.is_unsigned { return .None }
         }
     }
     let .Some(plan) = plan_vectors(nodes, q, scan.schema, params, projection)? else { return .None }
@@ -583,11 +647,8 @@ priv fn vector_parquet(
         let keep = parquet.row_group_can_match(scan.meta, rg, scan.preds) catch { e => fail .Invalid("Parquet: $e") }
         if !keep { continue }
         let columns = read_group(rg, projection)?
-        let values: Vec<Vec<i64>> = []
-        for column in move columns {
+        for column in columns {
             if column.valid is .Some(mask) && mask.contains(false) { return .None }
-            let .Int64(xs) = move column.values else { return .None }
-            values.push(move xs)
         }
         let rows = scan.meta.row_groups[rg].num_rows.to_u64()
         let at: u64 = 0
@@ -596,8 +657,14 @@ priv fn vector_parquet(
             if batch.input.is_empty() || batch.input[0].len() < n {
                 batch.input = vector_inputs(scan.indices.len(), n)
             }
-            for i in 0..values.len() {
-                batch.input[i].items.copy_from_slice(0, values[i], at, n)
+            for i in 0..columns.len() {
+                match columns[i].values {
+                    .Int32(xs) => {
+                        for row in 0..n { batch.input[i][row] = xs[at + row].to_i64() }
+                    },
+                    .Int64(xs) => batch.input[i].items.copy_from_slice(0, xs, at, n),
+                    _ => return .None,
+                }
             }
             run_vector(mut plan, mut groups, mut batch, n)?
             at += n

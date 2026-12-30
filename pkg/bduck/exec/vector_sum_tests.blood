@@ -1,0 +1,53 @@
+namespace bduck
+
+test "shared integer totals keep full precision across shifted inputs and partial vectors" {
+    check_vector_result("""
+        SELECT sum(x), sum(x + ?), avg(x - ?), sum(x + -20), sum(x * 3), count(*)
+        FROM range(-3000, 5001) t(x) WHERE x % 5 <> 1
+        """, [.Int(-17), .Int(44)])?
+    check_vector_result("SELECT sum(x), sum(x + ?), sum(x + ?) FROM range(3) t(x)",
+        [.Int(std.i64.MAX - 2), .Int(std.i64.MIN)])?
+    check_vector_result("SELECT sum(x), sum(x - 1) FROM range(9223372036854775804, 9223372036854775807) t(x)", [])?
+    check_vector_result("SELECT sum(x), sum(x + 1) FROM range(-9223372036854775808, -9223372036854775805) t(x)", [])?
+    check_vector_result("SELECT sum(x), sum(x + 1), avg(x - 2) FROM range(10) t(x) WHERE x < 0", [])?
+    check_vector_result("SELECT x % 7, sum(x), avg(x + 4) FROM range(4300) t(x) GROUP BY 1", [])?
+}
+
+test "shifted totals preserve overflow on selected lanes and the failing operator" {
+    let source = "FROM generate_series(-9223372036854775808, 9223372036854775806, 9223372036854775807) t(x)"
+    check_vector_result("SELECT sum(x), sum(x + 2), avg(x - 1) $source WHERE x > -2 AND x < 0", [])?
+    let high = try vector_result("SELECT sum(x), sum(x + ?), avg(x - 1) $source", [.Int(2)])
+    assert high is .Err(.Invalid("Integer overflow in '+'"))
+    let low = try vector_result("SELECT sum(x), avg(x - ?), sum(x + 2) $source", [.Int(1)])
+    assert low is .Err(.Invalid("Integer overflow in '-'"))
+    let intermediate = try vector_result("SELECT sum(x), sum(x + 2 - 2), avg(x) $source", [])
+    assert intermediate is .Err(.Invalid("Integer overflow in '+'"))
+    check_vector_result("SELECT sum(x), sum(x - ?) FROM range(-3, 0) t(x)", [.Int(std.i64.MIN)])?
+}
+
+test "Parquet vectors widen signed INT32 and keep independent sums for each input" {
+    let sql = "SELECT sum(x), sum(y + 4), sum(x - 1), avg(y), sum(x + y) FROM '/data.parquet' WHERE x <> 0"
+    for nullable in [false, true] {
+        let file = parquet.encode([
+            parquet.Field { name: "x", column_type: .Int32, nullable: true },
+            parquet.Field { name: "y", column_type: .Int64 },
+        ], [
+            parquet.Column { values: .Int32([std.i32.MIN, 0, 7, std.i32.MAX]), valid: .Some([true, true, !nullable, true]) },
+            parquet.Column { values: .Int64([20, 30, 40, 60]) },
+        ])?
+        let p = Parser { tokens: tokenize(sql)? }
+        let id = parse_query(mut p)?
+        let scan = plan_parquet(file, ["x", "y"], [])?
+        let result = vector_parquet(p.nodes, p.queries[id], [], scan) { rg, _ =>
+            parquet.read_row_group_slice(file, scan.meta, rg, scan.indices)?
+        }?
+        assert result.is_none() == nullable
+        provide { std.sys.MemFs } {
+            std.sys.Fs.write("/data.parquet", file)?
+            let db = Database.memory()
+            let _ = db.query("CREATE TABLE inputs AS SELECT * FROM '/data.parquet'")?
+            let expected = db.query("SELECT sum(x), sum(y + 4), sum(x - 1), avg(y), sum(x + y) FROM inputs WHERE x <> 0")?
+            check_vector_batch(db.query(sql)?, expected)?
+        }
+    }
+}
