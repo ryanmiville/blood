@@ -1,0 +1,42 @@
+namespace bduck
+
+/// A parsed query independent of any database, table schema or parameter values.
+pub struct Prepared {
+    priv nodes: Vec<Expr>,
+    priv queries: Vec<Query>,
+    priv root: u64,
+    priv types: Vec<Option<Type>>,
+}
+
+/// Parse one SELECT, WITH, VALUES or FROM query. Positional parameters must
+/// occupy consecutive slots starting at one. Names bind at execution time.
+pub fn prepare(sql: str) -> Prepared fails { Error } {
+    let p = single_statement(sql)?
+    let (query, types) = inspect_parameters(mut p)?
+    let root = query ?? fail .Unsupported("Expected a SELECT, WITH, VALUES or FROM query")
+    Prepared { nodes: move p.nodes, queries: move p.queries, root, types: move types }
+}
+
+/// One entry per positional slot. Direct casts give type hints. Unconstrained
+/// parameters and parameters with conflicting casts have no hint.
+pub fn Prepared.parameter_types(q: Prepared) -> [Option<Type>] from { q } { q.types.view_of() }
+
+// Binding rewrites both arenas, including subqueries. Keep each run's edits local.
+priv fn execution_parser(q: Prepared, params: [Value]) -> Parser fails { Error } {
+    check_parameter_count(q.types.len(), params)?
+    Parser { tokens: [], nodes: q.nodes.clone(), queries: q.queries.clone() }
+}
+
+/// Bind against the current database and values, then return the complete result.
+pub fn Prepared.query(q: Prepared, db: Database, params: [Value] = []) -> Batch needs { std.sys.Fs } fails { Error } {
+    let p = execution_parser(q, params)?
+    run_query(db, mut p, q.root, params)?
+}
+
+/// Run with the same streaming and early-stop semantics as Database.query_batches.
+pub fn Prepared.query_batches(
+    q: Prepared, db: Database, params: [Value], consume: (arrow.RecordBatch) -> bool fails E,
+) -> u64 needs { std.sys.Fs } fails { Error, E } {
+    let p = execution_parser(q, params)?
+    run_query_batches(db, mut p, q.root, params, consume)?
+}

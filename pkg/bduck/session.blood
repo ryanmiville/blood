@@ -38,9 +38,14 @@ priv fn single_statement(sql: str) -> Parser fails { Error } {
 
 priv fn bound_parser(sql: str, params: [Value]) -> Parser fails { Error } {
     let p = single_statement(sql)?
-    let expected = parameter_count(p.tokens)?
-    if params.len() != expected { fail .Bind("Expected $expected parameters, received ${params.len()}") }
+    check_parameter_count(parameter_count(p.tokens)?, params)?
     p
+}
+
+priv fn check_parameter_count(expected: u64, params: [Value]) fails { Error } {
+    if params.len() == expected { return }
+    let noun = if expected == 1 { "parameter" } else { "parameters" }
+    fail .Bind("Expected $expected $noun, received ${params.len()}")
 }
 
 /// Inspect positional parameters without executing SQL. Requires contiguous
@@ -48,10 +53,16 @@ priv fn bound_parser(sql: str, params: [Value]) -> Parser fails { Error } {
 /// syntax and catalog checks are deferred until execution.
 pub fn parameter_types(sql: str) -> Vec<Option<Type>> fails { Error } {
     let p = single_statement(sql)?
+    let (_, types) = inspect_parameters(mut p)?
+    move types
+}
+
+priv fn inspect_parameters(mut p: Parser) -> (Option<u64>, Vec<Option<Type>>) fails { Error } {
     let count = parameter_count(p.tokens, .Consecutive)?
     let types = Vec.filled<Option<Type>>(count, .None)
+    let root: Option<u64> = .None
     if starts_subquery(p) || peek(p) == "(" {
-        let _ = parse_query(mut p)?
+        root = .Some(parse_query(mut p)?)
         end_statement(p)?
         let unknown = Vec.filled<Value>(count, .Null)
         let conflicts: Set<u64> = Set.new()
@@ -72,7 +83,7 @@ pub fn parameter_types(sql: str) -> Vec<Option<Type>> fails { Error } {
         if peek(p) == "" || peek(p) == ";" { fail .Syntax("Expected one statement") }
         fail .Unsupported("Cannot prepare '${peek(p)}'")
     }
-    types
+    (root, move types)
 }
 
 priv fn register_table(mut db: Database, name: str, move table: Batch) needs { std.sys.Fs } fails { Error } {

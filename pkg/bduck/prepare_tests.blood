@@ -1,0 +1,83 @@
+namespace bduck
+
+test "prepared queries bind repeated slots and scalar subqueries afresh" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let q = prepare(r"WITH t AS (SELECT $1::BIGINT AS x) SELECT x + (SELECT $1::BIGINT), ? FROM t;")?
+        assert q.parameter_types().len() == 2
+        assert q.parameter_types()[0] is .Some(.Int)
+        assert q.parameter_types()[1].is_none()
+        let first = q.query(db, [.Int(3), .Text("a")])?
+        assert first.columns[0].values[0] is .Int(6)
+        assert first.columns[1].ty == .Text
+        assert (try q.query(db, [.Text("invalid"), .Int(0)])).is_err()
+        let second = q.query(db, [.Text("7"), .Int(2)])?
+        assert second.columns[0].values[0] is .Int(14)
+        assert second.columns[1].ty == .Int
+        assert second.columns[1].values[0] is .Int(2)
+        assert q.query(db, [.Null, .Null])?.columns[0].values[0] is .Null
+        assert first.columns[1].values[0] is .Text("a")
+    }
+}
+
+test "prepared queries see current schemas and do not retain a database" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let q = prepare("SELECT * FROM data WHERE id > ? ORDER BY id")?
+        assert (try q.query(db, [.Int(0)])).is_err()
+        let _ = db.query("CREATE TABLE data AS SELECT 1 AS id, 'one' AS label")?
+        let first = q.query(db, [.Int(0)])?
+        assert first.columns[1].values[0] is .Text("one")
+        let _ = db.query("DROP TABLE data; CREATE TABLE data AS SELECT 42 AS label, 3 AS id, true AS flag")?
+        let second = q.query(db, [.Int(2)])?
+        assert second.columns.len() == 3
+        assert second.columns[0].name == "label"
+        assert second.columns[0].values[0] is .Int(42)
+        assert q.query(db, [.Int(3)])?.rows == 0
+        let other = Database.memory()
+        let _ = other.query("CREATE TABLE data AS SELECT 9 AS id")?
+        let third = q.query(other, [.Int(3)])?
+        assert third.columns.len() == 1
+        assert third.columns[0].values[0] is .Int(9)
+    }
+}
+
+test "preparation validates query syntax and slots before execution" {
+    assert (try prepare("")) is .Err(.Syntax)
+    assert (try prepare("SELECT (?")) is .Err(.Syntax)
+    assert (try prepare("SELECT ?; SELECT ?")) is .Err(.Syntax)
+    assert (try prepare("SELECT ?2")) is .Err(.Bind)
+    for sql in ["SHOW TABLES", "INSERT INTO t VALUES (?)", "BEGIN"] {
+        assert (try prepare(sql)) is .Err(.Unsupported)
+    }
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let q = prepare("SELECT ?1::BIGINT, ?1::VARCHAR")?
+        assert q.parameter_types()[0].is_none()
+        let missing = try q.query(db)
+        assert missing is .Err(.Bind(message)) && message == "Expected 1 parameter, received 0"
+        assert (try q.query_batches(db, [.Int(1), .Int(2)], { _ => true })) is .Err(.Bind)
+        assert q.query(db, [.Int(5)])?.columns[1].values[0] is .Text("5")
+        let literal = prepare("VALUES (42)")?
+        assert literal.parameter_types().is_empty()
+        assert literal.query(db)?.columns[0].values[0] is .Int(42)
+    }
+}
+
+test "prepared query batches can restart after early stop with different arguments" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let q = prepare("SELECT i + ? AS n FROM range(?) t(i)")?
+        let first = q.query_batches(db, [.Int(3), .Int(10_000_000_000)]) { batch =>
+            assert batch.num_rows() == VECTOR_ROWS
+            assert Batch.from_arrow(batch)?.columns[0].values[0] is .Int(3)
+            false
+        }?
+        assert first == VECTOR_ROWS
+        let second = q.query_batches(db, [.Int(8), .Int(2)]) { batch =>
+            assert Batch.from_arrow(batch)?.columns[0].values[1] is .Int(9)
+            true
+        }?
+        assert second == 2
+    }
+}
