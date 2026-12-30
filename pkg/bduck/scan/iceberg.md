@@ -12,9 +12,22 @@ SELECT count(*) FROM iceberg_scan('warehouse/visits/metadata/v2.metadata.json')
 
 The reader follows the Avro manifest list, data manifests and delete manifests. It skips removed
 files and checks the live Parquet files against the declared sizes, row counts,
-field IDs, names, order and types. An empty snapshot retains its schema.
+field IDs, names and types in the declared schema history. An empty snapshot retains its schema.
 Supported types are boolean, int, long, float, double, string and decimal.
 Decimals preserve the declared precision and scale through 38 digits.
+
+## Schema changes
+
+The reader matches flat Parquet columns by field ID. A column can be renamed,
+reordered or dropped. Adding an optional field fills older rows with NULL.
+A field added under a previously used name needs a new ID. A dropped field
+can still supply the key for an equality delete on an older data file.
+
+Supported promotions are int to long, float to double and a larger decimal
+precision at the same scale. The reader rejects absent, duplicate or reused
+IDs, unknown schemas, field defaults and added required columns.
+
+## Partitions
 
 Tables may use a single partition spec with identity, bucket, truncate or
 void transforms on supported source types. For example, a table bucketed by
@@ -26,8 +39,8 @@ SELECT id FROM iceberg_scan('warehouse/visits') WHERE label IS NULL
 
 The reader checks the partition spec in each manifest and consumes its
 partition tuples in spec order. It reads every live file, without partition
-pruning. All table columns, including identity partition columns, must be
-present in Parquet. Directory names never supply column values.
+pruning. Each data file must contain all fields of a declared schema, including
+identity partition columns. Directory names never supply column values.
 
 ## Position deletes
 
@@ -60,7 +73,7 @@ Use an immutable local table directory. The reader rebases absolute paths under
 the declared table location onto the supplied root, so a complete local copy
 can move. It accepts relative paths and local `file:/` and `file:///` URIs.
 Remote storage, escaping paths, symbolic links below the root, compressed
-table JSON, partition or schema evolution, unknown partition transforms,
+table JSON, partition evolution, unknown partition transforms,
 nested fields, encrypted files and position deletes with a nested row payload
 are unsupported.
 

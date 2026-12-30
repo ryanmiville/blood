@@ -34,6 +34,7 @@ priv struct IcebergPartition {
 priv struct IcebergTable {
     priv location: str,
     priv schema: IcebergSchema,
+    priv history: Vec<IcebergSchema> = [],
     priv spec: u64,
     priv partitions: Vec<IcebergPartition>,
     priv current: Option<IcebergSnapshot>,
@@ -85,6 +86,9 @@ priv fn iceberg_schema(doc: std.json.Cursor) -> IcebergSchema fails { std.json.B
         if id == 0 || id > std.i32.MAX.to_u64() || !ids.insert(id) || name.is_empty() || name.contains("\0")
             || !names.insert(std.text.ascii_lower_str(name)) { fail .Invalid("Invalid or duplicate Iceberg field '$name'") }
         let kind = field.field("type")?
+        if field.opt_field("initial-default")?.is_some() || field.opt_field("write-default")?.is_some() {
+            fail .Unsupported("Iceberg field defaults")
+        }
         if !(kind.kind()? is .Str) { fail .Unsupported("Nested Iceberg field '$name'") }
         let text = kind.as_str()?
         let precision: Option<u8> = .None
@@ -112,13 +116,14 @@ priv fn iceberg_schema(doc: std.json.Cursor) -> IcebergSchema fails { std.json.B
     schema
 }
 
-priv fn check_manifest_schema(schema: IcebergSchema, other: IcebergSchema) fails { Error } {
+priv fn check_manifest_schema(table: IcebergTable, other: IcebergSchema) fails { Error } {
+    let schema = declared_schema(table, other.id)?
     if other.id != schema.id || other.ids != schema.ids || other.required != schema.required || other.physical != schema.physical {
-        fail .Unsupported("Iceberg schema evolution")
+        fail .Unsupported("Iceberg manifest schema mismatch")
     }
     for i in 0..schema.columns.len() {
         if schema.columns[i].name != other.columns[i].name || schema.columns[i].ty != other.columns[i].ty
-            || schema.columns[i].precision != other.columns[i].precision { fail .Unsupported("Iceberg schema evolution") }
+            || schema.columns[i].precision != other.columns[i].precision { fail .Unsupported("Iceberg manifest schema mismatch") }
     }
 }
 
@@ -128,7 +133,7 @@ priv fn iceberg_metric(summary: std.json.Cursor, key: str) -> Option<u64> fails 
     .Some(n)
 }
 
-priv fn iceberg_snapshot(doc: std.json.Cursor, schema_id: u64) -> Option<IcebergSnapshot> fails { std.json.Bad, Error } {
+priv fn iceberg_snapshot(doc: std.json.Cursor, table: IcebergTable) -> Option<IcebergSnapshot> fails { std.json.Bad, Error } {
     let id = doc.i64_or("current-snapshot-id", -1)?
     if doc.opt_field("refs")? is .Some(refs) && refs.opt_field("main")? is .Some(main) {
         if main.field("snapshot-id")?.as_i64()? != id { fail .Invalid("Inconsistent Iceberg main branch") }
@@ -140,7 +145,7 @@ priv fn iceberg_snapshot(doc: std.json.Cursor, schema_id: u64) -> Option<Iceberg
     while snapshots.next_elem()? is .Some(snapshot) {
         if snapshot.field("snapshot-id")?.as_i64()? != id { continue }
         if current.is_some() { fail .Invalid("Repeated Iceberg snapshot ID") }
-        if snapshot.u64_or("schema-id", schema_id)? != schema_id { fail .Unsupported("Iceberg schema evolution") }
+        let _ = declared_schema(table, snapshot.u64_or("schema-id", table.schema.id)?)?
         if snapshot.opt_field("key-id")?.is_some() { fail .Unsupported("Encrypted Iceberg manifest list") }
         let list = snapshot.field("manifest-list")?.as_str()?
         let sequence = snapshot.field("sequence-number")?.as_u64()?
@@ -226,12 +231,7 @@ priv fn iceberg_partitions(doc: std.json.Cursor, schema: IcebergSchema)
 priv fn iceberg_table(bytes: [u8]) -> IcebergTable fails { std.json.Bad, Error } {
     let doc = iceberg_json(bytes)?
     if doc.field("format-version")?.as_u64()? != 2 { fail .Unsupported("Expected Iceberg format version 2") }
-    let schemas = doc.field("schemas")?
-    let .Some(first) = schemas.next_elem()? else { fail .Invalid("Missing Iceberg schema") }
-    let schema = iceberg_schema(first)?
-    if schemas.next_elem()?.is_some() || doc.field("current-schema-id")?.as_u64()? != schema.id {
-        fail .Unsupported("Iceberg schema evolution")
-    }
+    let (schema, history) = iceberg_schemas(doc)?
     let specs = doc.field("partition-specs")?
     let .Some(spec) = specs.next_elem()? else { fail .Invalid("Missing Iceberg partition spec") }
     let spec_id = spec.field("spec-id")?.as_u64()?
@@ -242,8 +242,10 @@ priv fn iceberg_table(bytes: [u8]) -> IcebergTable fails { std.json.Bad, Error }
     let declared = iceberg_location(doc.field("location")?.as_str()?)?
     let location = declared[0..std.path.trim_slashes(declared)].clone()
     if location.is_empty() || location == "/" { fail .Invalid("Missing Iceberg table location") }
-    let current = iceberg_snapshot(doc, schema.id)?
-    IcebergTable { location: move location, schema: move schema, spec: spec_id, partitions: move partitions, current: move current }
+    let table = IcebergTable { location: move location, schema: move schema, history: move history,
+        spec: spec_id, partitions: move partitions, current: .None }
+    table.current = iceberg_snapshot(doc, table)?
+    table
 }
 
 priv fn iceberg_metadata_path(path: str) -> (str, str) needs { std.sys.Fs } fails { Error } {
@@ -412,26 +414,22 @@ priv fn read_iceberg(path: str) -> Batch needs { std.sys.Fs } fails { Error } {
             _ => ?,
         }
     }
-    let remaining = MAX_MATERIALIZED_BYTES
+    let schema = iceberg_read_schema(table, files)?
+    let remaining = check_batch_size(files.rows, schema.ids.len())?
     let removed = iceberg_positions(root, table.location, files, mut remaining)?
-    let out = Batch { columns: table.schema.columns.clone() }
+    let out = Batch { columns: schema.columns.clone() }
     for file in files.data {
-        let start = out.rows
-        let relative = iceberg_relative(table.location, file.path)?
-        append_local_parquet(mut out, root, relative, table.schema.ids, .Some(file.size), table.schema.physical)?
-        if out.rows - start != file.rows { fail .Invalid("Iceberg file row count mismatch for '${file.path}'") }
+        append_iceberg_file(root, table, file, schema, mut out, mut remaining)?
     }
-    for i in 0..out.columns.len() {
+    for i in 0..table.schema.ids.len() {
         if !table.schema.required[i] { continue }
         for value in out.columns[i].values {
             if value is .Null { fail .Invalid("Null in required Iceberg column '${out.columns[i].name}'") }
         }
     }
     if !files.deletes.is_empty() {
-        let used = validate_batch(out)?
-        if used > remaining { fail .Limit("Iceberg snapshot exceeds the materialization limit") }
-        remaining -= used
-        iceberg_equalities(root, table, files, out, mut removed, mut remaining)?
+        iceberg_equalities(root, table, files, schema, out, mut removed, mut remaining)?
+        out.columns.truncate(table.schema.ids.len())
         compact_deleted_rows(removed, mut out)
     }
     out

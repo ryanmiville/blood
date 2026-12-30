@@ -1,0 +1,185 @@
+namespace bduck
+
+// Iceberg v2 schema evolution and projection. Snapshot and manifest
+// schema IDs may predate the table's current schema.
+priv fn declared_schema(table: IcebergTable, id: u64) -> view IcebergSchema from { table } fails { Error } {
+    if table.schema.id == id { return table.schema }
+    for schema in table.history {
+        if schema.id == id { return schema }
+    }
+    fail .Invalid("Unknown Iceberg schema ID $id")
+}
+
+// Both integer widths use Value.Int and both floating widths use
+// Value.Real. Decimal widening preserves the coefficient and scale.
+priv fn iceberg_promotion(old: Column, next: Column) -> bool {
+    if old.ty == next.ty { return (old.precision ?? 0) <= (next.precision ?? 0) }
+    (old.ty == .Integer && next.ty == .Int) || (old.ty == .Float && next.ty == .Real)
+}
+
+priv fn iceberg_schemas(doc: std.json.Cursor) -> (IcebergSchema, Vec<IcebergSchema>) fails { std.json.Bad, Error } {
+    let current = doc.field("current-schema-id")?.as_u64()?
+    let last = doc.u64_or("last-column-id", std.i32.MAX.to_u64())?
+    let schemas = doc.field("schemas")?
+    let history: Vec<IcebergSchema> = []
+    let fields: u64 = 0
+    while schemas.next_elem()? is .Some(item) {
+        let schema = iceberg_schema(item)?
+        fields += schema.ids.len()
+        if fields > 65536 { fail .Limit("Iceberg schema history exceeds 65536 fields") }
+        history.push(move schema)
+    }
+    history.sort_by { a, b => a.id.cmp(b.id) }
+    let selected: Option<u64> = .None
+    let seen = std.BTreeSet.new<u64>()
+    let previous = std.BTreeMap.new<u64, u64>()
+    for i in 0..history.len() {
+        let schema: view IcebergSchema = history[i]
+        if schema.id > std.i32.MAX.to_u64() || (i > 0 && schema.id == history[i - 1].id) {
+            fail .Invalid("Invalid or duplicate Iceberg schema ID ${schema.id}")
+        }
+        if schema.id == current { selected = .Some(i) }
+        let slots = std.BTreeMap.new<u64, u64>()
+        for j in 0..schema.ids.len() {
+            let id = schema.ids[j]
+            if id > last { fail .Invalid("Iceberg field ID $id exceeds last-column-id") }
+            if previous.get_cloned(id) is .Some(slot) {
+                let old: view IcebergSchema = history[i - 1]
+                if (!old.required[slot] && schema.required[j]) || !iceberg_promotion(old.columns[slot], schema.columns[j]) {
+                    fail .Unsupported("Incompatible Iceberg field change for ID $id")
+                }
+            } else {
+                if !seen.insert(id) { fail .Invalid("Reused Iceberg field ID $id") }
+                if i > 0 && schema.required[j] { fail .Unsupported("Required Iceberg field addition for ID $id") }
+            }
+            slots.insert(id, j)
+        }
+        previous = move slots
+    }
+    let index = selected ?? fail .Invalid("Missing current Iceberg schema $current")
+    let schema = history.try_remove(index) ?? fail .Invalid("Missing current Iceberg schema $current")
+    (move schema, move history)
+}
+
+// A rewritten manifest can list files from several earlier schemas.
+// Require one declared layout for the physical ID/type set. Equality
+// deletes can be a subset. Neither file order nor names identify fields.
+priv fn matches_iceberg_schema(schema: IcebergSchema, columns: [Column], slots: std.BTreeMap<u64, u64>,
+    subset: bool) -> bool {
+    if columns.len() > schema.ids.len() || (!subset && columns.len() != schema.ids.len()) { return false }
+    let matched: u64 = 0
+    for i in 0..schema.ids.len() {
+        let .Some(slot) = slots.get_cloned(schema.ids[i]) else { continue }
+        if columns[slot].ty != schema.columns[i].ty || columns[slot].precision != schema.columns[i].precision {
+            return false
+        }
+        matched += 1
+    }
+    matched == columns.len()
+}
+
+priv fn iceberg_file_schema(table: IcebergTable, columns: [Column], slots: std.BTreeMap<u64, u64>,
+    subset: bool) -> view IcebergSchema from { table } fails { Error } {
+    if matches_iceberg_schema(table.schema, columns, slots, subset) { return table.schema }
+    for schema in table.history {
+        if matches_iceberg_schema(schema, columns, slots, subset) { return schema }
+    }
+    fail .Invalid("Parquet fields do not match any declared Iceberg schema")
+}
+
+// Keep dropped equality keys until after delete evaluation. A later
+// column with the same name and a fresh ID is a different field.
+priv fn iceberg_read_schema(table: IcebergTable, files: IcebergFiles) -> IcebergSchema fails { Error } {
+    let schema = table.schema.clone()
+    let needed = std.BTreeSet.new<u64>()
+    for file in files.deletes {
+        for id in file.equality_ids { let _ = needed.insert(id) }
+    }
+    for id in schema.ids { let _ = needed.remove(id) }
+    let i = table.history.len()
+    while i > 0 && !needed.is_empty() {
+        i -= 1
+        let prior: view IcebergSchema = table.history[i]
+        for j in 0..prior.ids.len() {
+            if !needed.remove(prior.ids[j]) { continue }
+            if schema.ids.len() >= 4096 { fail .Limit("Too many Iceberg output and delete columns") }
+            schema.ids.push(prior.ids[j])
+            schema.columns.push(prior.columns[j].clone())
+            schema.physical.push(prior.physical[j])
+            schema.required.push(false)
+        }
+    }
+    if !needed.is_empty() { fail .Invalid("Unknown Iceberg equality delete field") }
+    schema
+}
+
+priv fn iceberg_parquet(root: str, table: IcebergTable, file: ManifestItem, wanted: [u64])
+    -> (Batch, std.BTreeMap<u64, u64>) needs { std.sys.Fs } fails { Error } {
+    let path = local_path(root, iceberg_relative(table.location, file.path)?)?
+    let bytes = read_table_parquet(path, .Some(file.size))?
+    let plan = plan_parquet(bytes, [], [])?
+    if plan.meta.num_rows.to_u64() != file.rows { fail .Invalid("Iceberg file row count mismatch for '$path'") }
+    if plan.meta.schema.len() != plan.indices.len() + 1 || plan.indices.is_empty() {
+        fail .Invalid("Expected flat Iceberg Parquet columns in '$path'")
+    }
+    let slots = std.BTreeMap.new<u64, u64>()
+    for i in 0..plan.indices.len() {
+        let index = plan.meta.fields[plan.indices[i]].schema_index
+        let id = plan.meta.schema[index].field_id ?? fail .Invalid("Missing Iceberg field ID in '$path'")
+        if id <= 0 || slots.contains(id.to_u64()) { fail .Invalid("Invalid or duplicate Iceberg field ID in '$path'") }
+        slots.insert(id.to_u64(), i)
+    }
+    let schema = iceberg_file_schema(table, plan.schema.columns, slots, file.content == .Equality)?
+    for i in 0..schema.ids.len() {
+        let .Some(slot) = slots.get_cloned(schema.ids[i]) else { continue }
+        // The shared table validator checks physical annotations. Normalize
+        // the display name only after the ID has selected a unique slot.
+        plan.schema.columns[slot].name = schema.columns[i].name.clone()
+        check_table_column(mut plan, path, slot, schema.columns[i], .Some(schema.physical[i]))?
+    }
+    let indices = std.mem.take(mut plan.indices)
+    let columns = std.mem.take(mut plan.schema.columns)
+    let selected = std.BTreeMap.new<u64, u64>()
+    for id in wanted {
+        let .Some(slot) = slots.get_cloned(id) else {
+            if file.content == .Equality { fail .Invalid("Missing Iceberg equality field ID $id") }
+            continue
+        }
+        selected.insert(id, plan.indices.len())
+        plan.indices.push(indices[slot])
+        plan.schema.columns.push(columns[slot].clone())
+    }
+    let batch = load_parquet(bytes, move plan)?
+    if batch.rows != file.rows { fail .Invalid("Iceberg file row count mismatch for '$path'") }
+    for i in 0..schema.ids.len() {
+        if !schema.required[i] { continue }
+        let .Some(slot) = selected.get_cloned(schema.ids[i]) else { continue }
+        for value in batch.columns[slot].values {
+            if value is .Null { fail .Invalid("Null in required Iceberg field ${schema.ids[i]}") }
+        }
+    }
+    (move batch, move selected)
+}
+
+priv fn append_iceberg_file(root: str, table: IcebergTable, file: ManifestItem, schema: IcebergSchema,
+    mut out: Batch, mut remaining: u64) needs { std.sys.Fs } fails { Error } {
+    let (batch, fields) = iceberg_parquet(root, table, file, schema.ids)?
+    // The output budget already includes every slot, even null additions.
+    let payload = validate_batch(batch)? - batch.rows * batch.columns.len() * std.mem.size_of<Value>()
+    if payload > remaining { fail .Limit("Iceberg snapshot exceeds the materialization limit") }
+    remaining -= payload
+    for i in 0..schema.ids.len() {
+        let id = schema.ids[i]
+        let .Some(slot) = fields.get_cloned(id) else {
+            if schema.required[i] { fail .Invalid("Missing required Iceberg field $id") }
+            for _ in 0..batch.rows { out.columns[i].values.push(.Null) }
+            continue
+        }
+        if !iceberg_promotion(batch.columns[slot], schema.columns[i]) {
+            fail .Unsupported("Cannot project Iceberg field $id onto the current type")
+        }
+        let values = std.mem.take(mut batch.columns[slot].values)
+        out.columns[i].values.append_move(move values)
+    }
+    out.rows += batch.rows
+}

@@ -18,40 +18,16 @@ priv fn equality_slots(schema: IcebergSchema, ids: [u64]) -> Vec<u64> fails { Er
     slots
 }
 
-priv fn read_equality_keys(root: str, table: IcebergTable, file: ManifestItem, slots: [u64],
+priv fn read_equality_keys(root: str, table: IcebergTable, file: ManifestItem,
     mut latest: std.BTreeMap<str, u64>, mut remaining: u64) needs { std.sys.Fs } fails { Error } {
-    let relative = iceberg_relative(table.location, file.path)?
-    let path = local_path(root, relative)?
-    let bytes = read_table_parquet(path, .Some(file.size))?
-    let plan = plan_parquet(bytes, [], [])?
-    if plan.meta.num_rows.to_u64() != file.rows { fail .Invalid("Iceberg equality delete row count mismatch") }
-    if plan.indices.len() > table.schema.ids.len() || plan.meta.schema.len() != plan.indices.len() + 1 {
-        fail .Invalid("Invalid Iceberg equality delete schema")
-    }
-    let fields = std.BTreeMap.new<u64, u64>()
-    for i in 0..plan.indices.len() {
-        let field: view parquet.SchemaElement = plan.meta.schema[plan.meta.fields[plan.indices[i]].schema_index]
-        let id = field.field_id ?? fail .Invalid("Missing Iceberg delete column ID")
-        if id <= 0 || fields.contains(id.to_u64()) { fail .Invalid("Invalid or duplicate Iceberg delete column ID") }
-        let slot = table.schema.ids.index_of(id.to_u64()) ?? fail .Invalid("Unknown Iceberg delete column ID $id")
-        fields.insert(id.to_u64(), i)
-        check_table_column(mut plan, path, i, table.schema.columns[slot], .Some(table.schema.physical[slot]))?
-    }
+    let (batch, fields) = iceberg_parquet(root, table, file, file.equality_ids)?
     let selected: Vec<u64> = []
     for id in file.equality_ids {
         selected.push(fields.get_cloned(id) ?? fail .Invalid("Missing Iceberg equality field ID $id"))
     }
-    let batch = load_parquet(bytes, move plan)?
-    if batch.rows != file.rows { fail .Invalid("Iceberg equality delete row count mismatch") }
     let used = validate_batch(batch)?
     if used > remaining { fail .Limit("Iceberg deletes exceed the materialization limit") }
     remaining -= used
-    for i in 0..selected.len() {
-        if !table.schema.required[slots[i]] { continue }
-        for value in batch.columns[selected[i]].values {
-            if value is .Null { fail .Invalid("Null in required Iceberg equality field") }
-        }
-    }
     let sequence = file.sequence ?? fail .Invalid("Missing Iceberg equality delete sequence")
     for row in 0..batch.rows {
         let encoded = equality_key(batch, row, selected)
@@ -64,7 +40,7 @@ priv fn read_equality_keys(root: str, table: IcebergTable, file: ManifestItem, s
 // A single spec is enforced for the whole table. On an unpartitioned
 // table every file has the empty tuple, so equality deletes are global.
 // For each key, only the newest matching delete sequence is needed.
-priv fn iceberg_equalities(root: str, table: IcebergTable, files: IcebergFiles, data: Batch,
+priv fn iceberg_equalities(root: str, table: IcebergTable, files: IcebergFiles, schema: IcebergSchema, data: Batch,
     mut removed: Vec<bool>, mut remaining: u64) needs { std.sys.Fs } fails { Error } {
     let order: Vec<u64> = []
     for i in 0..files.deletes.len() {
@@ -78,12 +54,12 @@ priv fn iceberg_equalities(root: str, table: IcebergTable, files: IcebergFiles, 
     let start: u64 = 0
     while start < order.len() {
         let first: view ManifestItem = files.deletes[order[start]]
-        let slots = equality_slots(table.schema, first.equality_ids)?
+        let slots = equality_slots(schema, first.equality_ids)?
         let latest = std.BTreeMap.new<str, u64>()
         while start < order.len() {
             let file: view ManifestItem = files.deletes[order[start]]
             if file.partition != first.partition || file.equality_ids != first.equality_ids { break }
-            read_equality_keys(root, table, file, slots, mut latest, mut remaining)?
+            read_equality_keys(root, table, file, mut latest, mut remaining)?
             start += 1
         }
         let offset: u64 = 0

@@ -307,7 +307,7 @@ test "Iceberg reads the current snapshot, a pinned snapshot and the original emp
     }
 }
 
-test "Iceberg honors whole-file removals, applies position deletes and rejects schema evolution" {
+test "Iceberg honors whole-file removals and applies position deletes across a rename" {
     provide { std.sys.MemFs } {
         iceberg_fixture()?
         let removed = read_iceberg("/ice/metadata/v4.metadata.json")?
@@ -327,7 +327,9 @@ test "Iceberg honors whole-file removals, applies position deletes and rejects s
         assert (try read_iceberg(deletes)) is .Err(.Invalid("Iceberg delete file count mismatch"))
         std.sys.write_text(deletes, original.replace("\"total-position-deletes\":\"1\"", "\"total-position-deletes\":\"0\""))?
         assert (try read_iceberg(deletes)) is .Err(.Invalid("Iceberg position count mismatch"))
-        assert (try read_iceberg("/ice")) is .Err(.Unsupported("Iceberg schema evolution"))
+        let renamed = read_iceberg("/ice")?
+        assert renamed.rows == 1 && renamed.columns[0].values[0] is .Int(3)
+        assert renamed.columns[1].name == "tag" && renamed.columns[1].values[0] is .Null
         std.sys.write_text("/ice/metadata/version-hint.text", "2")?
         assert (try read_iceberg("/ice")) is .Err(.Invalid)
     }
@@ -382,7 +384,7 @@ test "Iceberg equality files require matching IDs, types and selected columns" {
         equality_fixture()?
         let json = std.sys.Fs.read("/records/metadata/v3.metadata.json")?
         let table = iceberg_table(json)?
-        let slots = equality_slots(table.schema, [2, 3])?
+        assert equality_slots(table.schema, [2, 3])? == [1, 2]
         assert (try equality_slots(table.schema, [9])) is .Err(.Invalid("Unknown Iceberg equality field ID 9"))
         let file = ManifestItem { content: .Equality, path: "delete.parquet", rows: 1, sequence: .Some(1), equality_ids: [2, 3] }
         let latest = std.BTreeMap.new<str, u64>()
@@ -393,13 +395,13 @@ test "Iceberg equality files require matching IDs, types and selected columns" {
                 [parquet.Column { values: .String(["A"]) }])?
             file.size = bytes.len()
             std.sys.Fs.write("/records/delete.parquet", bytes)?
-            assert (try read_equality_keys("/records", table, file, slots, mut latest, mut remaining)) is .Err(.Invalid)
+            assert (try read_equality_keys("/records", table, file, mut latest, mut remaining)) is .Err(.Invalid)
         }
         let wrong = parquet.encode([parquet.Field { name: "code", column_type: .Int64, field_id: .Some(2) }],
             [parquet.Column { values: .Int64([5]) }])?
         file.size = wrong.len()
         std.sys.Fs.write("/records/delete.parquet", wrong)?
-        assert (try read_equality_keys("/records", table, file, slots, mut latest, mut remaining)) is .Err(.Invalid)
+        assert (try read_equality_keys("/records", table, file, mut latest, mut remaining)) is .Err(.Invalid)
         table.schema.columns[1].ty = .Float
         assert (try equality_slots(table.schema, [2])) is .Err(.Invalid("Floating-point Iceberg equality field 2"))
     }
@@ -433,7 +435,7 @@ test "Iceberg global equality keys keep the latest sequence and combine with exi
         }
         let mask: Vec<bool> = [false, true, false, false, false]
         let remaining = MAX_MATERIALIZED_BYTES
-        iceberg_equalities("/ice", table, files, data, mut mask, mut remaining)?
+        iceberg_equalities("/ice", table, files, table.schema, data, mut mask, mut remaining)?
         assert mask == [true, true, false, false, false]
     }
 }

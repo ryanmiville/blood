@@ -1,0 +1,143 @@
+namespace bduck
+
+test "Iceberg keeps dropped equality keys private and does not reuse them for a new field with the same name" {
+    provide { std.sys.MemFs } {
+        equality_fixture()?
+        let metadata = "/records/metadata/v3.metadata.json"
+        // Evolve only the metadata of the Apache Iceberg fixture. Its
+        // original manifests, data and equality deletes stay byte-identical.
+        let original = std.sys.Fs.read_text(metadata)?
+        let current = """
+            {"schema-id":1,"type":"struct","fields":[
+                {"id":4,"name":"region","required":true,"type":"string"},
+                {"id":5,"name":"code","required":false,"type":"string"},
+                {"id":3,"name":"points","required":true,"type":"long"},
+                {"id":1,"name":"sale","required":true,"type":"long"}
+            ]}
+        """
+        let evolved = original.replace("\"current-schema-id\":0", "\"current-schema-id\":1")
+            .replace("\"last-column-id\":4", "\"last-column-id\":5")
+            .replace("],\"default-spec-id\"", ",$current],\"default-spec-id\"")
+        std.sys.write_text(metadata, evolved)?
+        let db = Database.memory()
+        let rows = db.query("SELECT * FROM iceberg_scan('/records') ORDER BY sale")?
+        assert rows.rows == 6 && rows.columns.len() == 4
+        assert rows.columns[0].name == "region" && rows.columns[1].name == "code"
+        assert rows.columns[2].name == "points" && rows.columns[2].ty == .Int
+        for i in 0..rows.rows {
+            assert rows.columns[1].values[i] is .Null
+            assert rows.columns[3].values[i] is .Int(n) && n == i.to_i64() + 2
+        }
+        assert (try db.query("SELECT score FROM iceberg_scan('/records')")) is .Err(.Bind)
+    }
+}
+
+priv fn evolution_table() -> IcebergTable fails { Error, std.json.Bad } {
+    // The history array is deliberately out of order.
+    let metadata = """
+        {"format-version":2,"location":"/table","current-schema-id":9,
+         "default-spec-id":0,"partition-specs":[{"spec-id":0,"fields":[]}],
+         "schemas":[
+            {"schema-id":9,"type":"struct","fields":[
+                {"id":5,"name":"tag","required":false,"type":"string"},
+                {"id":2,"name":"weight","required":true,"type":"double"},
+                {"id":1,"name":"number","required":true,"type":"long"},
+                {"id":3,"name":"cost","required":true,"type":"decimal(8,2)"}
+            ]},
+            {"schema-id":0,"type":"struct","fields":[
+                {"id":1,"name":"id","required":true,"type":"int"},
+                {"id":2,"name":"weight","required":true,"type":"float"},
+                {"id":3,"name":"cost","required":true,"type":"decimal(4,2)"},
+                {"id":4,"name":"tag","required":false,"type":"string"}
+            ]}
+         ]}
+    """
+    iceberg_table(metadata)?
+}
+
+test "Iceberg combines historical and current field IDs across reordered Parquet files with lossless widening" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/table")?
+        let old = parquet.encode([
+            parquet.Field { name: "tag", field_id: .Some(4), column_type: .String },
+            parquet.Field { name: "weight", field_id: .Some(2), column_type: .Float },
+            parquet.Field { name: "cost", field_id: .Some(3), column_type: .Decimal32 { precision: 4, scale: 2 } },
+            parquet.Field { name: "id", field_id: .Some(1), column_type: .Int32 },
+        ], [
+            parquet.Column { values: .String(["dropped"]) }, parquet.Column { values: .Float([0.1f32]) },
+            parquet.Column { values: .Int32([-123]) }, parquet.Column { values: .Int32([std.i32.MIN]) },
+        ])?
+        let new = parquet.encode([
+            parquet.Field { name: "number", field_id: .Some(1), column_type: .Int64 },
+            parquet.Field { name: "cost", field_id: .Some(3), column_type: .Decimal32 { precision: 8, scale: 2 } },
+            parquet.Field { name: "tag", field_id: .Some(5), column_type: .String },
+            parquet.Field { name: "weight", field_id: .Some(2), column_type: .Double },
+        ], [
+            parquet.Column { values: .Int64([std.i64.MAX]) }, parquet.Column { values: .Int32([123456]) },
+            parquet.Column { values: .String(["added"]) }, parquet.Column { values: .Double([0.1]) },
+        ])?
+        std.sys.Fs.write("/table/old", old)?
+        std.sys.Fs.write("/table/new", new)?
+        let table = evolution_table()?
+        let out = Batch { columns: table.schema.columns.clone() }
+        let remaining = check_batch_size(2, 4)?
+        let files: Vec<ManifestItem> = [
+            ManifestItem { path: "old", rows: 1, size: old.len() },
+            ManifestItem { path: "new", rows: 1, size: new.len() },
+        ]
+        for file in files { append_iceberg_file("/table", table, file, table.schema, mut out, mut remaining)? }
+        assert out.rows == 2 && out.columns[0].values[0] is .Null
+        assert out.columns[0].values[1] is .Text(tag) && tag == "added"
+        assert out.columns[1].values[0] is .Real(a) && a == 0.1f32.to_f64()
+        assert out.columns[1].values[1] is .Real(b) && b == 0.1
+        assert out.columns[2].values[0] is .Int(n) && n == std.i32.MIN.to_i64()
+        assert out.columns[2].values[1] is .Int(n) && n == std.i64.MAX
+        assert out.columns[3].precision == .Some(8) && out.columns[3].values[0] is .Decimal(d) && d.to_str() == "-1.23"
+        assert out.columns[3].values[1] is .Decimal(d) && d.to_str() == "1234.56"
+        let _ = validate_batch(out)?
+    }
+}
+
+test "Iceberg rejects unknown, missing, duplicate and mistyped physical IDs even for unselected fields" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/table")?
+        let table = evolution_table()?
+        let ids: Vec<Option<i32>> = [.None, .Some(1), .Some(99), .Some(2)]
+        for id in ids {
+            let bytes = parquet.encode([
+                parquet.Field { name: "id", column_type: .Int32, field_id: .Some(1) },
+                parquet.Field { name: "weight", column_type: .Int32, field_id: id },
+                parquet.Field { name: "cost", column_type: .Decimal32 { precision: 4, scale: 2 }, field_id: .Some(3) },
+                parquet.Field { name: "tag", column_type: .String, field_id: .Some(4) },
+            ], [
+                parquet.Column { values: .Int32([1]) }, parquet.Column { values: .Int32([2]) },
+                parquet.Column { values: .Int32([3]) }, parquet.Column { values: .String(["x"]) },
+            ])?
+            std.sys.Fs.write("/table/bad", bytes)?
+            let file = ManifestItem { path: "bad", rows: 1, size: bytes.len() }
+            assert (try iceberg_parquet("/table", table, file, [1])) is .Err(.Invalid)
+        }
+    }
+}
+
+test "Iceberg rejects ambiguous or incompatible histories before opening a manifest" {
+    let first = r#"{"schema-id":0,"type":"struct","fields":[{"id":1,"name":"a","required":false,"type":"long"}]}"#
+    let second = r#"{"schema-id":1,"type":"struct","fields":[{"id":2,"name":"a","required":false,"type":"int"}]}"#
+    let third = first.replace("\"schema-id\":0", "\"schema-id\":2")
+    for next in [
+        first.clone(),
+        second.replace("\"id\":2", "\"id\":1"),
+        second.replace("\"required\":false", "\"required\":true"),
+        second.replace("\"id\":2", "\"id\":1").replace("int", "string"),
+        second.replace("\"id\":2", "\"id\":1").replace("int", "long").replace("false", "true"),
+        second.replace("\"id\":2", "\"id\":2,\"initial-default\":1"),
+        "$second,$third",
+    ] {
+        let doc = "{\"current-schema-id\":1,\"schemas\":[$first,$next]}"
+        let rejected = try { let _ = iceberg_schemas(iceberg_json(doc)?)?; false } catch {
+            Error.Invalid(_) | Error.Unsupported(_) => true,
+            _ => ?,
+        }
+        assert rejected
+    }
+}
