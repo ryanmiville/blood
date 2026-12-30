@@ -26,7 +26,7 @@ priv struct DecimalSlot {
 }
 
 priv fn decimal_term(
-    nodes: [Expr], id: u64, input: Batch, params: [Value], mut totals: DecimalTotals,
+    nodes: [Expr], id: u64, input: Batch, params: [Value], mut totals: DecimalTerms,
     mut slots: Vec<DecimalSlot>, align: Option<u8> = .None,
 ) -> u64 fails { Error } {
     let expr: view Expr = nodes[id]
@@ -112,10 +112,20 @@ priv struct DecimalReduction {
     priv outputs: Vec<u64> = [],
 }
 
+priv struct DecimalTerms {
+    priv terms: Vec<DecimalTerm> = [],
+    priv values: Vec<Option<decimal.Decimal128>> = [],
+}
+
+priv fn DecimalTerms.evaluate(mut terms: DecimalTerms, nodes: [Expr], input: Batch, row: u64, params: [Value]) fails { Error } {
+    for term in terms.terms {
+        terms.values[term.slot] = eval_decimal_term(term, nodes, input, row, params, terms.values)?
+    }
+}
+
 priv struct DecimalTotals {
-    priv terms: Vec<DecimalTerm>,
+    priv terms: DecimalTerms,
     priv reductions: Vec<DecimalReduction>,
-    priv values: Vec<Option<decimal.Decimal128>>,
     priv prefix_limit: Option<i64> = .None,
 }
 
@@ -125,14 +135,14 @@ priv fn plan_decimal_totals(
     nodes: [Expr], plan: GroupPlan, input: Batch, params: [Value], group_count: u64,
 ) -> DecimalTotals fails { Error } {
     let slots: Vec<DecimalSlot> = []
-    let totals = DecimalTotals { terms: [], reductions: [], values: [] }
+    let terms = DecimalTerms {}
     let reductions: Vec<DecimalReduction> = []
     for i in 0..plan.aggregates.len() {
         let agg: view Aggregate = plan.aggregates[i]
         if agg.distinct || agg.filter.is_some() || !agg.order.is_empty() || !(agg.kind is .Sum | .Avg) { continue }
         let .Some(arg) = agg.arg else { continue }
         let .Decimal(scale) = agg.source else { continue }
-        let slot = decimal_term(nodes, arg, input, params, mut totals, mut slots)?
+        let slot = decimal_term(nodes, arg, input, params, mut terms, mut slots)?
         let result = for j in 0..reductions.len() {
             if reductions[j].slot == slot { break j }
         } else { reductions.len() }
@@ -141,8 +151,7 @@ priv fn plan_decimal_totals(
         }
         reductions[result].outputs.push(i)
     }
-    totals.reductions = move reductions
-    totals
+    DecimalTotals { terms: move terms, reductions: move reductions }
 }
 
 priv fn update_decimal_totals(
@@ -153,11 +162,9 @@ priv fn update_decimal_totals(
     for pos in 0..count {
         let row = if selection is .Some(rows) { rows[pos] } else { pos }
         let group: u64 = if groups.is_empty() { 0 } else { groups[pos] }
-        for term in totals.terms {
-            totals.values[term.slot] = eval_decimal_term(term, nodes, input, row, params, totals.values)?
-        }
+        totals.terms.evaluate(nodes, input, row, params)?
         for reduction in mut totals.reductions {
-            let .Some(value) = totals.values[reduction.slot] else { continue }
+            let .Some(value) = totals.terms.values[reduction.slot] else { continue }
             let previous = reduction.sums[group]
             let aligned = if value.scale() == reduction.scale { value } else { decimal_scale(value, reduction.scale)? }
             let total = add_decimal_total(previous.total, aligned)?
@@ -183,4 +190,48 @@ priv fn finish_decimal_totals(totals: DecimalTotals, plan: GroupPlan, mut groupe
             grouped.columns[plan.keys.len() + i].values = move column
         }
     }
+}
+
+@derive(Copy)
+priv struct QuotientSum {
+    priv total: f64 = 0.0,
+    priv count: i64 = 0,
+}
+
+// Division returns DOUBLE even when its operands are exact. Bind the
+// operand widths once, but divide before reducing and accumulate strictly
+// in input order. Converting a total instead would change rounding.
+priv fn decimal_quotients(
+    nodes: [Expr], agg: Aggregate, input: Batch, params: [Value],
+    group_count: u64, groups: [u64], selection: Option<[u64]>,
+) -> Option<Vec<Value>> fails { Error } {
+    if agg.distinct || agg.filter.is_some() || !agg.order.is_empty() || !(agg.kind is .Sum | .Avg) { return .None }
+    let .Some(arg) = agg.arg else { return .None }
+    let expr: view Expr = nodes[arg]
+    if expr.kind != .Binary || expr.name != "/" { return .None }
+    let a = infer(nodes, expr.args[0], input, params)?
+    let b = infer(nodes, expr.args[1], input, params)?
+    if !(a is .Decimal || b is .Decimal) { return .None }
+    if !(a is .Decimal || integer_cell(a)) || !(b is .Decimal || integer_cell(b)) { return .None }
+    let terms = DecimalTerms {}
+    let slots: Vec<DecimalSlot> = []
+    let left = decimal_term(nodes, expr.args[0], input, params, mut terms, mut slots)?
+    let right = decimal_term(nodes, expr.args[1], input, params, mut terms, mut slots)?
+    if terms.terms.any({ term => term.step is .Scalar }) { return .None }
+    let sums = Vec.filled(group_count, QuotientSum {})
+    let count = if selection is .Some(rows) { rows.len() } else { input.rows }
+    for pos in 0..count {
+        let row = if selection is .Some(rows) { rows[pos] } else { pos }
+        terms.evaluate(nodes, input, row, params)?
+        let .Some(x) = terms.values[left] else { continue }
+        let .Some(y) = terms.values[right] else { continue }
+        let group: u64 = if groups.is_empty() { 0 } else { groups[pos] }
+        sums[group].total += x.to_f64() / y.to_f64()
+        sums[group].count += 1
+    }
+    let values: Vec<Value> = Vec.with_capacity(group_count)
+    for sum in sums {
+        values.push(finish_aggregate(Accumulator { count: sum.count, total: sum.total }, agg)?)
+    }
+    .Some(move values)
 }

@@ -26,3 +26,38 @@ test "decimal totals defer wide alignment to preserve cancellation nulls and ove
     input.columns[0].values[0] = .Null
     assert grouped_query("SELECT sum(x+1)", input)?.columns[0].values[0] is .Null
 }
+
+test "decimal quotients preserve per-row division, nullable groups and operand widths" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT g, sum((x-y+1.00)/n), avg((x-y+1.00)/n),
+                   sum((x-y+1.00)/n) FILTER (WHERE true),
+                   avg((x-y+1.00)/n) FILTER (WHERE true),
+                   sum(n / (x-y)), sum((x-y)/(x+y))
+            FROM (VALUES (1,5.25,1.25,3), (2,NULL,1.25,2),
+                         (1,1.25,3.25,7), (1,0.50,0.01,NULL), (3,2.00,1.00,0)) t(g,x,y,n)
+            WHERE g<>4 GROUP BY g ORDER BY g
+            """)?
+        assert out.rows == 3
+        for i in [1u64, 2] {
+            assert out.columns[i].ty == .Real
+            assert out.columns[i].values[0] is .Real(x) && out.columns[i+2].values[0] is .Real(y) && x == y
+            assert out.columns[i].values[1] is .Null
+            assert out.columns[i].values[2] is .Real(inf) && inf.is_infinite()
+        }
+        assert out.columns[5].values[0] is .Real(reverse) && reverse == -2.75
+        assert out.columns[6].values[2] is .Real(fraction) && fraction == 1.0 / 3.0
+    }
+}
+
+test "decimal division totals check intermediate widths before null propagation" {
+    let input = Batch { rows: 1, columns: [
+        Column { name: "x", ty: .Decimal(0), precision: .Some(18), values: [.Decimal(decimal.Decimal128.from_i64(1_000_000_000))] },
+        Column { name: "n", ty: .Int, values: [.Null] }
+    ] }
+    assert (try grouped_query("SELECT sum((x*x)/n)", input)) is .Err(.Invalid)
+    assert (try grouped_query("SELECT avg(n/(x*x))", input)) is .Err(.Invalid)
+    input.columns[0].values[0] = .Null
+    assert grouped_query("SELECT sum((x*x)/n)", input)?.columns[0].values[0] is .Null
+}

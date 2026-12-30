@@ -52,6 +52,34 @@ priv fn GroupReduction.counted(reduction: GroupReduction, group: u64) -> Accumul
     state
 }
 
+priv fn GroupReduction.update_counted(
+    mut reduction: GroupReduction, group: u64, agg: Aggregate, nodes: [Expr], input: Batch, row: u64, params: [Value],
+) fails { Error } {
+    let state = reduction.counted(group)
+    accumulate(mut state, agg, nodes, input, row, params)?
+    reduction.counts[group] = state.count
+    if reduction.storage == .Integer { reduction.totals[group] = state.integer_total }
+}
+
+priv fn counted_groups(
+    nodes: [Expr], agg: Aggregate, output: u64, input: Batch, params: [Value],
+    group_count: u64, groups: [u64], selection: Option<[u64]>, order: [u64],
+) -> Option<Vec<Value>> fails { Error } {
+    if agg.distinct { return .None }
+    let storage = group_storage(agg, nodes, input)?
+    if !(storage is .Count | .Integer) { return .None }
+    let reduction = GroupReduction { output, storage }
+    reduction.grow(group_count)
+    let count = if selection is .Some(rows) { rows.len() } else { input.rows }
+    for i in 0..count {
+        let pos = if order.is_empty() { i } else { order[i] }
+        let group: u64 = if groups.is_empty() { 0 } else { groups[pos] }
+        let row = if selection is .Some(rows) { rows[pos] } else { pos }
+        reduction.update_counted(group, agg, nodes, input, row, params)?
+    }
+    .Some(reduction.finish(agg, group_count)?)
+}
+
 priv fn GroupReduction.grow(mut reduction: GroupReduction, groups: u64) {
     match reduction.storage {
         .Count | .Integer => {
@@ -193,10 +221,7 @@ priv fn consume_groups(
                     } else { fail .Invalid("Unexpected DISTINCT column type") }
                 },
                 .Count | .Integer => {
-                    let state = reduction.counted(group)
-                    accumulate(mut state, agg, nodes, input, row, params)?
-                    reduction.counts[group] = state.count
-                    if reduction.storage == .Integer { reduction.totals[group] = state.integer_total }
+                    reduction.update_counted(group, agg, nodes, input, row, params)?
                 },
                 .Extremum => {
                     // MIN and MAX skip nulls, so the value alone records
