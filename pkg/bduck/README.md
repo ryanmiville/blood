@@ -117,6 +117,8 @@ FROM parcels ORDER BY id;
 
 Use `destination.*` to project the fields, or select a table alias to return the whole row as a struct. Bind a struct by passing `StructField` declarations to `StructType.new` and the corresponding values in order to `StructValue.new`. The typed SQL adapter uses [`sql.duckdb.Struct`](../sql/duckdb/README.md#structs).
 
+A text cast can use field names or positions. For example, `CAST('{id:7, stops:[2,4]}' AS STRUCT(id INTEGER, stops INTEGER[]))` and `CAST('(7,[2,4])' AS STRUCT(id INTEGER, stops INTEGER[]))` return the same value. Text keys must match the declared spelling. Missing fields become NULL. With `TRY_CAST`, a failed child conversion becomes NULL and valid siblings are kept. A malformed outer container makes the whole result NULL.
+
 Native databases and Arrow preserve named fields, nested lists, decimal precision and NULL values. Parquet and DuckDB checkpoint export do not yet support nested columns.
 
 ## Opening databases

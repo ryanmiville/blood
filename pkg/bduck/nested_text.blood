@@ -1,0 +1,152 @@
+namespace bduck
+
+// The outer delimiters belong to this cursor. Nested delimiters and their
+// quotes remain in the token for its own destination type to interpret.
+@derive(Copy)
+priv struct NestedText {
+    priv at: u64,
+    priv end: u64,
+    priv close: u8,
+    priv more: bool,
+    priv escaped: bool = false,
+}
+
+priv fn nested_close(open: u8) -> u8 fails { Error } {
+    match open {
+        '[' => ']'
+        '{' => '}'
+        '(' => ')'
+        _ => fail .Invalid("Expected a bracketed list, object or tuple")
+    }
+}
+
+priv fn nested_text(text: str) -> NestedText fails { Error } {
+    let start = std.text.skip_bytes(text, 0, std.text.is_ascii_space)
+    if start == text.len() { fail .Invalid("Empty nested value") }
+    let close = nested_close(text.byte(start))?
+    let end = text.len() - 1
+    while end > start && std.text.is_ascii_space(text.byte(end)) { end -= 1 }
+    if text.byte(end) != close { fail .Invalid("Missing closing delimiter in nested value") }
+    let at = std.text.skip_bytes(text, start + 1, std.text.is_ascii_space)
+    NestedText { at, end, close, more: at < end }
+}
+
+// A token may contain several quoted segments. Only quotes and escapes
+// at the current level are removed. Check NULL against the original span.
+priv fn nested_token(mut cursor: NestedText, text: str, key: bool = false) -> Value fails { Error } {
+    let first = cursor.at
+    let last = first
+    let mark = first
+    let out = ""
+    let quote: Option<u8> = .None
+    let closes: Vec<u8> = []
+    let i = first
+    while i < cursor.end {
+        let b = text.byte(i)
+        let escaped = false
+        let delimiter = false
+        if quote is .Some(q) {
+            if b == '\\' { escaped = true }
+            else if b == q {
+                delimiter = true
+                quote = .None
+            }
+        } else if b == '\\' && i + 1 < cursor.end && text.byte(i + 1) is '\'' | '"' {
+            escaped = true
+        } else if b is '\'' | '"' {
+            delimiter = true
+            if i != first || !cursor.escaped { quote = .Some(b) }
+        } else if !key && b is '[' | '{' | '(' {
+            if closes.len() + 1 >= arrow.MAX_NESTING_DEPTH { fail .Limit("Nested text exceeds the depth limit") }
+            closes.push(nested_close(b)?)
+        } else if !closes.is_empty() {
+            if closes[closes.len() - 1] == b { closes.truncate(closes.len() - 1) }
+        } else if key && b == ':' || !key && b == ',' {
+            break
+        } else if !key && b == cursor.close {
+            fail .Invalid("Unexpected trailing text after nested value")
+        }
+        if (delimiter || escaped) && closes.is_empty() {
+            out.push(text[mark..i])
+            mark = i + 1
+        }
+        if escaped { i += 1 }
+        if !std.text.is_ascii_space(b) { last = i + 1 }
+        i += 1
+    }
+    if quote.is_some() || !closes.is_empty() { fail .Invalid("Unterminated quote or bracket in nested text") }
+    if key && i == cursor.end { fail .Invalid("Expected a colon after STRUCT field name") }
+    cursor.more = i < cursor.end
+    if cursor.more {
+        cursor.at = std.text.skip_bytes(text, i + 1, std.text.is_ascii_space)
+        // DuckDB carries an unquoted backslash across a separator until
+        // whitespace or another value byte resets the quote escape.
+        cursor.escaped = cursor.at == i + 1 && (if i == first { cursor.escaped } else { text.byte(i - 1) == '\\' })
+        // A trailing tuple comma is optional. An empty list element is
+        // an empty string, including the one following a trailing comma.
+        if cursor.close == ')' && cursor.at == cursor.end { cursor.more = false }
+    }
+    if std.text.eq_ignore_ascii_case(text[first..last], "null") { return .Null }
+    out.push(text[mark..last])
+    .Text(move out)
+}
+
+priv fn text_child(mut cursor: NestedText, text: str, ty: Type, precision: Option<u8>, tolerant: bool,
+                   mut remaining: u64) -> Value fails { Error } {
+    let token = nested_token(mut cursor, text)?
+    if token is .Null { return .Null }
+    let item = if ty is .Text {
+        move token
+    } else if token is .Text(raw) && ty is .List(list) {
+        parse_list(raw, list, tolerant, remaining) catch {
+            Error.Invalid if tolerant => Value.Null,
+            _ => ?,
+        }
+    } else if token is .Text(raw) && ty is .Struct(record) {
+        parse_struct_text(raw, record, tolerant, remaining) catch {
+            Error.Invalid if tolerant => Value.Null,
+            _ => ?,
+        }
+    } else { cast_child(token, ty, precision, .Text, tolerant)? }
+    charge_element(mut remaining, item)?
+    move item
+}
+
+priv fn parse_list(text: str, ty: ListType, tolerant: bool, limit: u64 = MAX_MATERIALIZED_BYTES) -> Value fails { Error } {
+    let cursor = nested_text(text)?
+    if cursor.close != ']' { fail .Invalid("Expected a bracketed list") }
+    let remaining = limit.checked_sub(list_overhead(ty)) ?? fail .Limit("List exceeds the materialization limit")
+    let values: Vec<Value> = []
+    while cursor.more {
+        if ty.length() is .Some(n) && values.len() >= n { fail .Invalid("Too many ARRAY elements") }
+        remaining = remaining.checked_sub(std.mem.size_of<Value>()) ?? fail .Limit("Too many list elements")
+        let child = text_child(mut cursor, text, ty.element(), ty.precision(), tolerant, mut remaining)?
+        values.push(move child)
+    }
+    .List(ListValue.new(ty, move values)?)
+}
+
+priv fn parse_struct_text(text: str, ty: StructType, tolerant: bool, limit: u64 = MAX_MATERIALIZED_BYTES) -> Value fails { Error } {
+    let cursor = nested_text(text)?
+    if cursor.close == ']' { fail .Invalid("Expected a STRUCT object or tuple") }
+    let required = MAX_MATERIALIZED_BYTES - struct_budget(ty)?
+    let remaining = limit.checked_sub(required) ?? fail .Limit("STRUCT exceeds the materialization limit")
+    let fields = Vec.filled<Value>(ty.fields().len(), .Null)
+    let seen = Vec.filled(fields.len(), false)
+    let next: u64 = 0
+    while cursor.more {
+        if next == fields.len() { fail .Invalid("Too many STRUCT fields") }
+        let slot = next
+        if cursor.close == '}' {
+            let .Text(name) = nested_token(mut cursor, text, true)? else { fail .Invalid("NULL STRUCT field name") }
+            // Text keys match the exact declared spelling, unlike SQL identifiers.
+            slot = find_field(ty, name, true) ?? fail .Invalid("Unknown STRUCT field '$name'")
+            if seen[slot] { fail .Invalid("Duplicate STRUCT field '$name'") }
+            seen[slot] = true
+        }
+        let field: view StructField = ty.fields()[slot]
+        fields[slot] = text_child(mut cursor, text, field.ty, field.precision, tolerant, mut remaining)?
+        next += 1
+    }
+    .Struct(StructValue.new(ty, move fields)?)
+}

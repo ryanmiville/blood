@@ -50,9 +50,10 @@ priv fn struct_type(move fields: Vec<StructField>) -> StructType {
 
 pub fn StructType.fields(ty: StructType) -> [StructField] from { ty } { ty.data.view().fields.view_of() }
 
-priv fn find_field(ty: StructType, name: str) -> Option<u64> {
+priv fn find_field(ty: StructType, name: str, exact: bool = false) -> Option<u64> {
     for i in 0..ty.fields().len() {
-        if std.text.eq_ignore_ascii_case(ty.fields()[i].name, name) { return .Some(i) }
+        let key: view str = ty.fields()[i].name
+        if key == name || (!exact && std.text.eq_ignore_ascii_case(key, name)) { return .Some(i) }
     }
     .None
 }
@@ -159,6 +160,12 @@ priv fn cast_child(value: Value, ty: Type, precision: Option<u8>, source: Type, 
 
 priv fn cast_struct(value: Value, ty: StructType, tolerant: bool) -> Value fails { Error } {
     if value is .Null { return .Null }
+    if value is .Text(text) {
+        return parse_struct_text(text, ty, tolerant) catch {
+            Error.Invalid if tolerant => Value.Null,
+            _ => ?,
+        }
+    }
     let .Struct(record) = value else {
         if tolerant { return .Null }
         fail .Invalid("Expected a STRUCT for ${struct_type_name(ty)}")
@@ -179,6 +186,8 @@ priv fn cast_struct(value: Value, ty: StructType, tolerant: bool) -> Value fails
 }
 
 priv fn compare_structs(a: Value, b: Value, ty: StructType) -> Ordering fails { Error } {
+    if a is .Text { return compare_structs(cast_struct(a, ty, false)?, b, ty)? }
+    if b is .Text { return compare_structs(a, cast_struct(b, ty, false)?, ty)? }
     let .Struct(left) = a else { fail .Invalid("Expected a STRUCT operand") }
     let .Struct(right) = b else { fail .Invalid("Expected a STRUCT operand") }
     if left.ty() != ty || right.ty() != ty {

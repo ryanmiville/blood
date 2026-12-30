@@ -190,7 +190,10 @@ priv struct ResultTypes {
     priv number: Option<u64> = .None,
 }
 
-priv fn include_result(mut types: ResultTypes, nodes: [Expr], id: u64, ty: Type, first: bool = false, precision: Option<u8> = .None) fails { Error } {
+priv fn include_result(
+    mut types: ResultTypes, nodes: [Expr], id: u64, ty: Type, first: bool = false, precision: Option<u8> = .None,
+    list_template: bool = false,
+) fails { Error } {
     let previous = types.number
     let number = literal_number(nodes, id)
     // Only the first pair can use a literal on the left. After that the
@@ -201,8 +204,13 @@ priv fn include_result(mut types: ResultTypes, nodes: [Expr], id: u64, ty: Type,
     let expr: view Expr = nodes[id]
     let literal = ty is .Text && (expr.kind is .Literal | .Param)
     if types.ty is .List | .Struct || ty is .List | .Struct {
-        if types.ty is .List && literal { return }
-        if !(types.ty is .Text && types.flexible && ty is .List) { check_nested_mix(types.ty, ty)? }
+        if literal { return }
+        // A result pair has already resolved any strings to VARCHAR.
+        // list_value can keep an initial string literal flexible until
+        // its first concrete argument determines the element type.
+        if !(types.ty == .Text && types.flexible && (types.inputs == 2 || list_template)) {
+            check_nested_mix(types.ty, ty)?
+        }
         types.ty = common_type(types.ty, ty)
     } else if types.ty is .Bool || ty is .Bool {
         if types.ty is .Bool && literal { return }
@@ -286,7 +294,7 @@ priv fn binary_info(op: str, nodes: [Expr], a: u64, b: u64, input: Batch, params
         if left is .Text && nodes[a].kind == .Literal { return (mod_literal_type(right)?, .None) }
         if right is .Text && nodes[b].kind == .Literal { return (mod_literal_type(left)?, .None) }
     }
-    if (left is .Temporal | .Interval | .Blob | .List || right is .Temporal | .Interval | .Blob | .List) &&
+    if (left is .Temporal | .Interval | .Blob | .List | .Struct || right is .Temporal | .Interval | .Blob | .List | .Struct) &&
         (op == "<" || op == "<=" || op == ">" || op == ">=") {
         let types = ResultTypes {}
         include_result(mut types, nodes, a, left, true, lp)?
@@ -426,8 +434,16 @@ priv fn call_info(nodes: [Expr], expr: Expr, input: Batch, params: [Value]) -> (
         let arg = expr.args[i]
         let (ty, p) = infer_info(nodes, arg, input, params)?
         if i == 0 { first = p }
-        if (combine || construct || expr.name == "between") && i >= start {
-            include_result(mut result, nodes, arg, ty, i == start, p)?
+        if expr.name == "array_value" {
+            // Fixed arrays combine the concrete argument types, including
+            // the declared widths of numeric and string literals.
+            check_nested_mix(result.ty, ty)?
+            let (element, digits) = combined_type(result.ty, result.precision, ty, p)
+            result.ty = move element
+            result.precision = digits
+        } else if (combine || construct || expr.name == "between") && i >= start {
+            let list_template = expr.name == "list_value" && i > 0 && args[0] == .Text
+            include_result(mut result, nodes, arg, ty, i == start, p, list_template)?
         }
         args.push(ty)
     }
@@ -838,6 +854,10 @@ priv fn case_value(nodes: [Expr], expr: Expr, input: Batch, row: u64, params: [V
     eval(nodes, expr.args[i], input, row, params)?
 }
 
+priv fn needs_comparison_width(value: Value) -> bool {
+    value is .UInt | .UHugeInt | .Real | .List | .Struct | .Text
+}
+
 // IN and BETWEEN choose one comparison type across all operands.
 // For example, a wider third operand can make a text bound representable.
 priv fn comparison_width(nodes: [Expr], expr: Expr, input: Batch, params: [Value]) -> Type fails { Error } {
@@ -847,6 +867,7 @@ priv fn comparison_width(nodes: [Expr], expr: Expr, input: Batch, params: [Value
         let id = expr.args[i]
         let ty = infer(nodes, id, input, params)?
         if text_type(ty) { text = common_type(text, ty) }
+        else if ty is .List | .Struct || types.ty is .List | .Struct { types.ty = common_type(types.ty, ty) }
         else { include_result(mut types, nodes, id, ty, i == 0)? }
     }
     if types.ty == .Null { return text }
@@ -856,6 +877,7 @@ priv fn comparison_width(nodes: [Expr], expr: Expr, input: Batch, params: [Value
 priv fn check_member_types(left: Expr, ty: Type, right: Type) fails { Error } {
     if ty == .Null || right == .Null || ty == right || (text_type(ty) && text_type(right)) { return }
     if ty == .Text && left.kind is .Literal | .Param { return }
+    if ty is .List | .Struct || right is .List | .Struct { return check_nested_mix(ty, right)? }
     if ty is .Temporal(a) && right is .Temporal(b) && clock_unit(a) == clock_unit(b) { return }
     if right is .Text | .NoCaseText | .Temporal | .Interval | .Blob || ty is .Text | .NoCaseText | .Temporal | .Interval | .Blob {
         fail .Bind("Comparing these subquery types requires an explicit cast")
@@ -903,8 +925,7 @@ priv fn membership_item(nodes: [Expr], expr: Expr, index: u64, input: Batch, row
     value: Value, mut target: Option<Type>) -> Value fails { Error } {
     let candidate = eval(nodes, expr.args[index], input, row, params)?
     if candidate is .Null { return .Null }
-    if target.is_none() && (value is .UInt | .UHugeInt | .Real || candidate is .UInt | .UHugeInt | .Real ||
-        (value is .Int | .HugeInt && candidate is .Text) || (value is .Text && candidate is .Int | .HugeInt | .Text)) {
+    if target.is_none() && (needs_comparison_width(value) || needs_comparison_width(candidate)) {
         target = .Some(comparison_width(nodes, expr, input, params)?)
     }
     if target is .Some(ty) { return .Bool(compare_as(value, candidate, ty)? is .Equal) }
@@ -962,7 +983,7 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
             let value = eval(nodes, expr.args[0], input, row, params)?
             let lo = eval(nodes, expr.args[1], input, row, params)?
             let hi = eval(nodes, expr.args[2], input, row, params)?
-            if value is .UInt | .UHugeInt | .Real | .Text || lo is .UInt | .UHugeInt | .Real | .Text || hi is .UInt | .UHugeInt | .Real | .Text {
+            if needs_comparison_width(value) || needs_comparison_width(lo) || needs_comparison_width(hi) {
                 let ty = comparison_width(nodes, expr, input, params)?
                 return binary_value("and", typed_compare(">=", value, lo, ty)?, typed_compare("<=", value, hi, ty)?)?
             }

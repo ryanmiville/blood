@@ -1,0 +1,95 @@
+namespace bduck
+
+test "conditional results cast selected string literals and parameters to the nested type" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let rows = db.query_params("""
+            SELECT coalesce('{a:2}', {a:1}), ifnull(NULL::STRUCT(a INTEGER), '{a:3}'),
+                   CASE WHEN true THEN '{a:4}' ELSE {a:1} END,
+                   CASE WHEN false THEN {a:1} ELSE '{a:5}' END,
+                   if(false, 'bad', {a:6}), coalesce({a:7}, 'bad'),
+                   coalesce(?, NULL::STRUCT(a INTEGER)), greatest('{a:9}', {a:1})
+        """, [.Text("{a:8}")])?
+        for i in 0..rows.columns.len() {
+            assert sql_type_name(rows.columns[i].ty, .None) == "STRUCT(a INTEGER)"
+            assert rows.columns[i].values[0].format() == "{'a': ${i + 2}}"
+        }
+        assert (try db.query("SELECT if(true, 'bad', {a:1})")) is .Err(.Invalid)
+        for sql in [
+            "SELECT if(false, '{a:1}'::VARCHAR, {a:2})",
+            "SELECT CASE WHEN true THEN {a:2} ELSE '{a:1}'::VARCHAR END",
+            "SELECT coalesce(NULL, '{a:1}', {a:2})",
+            "SELECT coalesce('{a:1}', '{a:2}', {a:3})",
+            "SELECT coalesce(NULL, '[1]', [2])",
+            "SELECT coalesce(x, {a:2}) FROM (VALUES ('{a:1}')) t(x)",
+        ] { assert (try db.query(sql)) is .Err(.Bind) }
+    }
+}
+
+test "LIST constructors resolve flexible text while ARRAY combines concrete argument types" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let rows = db.query("""
+            SELECT ['{a:1}',NULL,'{a:2}',{a:3}], [{a:1},{a:2,b:3},'{a:4,b:5}'],
+                   array_value({a:1},'{a:2}'::STRUCT(a INTEGER)),
+                   typeof(array_value(1::TINYINT,2)), typeof(array_value(1::DECIMAL(4,2),2)),
+                   list_contains([{a:1}], '{a:1}'), list_position([{a:1},{a:2}], '{a:2}')
+        """)?
+        let expected = [
+            "[{'a': 1}, NULL, {'a': 2}, {'a': 3}]",
+            "[{'a': 1, 'b': NULL}, {'a': 2, 'b': 3}, {'a': 4, 'b': 5}]",
+            "[{'a': 1}, {'a': 2}]", "INTEGER[2]", "DECIMAL(12,2)[2]", "true", "2",
+        ]
+        for i in 0..expected.len() { assert rows.columns[i].values[0].format() == expected[i] }
+        for bad in [
+            "[NULL,'{a:1}',{a:2}]", "[{a:1},'{a:2}'::VARCHAR]", "[{a:[1]}, {a:['2']}]",
+            "array_value({a:1}, '{a:2}')", "array_value('[1]', [2])",
+            "list_contains([{a:1}], '{a:1}'::VARCHAR)",
+        ] { assert (try db.query("SELECT $bad")) is .Err(.Bind) }
+    }
+}
+
+test "typed nested comparisons distinguish equality from ordering and subquery membership" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let rows = db.query("""
+            SELECT {a:1} = '{a:1}'::VARCHAR, {a:1} = {a:'1'}, '{a:1}' < {a:2},
+                   CASE {a:1} WHEN '{a:1}' THEN true ELSE false END,
+                   {a:2} BETWEEN '{a:1}' AND '{a:3}', '{a:1}' IN (SELECT {a:1}),
+                   {a:1} IN ('{a:1}'::VARCHAR, '{a:2}'), [{a:1}] = '[{a:1}]',
+                   '{a:1,b:NULL}' IN ({a:1},{b:3}), {a:1} BETWEEN '{a:1,b:NULL}' AND {b:1},
+                   '{a:01}' IN ('{a:1}', {a:2}), '[1]' IN ('[01]', NULL::INTEGER[])
+        """)?
+        for column in rows.columns { assert column.values[0] is .Bool(true) }
+        for bad in [
+            "{a:1} < '{a:1}'::VARCHAR", "{a:1} >= {a:'1'}", "{a:1} BETWEEN '{a:0}'::VARCHAR AND '{a:2}'",
+            "{a:1} IN (SELECT {a:'1'} WHERE false)", "[1] IN (SELECT ['1'])",
+            "{a:1} = ANY (SELECT 1)", "'{a:1}'::VARCHAR IN (SELECT {a:1})",
+        ] { assert (try db.query("SELECT $bad WHERE false")) is .Err(.Bind) }
+    }
+}
+
+test "nested text casts resolve recursively and UNION allows typed VARCHAR operands" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let casted = db.query("""
+            SELECT [{a:['{b:2}']}]::STRUCT(a STRUCT(b INT)[])[],
+                   TRY_CAST(['{a:bad}',NULL,'{a:2}'] AS STRUCT(a INT)[]),
+                   TRY_CAST({a:['{b:bad}',NULL,'{b:2}']} AS STRUCT(a STRUCT(b INT)[]))
+        """)?
+        assert casted.columns[0].values[0].format() == "[{'a': [{'b': 2}]}]"
+        assert casted.columns[1].values[0].format() == "[{'a': NULL}, NULL, {'a': 2}]"
+        assert casted.columns[2].values[0].format() == "{'a': [{'b': NULL}, NULL, {'b': 2}]}"
+        let rows = db.query("""
+            SELECT {a:1} AS x, ['{a:2}'] AS y
+            UNION ALL BY NAME SELECT [{a:3}] AS y, '{a:4}'::VARCHAR AS x
+        """)?
+        assert sql_type_name(rows.columns[0].ty, .None) == "STRUCT(a INTEGER)"
+        assert sql_type_name(rows.columns[1].ty, .None) == "STRUCT(a INTEGER)[]"
+        assert rows.columns[0].values[1].format() == "{'a': 4}"
+        assert rows.columns[1].values[0].format() == "[{'a': 2}]"
+        let merged = db.query("SELECT {a:1} UNION ALL SELECT {a:'2'}")?
+        assert sql_type_name(merged.columns[0].ty, .None) == "STRUCT(a VARCHAR)"
+        assert (try db.query("SELECT {a:1} UNION ALL SELECT '{a:bad}'")) is .Err(.Invalid)
+    }
+}

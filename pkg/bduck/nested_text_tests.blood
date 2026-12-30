@@ -1,0 +1,97 @@
+namespace bduck
+
+test "STRUCT text uses exact keys, declaration order, missing fields and tuple positions" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let result = db.query("""
+            SELECT ' { b : 2 , "a:b" : "x,y" } '::STRUCT("a:b" VARCHAR, b INTEGER, c BOOLEAN),
+                   '(1,)'::STRUCT(a INTEGER,b VARCHAR), '(1,,)'::STRUCT(a INTEGER,b VARCHAR),
+                   '{}'::STRUCT(a INTEGER), '()'::STRUCT(a INTEGER),
+                   '{a:}'::STRUCT(a VARCHAR), '[1,]'::VARCHAR[2],
+                   '{"NULL": "NULL"}'::STRUCT("NULL" VARCHAR), '{a:1}'::STRUCT(a INTEGER) = '(1)'
+        """)?
+        let expected = [
+            "{'a:b': 'x,y', 'b': 2, 'c': NULL}", "{'a': 1, 'b': NULL}", "{'a': 1, 'b': ''}",
+            "{'a': NULL}", "{'a': NULL}", "{'a': ''}", "[1, '']", "{'NULL': 'NULL'}", "true",
+        ]
+        for i in 0..expected.len() { assert result.columns[i].values[0].format() == expected[i] }
+    }
+}
+
+test "text casts decode quotes only at the current nesting level" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let record = db.query("""
+            SELECT {'a''b': [{'x,y': ['NULL',NULL,'','a,b',' λ ','x''y','a\\b','[]{}()']}],
+                    'x:y': [0.11,0.12]::DECIMAL(2,2)[2]}
+        """)?
+        let cell = record.columns[0].values[0]
+        let restored = db.query_params("""
+            SELECT ?::STRUCT("a'b" STRUCT("x,y" VARCHAR[])[], "x:y" DECIMAL(2,2)[2])
+        """, [.Text(cell.format())])?
+        assert restored.columns[0].ty == record.columns[0].ty
+        assert compare(restored.columns[0].values[0], cell)? == .Equal
+        let escaped = db.query_params("SELECT ?::VARCHAR[]", [
+            .Text("[n\"ULL\",NULL,\"a\\\"b\",'\\λ',a\\b, x\"y,z\", ['a,b',\"x\"], {a:1,b:2}]"),
+        ])?
+        let .List(list) = escaped.columns[0].values[0] else { assert false }
+        let items = list.values()
+        assert items.len() == 8
+        assert items[0] is .Text(s) && s == "nULL" && items[1] is .Null
+        assert items[2] is .Text(s) && s == "a\"b"
+        assert items[3] is .Text(s) && s == "λ"
+        assert items[4] is .Text(s) && s == "a\\b"
+        assert items[5] is .Text(s) && s == "xy,z"
+        assert items[6] is .Text(s) && s == "['a,b',\"x\"]"
+        assert items[7] is .Text(s) && s == "{a:1,b:2}"
+        let adjacent = db.query_params("SELECT TRY_CAST(? AS VARCHAR[]), TRY_CAST(? AS VARCHAR[])", [
+            .Text("[x\\,\"y\"]"), .Text("[x\\, \"y\"]"),
+        ])?
+        assert adjacent.columns[0].values[0] is .Null
+        assert adjacent.columns[1].values[0].format() == "['x\\\\', y]"
+    }
+}
+
+test "TRY_CAST isolates a bad child but rejects malformed parent syntax and shapes" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let text = "[{a:1,b:[1,2]},(2,[bad,4]),{a:bad,b:[1]}, {z:1},NULL]"
+        let batch = db.query_params("SELECT TRY_CAST(? AS STRUCT(a INT,b INT[2])[])", [.Text(text.clone())])?
+        assert batch.columns[0].values[0].format() ==
+            "[{'a': 1, 'b': [1, 2]}, {'a': 2, 'b': [NULL, 4]}, {'a': NULL, 'b': NULL}, NULL, NULL]"
+        assert (try db.query_params("SELECT ?::STRUCT(a INT,b INT[2])[]", [.Text(text.clone())])) is .Err(.Invalid)
+        for invalid in [
+            "", " ", "[]", "{", "(1,2]",
+            "{a:1,a:2}", "{a:null,a:2}", "{A:1}", "{z:1}", "{NULL:1}", "{:1}", "{a=1}",
+            "{a:1,}", "{a:1}tail", "(1,2,3)", "{a:[1,2}", "{a:([)]}", "{a:'x}", "{a:\"x\\\"}",
+        ] {
+            let out = db.query_params("SELECT TRY_CAST(? AS STRUCT(a VARCHAR,b INT))", [.Text(invalid.clone())])?
+            assert out.columns[0].values[0] is .Null
+            assert (try db.query_params("SELECT ?::STRUCT(a VARCHAR,b INT)", [.Text(invalid.clone())])) is .Err(.Invalid)
+        }
+        for invalid in ["[", "[]tail", "[[1]", "[{a:1]", "[(1,2]", "[1]x]", "['abc]", "[\"abc\\\"]"] {
+            let out = db.query_params("SELECT TRY_CAST(? AS VARCHAR[])", [.Text(invalid.clone())])?
+            assert out.columns[0].values[0] is .Null
+        }
+    }
+}
+
+test "nested text budgets charge omitted slots, child schemas and decoded payloads" {
+    let child = StructType.new([StructField { name: "a", ty: .Text }, StructField { name: "b", ty: .Int }])?
+    let ty = ListType.new(.Struct(child.clone()))?
+    let slots = std.mem.size_of<Value>()
+    let record = struct_overhead(child) + 2 * slots
+    assert (try parse_struct_text("{}", child, true, record - 1)) is .Err(.Limit)
+    assert payload_bytes(parse_struct_text("{}", child, false, record)?) == record
+    let text = "[NULL, {a:'λ'}, ('abc',)]"
+    let bytes = list_overhead(ty) + 3 * slots + 2 * record + 5
+    assert payload_bytes(parse_list(text, ty, false, bytes)?) == bytes
+    assert (try parse_list(text, ty, true, bytes - 1)) is .Err(.Limit)
+    assert (try parse_list("[NULL]", ty, true, list_overhead(ty))) is .Err(.Limit)
+    let depth = arrow.MAX_NESTING_DEPTH
+    let nested = "${"[".repeat(depth)}0${"]".repeat(depth)}"
+    let strings = ListType.new(.Text)?
+    assert parse_list(nested, strings, false)? is .List
+    assert (try cast_list(.Text("[$nested]"), strings, true)) is .Err(.Limit)
+    assert cast_list(.Text("['[$nested]']"), strings, true)? is .List
+}
