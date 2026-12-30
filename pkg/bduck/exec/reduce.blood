@@ -401,8 +401,13 @@ priv fn consume_flat(
     }
 }
 
-priv fn project_reduction(move reduction: BoundReduction, move scan: GroupedScan, params: [Value]) -> Batch fails { Error } {
+priv fn project_reduction(
+    move reduction: BoundReduction, move scan: GroupedScan, params: [Value], rank_first: bool = false,
+) -> Batch fails { Error } {
     let grouped = finish_groups(move scan, reduction.plan)?
+    if rank_first && bounded_hash_output(reduction.bound, reduction.query, reduction.plan, grouped, params)? is .Some(out) {
+        return move out
+    }
     project_groups(mut reduction.bound, reduction.plan, reduction.query, move grouped, params)?
 }
 
@@ -427,17 +432,12 @@ priv fn reduce_parquet(
     read_group: (u64, [parquet.Projection]) -> Vec<parquet.Column> fails E,
 ) -> Option<Batch> fails { Error, E } {
     if q.sources.len() != 1 || !allow_vectors(q, options) { return .None }
-    let reduction = prepare_reduction(nodes, q, params, file.schema, options.group_rows == 0)?
-    let .Some(BoundReduction { bound, query, plan }) = move reduction else { return .None }
-    let scan = group_scan(bound, plan, file.schema, params)?
-    scan.text = plan_text_groups(bound, plan, file.schema)?
-    let columns = lower_lengths(mut bound, plan, file, q.filter)
+    let .Some(prepared) = prepare_reduction(nodes, q, params, file.schema, options.group_rows == 0)? else { return .None }
+    let scan = group_scan(prepared.bound, prepared.plan, file.schema, params)?
+    scan.text = plan_text_groups(prepared.bound, prepared.plan, file.schema)?
+    let columns = lower_lengths(mut prepared.bound, prepared.plan, file, q.filter)
     visit_parquet(file, { rg => read_group(rg, columns)? }) { input =>
-        consume_groups(mut scan, bound, plan, q.filter, input, params)?
+        consume_groups(mut scan, prepared.bound, prepared.plan, q.filter, input, params)?
     }?
-    let grouped = finish_groups(move scan, plan)?
-    if options.sort_rows == 0 && bounded_hash_output(bound, query, plan, grouped, params)? is .Some(out) {
-        return .Some(move out)
-    }
-    .Some(project_groups(mut bound, plan, query, move grouped, params)?)
+    .Some(project_reduction(move prepared, move scan, params, options.sort_rows == 0)?)
 }
