@@ -307,7 +307,9 @@ provide { std.sys.SystemFs, std.tasks.PoolTasks } {
 }
 ```
 
-Use integer columns for both `region` and `units` in this example. Supported queries can combine comparisons, `IS NULL` and `IS NOT NULL` with `AND`, use one integer grouping key and compute `COUNT`, `SUM`, `AVG`, `MIN` and `MAX`. NULL keys form one group. Each aggregate skips its own NULL arguments, while `COUNT(*)` counts every matching row. Projections run serially. Unsupported plans and requests to spill grouping return `Unsupported`. Use `query_params` for the full serial SQL subset.
+Supported queries can combine comparisons, `IS NULL` and `IS NOT NULL` with `AND`, use one grouping key and compute `COUNT`, `SUM`, `AVG`, `MIN` and `MAX`. NULL keys form one group. Each aggregate skips its own NULL arguments, while `COUNT(*)` counts every matching row. Projections run serially.
+
+Parquet vectors accept integer columns and `DECIMAL` columns stored as `INT32` or `INT64`. The engine retains exact coefficients for grouping and aggregation, including products such as `sum(price * quantity)` when each product has at most 18 digits of declared precision. Comparisons use the same scale on both sides. The engine can rescale a literal or parameter exactly. Wider decimals, other unsupported plans and requests to spill grouping return `Unsupported` from `query_parallel`. Use `query_params` for the full serial SQL subset.
 
 Set `db.options.scratch` to an existing private directory before setting the following nonzero row limits. Zero keeps the corresponding operator in memory.
 

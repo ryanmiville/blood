@@ -690,13 +690,13 @@ priv fn hash_groups(
 // DuckDB rewrites plain global AVG to SUM / COUNT, and does the same
 // within groups when a matching SUM or COUNT can be reused. This makes
 // the DECIMAL(38) bound and the double conversion of SUM observable.
-priv fn decimal_average_uses_sum(nodes: [Expr], plan: GroupPlan, avg: Aggregate) -> bool {
+priv fn decimal_average_uses_sum(nodes: [Expr], keys: [u64], calls: [u64], avg: Aggregate) -> bool {
     if avg.distinct || avg.filter.is_some() || !avg.order.is_empty() { return false }
-    if plan.keys.is_empty() { return true }
+    if keys.is_empty() { return true }
     let .Some(arg) = avg.arg else { return false }
-    for id in plan.calls {
+    for id in calls {
         let call: view Expr = nodes[id]
-        if call.distinct || call.filtered || call.args.is_empty() { continue }
+        if call.kind != .Call || call.distinct || call.filtered || call.args.is_empty() { continue }
         let .Some(kind) = reduction(call.name) else { continue }
         if kind is .Sum | .Count && same_expr(nodes, arg, call.args[0]) { return true }
     }
@@ -723,7 +723,9 @@ priv fn plan_groups(mut nodes: Vec<Expr>, q: Query, input: Batch, params: [Value
 
     for id in plan.calls {
         let agg = plan_aggregate(nodes, id, input, params)?
-        if agg.kind == .Avg && agg.source is .Decimal { agg.avg_via_sum = decimal_average_uses_sum(nodes, plan, agg) }
+        if agg.kind == .Avg && agg.source is .Decimal {
+            agg.avg_via_sum = decimal_average_uses_sum(nodes, plan.keys, plan.calls, agg)
+        }
         if !agg.order.is_empty() {
             // A grouping key cannot distinguish two members of a group.
             agg.order.retain { term =>

@@ -2,13 +2,16 @@ namespace bduck
 
 priv const VECTOR_ROWS: u64 = 2048
 
-// Use i64 lanes for Value.Int inputs. Each step retains its SQL result
-// type so a later operation cannot hide an intermediate overflow.
+// Use i64 lanes for Value.Int inputs and exact Parquet DECIMAL coefficients
+// through 18 digits. Each step retains its SQL type for overflow checks.
 @derive(Copy)
 priv enum IntOperand { Input(u64), Scalar(i64) }
 
 @derive(Copy)
-priv enum IntOp { Negate, Add(IntOperand), Subtract(IntOperand), Multiply(IntOperand), Remainder(i64) }
+priv enum IntOp {
+    Negate, Add(IntOperand), Subtract(IntOperand), Multiply(IntOperand), Remainder(i64),
+    DecimalProduct { rhs: IntOperand, precision: u8, limit: u64 },
+}
 
 priv struct IntProgram {
     priv first: IntOperand = .Input(0),
@@ -28,6 +31,12 @@ priv fn int_operand(nodes: [Expr], id: u64, params: [Value], projection: [parque
     }
     if integer_literal(nodes, id) is .Some(n) { return .Some(.Scalar(n)) }
     if expr.kind == .Param && params[parameter_index(expr, params)?] is .Int(n) { return .Some(.Scalar(n)) }
+    if !projection.is_empty() && (expr.kind is .Literal | .Param) {
+        let value: view Value = if expr.kind == .Param { params[parameter_index(expr, params)?] } else { expr.value }
+        if value is .Decimal(d) && d.fits(18) {
+            return .Some(.Scalar(d.coefficient().to_i64() ?? return .None))
+        }
+    }
     .None
 }
 
@@ -37,13 +46,17 @@ priv fn int_program(
     let expr: view Expr = nodes[id]
     if int_operand(nodes, id, params, projection)? is .Some(first) {
         let ty = infer(nodes, id, schema, params)?
-        if !integer_cell(ty) { return .None }
+        if !integer_cell(ty) && !(ty is .Decimal && !projection.is_empty()) { return .None }
         return .Some(IntProgram { first, ty })
     }
     if !(expr.kind is .Binary | .Unary) { return .None }
     let .Some(program) = int_program(nodes, expr.args[0], schema, params, projection)? else { return .None }
     if expr.kind == .Unary {
         if expr.name == "-" {
+            if program.ty is .Decimal && program.ops.is_empty() && program.first is .Scalar(n) {
+                program.first = .Scalar(-n)
+                return .Some(move program)
+            }
             program.ty = negation_type(nodes, expr.args[0], program.ty, params)?
             if !integer_cell(program.ty) { return .None }
             program.ops.push((.Negate, program.ty))
@@ -63,6 +76,17 @@ priv fn int_program(
         _ => return .None,
     }
     let right = infer(nodes, expr.args[1], schema, params)?
+    if program.ty is .Decimal || right is .Decimal {
+        // Multiplication adds scales. No rounding or rescaling is needed,
+        // but the declared product width can be narrower than i64.
+        if expr.name != "*" || projection.is_empty() || (!integer_cell(right) && !(right is .Decimal)) { return .None }
+        let (ty, precision) = infer_info(nodes, id, schema, params)?
+        let .Some(width) = precision else { return .None }
+        if !(ty is .Decimal) || width > 18 { return .None }
+        program.ops.push((.DecimalProduct { rhs, precision: width, limit: decimal_power(width)?.low_u64() }, ty))
+        program.ty = ty
+        return .Some(move program)
+    }
     if !integer_cell(right) { return .None }
     program.ty = expression_binary_type(expr.name, nodes, expr.args[0], expr.args[1], program.ty, right)?
     if !integer_cell(program.ty) { return .None }
@@ -119,6 +143,7 @@ priv fn evaluate_vector(
         if !masks.is_empty() {
             let right: Option<[bool]> = match op {
                 .Add(rhs) | .Subtract(rhs) | .Multiply(rhs) => rhs.mask(masks, n),
+                .DecimalProduct { rhs, .. } => rhs.mask(masks, n),
                 _ => .None,
             }
             if right is .Some(mask) {
@@ -147,6 +172,15 @@ priv fn evaluate_vector(
                     scratch.values[i] = scratch.values[i].checked_mul(rhs.at(input, i)) ?? scratch.overflow(i, "Integer overflow in '*'")?
                 }
             },
+            .DecimalProduct { rhs, precision, limit } => {
+                let .Decimal(scale) = ty else { fail .Invalid("Expected a DECIMAL product") }
+                for i in 0..n {
+                    if !scratch.valid.is_empty() && !scratch.valid[i] { continue }
+                    let product = scratch.values[i].checked_mul(rhs.at(input, i)) ?? fail .Invalid("Value exceeds DECIMAL($precision,$scale)")
+                    if product.unsigned_abs() >= limit { fail .Invalid("Value exceeds DECIMAL($precision,$scale)") }
+                    scratch.values[i] = product
+                }
+            },
             .Remainder(divisor) => {
                 if divisor == 0 {
                     if !scratch.valid.is_empty() && !scratch.valid.contains(true) { break }
@@ -159,7 +193,7 @@ priv fn evaluate_vector(
                 }
             },
         }
-        if ty != .Int {
+        if ty != .Int && !(ty is .Decimal) {
             for i in 0..scratch.valid.len() { if !scratch.valid[i] { scratch.values[i] = 0 } }
             for i in 0..n { let _ = checked_integer(scratch.values[i], ty)? }
         }
@@ -185,6 +219,19 @@ priv fn comparison_test(op: str) -> Option<(Ordering, bool)> {
     .Some((order, op == "<>" || op == ">=" || op == "<="))
 }
 
+// Compare coefficients only at the same scale. A literal or bound value
+// can be rescaled once at bind time if its numerical value stays exact.
+priv fn align_vector_scale(mut program: IntProgram, scale: u8, target: u8) -> bool {
+    if !program.ops.is_empty() { return false }
+    let .Scalar(value) = program.first else { return false }
+    let original = decimal.Decimal128.from_i64_scale(value, scale) ?? return false
+    let aligned = decimal_scale(original, target) ?? return false
+    if aligned != original { return false }
+    program.first = .Scalar(aligned.coefficient().to_i64() ?? return false)
+    program.ty = .Decimal(target)
+    true
+}
+
 priv fn plan_predicates(
     nodes: [Expr], id: u64, schema: Batch, params: [Value], projection: [parquet.Projection], mut predicates: Vec<IntPredicate>,
 ) -> bool fails { Error } {
@@ -204,6 +251,9 @@ priv fn plan_predicates(
     let .Some((order, invert)) = comparison_test(expr.name) else { return false }
     let .Some(left) = int_program(nodes, expr.args[0], schema, params, projection)? else { return false }
     let .Some(right) = int_program(nodes, expr.args[1], schema, params, projection)? else { return false }
+    let a: u8 = if left.ty is .Decimal(scale) { scale } else { 0 }
+    let b: u8 = if right.ty is .Decimal(scale) { scale } else { 0 }
+    if a != b && !align_vector_scale(mut left, a, b) && !align_vector_scale(mut right, b, a) { return false }
     predicates.push(IntPredicate { left: move left, comparison: .Some((move right, order)), invert })
     true
 }
@@ -345,9 +395,10 @@ priv fn plan_vectors(
     for id in q.distinct_on { if nodes[id].kind == .Star { return .None } }
     // The general executor binds outer columns and skips unused EXISTS projections.
     if q.receiver is .Some(receiver) && (q.filter.is_some() || receiver.kind == .Exists) { return .None }
-    // Physical integers can also encode DECIMAL or temporal columns.
+    // Only Parquet supplies validated, signed fixed-point coefficients.
     for i in 0..schema.columns.len() {
         if !projection.is_empty() && projection[i] is .Utf8ByteLength { continue }
+        if !projection.is_empty() && schema.columns[i].ty is .Decimal && schema.columns[i].precision is .Some(p) && p <= 18 { continue }
         if !integer_cell(schema.columns[i].ty) { return .None }
     }
     let plan = IntPlan { grouped: needs_grouping(nodes, q) }
@@ -397,9 +448,13 @@ priv fn plan_vectors(
             let agg = plan_aggregate(bound, id, schema, params)?
             if !agg.order.is_empty() { return .None }
             if !(agg.kind is .Count | .Sum | .Avg | .Min | .Max) { return .None }
+            if agg.kind == .Avg && agg.source is .Decimal {
+                let calls = Vec.from_fn(items.len()) { i => items[i].id }
+                agg.avg_via_sum = decimal_average_uses_sum(bound, keys, calls, agg)
+            }
             if agg.arg is .Some(arg) {
                 let .Some(program) = int_program(bound, arg, schema, params, projection)? else { return .None }
-                if keys.is_empty() && items.len() > 1 && (agg.kind is .Sum | .Avg)
+                if keys.is_empty() && items.len() > 1 && (agg.kind is .Sum | .Avg) && !(agg.source is .Decimal)
                     && shifted_input(program) is .Some((slot, delta)) {
                     if plan.sums.is_empty() { plan.sums = Vec.filled(schema.columns.len(), VectorSum {}) }
                     plan.sums[slot].uses += 1
@@ -412,8 +467,10 @@ priv fn plan_vectors(
         } else if keys.is_empty() || !same_expr(bound, id, keys[0]) {
             return .None
         } else { ty = infer(bound, id, schema, params)? }
+        let precision: Option<u8> = if output.aggregate is .Some(agg) { agg.precision }
+            else if ty is .Decimal { expr_precision(bound, id, schema, params)? } else { .None }
         plan.outputs.push(move output)
-        plan.result.columns.push(Column { name: item.alias.clone(), ty })
+        plan.result.columns.push(Column { name: item.alias.clone(), ty, precision })
     }
     .Some(move plan)
 }
@@ -510,6 +567,13 @@ priv fn IntOutput.add_missing(mut output: IntOutput, group: u64, count: i64) {
     output.missing[group] += count
 }
 
+priv fn vector_value(value: i64, ty: Type) -> Value fails { Error } {
+    if ty is .Decimal(scale) {
+        return .Decimal(decimal.Decimal128.from_i64_scale(value, scale) ?? fail .Invalid("Invalid DECIMAL scale"))
+    }
+    .Int(value)
+}
+
 priv fn consume_vector(mut plan: IntPlan, mut groups: IntGroups, mut batch: IntBatch, n: u64) fails { Error } {
     if plan.key is .Some(program) {
         let keys = evaluate_vector(program, batch.input, batch.masks, n, mut batch.left)?
@@ -560,7 +624,7 @@ priv fn consume_vector(mut plan: IntPlan, mut groups: IntGroups, mut batch: IntB
         } else if !plan.grouped {
             let arg = evaluate_vector(plan.outputs[i].program, batch.input, batch.masks, n, mut batch.left)?
             for j in 0..n {
-                plan.result.columns[i].values.push(if arg.present(j) { .Int(arg.values[j]) } else { .Null })
+                plan.result.columns[i].values.push(if arg.present(j) { vector_value(arg.values[j], plan.outputs[i].program.ty)? } else { .Null })
             }
         }
     }
@@ -576,13 +640,14 @@ priv fn finish_vectors(mut plan: IntPlan, groups: IntGroups) fails { Error } {
                 let state = Accumulator { count: groups.counts[id] - missing }
                 if state.count > 0 && agg.kind != .Count {
                     if agg.kind is .Sum | .Avg { state.integer_total = output.totals[id] }
-                    else { state.value = .Int(output.states[id]) }
+                    else { state.value = vector_value(output.states[id], agg.ty)? }
                 }
                 plan.result.columns[i].values.push(finish_aggregate(state, agg)?)
             }
         } else {
             for id in 0..groups.counts.len() {
-                plan.result.columns[i].values.push(if groups.key(id) is .Some(key) { .Int(key) } else { .Null })
+                let ty = plan.result.columns[i].ty
+                plan.result.columns[i].values.push(if groups.key(id) is .Some(key) { vector_value(key, ty)? } else { .Null })
             }
         }
     }
@@ -630,8 +695,9 @@ priv fn scan_partition(move plan: IntPlan, start: i64, step: i64, count: u64) ->
     IntPartition { plan: move plan, groups: move groups }
 }
 
-// BIGINT inputs and the checked row count bound every partial and merged
-// SUM and AVG total to 128 bits, even when a partition crosses zero.
+// Each lane holds one BIGINT or an exact coefficient of at most 18 digits.
+// The checked BIGINT row count bounds every partial and merged total to
+// signed 128 bits, including intermediate sums before cancellation.
 priv fn merge_partition(mut plan: IntPlan, mut groups: IntGroups, part: IntPartition) fails { Error } {
     let n = part.groups.counts.len()
     if n == 0 || part.groups.counts[0] == 0 { return }
@@ -679,7 +745,7 @@ priv fn read_partition(move plan: IntPlan, source: VectorSource, offset: u64, co
             let result = parquet_partition(move plan, file, columns, groups[offset..offset + count]) { rg, requested =>
                 read_local_group(file, fd, size, rg, requested)?
             }?
-            let .Some(part) = move result else { fail .Unsupported("Parallel Parquet scans require integer inputs") }
+            let .Some(part) = move result else { fail .Unsupported("Unsupported physical type for a parallel Parquet scan") }
             move part
         },
     }
@@ -741,8 +807,10 @@ pub fn query_parallel(sql: str, params: [Value], threads: u64) -> Batch needs { 
     provide { std.sys.Fs.Empty } { parallel_select(.None, sql, params, threads)? }
 }
 
-/// Run one integer SELECT over a sequence, local Parquet file or temporary
-/// Parquet view. Reductions split matching row groups across at most `threads`
+/// Run one SELECT over a sequence, local Parquet file or temporary Parquet
+/// view. Integer lanes also carry INT32 and INT64 Parquet DECIMAL coefficients
+/// and their products through 18 digits of declared precision.
+/// Reductions split matching row groups across at most `threads`
 /// workers, each holding one projected row group and its own aggregate state.
 /// Groups merge in scan order. Projections run serially to preserve LIMIT.
 /// NULL keys form one group. Aggregates skip NULL arguments. Unsupported
@@ -796,7 +864,7 @@ priv fn parallel_parquet(db: Database, nodes: [Expr], q: Query, params: [Value],
     with_parquet_file<IntPartition>(path, expected) { fd =>
         let (file, size) = local_parquet(fd, path, source, strings) { _ => scan_plan(nodes, q, source, params)? }?
         let .Some((plan, columns)) = plan_parquet_vectors(nodes, q, params, file)? else {
-            fail .Unsupported("Expected an integer projection or reduction over Parquet")
+            fail .Unsupported("Expected an integer or fixed-point projection or reduction over Parquet")
         }
         let groups = matching_parquet_groups(file)?
         let input = VectorSource.Parquet { file, fd, size, columns, groups }
@@ -934,10 +1002,30 @@ priv fn parquet_partition(
                 if batch.masks.is_empty() { batch.masks = Vec.filled(columns.len(), []) }
                 batch.masks[i] = Vec.filled(std.num.min(row_count.to_u64(), lanes), false)
             }
-            // An INT32 payload can violate a narrower annotation. Check
+            // Physical integers may violate a narrower annotation. Check
             // every decoded value before a filter or LIMIT discards it.
             let ty = scan.schema.columns[i].ty
-            if ty is .TinyInt | .SmallInt {
+            if ty is .Decimal(scale) {
+                let .Some(width) = scan.schema.columns[i].precision else { return .None }
+                let limit = decimal_power(width)?.low_u64()
+                match columns[i].values {
+                    .Int32(xs) => {
+                        for j in 0..xs.len() {
+                            if xs[j].unsigned_abs().to_u64() >= limit && !(columns[i].valid is .Some(mask) && !mask[j]) {
+                                fail Error.Invalid("Value exceeds DECIMAL($width,$scale)")
+                            }
+                        }
+                    },
+                    .Int64(xs) => {
+                        for j in 0..xs.len() {
+                            if xs[j].unsigned_abs() >= limit && !(columns[i].valid is .Some(mask) && !mask[j]) {
+                                fail Error.Invalid("Value exceeds DECIMAL($width,$scale)")
+                            }
+                        }
+                    },
+                    _ => return .None,
+                }
+            } else if ty is .TinyInt | .SmallInt {
                 let .Int32(xs) = columns[i].values else { return .None }
                 for x in xs { let _ = checked_integer(x.to_i64(), ty)? }
             } else if ty is .UTinyInt | .USmallInt {

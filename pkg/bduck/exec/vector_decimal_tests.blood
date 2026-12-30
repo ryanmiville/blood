@@ -1,0 +1,109 @@
+namespace bduck
+
+priv fn vector_invoices() -> Vec<u8> fails { parquet.Writer.Error } {
+    let writer = parquet.Writer.new([
+        parquet.Field { name: "bucket", column_type: .Int32 },
+        parquet.Field { name: "amount", column_type: .Decimal64 { precision: 18, scale: 2 }, nullable: true },
+        parquet.Field { name: "rate", column_type: .Decimal32 { precision: 9, scale: 2 }, nullable: true },
+    ])?
+    let large: i64 = 900719925474099210
+    let values: Vec<i64> = [large, 100, -large]
+    let bytes: Vec<u8> = []
+    for i in 0..values.len() {
+        let small: i64 = if i == 0 { 15 } else { 0 }
+        writer.write_row_group([
+            parquet.Column { values: .Int32([1, 2, 3]) },
+            parquet.Column { values: .Int64([values[i], small, 0]), valid: .Some([true, true, false]) },
+            parquet.Column { values: .Int32([2, -30, 0]), valid: .Some([true, i != 1, true]) },
+        ], mut bytes)?
+    }
+    writer.finish(mut bytes)?
+    bytes
+}
+
+test "parallel Parquet decimal groups retain precision, nulls, cents and AVG rounding" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bduck-invoices")?
+        defer dir.close_quiet()
+        let path = "${dir.path()}/invoices.parquet"
+        std.sys.Fs.write(path, vector_invoices()?)?
+        let db = Database.memory()
+        let _ = db.query_params("CREATE TEMP VIEW invoices AS SELECT * FROM read_parquet(?)", [.Text(path.clone())])?
+        let _ = db.query("""
+            CREATE TABLE ref(bucket INTEGER, amount DECIMAL(18,2), rate DECIMAL(9,2));
+            INSERT INTO ref VALUES
+                (1,9007199254740992.10,0.02),(2,0.15,-0.30),(3,NULL,0),
+                (1,1,0.02),(2,0,NULL),(3,NULL,0),
+                (1,-9007199254740992.10,0.02),(2,0,-0.30),(3,NULL,0)
+            """)?
+        for (items, tail) in [
+            ("bucket,count(*),count(amount),sum(amount),avg(amount),min(amount),max(amount)", "GROUP BY bucket"),
+            ("sum(amount),avg(amount),min(rate),max(rate),sum(bucket)", ""),
+            ("bucket,avg(amount)", "GROUP BY bucket ORDER BY bucket"),
+            ("bucket,avg(amount),count(amount)", "GROUP BY bucket ORDER BY bucket"),
+            ("rate,count(*),sum(amount)", "GROUP BY rate ORDER BY rate"),
+            ("amount,count(*)", "GROUP BY amount ORDER BY amount"),
+            ("sum(amount*rate),avg(amount*rate),sum(bucket*rate)", "WHERE bucket > 1"),
+            ("rate,amount,amount*0.01", "WHERE -0.3 <= rate AND amount < 10 ORDER BY amount"),
+            ("sum(amount),count(*)", "WHERE amount IS NULL"),
+            ("sum(amount),count(*)", "WHERE amount >= 0.10 AND amount <= 1"),
+            ("sum(amount),count(*)", "WHERE amount >= 0.1000 AND 1.000 >= amount"),
+            ("sum(amount)", "WHERE bucket = 10"),
+        ] {
+            let query = "SELECT $items FROM invoices $tail"
+            let expected = db.query("SELECT $items FROM ref $tail")?
+            check_vector_batch(db.query(query)?, expected)?
+            for n in [1u64, 2u64, 3u64] {
+                let actual = db.query_parallel(query, [], n)?
+                check_vector_batch(actual, expected)?
+                for i in 0..actual.columns.len() {
+                    assert actual.columns[i].precision == expected.columns[i].precision
+                }
+            }
+        }
+        let params: Vec<Value> = [.Decimal(parse_decimal("0.1", 1)?), .Int(1)]
+        let result = db.query_parallel("SELECT sum(amount) FROM invoices WHERE ? <= amount AND amount <= ?", params, 3)?
+        assert result.columns[0].precision == .Some(38)
+        assert result.columns[0].values[0].format() == "1.15"
+        // Both i64 products fit, but the first and last violate DECIMAL(18,4).
+        assert (try db.query_parallel("SELECT sum(amount*rate) FROM invoices", [], 3)) is .Err(.Invalid)
+        // Aligning a wider literal must never round the threshold to cents.
+        let finer = "SELECT count(*) FROM invoices WHERE amount < 0.151"
+        assert (try db.query_parallel(finer, [], 3)) is .Err(.Unsupported)
+        assert db.query(finer)?.columns[0].values[0] is .Int(4)
+    }
+}
+
+test "Parquet decimal payloads are verified before a filter or LIMIT discards them" {
+    let file = vector_invoices()?
+    for name in ["amount", "rate"] {
+        let scan = plan_parquet(file, [name.clone()], [])?
+        let p = Parser { tokens: tokenize("SELECT $name FROM 'test.parquet' WHERE $name = 0 LIMIT 1")? }
+        let id = parse_query(mut p)?
+        let result = try vector_parquet(p.nodes, p.queries[id], [], scan) { _, _ =>
+            if name == "amount" { [parquet.Column { values: .Int64([0, 0, -1000000000000000000]) }] }
+            else { [parquet.Column { values: .Int32([0, 0, 1000000000]) }] }
+        }
+        assert result is .Err(.Invalid)
+    }
+}
+
+test "decimal vector sums widen past BIGINT and exclude wide physical encodings" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let file = parquet.encode([
+            parquet.Field { name: "amount", column_type: .Decimal64 { precision: 18, scale: 2 } },
+            parquet.Field { name: "wide", column_type: .DecimalFixed { len: 16, precision: 38, scale: 2 } },
+        ], [
+            parquet.Column { values: .Int64(Vec.filled(20, 999999999999999999)) },
+            parquet.Column { values: .Binary(Vec.filled(20, Vec.filled(16, 0u8))) },
+        ])?
+        std.sys.Fs.write("/wide.parquet", file)?
+        let db = Database.memory()
+        let total = db.query_parallel("SELECT sum(amount) FROM '/wide.parquet'", [], 4)?
+        assert total.columns[0].values[0].format() == "199999999999999999.80"
+        assert (try db.query_parallel("SELECT sum(amount*amount) FROM '/wide.parquet'", [], 4)) is .Err(.Invalid)
+        let sql = "SELECT sum(wide) FROM '/wide.parquet'"
+        assert (try db.query_parallel(sql, [], 4)) is .Err(.Unsupported)
+        assert db.query(sql)?.columns[0].values[0].format() == "0.00"
+    }
+}
