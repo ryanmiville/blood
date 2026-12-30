@@ -1,5 +1,34 @@
 namespace bduck
 
+priv layer FailLaterExportWrite: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if std.sys.Fs.stat_fd(fd)?.len > 0 { fail std.sys.io(.Other { code: 5 }, "export") }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+test "COPY cleans up partial exports after a late query, write or publication failure" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        for format in ["csv", "json", "parquet"] {
+            let path = "/report.$format"
+            let options = if format == "parquet" { " (ROW_GROUP_SIZE 2048)" } else { "" }
+            let source = "FROM range(6200) t(i)"
+            let sql = "COPY (SELECT i $source) TO '$path'$options"
+            let bad = "SELECT CASE WHEN i < 6000 THEN i ELSE CAST('bad' AS INTEGER) END AS k $source"
+            assert (try db.query("COPY ($bad) TO '$path'$options")) is .Err(.Invalid)
+            assert std.sys.Fs.list("/")?.is_empty()
+            provide { FailLaterExportWrite } { assert (try db.query(sql)) is .Err(.Io) }
+            assert std.sys.Fs.list("/")?.is_empty()
+            std.sys.Fs.write(path, std.bytes.of_str("previous"))?
+            assert (try db.query(sql)) is .Err(.Io)
+            assert std.sys.Fs.read_text(path)? == "previous" && std.sys.Fs.list("/")?.len() == 1
+            std.sys.Fs.remove(path)?
+        }
+    }
+}
+
 test "Parquet COPY retains signed SQL integer widths, extrema and nulls" {
     provide { std.sys.MemFs } {
         let db = Database.memory()

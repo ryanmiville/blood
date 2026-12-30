@@ -2,28 +2,36 @@ namespace bduck
 
 // COPY writes one object per line by default. ARRAY wraps the same
 // records in a single document, including when the query returns no rows.
-priv fn encode_json(batch: Batch, array: bool) -> Vec<u8> fails { Error } {
+priv fn write_json_page(fd: std.os.Fd, input: Batch, first: bool, array: bool) needs { std.sys.Fs } fails { Error } {
+    let schema = text_export_schema(input)?
+    for col in mut schema.columns { col.name = std.json.encode(col.name) }
     let out = std.bytes.Bytes.new()
-    let names: Vec<str> = []
-    for field in batch.columns { names.push(std.json.encode(field.name)) }
-    if array { out.push_str("[\n\t") }
-    for row in 0..batch.rows {
-        if row != 0 { out.push_str(if array { ",\n\t" } else { "\n" }) }
+    if first && array { out.push_str("[\n\t") }
+    for row in 0..input.rows {
+        if array && (!first || row != 0) { out.push_str(",\n\t") }
         out.push_byte('{')
-        for i in 0..batch.columns.len() {
-            let col: view Column = batch.columns[i]
+        for i in 0..input.columns.len() {
+            let col: view Column = input.columns[i]
             let text = to_json_value(col.values[row], col.ty, col.precision)?.encode()
-            if out.len() + names[i].len() + text.len() + 10 > MAX_MATERIALIZED_BYTES {
+            if out.len() >= std.sys.COPY_CHUNK {
+                write_export(fd, out.view_of())?
+                out.clear()
+            }
+            let name = schema.columns[i].name
+            if out.len() + name.len() + text.len() + 10 > MAX_MATERIALIZED_BYTES {
                 fail .Limit("JSON export exceeds the materialization limit")
             }
             if i != 0 { out.push_byte(',') }
-            out.push_str(names[i])
+            out.push_str(name)
             out.push_byte(':')
             out.push_str(text)
         }
         out.push_byte('}')
+        if !array { out.push_byte('\n') }
     }
-    if array { out.push_str("\n]\n") }
-    else if batch.rows > 0 { out.push_byte('\n') }
-    out.into_vec()
+    if out.len() > 0 { write_export(fd, out.view_of())? }
+}
+
+priv fn finish_json(fd: std.os.Fd, array: bool) needs { std.sys.Fs } fails { Error } {
+    if array { write_export(fd, "\n]\n")? }
 }

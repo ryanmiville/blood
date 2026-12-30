@@ -74,10 +74,9 @@ priv fn parquet_group_rows(mut p: Parser) -> u64 fails { Error } {
     }
     let requested = value.to_u64()?
     if requested == std.u64.MAX { fail .Bind("ROW_GROUP_SIZE is too large") }
-    // DuckDB flushes on vector boundaries. Cap before rounding so even a
-    // very large UBIGINT request cannot overflow or exceed the reader limit.
-    let rows = std.num.min(requested, parquet.MAX_RG_ROWS)
-    std.num.max(1u64, (rows + VECTOR_ROWS - 1) / VECTOR_ROWS) * VECTOR_ROWS
+    // Flush at the end of the page that reaches the requested count.
+    // Filtered pages can have fewer than VECTOR_ROWS rows.
+    std.num.max(1u64, std.num.min(requested, parquet.MAX_RG_ROWS))
 }
 
 priv fn parse_copy_output(mut p: Parser, path: str, move table: str) -> CopyOutput fails { Error } {
@@ -120,27 +119,6 @@ priv fn check_csv_type(ty: Type) fails { Error } {
     if ty is .Struct(record) {
         for field in record.fields() { check_csv_type(field.ty)? }
     }
-}
-
-priv fn encode_csv(batch: Batch) -> Vec<u8> fails { Error } {
-    let out = std.bytes.Bytes.new()
-    for i in 0..batch.columns.len() {
-        check_csv_type(batch.columns[i].ty)?
-        if i != 0 { out.push_byte(',') }
-        csv.write_field(mut out, batch.columns[i].name, csv.Options {})
-    }
-    out.push_byte('\n')
-    for row in 0..batch.rows {
-        for i in 0..batch.columns.len() {
-            if i != 0 { out.push_byte(',') }
-            let value = batch.columns[i].values[row]
-            if value is .Null { continue }
-            if (value is .Text | .Blob) && payload_bytes(value) == 0 { out.push_str("\"\"") }
-            else { csv.write_field(mut out, value.format(batch.columns[i].precision, batch.columns[i].ty), csv.Options {}) }
-        }
-        out.push_byte('\n')
-    }
-    out.into_vec()
 }
 
 // check_table validates scale and precision before COPY. Narrow decimal
@@ -282,7 +260,7 @@ priv fn finish_parquet_field(mut nodes: [NestedBuffers], index: u64, in_key: boo
     (move field, parquet.Column { values: move values, valid: .Some(move valid) })
 }
 
-priv fn parquet_group(batch: Batch, start: u64, end: u64, mut padding: u64)
+priv fn parquet_group(batch: Batch, mut padding: u64)
     -> (Vec<parquet.Field>, Vec<parquet.Column>) fails { Error } {
     let fields: Vec<parquet.Field> = []
     let columns: Vec<parquet.Column> = []
@@ -290,46 +268,52 @@ priv fn parquet_group(batch: Batch, start: u64, end: u64, mut padding: u64)
         let (field, column) = if col.ty is .List | .Struct | .Map {
             let nodes: Vec<NestedBuffers> = []
             let root = nested_buffers(mut nodes, col.name, col.ty, col.precision, false)
-            for value in col.values[start..end] { append_nested(mut nodes, root, value, mut padding)? }
+            for value in col.values { append_nested(mut nodes, root, value, mut padding)? }
             finish_parquet_field(mut nodes, root, false)?
-        } else if start == 0 && end == batch.rows { parquet_scalar(col)? }
-        else {
-            let part = Column { name: col.name.clone(), ty: col.ty.clone(), precision: col.precision,
-                values: col.values.slice(start, end) }
-            parquet_scalar(part)?
-        }
+        } else { parquet_scalar(col)? }
         fields.push(move field)
         columns.push(move column)
     }
     (move fields, move columns)
 }
 
-priv fn encode_parquet(batch: Batch, options: ParquetExport = ParquetExport {}) -> Vec<u8> fails { Error } {
-    let padding = MAX_MATERIALIZED_BYTES - check_table(batch)?
-    let end = std.num.min(batch.rows, options.group_rows)
-    let (fields, columns) = parquet_group(batch, 0, end, mut padding)?
-    let out: Vec<u8> = []
-    try {
-        let writer = parquet.Writer.new(fields, options.writer)?
-        while end > 0 {
-            writer.write_row_group(columns, mut out)?
-            if end == batch.rows { break }
-            columns.clear()
-            let start = end
-            end += std.num.min(batch.rows - start, options.group_rows)
-            let (_, next) = parquet_group(batch, start, end, mut padding)?
-            columns = move next
+priv fn write_export(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.write_all(fd, bytes) catch { e => fail .Io("Cannot write export: $e") }
+}
+
+priv fn export_pages(db: Database, mut p: Parser, id: u64, params: [Value], output: CopyOutput, fd: std.os.Fd)
+    -> u64 needs { std.sys.Fs } fails { Error } {
+    let sink = ParquetSink { options: output.options }
+    let first = true
+    let count = run_query_batches(db, mut p, id, params) { page =>
+        match output.format {
+            .Csv => write_csv_page(fd, page, first)?,
+            .Json => write_json_page(fd, page, first, output.array)?,
+            .Parquet => write_parquet_page(mut sink, fd, page)?,
+            .Arrow | .Duckdb => fail Error.Invalid("Expected a streaming export format"),
         }
-        writer.finish(mut out)?
-    } catch {
-        parquet.Writer.Error.SizeLimit => fail .Limit("Parquet export exceeds the writer size limit"),
-        parquet.Writer.Error.Overflow => fail .Limit("Parquet export overflow"),
-        parquet.Writer.Error.UnsupportedCodec { codec } => fail .Unsupported("Unsupported Parquet codec $codec"),
-        parquet.Writer.Error.InvalidOptions { message } | parquet.Writer.Error.InvalidSchema { message } |
-            parquet.Writer.Error.InvalidData { message } => fail .Invalid("Parquet export failed: $message"),
-        _ => ?,
+        first = false
+        true
+    }?
+    if output.format == .Json { finish_json(fd, output.array)? }
+    if output.format == .Parquet { finish_parquet(move sink, fd)? }
+    count
+}
+
+// Stage in the destination directory. A failed query or short write never
+// publishes a prefix, and the final hard link cannot replace another file.
+priv fn copy_pages(db: Database, mut p: Parser, id: u64, params: [Value], output: CopyOutput, path: str)
+    -> Batch needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (temp, fd) = std.sys.AtomicFile.create(path, 0o600)?.into_parts()
+    let changed = export_pages(db, mut p, id, params, output, fd) catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.remove_os(temp) ?? ()
+            fail move e
+        },
     }
-    out
+    link_publication(path, close_publication(move temp, move fd, .Create)?)?
+    Batch { changed }
 }
 
 priv fn export_path(mut p: Parser) -> str fails { Error } {
@@ -381,16 +365,17 @@ priv fn copy_statement(mut db: Database, mut p: Parser, params: [Value]) -> Batc
     if format == .Duckdb && source is .Some(name) && db.tables.get_view(name) is .Some(relation) {
         check_duckdb_export(relation, name)?
     }
-    let batch = run_query(db, mut p, id, params)?
-    if format == .Json { deduplicate_names(mut batch.columns) }
-    if format is .Csv | .Arrow | .Json { let _ = check_table(batch)? }
-    let bytes = match format {
-        .Csv => encode_csv(batch)?,
-        .Json => encode_json(batch, output.array)?,
-        .Parquet => encode_parquet(batch, output.options)?,
-        .Arrow => encode_arrow(batch)?.into_vec(),
-        .Duckdb => encode_duckdb(batch, output.table)?,
+    if format is .Csv | .Json | .Parquet {
+        return copy_pages(db, mut p, id, params, output, path) catch {
+            std.sys.IoError { kind, .. } => fail .Io("cannot export to '$path': $kind"),
+            _ => ?,
+        }
     }
+    let batch = run_query(db, mut p, id, params)?
+    let bytes = if format == .Arrow {
+        let _ = check_table(batch)?
+        encode_arrow(batch)?.into_vec()
+    } else { encode_duckdb(batch, output.table)? }
     publish_export(path, bytes, format)?
     Batch { changed: batch.rows }
 }

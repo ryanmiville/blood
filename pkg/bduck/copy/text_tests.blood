@@ -1,0 +1,69 @@
+namespace bduck
+
+priv fn encode_csv(input: Batch) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    emit_csv(input, true) { bytes => out.push_bytes(bytes) }?
+    out.into_vec()
+}
+
+test "COPY CSV and JSON preserve duplicate labels and nested fields across pages" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let query = "SELECT i AS a, '' AS a, NULL AS A, [1,NULL] AS a_1 FROM range(4097) r(i)"
+        for path in ["/out.csv", "/out.ndjson", "/out.json"] {
+            let options = if path == "/out.json" { "(ARRAY true)" } else { "" }
+            let result = db.query("COPY ($query) TO '$path' $options")?
+            assert result.changed == 4097
+        }
+        let csv = "a,a_1,A_2,a_1_1\n"
+        let lines = ""
+        let array = "[\n\t"
+        for i in 0..4097 {
+            csv.push("$i,\"\",,\"[1, NULL]\"\n")
+            let record = "{\"a\":$i,\"a_1\":\"\",\"A_2\":null,\"a_1_1\":[1,null]}"
+            lines.push("$record\n")
+            if i != 0 { array.push(",\n\t") }
+            array.push(record)
+        }
+        array.push("\n]\n")
+        assert std.sys.Fs.read_text("/out.csv")? == csv
+        assert std.sys.Fs.read_text("/out.ndjson")? == lines
+        assert std.sys.Fs.read_text("/out.json")? == array
+    }
+}
+
+test "COPY CSV emits one escaped header on empty results and quotes embedded line breaks" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let query = "SELECT 'a,\"b\"' AS \"c,1\", 'line\nnext' AS \"c,1\""
+        let empty = db.query("COPY ($query WHERE false) TO '/empty.csv'")?
+        assert empty.changed == 0
+        let header = "\"c,1\",\"c,1_1\"\n"
+        assert std.sys.Fs.read_text("/empty.csv")? == header
+        let _ = db.query("COPY ($query) TO '/one.csv'")?
+        assert std.sys.Fs.read_text("/one.csv")? == "$header\"a,\"\"b\"\"\",\"line\nnext\"\n"
+    }
+}
+
+test "COPY text pages flush long fields and reject invalid payloads before writing them" {
+    provide { std.sys.MemFs } {
+        let text = "α".repeat(std.sys.COPY_CHUNK)
+        let page = Batch { rows: 1, columns: [
+            Column { name: "v", ty: .Text, values: [.Text(text.clone())] },
+            Column { name: "n", ty: .Int, values: [.Int(1)] },
+        ] }
+        std.sys.Fs.write("/csv", [])?
+        let csv = std.sys.Fs.open("/csv", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move csv)
+        std.sys.Fs.write("/json", [])?
+        let json = std.sys.Fs.open("/json", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move json)
+        write_csv_page(csv, page, true)?
+        write_json_page(json, page, true, false)?
+        page.columns[1].values.clear()
+        assert (try write_csv_page(csv, page, false)) is .Err(.Invalid)
+        assert (try write_json_page(json, page, false, false)) is .Err(.Invalid)
+        assert std.sys.Fs.read_text("/csv")? == "v,n\n$text,1\n"
+        assert std.sys.Fs.read_text("/json")? == "{\"v\":\"$text\",\"n\":1}\n"
+    }
+}

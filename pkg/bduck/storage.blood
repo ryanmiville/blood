@@ -231,6 +231,11 @@ priv fn stage_file(path: str, bytes: [u8]) -> std.sys.AtomicFile
 priv fn stage_publication(path: str, bytes: [u8], mode: PublishMode)
     -> std.path.OsPath needs { std.sys.Fs } fails { std.sys.IoError } {
     let (temp, fd) = stage_file(path, bytes)?.into_parts()
+    close_publication(move temp, move fd, mode)?
+}
+
+priv fn close_publication(move temp: std.path.OsPath, move fd: std.os.Fd, mode: PublishMode)
+    -> std.path.OsPath needs { std.sys.Fs } fails { std.sys.IoError } {
     errdefer { std.sys.Fs.remove_os(temp) ?? () }
     if mode is .CreateSynced {
         std.sys.Fs.sync(fd, .Stable) catch {
@@ -248,7 +253,10 @@ priv fn stage_publication(path: str, bytes: [u8], mode: PublishMode)
 // overwrite a concurrent creation. COPY only needs no-clobber publication.
 priv fn publish_file(path: str, bytes: [u8], mode: PublishMode)
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    let temp = stage_publication(path, bytes, mode)?
+    link_publication(path, stage_publication(path, bytes, mode)?)?
+}
+
+priv fn link_publication(path: str, move temp: std.path.OsPath) needs { std.sys.Fs } fails { std.sys.IoError } {
     defer { std.sys.Fs.remove_os(temp) ?? () }
     std.sys.Fs.link_os(temp, std.path.OsPath.from_str(path))?
 }

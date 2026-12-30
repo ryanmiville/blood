@@ -1,0 +1,44 @@
+namespace bduck
+
+// COPY resolves duplicate labels for both text formats. Rename only the
+// schema so the caller can keep ownership of the page, including nested cells.
+priv fn text_export_schema(input: Batch) -> Batch fails { Error } {
+    let schema = empty_like(input)
+    deduplicate_names(mut schema.columns)
+    let _ = check_table(schema)?
+    let _ = validate_batch(input)?
+    move schema
+}
+
+priv fn emit_csv(input: Batch, first: bool, emit: ([u8]) -> () fails E) fails { Error, E } {
+    let schema = text_export_schema(input)?
+    let out = std.bytes.Bytes.new()
+    for col in schema.columns { check_csv_type(col.ty)? }
+    if first {
+        for i in 0..schema.columns.len() {
+            if i != 0 { out.push_byte(',') }
+            csv.write_field(mut out, schema.columns[i].name, csv.Options {})
+        }
+        out.push_byte('\n')
+    }
+    for row in 0..input.rows {
+        for i in 0..input.columns.len() {
+            if out.len() >= std.sys.COPY_CHUNK {
+                emit(out.view_of())?
+                out.clear()
+            }
+            if i != 0 { out.push_byte(',') }
+            let col: view Column = input.columns[i]
+            let value: view Value = col.values[row]
+            if value is .Null { continue }
+            if (value is .Text | .Blob) && payload_bytes(value) == 0 { out.push_str("\"\"") }
+            else { csv.write_field(mut out, value.format(col.precision, col.ty), csv.Options {}) }
+        }
+        out.push_byte('\n')
+    }
+    if out.len() > 0 { emit(out.view_of())? }
+}
+
+priv fn write_csv_page(fd: std.os.Fd, input: Batch, first: bool) needs { std.sys.Fs } fails { Error } {
+    emit_csv(input, first) { bytes => write_export(fd, bytes)? }?
+}

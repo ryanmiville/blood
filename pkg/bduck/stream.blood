@@ -18,14 +18,16 @@ pub fn Database.query_batches(
 ) -> u64 needs { std.sys.Fs } fails { Error, E } {
     let p = bound_parser(sql, params)?
     p.ordering = order_defaults(db.ordering)
-    if is_catalog_query(peek(p)) { return send_batches(catalog_result(db, parse_catalog(mut p)?)?, consume)? }
+    if is_catalog_query(peek(p)) {
+        return send_batches(catalog_result(db, parse_catalog(mut p)?)?) { page => consume(page.to_arrow()?)? }?
+    }
     let id = parse_query(mut p)?
     end_statement(p)?
-    run_query_batches(db, mut p, id, params, consume)?
+    run_query_batches(db, mut p, id, params) { page => consume(page.to_arrow()?)? }?
 }
 
 priv fn run_query_batches(
-    db: Database, mut p: Parser, id: u64, params: [Value], consume: (arrow.RecordBatch) -> bool fails E,
+    db: Database, mut p: Parser, id: u64, params: [Value], consume: (Batch) -> bool fails E,
 ) -> u64 needs { std.sys.Fs } fails { Error, E } {
     expand_macros(db, mut p)?
     let q: view Query = p.queries[id]
@@ -50,18 +52,22 @@ priv fn run_query_batches(
     let sent: u64 = 0
     let handled = visit_group_results(db, p.nodes, q, params) { move page =>
         sent += page.rows
-        consume(page.to_arrow()?)?
+        consume(page)?
     }?
     if handled { return sent }
     let result = run_general_query(db, mut p, id, params)?
     send_batches(result, consume)?
 }
 
-priv fn send_batches(result: Batch, consume: (arrow.RecordBatch) -> bool fails E) -> u64 fails { Error, E } {
+priv fn send_batches(result: Batch, consume: (Batch) -> bool fails E) -> u64 fails { Error, E } {
+    if result.rows <= VECTOR_ROWS {
+        let _ = consume(result)?
+        return result.rows
+    }
     let sent: u64 = 0
     loop {
         let n = std.num.min(VECTOR_ROWS, result.rows - sent)
-        let batch = if n == result.rows { result.to_arrow()? } else { slice_batch(result, sent, n).to_arrow()? }
+        let batch = slice_batch(result, sent, n)
         sent += n
         if !consume(batch)? || sent == result.rows { return sent }
     }
@@ -72,7 +78,7 @@ priv fn stream_projection(nodes: [Expr], q: Query) -> bool {
 }
 
 priv fn simple_projection(nodes: [Expr], q: Query) -> bool {
-    if q.sources.len() != 1 || q.distinct || q.compound.is_some() || q.qualify.is_some() ||
+    if q.sources.len() != 1 || q.distinct || q.reshape.is_some() || q.compound.is_some() || q.qualify.is_some() ||
         !q.ctes.is_empty() || !q.subqueries.is_empty() || needs_grouping(nodes, q) {
         return false
     }
@@ -133,21 +139,21 @@ priv fn project_vector(mut plan: Projection, nodes: [Expr], move input: Batch, p
 }
 
 priv fn Projection.emit(
-    mut plan: Projection, nodes: [Expr], move input: Batch, params: [Value], consume: (arrow.RecordBatch) -> bool fails E,
+    mut plan: Projection, nodes: [Expr], move input: Batch, params: [Value], consume: (Batch) -> bool fails E,
 ) -> bool fails { Error, E } {
     let .Some(out) = project_vector(mut plan, nodes, move input, params)? else { return true }
-    consume(out.to_arrow()?)? && plan.sent < plan.limit
+    consume(out)? && plan.sent < plan.limit
 }
 
-priv fn Projection.finish(plan: Projection, consume: (arrow.RecordBatch) -> bool fails E) -> u64 fails { Error, E } {
-    if plan.sent == 0 { let _ = consume(plan.schema.to_arrow()?)? }
+priv fn Projection.finish(plan: Projection, consume: (Batch) -> bool fails E) -> u64 fails { Error, E } {
+    if plan.sent == 0 { let _ = consume(plan.schema)? }
     plan.sent
 }
 
 // Stored spans are relative to the owning catalog's immutable snapshot.
 // Bind the logical columns once, then reopen physical views in each frame.
 priv fn stream_stored(
-    db: Database, mut nodes: Vec<Expr>, q: Query, params: [Value], consume: (arrow.RecordBatch) -> bool fails E,
+    db: Database, mut nodes: Vec<Expr>, q: Query, params: [Value], consume: (Batch) -> bool fails E,
 ) -> Option<u64> fails { Error, E } {
     let source: view Source = q.sources[0]
     if source.function || source.query.is_some() || !source.values.is_empty() || source.catalog is .Temp | .InformationSchema ||
@@ -187,7 +193,7 @@ priv fn stream_stored(
 }
 
 priv fn stream_csv(
-    mut nodes: Vec<Expr>, q: Query, params: [Value], consume: (arrow.RecordBatch) -> bool fails E,
+    mut nodes: Vec<Expr>, q: Query, params: [Value], consume: (Batch) -> bool fails E,
 ) -> u64 needs { std.sys.Fs } fails { Error, E } {
     let source: view Source = q.sources[0]
     let path = scan_path(nodes, source, params)?
@@ -203,7 +209,7 @@ priv fn stream_csv(
 }
 
 priv fn stream_checkpoint(
-    mut nodes: Vec<Expr>, q: Query, params: [Value], consume: (arrow.RecordBatch) -> bool fails E,
+    mut nodes: Vec<Expr>, q: Query, params: [Value], consume: (Batch) -> bool fails E,
 ) -> u64 needs { std.sys.Fs } fails { Error, E } {
     let source: view Source = q.sources[0]
     let path = scan_path(nodes, source, params)?
@@ -215,7 +221,7 @@ priv fn stream_checkpoint(
 
 priv fn stream_checkpoint_batches(
     bytes: [u8], relation: str, scan: Scan, mut nodes: Vec<Expr>, q: Query, params: [Value],
-    consume: (arrow.RecordBatch) -> bool fails E,
+    consume: (Batch) -> bool fails E,
 ) -> u64 fails { Error, E } {
     let source: view Source = q.sources[0]
     let db = decode_checkpoint(bytes)?
@@ -231,7 +237,7 @@ priv fn stream_checkpoint_batches(
 }
 
 priv fn Projection.emit_group(
-    mut plan: Projection, nodes: [Expr], batch: Batch, params: [Value], consume: (arrow.RecordBatch) -> bool fails E,
+    mut plan: Projection, nodes: [Expr], batch: Batch, params: [Value], consume: (Batch) -> bool fails E,
 ) -> bool fails { Error, E } {
     let at: u64 = 0
     while at < batch.rows {
@@ -244,7 +250,7 @@ priv fn Projection.emit_group(
 }
 
 priv fn stream_sequence(
-    mut nodes: Vec<Expr>, q: Query, params: [Value], consume: (arrow.RecordBatch) -> bool fails E,
+    mut nodes: Vec<Expr>, q: Query, params: [Value], consume: (Batch) -> bool fails E,
 ) -> u64 fails { Error, E } {
     let seq = sequence(nodes, q.sources[0], params)?
     let left = seq.count
@@ -279,7 +285,7 @@ priv fn stream_sequence(
 
 priv fn stream_parquet(
     mut nodes: Vec<Expr>, q: Query, params: [Value], path: str, expected: Option<std.sys.Stat>, binary_as_string: bool,
-    consume: (arrow.RecordBatch) -> bool fails E,
+    consume: (Batch) -> bool fails E,
 ) -> u64 needs { std.sys.Fs } fails { Error, E } {
     let source: view Source = q.sources[0]
     let fd = open_parquet(path, expected)?
@@ -305,7 +311,7 @@ priv fn parquet_stream_projection(mut nodes: Vec<Expr>, q: Query, schema: Batch,
 }
 
 priv fn stream_parquet_files(
-    files: ParquetFiles, mut nodes: Vec<Expr>, q: Query, params: [Value], consume: (arrow.RecordBatch) -> bool fails E,
+    files: ParquetFiles, mut nodes: Vec<Expr>, q: Query, params: [Value], consume: (Batch) -> bool fails E,
 ) -> u64 needs { std.sys.Fs } fails { Error, E } {
     let (layout, expanded) = parquet_files_layout(files, mut nodes, q, q.sources[0], params)?
     let plan = parquet_stream_projection(mut nodes, q, layout.schema, params, move expanded)?

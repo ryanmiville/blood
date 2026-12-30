@@ -1,0 +1,81 @@
+namespace bduck
+
+// The writer retains footer metadata and the file position. Each output
+// buffer holds just one row group, independent of the number already sent.
+priv struct ParquetSink {
+    priv options: ParquetExport,
+    priv writer: Option<parquet.Writer> = .None,
+    priv pending: Batch = Batch {},
+    priv remaining: u64 = MAX_MATERIALIZED_BYTES,
+}
+
+priv fn parquet_write_error(error: parquet.Writer.Error) -> Error {
+    match error {
+        .SizeLimit => .Limit("Parquet export exceeds the writer size limit"),
+        .Overflow => .Limit("Parquet export overflow"),
+        .UnsupportedCodec { codec } => .Unsupported("Unsupported Parquet codec $codec"),
+        .InvalidOptions { message } | .InvalidSchema { message } | .InvalidData { message } =>
+            .Invalid("Parquet export failed: $message"),
+    }
+}
+
+priv fn encode_pending_group(mut sink: ParquetSink, mut bytes: Vec<u8>) fails { Error } {
+    let (fields, columns) = parquet_group(sink.pending, mut sink.remaining)?
+    let current = std.mem.replace(mut sink.writer, .None)
+    let writer = if move current is .Some(w) { move w } else {
+        parquet.Writer.new(fields, sink.options.writer) catch { e => fail parquet_write_error(e) }
+    }
+    if sink.pending.rows > 0 {
+        writer.write_row_group(columns, mut bytes) catch { e => fail parquet_write_error(e) }
+    }
+    sink.writer = .Some(move writer)
+    for column in mut sink.pending.columns { column.values.clear() }
+    sink.pending.rows = 0
+    sink.remaining = MAX_MATERIALIZED_BYTES
+}
+
+priv fn flush_parquet_group(mut sink: ParquetSink, fd: std.os.Fd) needs { std.sys.Fs } fails { Error } {
+    let bytes: Vec<u8> = []
+    encode_pending_group(mut sink, mut bytes)?
+    write_export(fd, bytes)?
+}
+
+priv fn write_parquet_page(mut sink: ParquetSink, fd: std.os.Fd, input: Batch) needs { std.sys.Fs } fails { Error } {
+    let size = check_table(input)?
+    let target = sink.options.group_rows
+    if target == 0 || target > parquet.MAX_RG_ROWS { fail .Invalid("Invalid Parquet row group size") }
+    if sink.pending.columns.is_empty() { sink.pending = empty_like(input) }
+    else {
+        if sink.pending.columns.len() != input.columns.len() { fail .Invalid("Parquet column count changed") }
+        for i in 0..input.columns.len() {
+            let expected: view Column = sink.pending.columns[i]
+            let actual: view Column = input.columns[i]
+            if expected.name != actual.name || expected.ty != actual.ty || expected.precision != actual.precision {
+                fail .Invalid("Parquet column $i changed during export")
+            }
+        }
+    }
+    // A wide page may fill the SQL materialization budget before reaching
+    // the requested row count. Charge it before retaining any of its cells.
+    if input.rows > parquet.MAX_RG_ROWS { fail .Limit("Parquet export page exceeds the row group limit") }
+    if size > sink.remaining || input.rows > parquet.MAX_RG_ROWS - sink.pending.rows {
+        flush_parquet_group(mut sink, fd)?
+    }
+    sink.remaining -= size
+    for i in 0..input.columns.len() {
+        sink.pending.columns[i].values.append_cloned(input.columns[i].values)
+    }
+    sink.pending.rows += input.rows
+    // DuckDB checks ROW_GROUP_SIZE after accepting a complete input vector.
+    // Filters can make those vectors shorter than VECTOR_ROWS.
+    if sink.pending.rows >= target { flush_parquet_group(mut sink, fd)? }
+}
+
+priv fn finish_parquet(move sink: ParquetSink, fd: std.os.Fd) needs { std.sys.Fs } fails { Error } {
+    // An empty result still supplies the schema, without a zero-row group.
+    if sink.pending.rows > 0 || sink.writer.is_none() { flush_parquet_group(mut sink, fd)? }
+    let .Some(writer) = move sink.writer else { fail .Invalid("Missing Parquet writer") }
+    let footer: Vec<u8> = []
+    writer.finish(mut footer) catch { e => fail parquet_write_error(e) }
+    write_export(fd, footer)?
+}
