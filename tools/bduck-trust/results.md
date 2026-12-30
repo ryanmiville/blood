@@ -357,6 +357,39 @@ SELECT k, count(*), sum(id) FROM facts GROUP BY k ORDER BY k;
 | Filtered | 1,828.95 | 58.50 | 31.7 | 51.5 |
 | Grouped | 665.37 | 64.08 | 29.4 | 52.1 |
 
+With [integer vectors and shared row groups](https://github.com/ryanmiville/blood/commit/fe659fa40), both queries matched DuckDB in eight alternating pairs after warmup at each thread count. Each engine used the indicated thread count. These medians include startup. Host load reached 7.76 on 12 cores, so the timing differences between runs are approximate. DuckDB remained faster in all four comparisons.
+
+| Query | Threads | Blood ms | DuckDB ms | Blood MiB | DuckDB MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Filtered | 1 | 156.51 | 62.15 | 31.7 | 51.5 |
+| Grouped | 1 | 167.62 | 83.64 | 29.4 | 52.2 |
+| Filtered | 4 | 66.04 | 43.88 | 47.4 | 52.3 |
+| Grouped | 4 | 63.00 | 44.34 | 47.0 | 53.2 |
+
+### Native storage and single-row commits
+
+[Narrow integer storage](https://github.com/ryanmiville/blood/commit/4d8798a9d) reduced the scale factor 0.1 TPC-H database from 81,222,719 to 63,700,255 bytes, a 21.6% reduction. All 22 query results matched the preceding native format byte for byte. The DuckDB database in the original comparison was 29,372,416 bytes. The new storage format keeps the declared SQL types. Older readers reject files with narrowed columns.
+
+[Incremental commits](https://github.com/ryanmiville/blood/commit/bbb7b95bc) were measured separately. Each invocation created a 32,768-row table with an integer and a repeated string, added a view, checkpointed, then committed 32 individual inserts with distinct strings. The count and sum from the view matched DuckDB. The uncheckpointed file fell from 5,395,396 to 124,724 bytes and peak RSS from 82.7 to 14.4 MiB. One run took 0.31 s against 0.24 s previously. Sync times vary, so this test establishes the space savings only.
+
+### Streaming CSV scans
+
+[CSV streaming](https://github.com/ryanmiville/blood/commit/0c4ac96d6) kept peak RSS below 6 MiB on these inputs. The first workload exceeded the previous Blood materialization limit, so it compares the default CLI settings of both engines. The other workloads compare the new and previous Blood builds. Each row shows medians of six alternating pairs after warmup with verified matching output.
+
+| Workload | Comparison | Blood ms | Comparison ms | Blood MiB | Comparison MiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 8 million rows, count, sum and minimum | DuckDB 2.0.1 | 1,332.34 | 90.23 | 5.4 | 187.5 |
+| 1 million rows, filtered groups | Earlier Blood | 175.25 | 154.82 | 5.1 | 127.4 |
+| 1 million rows, text with limit | Earlier Blood | 2.25 | 65.48 | 4.0 | 154.1 |
+
+Both CSVs had a header, consecutive IDs starting at zero, `k = id % 37` and `v = id * 7`. The smaller file also had a label column containing `item ` followed by the ID. Inferred types require a pass over the selected fields. The text query could stop after reading eight records.
+
+```sql
+SELECT count(*), sum(v), min(k) FROM read_csv('large.csv') WHERE id >= 23;
+SELECT k, count(*), sum(v) FROM read_csv('million.csv') WHERE id % 5 = 1 GROUP BY k ORDER BY k LIMIT 5;
+SELECT id, label FROM read_csv_auto('million.csv', all_varchar=true) LIMIT 5 OFFSET 3;
+```
+
 ## Moving windows on 30 December 2026 UTC
 
 Two queries over `range(8192) t(i)` used the same frame for every expression, `ORDER BY i ROWS BETWEEN 1024 PRECEDING AND 1024 FOLLOWING`. An outer query summed each output column. Both sums of extrema and all three totals for the second query matched DuckDB 2.0.1. The measurements compare release builds of bduck before and after the window changes, on the same machine as above. Each `blood profile --bin` result is the median of three runs after one warmup. The profile checksums matched across builds.
