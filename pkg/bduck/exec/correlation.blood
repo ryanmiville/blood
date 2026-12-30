@@ -44,6 +44,7 @@ priv struct Probe {
     priv table: Batch = Batch {},
     priv index: JoinIndex = JoinIndex { next: [] },
     priv integer_key: Option<u64> = .None,
+    priv ordered_integer: bool = false,
     priv projection: Option<CorrelatedProjection> = .None,
     priv sort_rows: u64 = 0,
     priv sources: Vec<DerivedSource> = [],
@@ -235,6 +236,15 @@ priv fn index_probe(move probe: Probe, move result: Batch, join_rows: u64 = 0) -
     // directly, so no hash chains exceed the configured join budget.
     if probe.index.next.is_empty() && !keys.is_empty() && (join_rows == 0 || result.rows <= join_rows) {
         probe.index = join_index(keys, result, .Right)?
+    } else if probe.index.next.is_empty() && probe.kind == .Exists && probe.integer_key.is_some() {
+        // An ordered, non-null key already provides a search range without
+        // any hash entries. Keep the scan fallback for other layouts.
+        let previous = std.i64.MIN
+        probe.ordered_integer = for value in result.columns[keys[0].right].values {
+            let .Int(n) = value else { break false }
+            if n < previous { break false }
+            previous = n
+        } else { true }
     }
     probe.table = move result
     probe
@@ -296,6 +306,8 @@ priv fn evaluate_probe(probe: Probe, nodes: [Expr], expr: Expr, input: Batch, ro
     let encoded = ""
     let typed: Option<JoinValue> = .None
     let indexed = !probe.index.next.is_empty()
+    let start = 0u64
+    let end = probe.table.rows
     for i in 0..probe.conditions.len() {
         if is_key(probe.conditions[i].op) {
             let value = outer_value(outer, input, i)?
@@ -305,12 +317,17 @@ priv fn evaluate_probe(probe: Probe, nodes: [Expr], expr: Expr, input: Batch, ro
             let ty: view Type = probe.table.columns[column].ty
             if ty == .Text && value is .Text && infer(nodes, outer.args[i], input, params)? == .NoCaseText { indexed = false }
             if !(value is .Null) && !same_key_type(value, ty) { indexed = false }
-            if indexed && probe.integer_key == .Some(i) && !(value is .Null) { typed = .Some(integer_join_key(value)?) }
-            else { encoded.push(key(value, ty)) }
+            if probe.ordered_integer && value is .Int(n) {
+                let values = probe.table.columns[column].values.view_of()
+                start = values.partition_point({ item => item is .Int(x) && x < n })
+                end = values.partition_point({ item => item is .Int(x) && x <= n })
+            } else if indexed && probe.integer_key == .Some(i) && !(value is .Null) {
+                typed = .Some(integer_join_key(value)?)
+            } else if indexed { encoded.push(key(value, ty)) }
         }
     }
     let next: Option<u64> = if indexed { probe.index.heads.lookup(typed ?? .Encoded(move encoded)) }
-        else if probe.table.rows > 0 { .Some(0) } else { .None }
+        else if start < end { .Some(start) } else { .None }
     let bound = probe_schema(probe, nodes, expr, input, params)?
     if probe.projection is .Some(plan) {
         let max_rows = if plan.group == .Rows { probe.table.rows } else { 1 }
@@ -344,7 +361,7 @@ priv fn evaluate_probe(probe: Probe, nodes: [Expr], expr: Expr, input: Batch, ro
     let projected_text: u64 = 0
     while next is .Some(candidate) {
         next = if indexed { probe.index.next[candidate] }
-            else if candidate + 1 < probe.table.rows { .Some(candidate + 1) } else { .None }
+            else if candidate + 1 < end { .Some(candidate + 1) } else { .None }
         if !row_matches(probe, outer, input, candidate, indexed)? { continue }
         let projected: Option<Value> = .None
         if probe.projection is .Some(plan) {
