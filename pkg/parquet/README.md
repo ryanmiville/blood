@@ -29,6 +29,12 @@ LIST, MAP and STRUCT fields in any order, including duplicates.
   checking UTF-8 without materializing strings. Repeated dictionary values count
   against the projection limit only for the output slots and validity mask.
 
+For a selective text filter, use `parquet.read_utf8_matches_with` on a
+top-level UTF-8 leaf. Its predicate receives validated bytes. The result
+retains the original row positions. NULL and rejected rows both have a
+clear validity bit. Rejected values still count toward the projection and
+per-block limits.
+
 Both lookups require a unique, exact top-level name. To select a nested field
 and a scalar from the first row group, use the same lookup for both.
 

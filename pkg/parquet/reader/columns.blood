@@ -33,6 +33,8 @@ priv struct ColumnDecoder {
     priv rows: u64,
     priv budget: ProjectionBudget,
     priv valid: Vec<bool>,
+    // A filtered projection supplies its own validity mask.
+    priv masked: bool = false,
     priv narrow: bool,
     priv nested: Option<LevelSpec> = .None,
     priv parents: Vec<Ancestor> = [],
@@ -98,6 +100,38 @@ pub fn read_selected_with(
     read_columns_with(file_len, meta, rg_idx, columns.len(), { i => columns[i] }, selected, mut budget, read)?
 }
 
+/// Read one scalar UTF-8 leaf, retaining matching strings at their physical
+/// row positions. NULLs and rejected rows have a false validity bit and an
+/// empty string. The predicate sees validated bytes. All strings, including
+/// rejected ones, count toward the projection and per-block byte limits.
+pub fn read_utf8_matches_with(
+    file_len: u64, meta: FileMetaData, rg_idx: u64, column: u64, mut budget: ProjectionBudget,
+    matches: ([u8]) -> bool, read: (u64, u64) -> Vec<u8> fails E,
+) -> Column fails { Error, E } {
+    let result = project_columns(file_len, meta, rg_idx, 1, { _ => Projection.Value(column) }, .None, mut budget) {
+        d, leaf, start, len, sc =>
+        if leaf.phys_type != .ByteArray || !leaf.is_utf8 {
+            fail Error.InvalidQuery { msg: "String matching requires a UTF-8 column" }
+        }
+        d.masked = true
+        let chunk = read_chunk(start, len, read)?
+        let valid: Vec<bool> = []
+        let values = d.read(chunk, leaf, mut sc, .None) { present, bytes =>
+            if present == 0 {
+                valid.push(false)
+                return ""
+            }
+            std.bytes.validate_utf8(bytes) catch { std.Malformed { .. } => fail Error.InvalidPage }
+            let keep = matches(bytes)
+            valid.push(keep)
+            if !keep { return "" }
+            std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail Error.InvalidPage }
+        }?
+        Column { values: .String(move values), valid: .Some(move valid) }
+    }?
+    result.pop() ?? fail .InvalidPage
+}
+
 /// Read projections in order, including duplicates, with the same range and
 /// validity rules as read_row_group_with. Utf8ByteLength validates each present
 /// string without copying it into the result. Null slots contain zero.
@@ -109,14 +143,19 @@ pub fn read_projected_with(
     read_selected_with(file_len, meta, rg_idx, columns, .None, mut budget, read)?
 }
 
+priv fn read_chunk(start: u64, len: u64, read: (u64, u64) -> Vec<u8> fails E) -> Vec<u8> fails { Error, E } {
+    if len > MAX_PROJECTION_BYTES { fail Error.SizeLimit }
+    let chunk = read(start, len)?
+    if chunk.len() != len { fail Error.Truncated }
+    move chunk
+}
+
 priv fn read_columns_with(
     file_len: u64, meta: FileMetaData, rg_idx: u64, count: u64, select: (u64) -> Projection,
     selected: Option<[u64]>, mut budget: ProjectionBudget, read: (u64, u64) -> Vec<u8> fails E,
 ) -> Vec<Column> fails { Error, E } {
     project_columns(file_len, meta, rg_idx, count, select, selected, mut budget) { d, leaf, start, len, sc =>
-        if len > MAX_PROJECTION_BYTES { fail Error.SizeLimit }
-        let chunk = read(start, len)?
-        if chunk.len() != len { fail Error.Truncated }
+        let chunk = read_chunk(start, len, read)?
         d.decode(chunk, leaf, mut sc, selected)?
     }?
 }
@@ -324,9 +363,9 @@ priv fn validate_projection_text(bytes: [u8], code: Option<u64>, mut validated: 
     if code is .Some(index) { bitset_set(mut validated, index) }
 }
 
-// A dense page with no winners still contributes to the full UTF-8 budget.
-// Charge runs of matching dictionary entries within each output block.
-priv fn ColumnDecoder.skip_strings(
+// Account for every row before gathering sparse payloads. Charge runs
+// of matching dictionary entries within each output block.
+priv fn ColumnDecoder.charge_strings(
     mut d: ColumnDecoder, sc: QueryScratch, mut validated: Vec<u64>, base: u64, count: u64, len: u64,
 ) fails { Error } {
     let i: u64 = 0
@@ -368,7 +407,7 @@ priv fn ColumnDecoder.read<T>(
     let optional = if d.nested is .Some(spec) { spec.definition > 0 } else { leaf.repetition == .Optional }
     // Empty LISTs and MAPs have level entries but no child slots. Nested slots
     // are charged individually when their parent shape is known.
-    let slots = if nested { 0 } else { rows * std.mem.size_of<T>() + (if optional { rows } else { 0 }) }
+    let slots = if nested { 0 } else { rows * std.mem.size_of<T>() + (if optional || d.masked { rows } else { 0 }) }
     if slots > d.budget.remaining { fail .SizeLimit }
     d.budget.remaining -= slots
     let wanted = if selected is .Some(ids) { ids.len() } else { rows }
@@ -387,13 +426,16 @@ priv fn ColumnDecoder.read<T>(
         let page = prepare_data_page(hdr, body, d.codec, optional, mut sc, d.nested)?
         let pay = page_payload(page, body, sc.page_buf.view_of())
         let skipped = selected is .Some(ids) && (out.len() == wanted || ids[out.len()] >= seen)
-        // A skipped dictionary page still has to reference valid entries.
-        // Inspect each used value once without expanding runs to code vectors.
-        if skipped && !binary && page.non_null > 0 && page.encoding is .PlainDictionary | .RleDictionary {
+        // On dense pages the selected physical positions are also code
+        // positions. On nullable pages this is only true for an empty set.
+        if selected is .Some(ids) && (skipped || page.all_valid) && !binary &&
+            page.non_null > 0 && page.encoding is .PlainDictionary | .RleDictionary {
             let len = scan.dict_len ?? fail .InvalidDictionary
             if len == 0 { fail .InvalidDictionary }
             bitset_reset(mut sc.sel_bits, len, false)?
-            mark_rle_dict_seen(pay, page.non_null, len, mut sc.sel_bits)?
+            let stop = out.len()
+            while stop < wanted && ids[stop] < seen { stop += 1 }
+            gather_dict_codes(pay, page.non_null, len, mut sc.sel_bits, base, ids[out.len()..stop], mut sc.codes)?
             if d.narrow {
                 for word in 0..sc.sel_bits.len() {
                     let bits = sc.sel_bits[word]
@@ -403,6 +445,10 @@ priv fn ColumnDecoder.read<T>(
                         bits &= bits - 1
                     }
                 }
+            }
+            for k in 0..sc.codes.len() {
+                if optional { d.valid.push(true) }
+                out.push(decode(numeric_bits(pt, .Dictionary { len }, pay, sc, k)?, b"")?)
             }
             continue
         }
@@ -419,8 +465,22 @@ priv fn ColumnDecoder.read<T>(
             bitset_reset(mut validated, len, false)?
             generation = scan.dict_gen
         }
-        if skipped && page.all_valid && pt == .ByteArray && leaf.is_utf8 && !lengths && src is .Dictionary { len } {
-            d.skip_strings(sc, mut validated, base, n, len)?
+        if page.all_valid && selected is .Some(ids) && pt == .ByteArray && leaf.is_utf8 && !lengths && src is .Dictionary { len } {
+            d.charge_strings(sc, mut validated, base, n, len)?
+            while out.len() < wanted && ids[out.len()] < seen {
+                let code = sc.codes[ids[out.len()] - base].to_u64()
+                if optional { d.valid.push(true) }
+                out.push(decode(1, sc.dict_str_data[sc.dict_str_off[code]..sc.dict_str_off[code + 1]])?)
+            }
+            continue
+        }
+        // Width and page length are checked by prepare_values. Non-narrow
+        // PLAIN and DELTA values need no further per-row validation.
+        if page.all_valid && selected is .Some(ids) && !binary && !d.narrow && src is .Plain | .Delta {
+            while out.len() < wanted && ids[out.len()] < seen {
+                if optional { d.valid.push(true) }
+                out.push(decode(numeric_bits(pt, src, pay, sc, ids[out.len()] - base)?, b"")?)
+            }
             continue
         }
         let pos: u64 = 0
@@ -430,7 +490,7 @@ priv fn ColumnDecoder.read<T>(
                 record_levels(mut d, sc.rep_levels[j].to_u64(), sc.def_levels[j].to_u64(), std.mem.size_of<T>())?
             } else if selected is .Some(ids) { out.len() < wanted && ids[out.len()] == base + j } else { true }
             let present = page.all_valid || bitset_test(sc.def_bits, j)
-            if (optional || nested) && retain { d.valid.push(present) }
+            if (optional || nested) && retain && !d.masked { d.valid.push(present) }
             if !present {
                 if retain { out.push(decode(0, b"")?) }
                 continue
@@ -443,7 +503,9 @@ priv fn ColumnDecoder.read<T>(
                     d.budget.remaining -= bytes.len()
                     if d.budget.block_rows > 0 && pt == .ByteArray { d.budget.byte_totals[(base + j) / d.budget.block_rows] += bytes.len() }
                 }
-                if retain { out.push(decode(0, bytes)?) }
+                // Binary decoders distinguish present empty values from
+                // NULL placeholders by the first argument.
+                if retain { out.push(decode(1, bytes)?) }
             } else {
                 let bits = numeric_bits(pt, src, pay, sc, i)?
                 if d.narrow { d.observe(bits.to_i32(), leaf.is_unsigned) }

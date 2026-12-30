@@ -118,9 +118,36 @@ priv fn save_top_payload(
     }
 }
 
+// A rejected row may substitute NULL for a text value only if the entire
+// WHERE is a strict predicate on that column. Keep the SQL filter in place.
+priv struct TopTextFilter {
+    priv slot: u64,
+    priv pattern: str,
+    priv start: u64,
+    priv end: u64,
+}
+
+priv fn top_text_filter(nodes: [Expr], filter: Option<u64>, file: ParquetPlan, all: [parquet.Projection])
+    -> Option<TopTextFilter> fails { Error } {
+    let .Some(id) = filter else { return .None }
+    let matcher: view Expr = nodes[id]
+    if matcher.kind != .Binary || (matcher.name != "like" && matcher.name != "=") { return .None }
+    let col: view Expr = nodes[matcher.args[0]]
+    let arg: view Expr = nodes[matcher.args[1]]
+    if col.kind != .Column || arg.kind != .Literal { return .None }
+    let .Text(pattern) = arg.value else { return .None }
+    let slot = resolve_column(file.schema, col)?
+    let .Value(index) = all[slot] else { return .None }
+    if file.schema.columns[slot].ty != .Text || !file.meta.leaves[index].is_utf8 { return .None }
+    let (start, end) = if matcher.name == "=" { (0u64, pattern.len()) }
+        else { like_literal(pattern) ?? return .None }
+    .Some(TopTextFilter { slot, pattern: pattern.clone(), start, end })
+}
+
 priv fn topk_parquet(
     nodes: [Expr], q: Query, params: [Value], file: ParquetPlan, all: [parquet.Projection], options: Options,
-    read_group: (u64, [parquet.Projection], Option<[u64]>, mut parquet.ProjectionBudget) -> Vec<parquet.Column> fails E,
+    read_group: (u64, [parquet.Projection], Option<[u64]>, Option<TopTextFilter>, mut parquet.ProjectionBudget)
+        -> Vec<parquet.Column> fails E,
 ) -> Option<Batch> fails { Error, E } {
     let .Some(limit) = q.limit else { return .None }
     if modified_stars(nodes, q) { return .None }
@@ -174,11 +201,13 @@ priv fn topk_parquet(
     let slots: Vec<u64> = []
     let payload: Vec<parquet.Projection> = []
     let outputs: Vec<u64> = []
+    let text = top_text_filter(bound, q.filter, file, all)?
     // Sparse positions and their byte budgets address scalar rows. A
     // nested root needs the full row group to reconstruct parent offsets.
     let scalar = true
     for i in 0..file.indices.len() {
         if all[i] is .Field { scalar = false }
+        if text is .Some(matcher) && matcher.slot == i { continue }
         if eager[i] || file.schema.columns[i].ty is .Temporal | .Decimal | .Interval {
             keys.push(all[i])
             slots.push(i)
@@ -186,6 +215,10 @@ priv fn topk_parquet(
             payload.push(all[i])
             outputs.push(i)
         }
+    }
+    if text is .Some(matcher) {
+        keys.push(all[matcher.slot])
+        slots.push(matcher.slot)
     }
     for rg in 0..file.meta.row_groups.len() {
         let matched = parquet.row_group_can_match(file.meta, rg, file.preds) catch { e => fail Error.Invalid("Parquet: $e") }
@@ -196,7 +229,7 @@ priv fn topk_parquet(
         let budget = parquet.ProjectionBudget { block_rows: if sparse { VECTOR_ROWS } else { 0 } }
         let requested: [parquet.Projection] = if sparse { keys.view_of() } else { all }
         let positions: [u64] = if sparse { slots.view_of() } else { [] }
-        let columns = read_group(rg, requested, .None, mut budget)?
+        let columns = read_group(rg, requested, .None, if sparse { text } else { .None }, mut budget)?
         let start = top.seen
         visit_group_vectors(file, rows, mut columns, positions) { input =>
             keep_top_rows(mut top, plan, input, q.filter)?
@@ -210,7 +243,7 @@ priv fn topk_parquet(
         let ids: Vec<u64> = []
         for (row, _) in winners { ids.push(row) }
         // Even an empty selection reads and validates every payload page.
-        let values = read_group(rg, payload, .Some(ids.view_of()), mut budget)?
+        let values = read_group(rg, payload, .Some(ids.view_of()), .None, mut budget)?
         // Integer ranges are contiguous. Check both extrema from the
         // decoded page contents, including rows that never won a slot.
         for (i, low, high) in budget.narrow_ranges {

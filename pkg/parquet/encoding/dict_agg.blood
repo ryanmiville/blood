@@ -362,18 +362,31 @@ priv fn sum_rle_dict_all(
 /// `RLE_DICTIONARY` / `PLAIN_DICTIONARY` payload (with leading 1-byte `bit_width`) in the
 /// caller-provided `seen` bitset (at least `bitset_words(dict_len)` words), without materializing
 /// decoded codes. RLE runs and `bit_width == 0` mark a single bit in O(1).
-@overflow(wrap)
 priv fn mark_rle_dict_seen(
     payload: [u8],
     count: u64,
     dict_len: u64,
     mut seen: [u64],
 ) fails { Error } {
+    let codes: Vec<u32> = []
+    gather_dict_codes(payload, count, dict_len, mut seen, 0, [], mut codes)?
+}
+
+// Keep only the requested codes while checking every reference and
+// collecting the set used for statistics or narrow-integer validation.
+// Positions are sorted physical rows in [base, base + count).
+@overflow(wrap)
+priv fn gather_dict_codes(
+    payload: [u8], count: u64, dict_len: u64, mut seen: [u64],
+    base: u64, positions: [u64], mut codes: Vec<u32>,
+) fails { Error } {
+    codes.clear()
     if count == 0 { return }
     let bit_width = read_rle_dict_width(payload, count)?
     if bit_width == 0 {
         if dict_len == 0 { fail .InvalidDictionary }
         seen[0] |= 1u64
+        for _ in positions { codes.push(0) }
         return
     }
     let src: [u8] = payload[1..payload.len()]
@@ -387,9 +400,15 @@ priv fn mark_rle_dict_seen(
                 let v: u64 = val.to_u64()
                 seen[v >> 6] |= 1u64 << (v & 63)
                 done += take
+                while codes.len() < positions.len() && positions[codes.len()] < base + done { codes.push(val) }
                 continue
             }
             .BitPacked { groups } => groups,
+        }
+        while codes.len() < positions.len() && positions[codes.len()] < base + done + groups * 8 {
+            let row = positions[codes.len()] - base - done
+            let code = extract_one_code(src, pos + (row >> 3) * bit_width, bit_width, row & 7)
+            codes.push(code.to_u32())
         }
         let full_fit: u64 = (count - done) / 8
         let bulk: u64 = if groups < full_fit { groups } else { full_fit }

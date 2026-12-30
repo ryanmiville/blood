@@ -28,6 +28,38 @@ priv fn topk_file() -> Vec<u8> fails { parquet.Writer.Error } {
     bytes
 }
 
+test "ordered Parquet filters retain matching text and stable positions without changing richer predicates" {
+    provide { std.sys.MemFs } {
+        let fields = [
+            parquet.Field { name: "id", column_type: .Int64 },
+            parquet.Field { name: "s", column_type: .String, nullable: true },
+            parquet.Field { name: "note", column_type: .String },
+        ]
+        let values = [
+            parquet.Column { values: .Int64([4, 7, 2, 1, 2, 5, 6, 3]) },
+            parquet.Column { values: .String(["xé", "", "é", "", "é!", "%", "abc", "É"]),
+                valid: .Some([true, false, true, true, true, true, true, true]) },
+            parquet.Column { values: .String(["a", "b", "c", "d", "e", "f", "g", "h"]) },
+        ]
+        let db = Database.memory()
+        for dictionary in [false, true] {
+            let bytes = parquet.encode(fields, values, parquet.Writer.Options { dictionary })?
+            std.sys.Fs.write("/labels.parquet", bytes)?
+            let _ = db.query("CREATE OR REPLACE TABLE labels AS FROM '/labels.parquet'")?
+            for predicate in [
+                "s LIKE '%é%'", "s LIKE 'é%'", "s LIKE '%é'", "s LIKE '%'", "s = ''",
+                "s = '%'", "s LIKE ''", "s LIKE 'é_'", "s ILIKE '%é%'",
+                "s LIKE '%é%' OR s IS NULL", "s NOT LIKE 'x%'", "s LIKE 'missing'",
+            ] {
+                let tail = "WHERE $predicate ORDER BY id LIMIT 3"
+                let actual = db.query("SELECT * FROM '/labels.parquet' $tail")?
+                let expected = db.query("SELECT * FROM labels $tail")?
+                check_vector_batch(actual, expected)?
+            }
+        }
+    }
+}
+
 test "ordered Parquet limits preserve peers across vectors, row groups and reused slots" {
     provide { std.sys.MemFs } {
         std.sys.Fs.write("/scores.parquet", topk_file()?)?
@@ -89,7 +121,7 @@ test "ineligible ordered limits decline before reading row groups" {
         let q = p.queries[id].clone()
         let _ = add_sort_keys(p.nodes, mut q)?
         let reads: u64 = 0
-        let scan = topk_parquet(p.nodes, q, [], file, parquet_columns(file), Options { sort_rows: 3 }) { rg, requested, selected, budget =>
+        let scan = topk_parquet(p.nodes, q, [], file, parquet_columns(file), Options { sort_rows: 3 }) { rg, requested, selected, _, budget =>
             reads += 1
             parquet.read_selected_with(bytes.len(), file.meta, rg, requested, selected, mut budget) { at, len =>
                 bytes.slice(at, at + len)
@@ -141,7 +173,7 @@ test "ordered scan fetches only winning payload rows and validates groups with n
         let id = parse_query(mut p)?
         let selections: Vec<Vec<u64>> = []
         let reads: u64 = 0
-        let result = topk_parquet(p.nodes, p.queries[id], [], file, all, Options {}) { rg, requested, selected, budget =>
+        let result = topk_parquet(p.nodes, p.queries[id], [], file, all, Options {}) { rg, requested, selected, _, budget =>
             reads += 1
             if selected is .Some(rows) {
                 assert requested.len() == 2 && requested[0] == .Value(0) && requested[1] == .Value(2)
@@ -203,7 +235,7 @@ test "sparse Parquet projection rejects narrow integer overflow on a losing row"
         let file = plan_parquet(data, [], [])?
         let p = Parser { tokens: tokenize("SELECT * FROM '/narrow.parquet' ORDER BY k LIMIT 1")? }
         let id = parse_query(mut p)?
-        let result = try topk_parquet(p.nodes, p.queries[id], [], file, parquet_columns(file), Options {}) { rg, requested, rows, budget =>
+        let result = try topk_parquet(p.nodes, p.queries[id], [], file, parquet_columns(file), Options {}) { rg, requested, rows, _, budget =>
             parquet.read_selected_with(data.len(), file.meta, rg, requested, rows, mut budget) { at, len =>
                 data.slice(at, at + len)
             } catch { e => fail Error.Invalid("$e") }

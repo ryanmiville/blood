@@ -393,4 +393,72 @@ test "unselected UTF-8 dictionary runs charge each block across page boundaries"
     let budget = ProjectionBudget { block_rows: 63 }
     let _ = sparse_values(file, meta, 0, [], mut budget)?
     assert budget.byte_totals == [126, 125, 126, 126, 10]
+    let selected = ProjectionBudget { block_rows: 63 }
+    let values = sparse_values(file, meta, 0, [0, 63, 99, 256], mut selected)?
+    assert values.values == .String(["é", "", "abc", "é"])
+    assert selected.remaining == budget.remaining && selected.byte_totals == budget.byte_totals
+}
+
+test "sparse dictionary positions span RLE runs, bit-packed chunks and partially used groups" {
+    let keys: Vec<u32> = []
+    let ids = [0u64, 2, 33, 40, 42, 79, 95, 96, 100, 102]
+    let values: Vec<u32> = []
+    let seen = Vec.filled(1, 0u64)
+    for bits in [1u8, 2, 3, 4, 7, 8, 11, 16, 23, 32] {
+        let count = if bits == 1 { 2u64 } else { 4u64 }
+        keys.clear()
+        for i in 0..103 {
+            keys.push(if i < 34 || i >= 53 && i < 90 { 1 } else { (i % count).to_u32() })
+        }
+        let encoded: Vec<u8> = [bits]
+        encode_rle_hybrid_u32(keys, bits, mut encoded)
+        let rows: Vec<u64> = []
+        for id in ids { rows.push(127 + id) }
+        seen[0] = 0
+        gather_dict_codes(encoded, keys.len(), count, mut seen, 127, rows, mut values)?
+        assert values.len() == ids.len() && seen[0] == (1u64 << count) - 1
+        for i in 0..ids.len() { assert values[i] == keys[ids[i]] }
+    }
+    gather_dict_codes([0], 10, 1, mut seen, 5, [5, 8, 14], mut values)?
+    assert values == [0, 0, 0]
+    // A valid selected code cannot mask a bad code elsewhere in the page.
+    assert (try gather_dict_codes([8, 3, 0, 2, 0, 0, 0, 0, 0, 0], 8, 2, mut seen, 0, [0], mut values)) is .Err(.InvalidDictionary)
+}
+
+test "UTF-8 matches preserve NULL versus empty strings, masks and complete byte accounting" {
+    let fields = [Field { name: "text", column_type: .String, nullable: true }]
+    let cols = [Column { values: .String(["é", "", "", "foo", "é"]), valid: .Some([true, true, false, true, true]) }]
+    for dictionary in [false, true] {
+        let file = encode(fields, cols, Writer.Options { dictionary })?
+        let meta = read_metadata_slice(file)?
+        let budget = ProjectionBudget { block_rows: 2 }
+        let out = read_utf8_matches_with(file.len(), meta, 0, 0, mut budget, { text => text.len() <= 2 }) { at, len =>
+            file.slice(at, at + len)
+        }?
+        assert out.values == .String(["é", "", "", "", "é"])
+        assert out.valid == .Some([true, true, false, false, true])
+        assert budget.byte_totals == [2, 3, 2]
+        let size = 5 * (std.mem.size_of<str>() + 1) + 7
+        assert budget.remaining == MAX_PROJECTION_BYTES - size
+        let small = ProjectionBudget { remaining: size - 1 }
+        assert (try read_utf8_matches_with(file.len(), meta, 0, 0, mut small,
+            { _ => false }, { at, len => file.slice(at, at + len) })) is .Err(.SizeLimit)
+    }
+}
+
+test "UTF-8 matching validates rejected strings and charges required-column masks" {
+    let file = encode([Field { name: "text", column_type: .String }],
+        [Column { values: .String(["x", "y"]) }], Writer.Options { dictionary: false, codec: .Uncompressed })?
+    let meta = read_metadata_slice(file)?
+    let budget = ProjectionBudget {}
+    let out = read_utf8_matches_with(file.len(), meta, 0, 0, mut budget, { _ => false }) { at, len =>
+        file.slice(at, at + len)
+    }?
+    assert out.valid == .Some([false, false])
+    assert budget.remaining == MAX_PROJECTION_BYTES - 2 * std.mem.size_of<str>() - 4
+    let .Some(cm) = meta.row_groups[0].columns[0].meta_data else { fail Error.InvalidPage }
+    let (_, body) = parse_page_header(file, cm.data_page_offset.to_u64())?
+    file[body + 9] = 255
+    assert (try read_utf8_matches_with(file.len(), meta, 0, 0, mut budget,
+        { _ => false }, { at, len => file.slice(at, at + len) })) is .Err(.InvalidPage)
 }

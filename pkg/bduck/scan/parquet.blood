@@ -413,15 +413,28 @@ priv fn read_local_group(file: ParquetPlan, fd: std.os.Fd, size: u64, rg: u64, c
 
 priv fn read_local_rows(
     file: ParquetPlan, fd: std.os.Fd, size: u64, rg: u64, columns: [parquet.Projection],
-    selected: Option<[u64]>, mut budget: parquet.ProjectionBudget,
+    selected: Option<[u64]>, mut budget: parquet.ProjectionBudget, filter: Option<TopTextFilter> = .None,
 ) -> Vec<parquet.Column> needs { std.sys.Fs } fails { Error } {
     if columns.is_empty() { return [] }
-    parquet.read_selected_with(size, file.meta, rg, columns, selected, mut budget) { at, len =>
+    let n = if filter.is_some() { columns.len() - 1 } else { columns.len() }
+    let result = parquet.read_selected_with(size, file.meta, rg, columns[0..n], selected, mut budget) { at, len =>
         std.sys.Fs.read_exact_at(fd, at, len)?
     } catch {
         std.sys.IoError { kind, .. } => fail Error.Io("Reading Parquet row group $rg: $kind"),
         e => fail Error.Invalid("Parquet: $e"),
     }
+    if filter is .Some(matcher) {
+        let .Value(index) = columns[n] else { fail .Invalid("Expected a scalar text filter") }
+        let strings = parquet.read_utf8_matches_with(size, file.meta, rg, index, mut budget,
+            { bytes => matches_literal(bytes, matcher.pattern, matcher.start, matcher.end) }) { at, len =>
+            std.sys.Fs.read_exact_at(fd, at, len)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail Error.Io("Reading Parquet row group $rg: $kind"),
+            e => fail Error.Invalid("Parquet: $e"),
+        }
+        result.push(move strings)
+    }
+    move result
 }
 
 // The decoder owns the row group. Only the current vector is expanded
@@ -496,8 +509,8 @@ priv fn execute_parquet_scan(
     fd: std.os.Fd, size: u64, move file: ParquetPlan, nodes: [Expr], q: Query, params: [Value], options: Options,
 ) -> Scanned needs { std.sys.Fs } fails { Error } {
     let columns = parquet_columns(file)
-    let bounded = topk_parquet(nodes, q, params, file, columns, options) { rg, requested, selected, budget =>
-        read_local_rows(file, fd, size, rg, requested, selected, mut budget)?
+    let bounded = topk_parquet(nodes, q, params, file, columns, options) { rg, requested, selected, filter, budget =>
+        read_local_rows(file, fd, size, rg, requested, selected, mut budget, filter)?
     }?
     if move bounded is .Some(result) { return .Input(move result) }
     if allow_vectors(q, options) {

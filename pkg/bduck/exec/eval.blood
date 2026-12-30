@@ -625,21 +625,28 @@ priv fn arithmetic(op: str, a: Value, b: Value) -> Value fails { Error } {
     }
 }
 
+// Without ESCAPE, a literal with optional '%' at either end can use the
+// standard byte searches. Valid UTF-8 literals only match at scalar boundaries.
+priv fn like_literal(pattern: str) -> Option<(u64, u64)> {
+    let start: u64 = 0
+    let end = pattern.len()
+    while start < end && pattern.byte(start) == '%' { start += 1 }
+    while end > start && pattern.byte(end - 1) == '%' { end -= 1 }
+    if std.bytes.find_any2(pattern[start..end], '_', '%').is_some() { return .None }
+    .Some((start, end))
+}
+
+priv fn matches_literal(text: [u8], pattern: str, start: u64, end: u64) -> bool {
+    let literal: view str = pattern[start..end]
+    if start != 0 && end != pattern.len() { return std.bytes.find(text, 0, text.len(), literal) < text.len() }
+    if start != 0 { return std.bytes.ends_with(text, literal) }
+    if end != pattern.len() { return std.bytes.starts_with(text, literal) }
+    std.bytes.eq(text, literal)
+}
+
 priv fn like(text: str, pattern: str, escape: Option<u8>) -> bool fails { Error } {
-    // Without ESCAPE, a literal with optional '%' at either end can use the
-    // standard string searches. Valid UTF-8 literals only match at scalar boundaries.
-    if escape.is_none() {
-        let start: u64 = 0
-        let end = pattern.len()
-        while start < end && pattern.byte(start) == '%' { start += 1 }
-        while end > start && pattern.byte(end - 1) == '%' { end -= 1 }
-        let literal: view str = pattern[start..end]
-        if std.bytes.find_any2(literal, '_', '%').is_none() {
-            if start != 0 && end != pattern.len() { return text.contains(literal) }
-            if start != 0 { return text.ends_with(literal) }
-            if end != pattern.len() { return text.starts_with(literal) }
-            return text == literal
-        }
+    if escape.is_none() && like_literal(pattern) is .Some((start, end)) {
+        return matches_literal(text, pattern, start, end)
     }
     // Match one Unicode scalar at a time. Only the latest '%' can need extending.
     let at: u64 = 0
