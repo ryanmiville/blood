@@ -1,0 +1,57 @@
+namespace bduck
+
+test "Parquet scalar groups keep empty aggregates, NULL-safe keys and two-column probes" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE targets(id INTEGER, zone INTEGER);
+            INSERT INTO targets VALUES (1,3), (1,4), (7,4), (NULL,4);
+            CREATE TABLE facts(id INTEGER, zone INTEGER, cost DECIMAL(9,2));
+            INSERT INTO facts VALUES (1,3,10), (1,3,14), (1,3,NULL), (1,4,21), (NULL,4,30);
+            COPY facts TO '/costs.parquet';
+            CREATE TEMP VIEW saved AS SELECT * FROM read_parquet('/costs.parquet')
+        """)?
+        for relation in ["saved", "read_parquet('/costs.parquet')"] {
+            for predicate in ["f.id = t.id", "f.id IS NOT DISTINCT FROM t.id"] {
+                for value in ["count(*)", "sum(cost)", "0.5 * sum(cost)", "avg(cost)", "max(cost)", "count(DISTINCT cost)"] {
+                    let prefix = "SELECT t.id, t.zone, (SELECT $value FROM "
+                    let rest = " f WHERE $predicate AND f.zone=t.zone AND f.cost>=?) AS total FROM targets t ORDER BY t.id, t.zone"
+                    let report = prepare("$prefix$relation$rest")?
+                    for cutoff in 9..12 {
+                        let args: Vec<Value> = [.Int(cutoff.to_i64())]
+                        let expected = db.query_params("${prefix}facts$rest", args)?
+                        check_vector_batch(report.query(db, args)?, expected)?
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a correlated Parquet reduction merges repeated keys across row groups and keeps deferred fallbacks" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE facts AS SELECT i%5 AS k, i AS v FROM range(12500) t(i);
+            COPY facts TO '/facts.parquet' (ROW_GROUP_SIZE 2048);
+            CREATE TEMP VIEW saved AS SELECT * FROM read_parquet('/facts.parquet')
+        """)?
+        for sql in [
+            "SELECT sum(v) FROM src f WHERE f.k=o.i AND v>2",
+            "SELECT avg(v) FROM src f WHERE f.k=o.i",
+            "SELECT count(*) FROM src f WHERE f.k<>o.i",
+            "SELECT sum(v) FROM src f WHERE f.k=o.i AND v>o.i",
+            "SELECT sum(v) FROM src f WHERE f.k=o.i LIMIT 1",
+            "SELECT sum(v) FROM src f WHERE f.k=o.i AND v>20000",
+            "SELECT sum(v) FROM src f WHERE f.k>1",
+        ] {
+            let query = "SELECT i, ($sql) AS answer FROM range(8) o(i) ORDER BY i"
+            let expected = db.query(query.replace("src", "facts"))?
+            check_vector_batch(db.query(query.replace("src", "saved"))?, expected)?
+        }
+        let q = "SELECT i, (SELECT sum(v) FROM saved f WHERE f.k=o.i) FROM range(8) o(i) ORDER BY i"
+        let original = db.query(q)?
+        db.options = Options { group_rows: 1, scratch: "/" }
+        check_vector_batch(db.query(q)?, original)?
+    }
+}

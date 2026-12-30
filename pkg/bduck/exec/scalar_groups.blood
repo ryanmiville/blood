@@ -1,0 +1,32 @@
+namespace bduck
+
+// Turn an equality-correlated scalar aggregate into one group per key.
+// Prepare against the empty projected schema, so a fallback does not
+// modify the original query or leave outer captures on its receiver.
+priv fn parquet_scalar_groups(db: Database, mut nodes: Vec<Expr>, q: Query, receiver: Subquery, params: [Value])
+    -> Option<Batch> needs { std.sys.Fs } fails { Error } {
+    if q.sources.len() != 1 || q.items.len() != 1 || q.filter.is_none() || receiver.relation ||
+        !q.groups.is_empty() || !q.group_sets.is_empty() || q.group_all || q.having.is_some() ||
+        q.limit.is_some() || q.offset != 0 || !q.order.is_empty() || q.distinct || !q.distinct_on.is_empty() ||
+        q.qualify.is_some() || q.wrapped || q.compound.is_some() || !q.subqueries.is_empty() ||
+        db.options.group_rows != 0 || !needs_grouping(nodes, q) || query_has_window(nodes, q) || modified_stars(nodes, q) {
+        return .None
+    }
+    let .Some((path, expected, binary)) = single_parquet_source(db, nodes, q, params)? else { return .None }
+    with_parquet_file<Option<Batch>>(path, expected) { fd =>
+        let local = nodes.clone()
+        let inner = q.clone()
+        let (file, size, _) = parquet_scan_plan(fd, path, binary, mut local, inner, inner.sources[0], params)?
+        expand_aliases(mut local, inner, file.schema)?
+        prepare_correlation(mut local, mut inner, receiver, file.schema, params)?
+        // A deferred projection can still need an outer row for a filter,
+        // collation or expression. It cannot be evaluated once per key.
+        if inner.groups.is_empty() { return .None }
+        inner.receiver = .None
+        let grouped = reduce_parquet(local, inner, params, file, db.options) { rg, requested =>
+            read_local_group(file, fd, size, rg, requested)?
+        }?
+        if grouped.is_some() { nodes = move local }
+        move grouped
+    }?
+}
