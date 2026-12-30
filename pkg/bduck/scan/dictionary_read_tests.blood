@@ -1,0 +1,110 @@
+namespace bduck
+
+// Construct standard Arrow dictionaries independently of the native writer.
+// The key order is deliberately unrelated to string order.
+priv fn stored_dictionary_file(
+    kind: arrow.DictKeyType, move keys: arrow.Array, move words: arrow.Array,
+    move metadata: Vec<arrow.MetadataEntry> = [], ordered: bool = false,
+) -> std.bytes.Bytes fails { arrow.Error } {
+    let .Primitive(indices) = move keys else { fail .TypeMismatch }
+    let column = arrow.Array.Dictionary(arrow.DictionaryArray.from_parts(kind, ordered, move indices, move words)?)
+    let field = arrow.Field { name: "label", data_type: column.data_type(), metadata: move metadata }
+    let batch = arrow.RecordBatch.new(arrow.Schema.new([move field]), [move column])?
+    arrow.write_file(batch.schema(), [batch.clone()])?
+}
+
+priv fn stored_label_file(wide: bool) -> std.bytes.Bytes fails { arrow.Error } {
+    let words = Vec.filled<str>(if wide { 257 } else { 4 }, "unused")
+    let last: u16 = if wide { 256 } else { 3 }
+    words[0] = "a"
+    words[1] = "β"
+    words[2] = ""
+    words[last.to_u64()] = "a"
+    let small = arrow.PrimitiveBuilder.new<u8>()
+    let large = arrow.PrimitiveBuilder.new<u16>()
+    for code in [1u16,0,0,2,1,2,last] {
+        if small.len() == 2 {
+            small.append_null()
+            large.append_null()
+        } else {
+            small.append(code.to_u8())
+            large.append(code)
+        }
+    }
+    let kind: arrow.DictKeyType = if wide { .UInt16 } else { .UInt8 }
+    let keys = if wide { large.finish() } else { small.finish() }
+    stored_dictionary_file(kind, move keys, arrow.Array.from_strs(words)?)?
+}
+
+test "native flat VARCHAR dictionaries charge expanded bytes and reuse views across sparse ranges" {
+    for wide in [false, true] {
+        let bytes = stored_label_file(wide)?
+        let (stored, used) = inspect_arrow(bytes)?
+        assert used == 7 * std.mem.size_of<Value>() + 6
+        let all = load_stored(bytes, stored, [])?
+        assert all.columns[0].ty == .Text && all.rows == 7 && validate_batch(all)? == used
+        let chosen = load_stored(bytes, stored, ["LABEL"], .Some([6,2,4,3]))?
+        assert chosen.rows == 4 && chosen.columns.len() == 1
+        assert chosen.columns[0].values[0] is .Text("a") && chosen.columns[0].values[1] is .Null
+        assert chosen.columns[0].values[2] is .Text("β") && chosen.columns[0].values[3] is .Text("")
+        let .Flat(layout) = stored else { assert false }
+        let schema = arrow_columns(layout.schema(), 0)?
+        let (input, slots) = flat_projection(schema, ["label"], false)
+        let views = flat_views(bytes, layout, slots)?
+        let rows: [u64] = [0,2,5,6]
+        read_flat(mut input, views, 0, 2, .Some(rows))?
+        assert input.columns[0].values[0] is .Text("β") && input.columns[0].values[1] is .Null
+        read_flat(mut input, views, 2, 2, .Some(rows))?
+        assert input.columns[0].values[0] is .Text("") && input.columns[0].values[1] is .Text("a")
+    }
+}
+
+test "stored dictionary pruning compares text and retains nulls for three-valued predicates" {
+    let cases: Vec<(str, Vec<u64>)> = [
+        ("label = 'a'", [1,2,6]), ("label <> 'a'", [0,2,3,4,5]),
+        ("label > 'a'", [0,2,4]), ("label < 'a'", [2,3,5]),
+        ("label >= 'a'", [0,1,2,4,6]), ("label <= 'a'", [1,2,3,5,6]),
+        ("label <> '' AND label <= 'a'", [1,2,6]), ("label = 'absent'", [2]),
+    ]
+    for wide in [false, true] {
+        let bytes = stored_label_file(wide)?
+        let (stored, _) = inspect_arrow(bytes)?
+        let .Flat(layout) = stored else { assert false }
+        let fields = arrow_columns(layout.schema(), 0)?
+        for (expression, expected) in cases {
+            let p = parsed_expr(expression)?
+            let selection = StoredSelection {}
+            assert prune_stored(p.nodes, p.nodes.len() - 1, [], fields, bytes, layout, mut selection)?
+            assert selection.filtered && selection.rows == expected
+        }
+        let p = parsed_expr("label = ?")?
+        let selection = StoredSelection {}
+        assert prune_stored(p.nodes, p.nodes.len() - 1, [.Text("β")], fields, bytes, layout, mut selection)?
+        assert selection.filtered && selection.rows == [0,2,4]
+    }
+}
+
+test "stored dictionary schema restrictions preserve ordinary Arrow interchange" {
+    for file in [
+        stored_dictionary_file(.UInt8, arrow.Array.from_u8s([0]), arrow.Array.from_strs(["true"])?, [JSON_EXTENSION.clone()])?,
+        stored_dictionary_file(.UInt8, arrow.Array.from_u8s([0]), arrow.Array.from_strs(["x"])?,
+            [arrow.MetadataEntry { key: "ARROW:extension:name", value: "other" }])?,
+        stored_dictionary_file(.UInt8, arrow.Array.from_u8s([0]), arrow.Array.from_strs(["x"])?, [], true)?,
+        stored_dictionary_file(.UInt8, arrow.Array.from_u8s([0]), arrow.Array.from_str_options([.Some("x"), .None])?)?,
+        stored_dictionary_file(.UInt8, arrow.Array.from_u8s([0]), arrow.Array.from_strs(Vec.filled<str>(257, "x"))?)?,
+        stored_dictionary_file(.Int32, arrow.Array.from_i32s([0]), arrow.Array.from_strs(["x"])?)?,
+        stored_dictionary_file(.UInt8, arrow.Array.from_u8s([0]), arrow.Array.from_i32s([42]))?,
+    ] {
+        assert (try inspect_arrow(file)).is_err()
+        let (_, records) = arrow.read_file(file)?
+        assert Batch.from_arrow(records[0])?.rows == 1
+    }
+}
+
+test "native dictionary expansion is bounded even for very small IPC files" {
+    let key_count: u64 = 8192
+    let words = arrow.Array.from_strs([std.text.repeat("x", MAX_MATERIALIZED_BYTES / key_count)])?
+    let file = stored_dictionary_file(.UInt8, arrow.Array.from_u8s(Vec.filled<u8>(key_count, 0)), move words)?
+    assert file.len() < 100_000
+    assert (try inspect_arrow(file)) is .Err(.Limit)
+}

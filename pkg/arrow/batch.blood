@@ -23,11 +23,13 @@ pub struct ColumnSpan {
 /// Owned zero-copy layout descriptor for an uncompressed flat IPC RecordBatch.
 /// Holds byte spans and counts for the source IPC slice; pair with the source `[u8]`
 /// to obtain borrowed primitive, binary, fixed-size binary and boolean columns.
+/// File layouts retain each decoded binary dictionary once, across all its columns.
 pub struct BatchLayout {
     priv schema: Schema
     priv columns: Vec<ColumnSpan>
     priv num_rows: u64
     priv binary_bytes: Option<u64> = .None
+    priv dicts: Map<i64, BinaryArray> = Map.new()
 }
 
 /// Construct a validated `RecordBatch`, enforcing schema/column count, types, equal row counts,
@@ -174,7 +176,8 @@ pub fn BatchLayout.num_rows(v: BatchLayout) -> u64 { v.num_rows }
 pub fn BatchLayout.num_columns(v: BatchLayout) -> u64 { v.columns.len() }
 
 /// Bytes in non-null Utf8, LargeUtf8, Binary and LargeBinary values in the
-/// original IPC batch. Excludes padding, unused ranges and fixed-width data.
+/// original IPC batch. Counts dictionary entries once per non-null reference.
+/// Excludes padding, unused ranges and fixed-width data.
 /// Returns `None` for [[BatchLayout.from_parts]], which receives no buffers.
 /// A later [[BatchLayout.binary_view]] validates its supplied bytes independently.
 @inline
@@ -214,10 +217,37 @@ priv fn layout_fixed_values(ipc_bytes: [u8], sp: ColumnSpan, num_rows: u64, byte
 pub fn BatchLayout.primitive_view(v: BatchLayout, ipc_bytes: [u8], idx: u64) -> PrimitiveView from { ipc_bytes } fails { Error } {
     if idx >= v.columns.len() || idx >= v.schema.fields.len() { fail Error.OutOfBounds }
     let .Some(bw) = v.schema.fields[idx].data_type.primitive_byte_width() else { fail Error.TypeMismatch }
+    layout_primitive(v, ipc_bytes, idx, bw)?
+}
+
+priv fn layout_primitive(v: BatchLayout, ipc_bytes: [u8], idx: u64, bw: u64) -> PrimitiveView from { ipc_bytes } fails { Error } {
     let sp: ColumnSpan = v.columns[idx]
     let values = layout_fixed_values(ipc_bytes, sp, v.num_rows, bw)?
     let nulls: NullView = layout_null_view(ipc_bytes, sp, v.num_rows, v.schema.fields[idx].nullable)?
     PrimitiveView { byte_width: bw, values, nulls }
+}
+
+/// The non-null binary dictionary entries retained by a file layout. No record
+/// keys are read. Use [[BatchLayout.binary_dictionary_view]] to access rows.
+pub fn BatchLayout.binary_dictionary_values(v: BatchLayout, idx: u64) -> BinaryView from { v } fails { Error } {
+    if idx >= v.columns.len() { fail .OutOfBounds }
+    let field: view Field = v.schema.fields[idx]
+    let .Dictionary { value_type, .. } = field.data_type else { fail .TypeMismatch }
+    let id = field.dict_id ?? fail .DictionaryNotFound
+    let entries: view BinaryArray = v.dicts.get_view(id) ?? fail .DictionaryNotFound
+    if entries.data_type() != value_type.view() { fail .TypeMismatch }
+    entries.view()
+}
+
+/// Borrow the dictionary from this layout and check the keys in the supplied
+/// IPC bytes, including the validity bitmap and all non-null indices.
+pub fn BatchLayout.binary_dictionary_view(v: BatchLayout, ipc_bytes: [u8], idx: u64)
+    -> BinaryDictionaryView from { v, ipc_bytes } fails { Error } {
+    let entries = v.binary_dictionary_values(idx)?
+    let .Dictionary { key_type, .. } = v.schema.fields[idx].data_type else { fail .TypeMismatch }
+    let keys = layout_primitive(v, ipc_bytes, idx, key_type.byte_width())?
+    validate_dict_keys(key_type, keys, entries.len())?
+    BinaryDictionaryView { key_type, keys, entries }
 }
 
 /// Zero-copy `BoolView` directly borrowing `ipc_bytes`.

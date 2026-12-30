@@ -1678,6 +1678,77 @@ test "IPC layout counts variable payloads across all four binary kinds, slices a
     assert reader.read_batch_layout(bytes, 1)?.binary_payload_bytes() == .Some(0)
 }
 
+test "IPC dictionary layout charges references, checks dirty keys and retains one dictionary per ID" {
+    let schema = Schema.new([
+        make_dict_field("left", make_dict_type(.UInt8, .Utf8), .Some(5)),
+        Field.new("plain", .Utf8, false),
+        make_dict_field("right", make_dict_type(.UInt8, .Utf8), .Some(5)),
+    ])
+    let kb = PrimitiveBuilder.with_capacity<u8>(3)
+    kb.append(1)
+    kb.append_null()
+    kb.append(1)
+    let keys = unwrap_primitive(kb.finish())?
+    let entries = Array.from_strs(["unused", "é", ""])?
+    let col = Array.Dictionary(DictionaryArray.from_parts(.UInt8, false, move keys, move entries)?)
+    let rows = RecordBatch.new(schema.clone(), [clone_array(col)?, Array.from_strs(["x", "", "猫"])?, move col])?
+    let bytes = write_file(schema, [move rows])?.into_vec()
+    let reader = FileReader.new(bytes)?
+    let layout = reader.read_batch_layout(bytes, 0)?
+    assert layout.dicts.len() == 1
+    assert layout.binary_payload_bytes() == .Some(12)
+    assert layout.binary_dictionary_values(2)?.len() == 3
+    assert (try layout.binary_dictionary_view(bytes, 1)) is .Err(.TypeMismatch)
+    assert (try layout.binary_dictionary_values(3)) is .Err(.OutOfBounds)
+    assert (try layout.primitive_view(bytes, 0)) is .Err(.TypeMismatch)
+    let span = layout.column_span(0)
+    bytes[span.buf1_start + 1] = 255
+    let lookup = layout.binary_dictionary_view(bytes, 0)?
+    assert lookup.len() == 3 && lookup.is_valid(0) && !lookup.is_valid(1)
+    assert lookup.key_index(2) == 1 && lookup.values().len() == 3
+    assert lookup.bytes_at(0).len() == 2 && lookup.bytes_at(1).is_empty()
+    assert reader.read_batch_layout(bytes, 0)?.binary_payload_bytes() == .Some(12)
+    bytes[span.buf1_start] = 3
+    assert (try layout.binary_dictionary_view(bytes, 0)) is .Err(.OutOfBounds)
+    assert (try reader.read_batch_layout(bytes, 0)) is .Err(.OutOfBounds)
+    assert (try layout.binary_dictionary_view(bytes[0..span.buf1_start], 0)) is .Err(.InvalidBuffer)
+    bytes[span.buf1_start] = 1
+    bytes[span.null_start] = 0b011
+    assert (try layout.binary_dictionary_view(bytes, 0)) is .Err(.OutOfBounds)
+}
+
+test "IPC dictionary layout resolves automatic IDs and multibyte indices" {
+    let schema = make_single_dict_schema("label", .UInt16, .Utf8, .None)
+    let kb = PrimitiveBuilder.with_capacity<u16>(2)
+    kb.append(256)
+    kb.append(0)
+    let keys = unwrap_primitive(kb.finish())?
+    let col = DictionaryArray.from_parts(.UInt16, false, move keys, make_num_strs(0, 257)?)?
+    let rows = RecordBatch.new(schema.clone(), [.Dictionary(move col)])?
+    let bytes = write_file(schema, [move rows])?.into_vec()
+    let reader = FileReader.new(bytes)?
+    let layout = reader.read_batch_layout(bytes, 0)?
+    assert layout.binary_payload_bytes() == .Some(4)
+    let view = layout.binary_dictionary_view(bytes, 0)?
+    assert view.key_index(0) == 256 && view.bytes_at(0).eq(['2', '5', '6'])
+    bytes[layout.column_span(0).buf1_start] = 1
+    assert (try layout.binary_dictionary_view(bytes, 0)) is .Err(.OutOfBounds)
+}
+
+test "IPC dictionary layout refuses nullable entries and nonbinary dictionaries" {
+    let schema = make_single_dict_schema("label", .Int32, .Utf8, .Some(0))
+    let col = make_dict_col([0], Array.from_str_options([.Some("yes"), .None])?)?
+    let rows = RecordBatch.new(schema.clone(), [move col])?
+    let bytes = write_file(schema, [move rows])?
+    let reader = FileReader.new(bytes)?
+    assert (try reader.read_batch_layout(bytes, 0)) is .Err(.UnsupportedType)
+    assert reader.read_batch(bytes, 0)?.num_rows() == 1
+    let numeric = make_single_dict_schema("numeric", .Int32, .Int32, .Some(0))
+    let row = RecordBatch.new(numeric.clone(), [make_dict_col([0], Array.from_i32s([42]))?])?
+    let other = write_file(numeric, [move row])?
+    assert (try FileReader.new(other)?.read_batch_layout(other, 0)) is .Err(.UnsupportedType)
+}
+
 test "IPC payload count belongs to the validated bytes and never bypasses validation of new buffers" {
     let schema = Schema.new([Field.new("s", .Utf8, false)])
     let batch = RecordBatch.new(schema.clone(), [Array.from_strs(["ab", "é"])?])?

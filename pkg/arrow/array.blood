@@ -156,6 +156,14 @@ pub struct BinaryView {
     priv offset: u64
 }
 
+/// Checked keys borrowed from a record and non-null binary entries borrowed
+/// from its layout. A null key denotes a null row and has no value index.
+pub struct BinaryDictionaryView {
+    priv key_type: DictKeyType
+    priv keys: PrimitiveView
+    priv entries: BinaryView
+}
+
 /// Zero-copy borrowed view of a FixedSizeBinary column.
 pub struct FixedSizeBinaryView {
     priv byte_width: u64
@@ -1609,12 +1617,12 @@ pub fn StructArray.slice(a: StructArray, offset: u64, len: u64) -> StructArray f
 }
 
 /// Validate dictionary indices are in `[0, values_len)` for every non-null row.
-priv fn validate_dict_keys(key_type: DictKeyType, keys: PrimitiveArray, values_len: u64) fails { Error } {
+priv fn validate_dict_keys(key_type: DictKeyType, keys: PrimitiveView, values_len: u64) fails { Error } {
     let n: u64 = keys.len()
     if n == 0u64 { return }
     let raw: [u8] = keys.raw_values()
     let has_nulls: bool = keys.null_count() > 0u64
-    let nv: NullView = keys.nulls_view()
+    let nv: NullView = keys.nulls()
     match key_type {
         .Int8 => {
             for i in 0u64..n {
@@ -1680,7 +1688,7 @@ pub fn DictionaryArray.from_parts(
     if keys.data_type != key_type.to_data_type() {
         fail Error.TypeMismatch
     }
-    validate_dict_keys(key_type, keys, values.len())?
+    validate_dict_keys(key_type, keys.view(), values.len())?
     validate_field_nullability(values, true)?
     DictionaryArray { key_type, ordered, keys: move keys, values: Box.new(move values) }
 }
@@ -1710,16 +1718,45 @@ pub fn DictionaryArray.is_valid(a: DictionaryArray, i: u64) -> bool requires i <
 
 /// Read the dictionary value index at row `i` (caller guarantees `a.is_valid(i)`).
 pub fn DictionaryArray.key_index(a: DictionaryArray, i: u64) -> u64 requires i < a.keys.len() {
-    match a.key_type {
-        .Int8 => a.keys.i8_at(i).to_u64()
-        .Int16 => a.keys.i16_at(i).to_u64()
-        .Int32 => a.keys.i32_at(i).to_u64()
-        .Int64 => a.keys.i64_at(i).to_u64()
-        .UInt8 => a.keys.u8_at(i).to_u64()
-        .UInt16 => a.keys.u16_at(i).to_u64()
-        .UInt32 => a.keys.u32_at(i).to_u64()
-        .UInt64 => a.keys.u64_at(i)
+    dictionary_key_index(a.key_type, a.keys.view(), i)
+}
+
+@inline(always)
+priv fn dictionary_key_index(key_type: DictKeyType, keys: PrimitiveView, i: u64) -> u64 {
+    match key_type {
+        .Int8 => keys.i8_at(i).to_u64()
+        .Int16 => keys.i16_at(i).to_u64()
+        .Int32 => keys.i32_at(i).to_u64()
+        .Int64 => keys.i64_at(i).to_u64()
+        .UInt8 => keys.u8_at(i).to_u64()
+        .UInt16 => keys.u16_at(i).to_u64()
+        .UInt32 => keys.u32_at(i).to_u64()
+        .UInt64 => keys.u64_at(i)
     }
+}
+
+@inline(always)
+pub fn BinaryDictionaryView.len(v: BinaryDictionaryView) -> u64 { v.keys.len() }
+
+@inline(always)
+pub fn BinaryDictionaryView.is_valid(v: BinaryDictionaryView, i: u64) -> bool requires i < v.len() {
+    v.keys.is_valid(i)
+}
+
+@inline(always)
+pub fn BinaryDictionaryView.values(v: BinaryDictionaryView) -> BinaryView from { v } { v.entries }
+
+/// Return the checked index for a non-null row. The caller checks `is_valid`.
+@inline(always)
+pub fn BinaryDictionaryView.key_index(v: BinaryDictionaryView, i: u64) -> u64 requires i < v.len() {
+    dictionary_key_index(v.key_type, v.keys, i)
+}
+
+/// Return the binary payload, or an empty slice for a null row.
+@inline(always)
+pub fn BinaryDictionaryView.bytes_at(v: BinaryDictionaryView, i: u64) -> [u8] from { v } requires i < v.len() {
+    if !v.is_valid(i) { return v.entries.data[0..0] }
+    v.entries.bytes_at(v.key_index(i))
 }
 
 pub fn DictionaryArray.into_slice(move a: DictionaryArray, offset: u64, len: u64) -> DictionaryArray fails { Error } {

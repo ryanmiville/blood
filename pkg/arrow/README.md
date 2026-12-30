@@ -60,10 +60,16 @@ No capabilities required, no FFI (`caps: []`).
   `Error.UnsupportedType`; `Tensor` and `SparseTensor` IPC messages fail closed with
   `Error.InvalidHeader`.
 - **Zero-copy `BatchLayout`** supports uncompressed flat columns through `primitive_view`,
-  `bool_view`, `binary_view`, and `fixed_size_binary_view`. Use `column_span` for `Null`. Compressed or
-  nested/dictionary batches use owned `next_batch` / `read_batch`.
+  `bool_view`, `binary_view`, and `fixed_size_binary_view`. Use `column_span` for `Null`.
+  `FileReader.read_batch_layout` also supports dictionaries of non-null UTF-8 or binary
+  entries. The layout retains a copy per dictionary ID. `binary_dictionary_values`
+  borrows the entries and `binary_dictionary_view` checks and borrows record keys
+  from the supplied bytes. Use `is_valid` before `key_index` on nullable columns.
+  Compressed records, nested columns, other dictionaries and streams with
+  dictionaries use owned `next_batch` / `read_batch`.
   `binary_payload_bytes()` reports the byte count of non-null variable-width
-  strings and binary values in the validated IPC batch. Layouts built with
+  strings and binary values in the validated IPC batch, counting dictionary
+  entries once per non-null reference. Layouts built with
   `from_parts` return `None` because they have no source buffers.
 - **IPC layout validation:** Non-empty `Buffer` descriptors may not overlap within a record
   or dictionary batch; zero-length descriptors may share offsets. Owned and zero-copy readers

@@ -60,7 +60,8 @@ pub struct IpcReadOptions {
     /// metadata, using 16 bytes per field node and metadata entry plus string bytes.
     /// Alignment gaps are excluded. The independent `max_message_bytes` logical model
     /// additionally counts actual array/field/type storage and the collector's schema.
-    /// Zero-copy layouts do not materialize data. All IPC record and dictionary bodies,
+    /// Layouts borrow record buffers. File layouts also retain one copy of the reader's
+    /// resolved binary dictionaries under the same dictionary limits. All IPC record and dictionary bodies,
     /// including zero-copy records, reject overlapping non-empty `Buffer` descriptors.
     /// Separately, dictionary batches use this limit for retained dictionary bytes,
     /// cumulative delta-concatenation work and decode headroom after accounting for other
@@ -2177,6 +2178,13 @@ pub fn decode_batch_layout_ipc(
     body_start: u64,
     body_len: u64
 ) -> BatchLayout fails { Error } {
+    decode_flat_layout(schema, rb_tbl, ipc_bytes, body_start, body_len, [])?
+}
+
+// Only file readers supply a dictionary cache. Its arrays were decoded and
+// budgeted when reading the footer, including any dictionary deltas.
+priv fn decode_flat_layout(schema: Schema, rb_tbl: FbTable, ipc_bytes: [u8],
+    body_start: u64, body_len: u64, dicts: Vec<DictEntry>) -> BatchLayout fails { Error } {
     let body_end: u64 = checked_add_u64(body_start, body_len)?
     if body_end > ipc_bytes.len() {
         fail Error.UnexpectedEof
@@ -2242,6 +2250,9 @@ pub fn decode_batch_layout_ipc(
                     .None
                 } else if f.data_type is .FixedSizeBinary { byte_width } {
                     .Some(byte_width.to_u64())
+                } else if !dicts.is_empty() && f.data_type is .Dictionary { key_type, value_type, .. } {
+                    if !(value_type.view() is .Utf8 | .Binary | .LargeUtf8 | .LargeBinary) { fail .UnsupportedType }
+                    .Some(key_type.byte_width())
                 } else {
                     let .Some(bw) = f.data_type.primitive_byte_width() else { fail .UnsupportedType }
                     .Some(bw)
@@ -2270,6 +2281,20 @@ pub fn decode_batch_layout_ipc(
         fail Error.InvalidBatch
     }
     let layout = BatchLayout.from_parts(schema.clone(), move spans, num_rows)?
+    if !dicts.is_empty() {
+        for dict in dicts {
+            let .Binary(entries) = dict.values else { fail .UnsupportedType }
+            if entries.null_count() != 0 { fail .UnsupportedType }
+            layout.dicts.insert(dict.id, entries.clone())
+        }
+        for i in 0..schema.fields.len() {
+            if !(schema.fields[i].data_type is .Dictionary) { continue }
+            let values = layout.binary_dictionary_view(ipc_bytes, i)?
+            for row in 0..num_rows {
+                binary_bytes = checked_add_u64(binary_bytes, values.bytes_at(row).len())?
+            }
+        }
+    }
     layout.binary_bytes = .Some(binary_bytes)
     layout
 }

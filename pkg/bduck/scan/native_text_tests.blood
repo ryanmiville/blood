@@ -1,0 +1,71 @@
+namespace bduck
+
+test "native text dictionaries preserve first appearance, UTF-8 and key nulls in standard IPC" {
+    let labels = Vec.filled<Value>(1024, .Text("é🍎"))
+    labels[0] = .Null
+    labels[2] = .Text("")
+    labels[3] = .Text("a")
+    let batch = Batch { rows: 1024, columns: [
+        Column { name: "first", ty: .Text, values: move labels },
+        Column { name: "middle", ty: .Int, values: Vec.filled<Value>(1024, .Int(7)) },
+        Column { name: "last", ty: .Text, values: Vec.filled<Value>(1024, .Text("other")) },
+    ] }
+    let external = batch.to_arrow()?
+    assert external.column(0).data_type() == .Utf8 && external.column(2).data_type() == .Utf8
+    let file = encode_arrow(batch, .Native)?
+    assert file.len() < encode_arrow(batch)?.len()
+    let reader = arrow.FileReader.new(file)?
+    assert reader.schema().fields[0].dict_id == .Some(0)
+    assert reader.schema().fields[2].dict_id == .Some(1)
+    let record = reader.read_batch(file, 0)?
+    let .Dictionary(dict) = record.column(0) else { assert false }
+    assert dict.key_type() == .UInt8 && !dict.is_ordered()
+    assert dict.null_count() == 1 && !dict.is_valid(0)
+    assert dict.key_index(1) == 0 && dict.key_index(2) == 1
+    assert dict.key_index(3) == 2 && dict.key_index(4) == 0
+    assert dict.values().data_type() == .Utf8 && dict.values().null_count() == 0
+    let .Binary(entries) = dict.values() else { assert false }
+    assert entries.len() == 3
+    assert entries.get_str(0)? == .Some("é🍎") && entries.get_str(1)? == .Some("")
+    assert entries.get_str(2)? == .Some("a")
+    check_vector_batch(Batch.from_arrow(record)?, batch)?
+}
+
+test "native text chooses the narrowest unsigned dictionary indices and bounds cardinality" {
+    for count in [256u64, 257, 65536, 65537] {
+        let values: Vec<Value> = Vec.with_capacity(count * 2)
+        for _ in 0..2 {
+            for i in 0..count { values.push(.Text("entry-$i")) }
+        }
+        let batch = Batch { rows: count * 2, columns: [Column { name: "k", ty: .Text, values: move values }] }
+        let record = arrow_record(batch, .Native)?
+        if count > 65536 {
+            assert record.column(0).data_type() == .Utf8
+            continue
+        }
+        let .Dictionary(dict) = record.column(0) else { assert false }
+        let expected: arrow.DictKeyType = if count <= 256 { .UInt8 } else { .UInt16 }
+        assert dict.key_type() == expected && dict.values().len() == count
+        assert dict.key_index(count) == 0 && dict.key_index(count * 2 - 1) == count - 1
+    }
+}
+
+test "native text skips small savings and leaves nested and tagged strings unchanged" {
+    assert native_text_dictionary([.Text("a"), .Text("a"), .Null])? is .None
+    let unique: Vec<Value> = []
+    for i in 0..1024 { unique.push(.Text("unique-$i")) }
+    assert native_text_dictionary(unique)? is .None
+    let ty = ListType.new(.Text)?
+    let list = ListValue.new(ty, Vec.filled<Value>(512, .Text("in a list")))?
+    let batch = Batch { rows: 512, columns: [
+        Column { name: "a", ty: .Json, values: Vec.filled<Value>(512, .Text("null")) },
+        Column { name: "b", ty: .NoCaseText, values: Vec.filled<Value>(512, .Text("nocase")) },
+        Column { name: "c", ty: .List(move ty), values: Vec.filled<Value>(512, .Null) },
+    ] }
+    batch.columns[2].values[1] = .List(move list)
+    let record = arrow_record(batch, .Native)?
+    assert record.column(0).data_type() == .LargeUtf8
+    assert record.column(1).data_type() == .LargeUtf8
+    let .List { item } = record.schema().fields[2].data_type else { assert false }
+    assert item.view().data_type == .Utf8
+}

@@ -7,7 +7,8 @@ priv fn decimal_at(values: arrow.PrimitiveView, row: u64, scale: u8) -> decimal.
     decimal_from_words(lo, hi, scale)?
 }
 
-// Flat IPC has zero-copy spans. For nested IPC retain only the schema
+// Flat IPC retains zero-copy spans and any checked text dictionaries.
+// For nested IPC retain only the schema
 // and row count, and use Arrow's checked decoder for the child buffers.
 priv enum StoredLayout {
     Flat(arrow.BatchLayout),
@@ -66,14 +67,35 @@ priv fn inspect_arrow(bytes: [u8]) -> (StoredLayout, u64) fails { Error } {
     let _ = check_table(schema)?
     let remaining = check_batch_size(layout.num_rows(), layout.num_columns())?
     // The IPC decoder has already checked offsets, UTF-8 and validity.
-    // Bound valid text and binary bytes before parsing any JSON cells.
+    // The size includes each referenced dictionary entry once per valid
+    // key. Bound all expanded bytes before parsing any JSON cells.
     let len = layout.binary_payload_bytes() ?? fail .Invalid("Missing Arrow payload size")
     if len > remaining { fail .Limit("batch exceeds the materialization limit") }
     for i in 0..layout.num_columns() {
-        match layout.schema().fields[i].data_type {
+        let field: view arrow.Field = layout.schema().fields[i]
+        match field.data_type {
+            .Dictionary { key_type, value_type, ordered } => {
+                if ordered || value_type.view() != .Utf8 || schema.columns[i].ty != .Text {
+                    fail .Invalid("Expected a plain VARCHAR dictionary in bduck table")
+                }
+                for entry in field.metadata {
+                    if entry.key == "ARROW:extension:name" || entry.key == "ARROW:extension:metadata" {
+                        fail .Invalid("Unexpected extension on a stored VARCHAR dictionary")
+                    }
+                }
+                let capacity: u64 = match key_type {
+                    .UInt8 => 256,
+                    .UInt16 => 65_536,
+                    _ => fail .Invalid("Invalid stored VARCHAR dictionary key type"),
+                }
+                let values = layout.binary_dictionary_values(i) catch { e => fail arrow_error(e) }
+                if values.len() > capacity || values.null_count() != 0 {
+                    fail .Invalid("Invalid stored VARCHAR dictionary entries")
+                }
+            },
             // arrow_columns verified the 128-bit extensions and slot width.
             .Utf8 | .LargeUtf8 => {
-                native_field(layout.schema().fields[i])?
+                native_field(field)?
                 if schema.columns[i].ty != .Json { continue }
                 let data = layout.binary_view(bytes, i) catch { e => fail arrow_error(e) }
                 for row in 0..layout.num_rows() {
@@ -99,7 +121,6 @@ priv fn inspect_arrow(bytes: [u8]) -> (StoredLayout, u64) fails { Error } {
             },
             .Date32 | .Time64 | .Duration | .Timestamp => {
                 let values = layout.primitive_view(bytes, i) catch { e => fail arrow_error(e) }
-                let field: view arrow.Field = layout.schema().fields[i]
                 let encoding = temporal_encoding(field)
                 let unit = arrow_temporal_unit(field.data_type)?
                 for row in 0..values.len() {
@@ -155,14 +176,15 @@ priv enum FlatView {
     Null,
     Bool(arrow.BoolView),
     Binary(arrow.BinaryView),
+    Dictionary { data: arrow.BinaryDictionaryView, words: Vec<str> },
     Fixed(arrow.FixedSizeBinaryView),
     Primitive(arrow.PrimitiveView, ArrowEncoding),
 }
 
-// Each view validates its full backing span, including the offsets of
-// every variable-length value. Borrow it once for the entire scan.
+// Validate spans and convert each dictionary word only once per scan.
+// Reductions reuse these views across all vectors, including sparse ones.
 priv fn flat_views(bytes: [u8], layout: arrow.BatchLayout, columns: [u64])
-    -> Vec<FlatView> from { bytes } fails { Error } {
+    -> Vec<FlatView> from { bytes, layout } fails { Error } {
     let views: Vec<FlatView> = Vec.with_capacity(columns.len())
     for c in 0..columns.len() {
         let i = columns[c]
@@ -171,6 +193,16 @@ priv fn flat_views(bytes: [u8], layout: arrow.BatchLayout, columns: [u64])
             .List | .FixedSizeList | .Struct | .Map => fail .Invalid("Unexpected nested column in flat Arrow layout"),
             .Null => .Null,
             .Boolean => .Bool(layout.bool_view(bytes, i) catch { e => fail arrow_error(e) }),
+            .Dictionary => {
+                let keys = layout.binary_dictionary_view(bytes, i) catch { e => fail arrow_error(e) }
+                let entries = keys.values()
+                let words = Vec.with_capacity<str>(entries.len())
+                for index in 0..entries.len() {
+                    let word = std.text.from_utf8_slice(entries.bytes_at(index)) catch { _ => fail .Invalid("Invalid stored UTF-8") }
+                    words.push(move word)
+                }
+                .Dictionary { data: move keys, words: move words }
+            },
             .Utf8 | .LargeUtf8 | .Binary => .Binary(layout.binary_view(bytes, i) catch { e => fail arrow_error(e) }),
             .FixedSizeBinary =>
                 .Fixed(layout.fixed_size_binary_view(bytes, i) catch { e => fail arrow_error(e) }),
@@ -205,6 +237,13 @@ priv fn read_flat(mut out: Batch, views: [FlatView], start: u64, count: u64, sel
                     if ty == .Blob { values.push(.Blob(data.bytes_at(row).to_vec())); continue }
                     let s = std.text.from_utf8_slice(data.bytes_at(row)) catch { e => fail .Invalid("Invalid stored UTF-8") }
                     values.push(.Text(move s))
+                }
+            },
+            .Dictionary { data, words } => {
+                for pos in 0..out.rows {
+                    let row = if selection is .Some(rows) { rows[start + pos] } else { start + pos }
+                    if !data.is_valid(row) { values.push(.Null); continue }
+                    values.push(.Text(words[data.key_index(row)].clone()))
                 }
             },
             .Fixed(data) => {

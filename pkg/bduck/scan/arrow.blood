@@ -726,8 +726,63 @@ pub fn Batch.to_arrow(batch: Batch) -> arrow.RecordBatch fails { Error } {
     arrow_record(batch, .Interchange)?
 }
 
-priv fn arrow_column(column: Column, encoding: ArrowEncoding, mut padding: u64) -> (arrow.Field, arrow.Array) fails { Error } {
-    let array = arrow_array(column, encoding, mut padding)?
+// The native writer uses Arrow's default eight-byte body alignment.
+priv fn ipc_padded(bytes: u64) -> u64 { (bytes + 7) & ~7u64 }
+
+priv fn native_text_keys<T: arrow.Primitive + std.Storable>(
+    values: [Value], index: Map<str, bool>, narrow: (u64) -> T,
+) -> arrow.PrimitiveArray fails { Error } {
+    let builder = arrow.PrimitiveBuilder.with_capacity<T>(values.len())
+    for value in values {
+        if value is .Text(text) {
+            let key = index.index_of_str(text) ?? fail .Invalid("Missing native text dictionary entry")
+            builder.append(narrow(key))
+        } else { builder.append_null() }
+    }
+    let .Primitive(keys) = builder.finish() else { fail .Invalid("Invalid native text dictionary keys") }
+    move keys
+}
+
+// Probe using insertion order, with no per-row scratch. Stop before
+// cloning a key that exceeds either the UInt16 range or the payload cap.
+priv fn native_text_dictionary(values: [Value]) -> Option<arrow.Array> fails { Error } {
+    let index: Map<str, bool> = Map.new()
+    let bytes: u64 = 0
+    let distinct: u64 = 0
+    for value in values {
+        let .Text(text) = value else { continue }
+        bytes += text.len()
+        let prior = index.len()
+        if prior == 65536 || text.len() > 8 * 1024 * 1024 - distinct {
+            if index.index_of_str_opt(text).is_none() { return .None }
+        } else if index.ensure_str(text, true) == prior {
+            distinct += text.len()
+        }
+    }
+    if index.is_empty() { return .None }
+    let kind: arrow.DictKeyType = if index.len() <= 256 { .UInt8 } else { .UInt16 }
+    // The row validity bitmap is unchanged. Allow 512 bytes for the
+    // DictionaryBatch header, both schema annotations and footer block.
+    let plain = ipc_padded((values.len() + 1) * 4) + ipc_padded(bytes)
+    let encoded = ipc_padded(values.len() * kind.byte_width()) +
+        ipc_padded((index.len() + 1) * 4) + ipc_padded(distinct) + 512
+    if encoded >= plain { return .None }
+    let keys = if kind == .UInt8 {
+        native_text_keys<u8>(values, index) { k => k.to_u8() }?
+    } else {
+        native_text_keys<u16>(values, index) { k => k.to_u16() }?
+    }
+    let entries = arrow.Array.from_strs(index.keys_view()) catch { e => fail arrow_error(e) }
+    let dict = arrow.DictionaryArray.from_parts(kind, false, move keys, move entries) catch { e => fail arrow_error(e) }
+    .Some(.Dictionary(move dict))
+}
+
+priv fn arrow_column(column: Column, encoding: ArrowEncoding, mut padding: u64, top_level: bool = false)
+    -> (arrow.Field, arrow.Array) fails { Error } {
+    let array = if top_level && encoding == .Native && column.ty == .Text &&
+        native_text_dictionary(column.values)? is .Some(dict) {
+        move dict
+    } else { arrow_array(column, encoding, mut padding)? }
     let field = arrow.Field.new(column.name, array.data_type(), true)
     if column.ty == .HugeInt { field.metadata.push(HUGEINT_EXTENSION.clone()) }
     if column.ty == .UHugeInt { field.metadata.push(UHUGEINT_EXTENSION.clone()) }
@@ -750,7 +805,7 @@ priv fn arrow_record(batch: Batch, encoding: ArrowEncoding, gaps: [RowGap] = [],
     let fields: Vec<arrow.Field> = []
     let arrays: Vec<arrow.Array> = []
     for column in batch.columns {
-        let (field, array) = arrow_column(column, encoding, mut padding)?
+        let (field, array) = arrow_column(column, encoding, mut padding, true)?
         fields.push(move field)
         arrays.push(move array)
     }

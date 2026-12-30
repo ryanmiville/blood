@@ -74,6 +74,18 @@ priv fn prune_stored(
         }
     } else {
         let .Text(text) = value else { return false }
+        if layout.schema().fields[column].data_type is .Dictionary {
+            // Keys are not lexical ranks. Compare each word once and
+            // retain NULL keys for the executor's three-valued logic.
+            let data = layout.binary_dictionary_view(bytes, column) catch { e => fail arrow_error(e) }
+            let words = data.values()
+            let rejected = Vec.with_capacity<bool>(words.len())
+            for i in 0..words.len() {
+                rejected.push((std.bytes.cmp(words.bytes_at(i), text) == order) == invert)
+            }
+            selection.reject(data.len()) { row => data.is_valid(row) && rejected[data.key_index(row)] }
+            return true
+        }
         let data = layout.binary_view(bytes, column) catch { e => fail arrow_error(e) }
         selection.reject(data.len()) { row =>
             data.is_valid(row) && (std.bytes.cmp(data.bytes_at(row), text) == order) == invert
