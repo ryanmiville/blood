@@ -1,5 +1,40 @@
 namespace bduck_trust
 
+test "TPC-DS uses a shared checkpoint and only supported scale factors" {
+    let opts = cli.parse<Options>(["--group", "tpcds", "--extension-directory", "/tmp/o'neil"])?
+    validate(opts)?
+    assert opts.group == .Tpcds
+    assert scale_factor(opts.group, opts.scale)? == "0.01"
+    let sql = generation_sql("/tmp", opts)?
+    assert sql.contains("SET autoinstall_known_extensions=false; SET autoload_known_extensions=false;")
+    assert sql.contains("SET extension_directories=['/tmp/o''neil'];")
+    assert sql.contains("SET threads=3; LOAD tpcds; CALL dsdgen(sf=0.01); CHECKPOINT;")
+    assert sql.ends_with("SELECT query_nr, hex(query) FROM tpcds_queries() ORDER BY query_nr;")
+    assert !sql.contains("COPY ")
+    assert !sql.contains("INSTALL ")
+    let larger = cli.parse<Options>(["--group", "tpcds", "--scale", "0.1", "--shared-checkpoint"])?
+    validate(larger)?
+    assert generation_sql("/tmp", larger)?.contains("CALL dsdgen(sf=0.1); CHECKPOINT;")
+    for scale in ["0.001", "1", "0.01); DROP TABLE store; --"] {
+        assert (try validate(cli.parse<Options>(["--group", "tpcds", "--scale", scale.clone()])?)).is_err()
+    }
+    assert (try validate(cli.parse<Options>(["--group", "tpcds", "--workload", "queries.sql"])?)).is_err()
+}
+
+test "TPC-DS requires all 99 numbered queries with exact multiline SQL" {
+    let sql = "SELECT\n    'a\tb';\n"
+    let encoded = std.enc.hex_str(std.bytes.of_str(sql))
+    let output = ""
+    for i in 1..=98 { output.push("$i\t$encoded\n") }
+    assert (try decode_queries(.Tpcds, output)).is_err()
+    assert (try decode_queries(.Tpcds, "${output}98\t41\n")).is_err()
+    assert (try decode_queries(.Tpcds, "${output}99\tff\n")).is_err()
+    let queries = decode_queries(.Tpcds, "${output}99\t$encoded\n")?
+    assert queries.len() == 99
+    assert queries[0].group == .Tpcds && queries[0].sql == sql
+    assert queries[98].name == "tpcds/99"
+}
+
 test "shared checkpoint is a TPC-H option and defaults to separate databases" {
     let opts = cli.parse<Options>(["--group", "tpch", "--shared-checkpoint"])?
     validate(opts)?
@@ -9,11 +44,11 @@ test "shared checkpoint is a TPC-H option and defaults to separate databases" {
 }
 
 test "TPC-H only interpolates supported scale factors" {
-    assert scale_factor(.None)? == "0.001"
-    assert scale_factor(.Some("0.01"))? == "0.01"
-    assert scale_factor(.Some("0.1"))? == "0.1"
-    assert (try scale_factor(.Some("1"))).is_err()
-    assert (try scale_factor(.Some("0.01); DROP TABLE lineitem; --"))).is_err()
+    assert scale_factor(.Tpch, .None)? == "0.001"
+    assert scale_factor(.Tpch, .Some("0.01"))? == "0.01"
+    assert scale_factor(.Tpch, .Some("0.1"))? == "0.1"
+    assert (try scale_factor(.Tpch, .Some("1"))).is_err()
+    assert (try scale_factor(.Tpch, .Some("0.01); DROP TABLE lineitem; --"))).is_err()
     assert (try validate(cli.parse<Options>(["--scale", "0.01"])?)).is_err()
 }
 
@@ -38,7 +73,7 @@ test "TPC-H queries preserve whitespace and newlines through the CLI transport" 
     let encoded = std.enc.hex_str(std.bytes.of_str(sql))
     let output = ""
     for i in 1..=22 { output.push("$i\t$encoded\n") }
-    let queries = tpch_queries(output)?
+    let queries = decode_queries(.Tpch, output)?
     assert queries.len() == 22
     assert queries[0].sql == sql
     assert queries[21].name == "tpch/22"
@@ -47,8 +82,8 @@ test "TPC-H queries preserve whitespace and newlines through the CLI transport" 
 test "TPC-H requires all 22 numbered queries with valid UTF-8" {
     let output = ""
     for i in 1..=21 { output.push("$i\t41\n") }
-    assert (try tpch_queries(output)).is_err()
-    assert (try tpch_queries("${output}21\t41\n")).is_err()
-    assert (try tpch_queries("${output}22\tzz\n")).is_err()
-    assert (try tpch_queries("${output}22\tff\n")).is_err()
+    assert (try decode_queries(.Tpch, output)).is_err()
+    assert (try decode_queries(.Tpch, "${output}21\t41\n")).is_err()
+    assert (try decode_queries(.Tpch, "${output}22\tzz\n")).is_err()
+    assert (try decode_queries(.Tpch, "${output}22\tff\n")).is_err()
 }

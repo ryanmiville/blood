@@ -114,3 +114,18 @@ DuckDB generates the eight tables at scale factor 0.001 by default. Use `--scale
 With `--shared-checkpoint`, DuckDB checkpoints the generated tables and closes the file. Both CLIs then open that same file for each query. This skips CSV conversion and exercises bduck's DuckDB storage reader. The harness prints both database sizes before the first query in either mode.
 
 The comparison is byte-for-byte. Differences in printed precision or trailing zeros count as failures. This small-scale comparison covers CLI behavior and SQL compatibility.
+
+## TPC-DS
+
+The optional `tpcds` group requires a locally installed, signed [DuckDB TPC-DS extension](https://duckdb.org/docs/current/core_extensions/tpcds) for the selected DuckDB version and platform. Use `--extension-directory` for a directory containing the versioned extension folders. The harness disables automatic installation and loading before explicitly loading `tpcds`.
+
+```sh
+./bduck-trust --bduck /tmp/bduck --group tpcds --extension-directory /path/to/extensions --check-only
+./bduck-trust --bduck /tmp/bduck --group tpcds --scale 0.01 --shared-checkpoint
+```
+
+DuckDB runs `dsdgen` with three threads at scale 0.01 by default. The other supported scale is 0.1. TPC-DS always uses a shared DuckDB checkpoint, so `--shared-checkpoint` is optional. The generator checkpoints and closes the database before either CLI runs a query.
+
+The harness reads all 99 numbered queries from `tpcds_queries()` and sends the original SQL to both CLIs. A successful comparison of two empty outputs is marked `(empty)`. Failures report the query number, SQL and diagnostic. The harness continues through all queries and exits with status 1 if any fail.
+
+The same byte comparison, 30-second process limit and 1 MiB capture limit apply. With timing enabled, each successful query gets six timed repetitions per CLI. Timings include opening the checkpoint and exclude generation. These local checks measure SQL and storage compatibility at small scale.

@@ -8,13 +8,13 @@ priv struct Options {
     priv bduck: str,
     @cli.Command(default: "duckdb", value_name: "PATH", help: "DuckDB reference executable")
     priv duckdb: str,
-    @cli.Command(default: "all", value_name: "GROUP", help: "Built-in workloads, tpch or seeded differential checks")
+    @cli.Command(default: "all", value_name: "GROUP", help: "Built-in workloads, tpch, tpcds or seeded differential checks")
     priv group: Group,
-    @cli.Command(value_name: "PATH", help: "DuckDB extension directory for the tpch group")
+    @cli.Command(value_name: "PATH", help: "DuckDB extension directory for tpch or tpcds")
     priv extension_directory: Option<str>,
-    @cli.Command(value_name: "SF", help: "TPC-H scale factor (0.001, 0.01 or 0.1, default 0.001)")
+    @cli.Command(value_name: "SF", help: "TPC-H scale (0.001 default, 0.01 or 0.1) or TPC-DS scale (0.01 default or 0.1)")
     priv scale: Option<str>,
-    @cli.Command(help: "Run TPC-H with both CLIs reading the same DuckDB checkpoint")
+    @cli.Command(help: "Read one DuckDB checkpoint in both CLIs (optional for tpch, always used for tpcds)")
     priv shared_checkpoint: bool,
     @cli.Command(value_name: "N", help: "Differential seed (default 1)")
     priv seed: Option<u64>,
@@ -77,8 +77,10 @@ priv fn validate(options: Options) fails { Error } {
     if options.parquet.is_none() && options.table.is_some() {
         fail Error { message: "--table requires --parquet" }
     }
-    if options.group != .Tpch && (options.scale.is_some() || options.extension_directory.is_some() || options.shared_checkpoint) {
-        fail Error { message: "--scale, --extension-directory and --shared-checkpoint require --group tpch" }
+    if options.group is .Tpch | .Tpcds {
+        let _ = scale_factor(options.group, options.scale)?
+    } else if options.scale.is_some() || options.extension_directory.is_some() || options.shared_checkpoint {
+        fail Error { message: "--scale, --extension-directory and --shared-checkpoint require --group tpch or tpcds" }
     }
     if options.group != .Differential && (options.seed.is_some() || options.cases.is_some() || options.replay.is_some()) {
         fail Error { message: "--seed, --cases and --case require --group differential" }
@@ -174,8 +176,9 @@ priv fn compare(query: Query, candidate: std.sys.Command, oracle: std.sys.Comman
     needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Error } {
     let expected = execute(oracle)?.rows
     check(expected, execute(candidate)?.rows, "bduck")?
+    let name = if query.group == .Tpcds && expected.is_empty() { "${query.name} (empty)" } else { query.name.clone() }
     if check_only {
-        std.sys.Stdio.write_out("PASS\t${query.name}\n")?
+        std.sys.Stdio.write_out("PASS\t$name\n")?
         return
     }
     let blood_samples: Vec<f64> = []
@@ -193,7 +196,7 @@ priv fn compare(query: Query, candidate: std.sys.Command, oracle: std.sys.Comman
     }
     let blood_ms = median_ms(mut blood_samples)
     let duck_ms = median_ms(mut duck_samples)
-    std.sys.Stdio.write_out("PASS\t${query.name}\t$blood_ms\t$duck_ms\n")?
+    std.sys.Stdio.write_out("PASS\t$name\t$blood_ms\t$duck_ms\n")?
 }
 
 priv fn run(options: Options, directory: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Error } {
@@ -207,19 +210,22 @@ priv fn run(options: Options, directory: str) -> u8 needs { std.sys.Env, std.sys
     }
     if options.group is .Differential { return differential(engines, options)? }
     if options.slt is .Some(path) { return run_slt(engines, path)? }
-    if options.group is .Tpch || (options.parquet.is_some() && !options.lazy) {
+    let benchmark = options.group is .Tpch | .Tpcds
+    let shared = options.shared_checkpoint || options.group == .Tpcds
+    if benchmark || (options.parquet.is_some() && !options.lazy) {
         engines.oracle_db = std.path.join(directory, "oracle.duckdb")
-        engines.candidate_db = if options.shared_checkpoint { engines.oracle_db.clone() }
+        engines.candidate_db = if shared { engines.oracle_db.clone() }
             else { std.path.join(directory, "candidate.db") }
     }
     let queries = if options.workload is .Some(file) {
         external_workload(engines, file, options)?
-    } else if options.group is .Tpch {
-        let queries = tpch(engines, directory, options)?
+    } else if benchmark {
+        let queries = benchmark_queries(engines, directory, options)?
         let candidate_size = std.sys.Fs.stat(engines.candidate_db)?.len
         let oracle_size = std.sys.Fs.stat(engines.oracle_db)?.len
-        let mode = if options.shared_checkpoint { "shared DuckDB checkpoint" } else { "separate databases" }
-        std.sys.Stdio.write_out("TPC-H\t$mode\tbduck $candidate_size bytes\tduckdb $oracle_size bytes\n")?
+        let mode = if shared { "shared DuckDB checkpoint" } else { "separate databases" }
+        let title = if options.group == .Tpcds { "TPC-DS" } else { "TPC-H" }
+        std.sys.Stdio.write_out("$title\t$mode\tbduck $candidate_size bytes\tduckdb $oracle_size bytes\n")?
         move queries
     } else {
         let path = std.path.join(directory, "numbers.parquet")

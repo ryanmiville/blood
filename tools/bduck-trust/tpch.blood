@@ -42,27 +42,36 @@ priv fn registration(directory: str, schema: str) -> str fails { Error } {
 }
 
 // Hex preserves the extension's multiline SQL across the CLI's row delimiters.
-priv fn tpch_queries(output: str) -> Vec<Query> fails { Error } {
+priv fn decode_queries(group: Group, output: str) -> Vec<Query> fails { Error } {
+    let count: u64 = if group == .Tpcds { 99 } else { 22 }
+    let name = if group == .Tpcds { "tpcds" } else { "tpch" }
     let lines = output.lines()
-    if lines.len() != 22 { fail Error { message: "expected 22 TPC-H queries, received ${lines.len()}" } }
+    if lines.len() != count { fail Error { message: "expected $count $name queries, received ${lines.len()}" } }
     let queries: Vec<Query> = []
     for i in 0..lines.len() {
         let fields = lines[i].split("\t")
         let number = i + 1
         if fields.len() != 2 || fields[0] != "$number" || fields[1].is_empty() {
-            fail Error { message: "expected TPC-H query $number" }
+            fail Error { message: "expected $name query $number" }
         }
         let sql = try {
             std.text.from_utf8(std.enc.hex_decode_vec(fields[1])?)?
         } catch {
-            std.Malformed { .. } => fail Error { message: "invalid encoding for TPC-H query $number" },
+            std.Malformed { .. } => fail Error { message: "invalid encoding for $name query $number" },
         }
-        queries.push(Query { group: .Tpch, name: "tpch/$number", sql: move sql })
+        queries.push(Query { group, name: "$name/$number", sql: move sql })
     }
     queries
 }
 
-priv fn scale_factor(scale: Option<str>) -> str fails { Error } {
+priv fn scale_factor(group: Group, scale: Option<str>) -> str fails { Error } {
+    if group == .Tpcds {
+        match scale ?? "0.01" {
+            "0.01" => return "0.01",
+            "0.1" => return "0.1",
+            _ => fail Error { message: "TPC-DS --scale must be 0.01 or 0.1" },
+        }
+    }
     match scale ?? "0.001" {
         "0.001" => "0.001",
         "0.01" => "0.01",
@@ -71,14 +80,18 @@ priv fn scale_factor(scale: Option<str>) -> str fails { Error } {
     }
 }
 
-priv fn tpch(engines: Engines, directory: str, options: Options)
-    -> Vec<Query> needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Error } {
+priv fn generation_sql(directory: str, options: Options) -> str fails { Error } {
     let generate = "SET autoinstall_known_extensions=false; SET autoload_known_extensions=false;"
     if options.extension_directory is .Some(path) {
         let escaped = path.replace("'", "''")
         generate.push("SET extension_directories=['$escaped'];")
     }
-    let scale = scale_factor(options.scale)?
+    let scale = scale_factor(options.group, options.scale)?
+    if options.group == .Tpcds {
+        generate.push("SET threads=3; LOAD tpcds; CALL dsdgen(sf=$scale); CHECKPOINT;")
+        generate.push("SELECT query_nr, hex(query) FROM tpcds_queries() ORDER BY query_nr;")
+        return generate
+    }
     generate.push("LOAD tpch; CALL dbgen(sf=$scale);")
     if options.shared_checkpoint {
         generate.push("CHECKPOINT;")
@@ -89,8 +102,14 @@ priv fn tpch(engines: Engines, directory: str, options: Options)
         }
     }
     generate.push("SELECT query_nr, hex(query) FROM tpch_queries() ORDER BY query_nr;")
-    let queries = tpch_queries(execute(reference(engines, generate))?.rows)?
-    if options.shared_checkpoint { return move queries }
+    generate
+}
+
+priv fn benchmark_queries(engines: Engines, directory: str, options: Options)
+    -> Vec<Query> needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Error } {
+    let generate = generation_sql(directory, options)?
+    let queries = decode_queries(options.group, execute(reference(engines, generate))?.rows)?
+    if options.group == .Tpcds || options.shared_checkpoint { return move queries }
     let metadata = "SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_schema='main' ORDER BY table_name, ordinal_position;"
     let schema = execute(reference(engines, metadata))?.rows
     let register = registration(directory, schema)?
