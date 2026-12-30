@@ -4,6 +4,8 @@ bduck is an embedded analytical SQL engine written in Blood. It parses and execu
 
 ## Try it
 
+For a standalone Blood app, start with the [sales report](../../examples/bduck/README.md). It includes a pinned package manifest, a lockfile and a test that reads back committed data.
+
 ```sh
 blood build bduckcli.main -o /tmp/bduck
 /tmp/bduck --header :memory: "SELECT i % 3 AS bucket, sum(i) AS total FROM range(10) t(i) GROUP BY bucket ORDER BY bucket"

@@ -1,0 +1,46 @@
+namespace sales
+
+@derive(Eq, sql.Row)
+priv struct Summary {
+    priv area: str,
+    priv orders: i64,
+    priv total: i64,
+}
+
+// Use the columnar engine directly when creating and updating a database.
+priv fn seed(path: str, area: str) needs { std.sys.Fs } fails { bduck.Error } {
+    let db = bduck.Database.open(path)?
+    db.begin()?
+    let _ = db.query("CREATE TABLE sales (area VARCHAR, amount BIGINT)")?
+    let _ = db.query_params(
+        "INSERT INTO sales VALUES (?, ?), (?, ?), ('North', 50)",
+        [.Text(area.clone()), .Int(17), .Text(area.clone()), .Int(25)],
+    )?
+    db.commit()?
+}
+
+// Reopen the same catalog through sql.Db. The SQL literal binds the area
+// as data, and the derived decoder matches result columns by name.
+priv fn report(path: str, area: str) -> Summary needs { std.sys.Fs } fails { sql.Error } {
+    provide { sql.duckdb.Open(path) } {
+        sql"SELECT area, count(*) AS orders, sum(amount) AS total FROM sales WHERE area = $area GROUP BY area".query_one<Summary>()?
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { bduck.Error, sql.Error, std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        let path = "/sales.bduck"
+        seed(path, "West")?
+        let row = report(path, "West")?
+        std.sys.Stdio.write_out("${row.area}  ${row.orders} orders  ${row.total} total\n")?
+    }
+}
+
+test "the typed Blood interface reads committed rows and binds quotes as data" {
+    provide { std.sys.MemFs } {
+        let area = "King's Cross"
+        seed("/sales.bduck", area)?
+        assert report("/sales.bduck", area)? == Summary { area, orders: 2, total: 42 }
+        assert report("/sales.bduck", "North")? == Summary { area: "North", orders: 1, total: 50 }
+    }
+}

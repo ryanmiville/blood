@@ -26,6 +26,7 @@ its own build steps.
 
 | Folder | What it shows |
 |---|---|
+| [`bduck/`](bduck/README.md) | Writing a transaction through the embedded engine and querying it as typed Blood rows with `sql.duckdb` |
 | [`c-library/`](c-library/README.md) | Calling a small C library, with a callback from C into Blood |
 | [`c-host/`](c-host/README.md) | Calling a Blood library from a C program: buffers, callbacks, threads and traps |
 | [`easyracer/`](easyracer/README.md) | All 15 [EasyRacer](https://github.com/jamesward/easyracer) structured-concurrency scenarios on `std.tasks.PoolTasks` and `pkg/http` |
