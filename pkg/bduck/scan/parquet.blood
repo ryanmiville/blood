@@ -34,6 +34,10 @@ priv fn parquet_type(leaf: parquet.LeafColumn, schema: parquet.SchemaElement) ->
 }
 
 priv fn parquet_column(leaf: parquet.LeafColumn, schema: parquet.SchemaElement) -> Column fails { Error } {
+    if schema.is_null_type() {
+        if schema.converted_type.is_some() { fail .Invalid("Conflicting Parquet NULL annotation") }
+        return Column { name: leaf.name.clone(), ty: .Null }
+    }
     if schema.is_interval() {
         if leaf.phys_type != .FixedLenByteArray || leaf.type_length != 12 { fail .Invalid("Invalid Parquet INTERVAL storage") }
         return Column { name: leaf.name.clone(), ty: .Interval }
@@ -155,6 +159,15 @@ priv fn parquet_interval(bytes: [u8]) -> Value fails { Error } {
 priv fn append_parquet(
     mut out: Column, mut col: parquet.Column, rows: std.Range, temporal: Option<parquet.Temporal>,
 ) fails { Error } {
+    if out.ty == .Null {
+        for i in rows {
+            if col.valid is .None || (col.valid is .Some(mask) && mask[i]) {
+                fail .Invalid("Present value in a Parquet NULL column")
+            }
+            out.values.push(.Null)
+        }
+        return
+    }
     if temporal is .Some(annotation) {
         let .Temporal(unit) = out.ty else { fail .Invalid("Missing Parquet temporal type") }
         match col.values {

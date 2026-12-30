@@ -18,27 +18,33 @@ priv struct NestedBuffers {
 
 // A null STRUCT still needs one slot per field and a null ARRAY its full
 // length. Bound the complete product before expanding a masked subtree.
-priv fn nested_buffers(mut nodes: Vec<NestedBuffers>, name: str, ty: Type, precision: Option<u8>) -> u64 {
+priv fn nested_buffers(
+    mut nodes: Vec<NestedBuffers>, name: str, ty: Type, precision: Option<u8>, fixed_arrays: bool = true,
+) -> u64 {
     let node = NestedBuffers {}
     node.column.name = name.clone()
     let limit = MAX_MATERIALIZED_BYTES + 1
     let slot = std.mem.size_of<Value>()
     if ty is .List(list) {
-        let child = nested_buffers(mut nodes, "item", list.element(), list.precision())
-        node.shape = .List(list.length())
+        // Parquet represents ARRAY as LIST, including beneath a null
+        // STRUCT. A masked array therefore contributes no element slots.
+        let length: Option<u64> = if fixed_arrays { list.length() } else { .None }
+        let child = nested_buffers(mut nodes, if fixed_arrays { "item" } else { "element" },
+            list.element(), list.precision(), fixed_arrays)
+        node.shape = .List(length)
         node.children.push(child)
-        if list.length() is .Some(n) {
+        if length is .Some(n) {
             node.null_bytes = std.num.min(limit, n * (slot + nodes[child].null_bytes))
         } else { node.offsets.push_u32_le(0) }
     } else if ty is .Map(map) {
         node.shape = .Map
-        node.children.push(nested_buffers(mut nodes, "key", map.key_type(), map.key_precision()))
-        node.children.push(nested_buffers(mut nodes, "value", map.value_type(), map.value_precision()))
+        node.children.push(nested_buffers(mut nodes, "key", map.key_type(), map.key_precision(), fixed_arrays))
+        node.children.push(nested_buffers(mut nodes, "value", map.value_type(), map.value_precision(), fixed_arrays))
         node.offsets.push_u32_le(0)
     } else if ty is .Struct(record) {
         node.shape = .Struct
         for field in record.fields() {
-            let child = nested_buffers(mut nodes, field.name, field.ty, field.precision)
+            let child = nested_buffers(mut nodes, field.name, field.ty, field.precision, fixed_arrays)
             node.children.push(child)
             node.null_bytes = std.num.min(limit, node.null_bytes + slot + nodes[child].null_bytes)
         }
@@ -57,7 +63,7 @@ priv fn append_nested(mut nodes: [NestedBuffers], index: u64, value: Value, mut 
         return
     }
     if value is .Null {
-        if nodes[index].null_bytes > padding { fail .Limit("Arrow padding exceeds the batch limit") }
+        if nodes[index].null_bytes > padding { fail .Limit("Nested padding exceeds the batch limit") }
         nodes[index].nulls.append_null()
     } else { nodes[index].nulls.append_valid() }
     if nodes[index].shape is .List(length) {

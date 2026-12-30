@@ -185,7 +185,10 @@ priv fn encode_temporal_logical_type(mut out: Vec<u8>, mut parent_last_id: i16, 
 /// Encode `SchemaElement.logicalType` (field 10) when `ct` carries a logical annotation.
 priv fn encode_logical_type_field(mut out: Vec<u8>, mut parent_last_id: i16, ct: ColumnType) {
     match ct {
-        .Boolean | .Float | .Double | .Binary | .FixedBinary => (),
+        .Boolean | .Float | .Double | .Binary | .FixedBinary | .Struct => (),
+        .Null => encode_empty_logical_type(mut out, mut parent_last_id, LOGICAL_UNKNOWN),
+        .Map => encode_empty_logical_type(mut out, mut parent_last_id, 2),
+        .List => encode_empty_logical_type(mut out, mut parent_last_id, 3),
         .String => encode_empty_logical_type(mut out, mut parent_last_id, 1),
         .Date => encode_empty_logical_type(mut out, mut parent_last_id, 6),
         .Time { unit, utc } => encode_temporal_logical_type(mut out, mut parent_last_id, 7, unit, utc),
@@ -216,9 +219,21 @@ priv fn encode_root_schema_element(mut out: Vec<u8>, num_children: i32) {
     out.push_byte(CT_STOP)
 }
 
-priv fn encode_leaf_schema_element(mut out: Vec<u8>, field: Field) {
+priv fn encode_group_element(
+    mut out: Vec<u8>, name: str, kind: ColumnType, field_id: Option<i32>, repetition: i32, children: i32,
+) {
     let last_id: i16 = 0
-    let pt = field.column_type.physical_type()
+    thrift_write_i32_field(mut out, 3, mut last_id, repetition)
+    thrift_write_str_field(mut out, 4, mut last_id, name)
+    thrift_write_i32_field(mut out, 5, mut last_id, children)
+    if column_type_converted(kind) is .Some(conv) { thrift_write_i32_field(mut out, 6, mut last_id, conv) }
+    if field_id is .Some(fid) { thrift_write_i32_field(mut out, 9, mut last_id, fid) }
+    encode_logical_type_field(mut out, mut last_id, kind)
+    out.push_byte(CT_STOP)
+}
+
+priv fn encode_leaf_schema_element(mut out: Vec<u8>, field: Field, pt: PhysicalType) {
+    let last_id: i16 = 0
     thrift_write_i32_field(mut out, 1, mut last_id, physical_type_code(pt))
     if column_type_fixed_len(field.column_type) is .Some(tlen) {
         thrift_write_i32_field(mut out, 2, mut last_id, tlen)
@@ -240,7 +255,7 @@ priv fn encode_leaf_schema_element(mut out: Vec<u8>, field: Field) {
     out.push_byte(CT_STOP)
 }
 
-priv fn encode_column_metadata(mut out: Vec<u8>, cm: ColumnMetaData, field_name: str) {
+priv fn encode_column_metadata(mut out: Vec<u8>, cm: ColumnMetaData, path: [str]) {
     let last_id: i16 = 0
     thrift_write_i32_field(mut out, 1, mut last_id, physical_type_code(cm.phys_type))
     thrift_write_field_header(mut out, 2, mut last_id, CT_LIST)
@@ -249,9 +264,11 @@ priv fn encode_column_metadata(mut out: Vec<u8>, cm: ColumnMetaData, field_name:
         thrift_write_zigzag(mut out, encoding_code(cm.encodings[i]).to_i64())
     }
     thrift_write_field_header(mut out, 3, mut last_id, CT_LIST)
-    thrift_write_list_header(mut out, CT_BINARY, 1)
-    thrift_write_uvarint(mut out, field_name.len())
-    out.push_str(field_name)
+    thrift_write_list_header(mut out, CT_BINARY, path.len())
+    for name in path {
+        thrift_write_uvarint(mut out, name.len())
+        out.push_str(name)
+    }
     thrift_write_i32_field(mut out, 4, mut last_id, codec_code(cm.codec))
     thrift_write_i64_field(mut out, 5, mut last_id, cm.num_values)
     thrift_write_i64_field(mut out, 6, mut last_id, cm.total_uncompressed_size)
@@ -270,23 +287,23 @@ priv fn encode_column_metadata(mut out: Vec<u8>, cm: ColumnMetaData, field_name:
     out.push_byte(CT_STOP)
 }
 
-priv fn encode_column_chunk(mut out: Vec<u8>, chunk: ColumnChunk, field_name: str) {
+priv fn encode_column_chunk(mut out: Vec<u8>, chunk: ColumnChunk, path: [str]) {
     let last_id: i16 = 0
     // Per parquet.thrift, file_offset is 0 when ColumnMetaData lives only in the footer.
     thrift_write_i64_field(mut out, 2, mut last_id, chunk.file_offset)
     if chunk.meta_data is .Some(cm) {
         thrift_write_field_header(mut out, 3, mut last_id, CT_STRUCT)
-        encode_column_metadata(mut out, cm, field_name)
+        encode_column_metadata(mut out, cm, path)
     }
     out.push_byte(CT_STOP)
 }
 
-priv fn encode_row_group(mut out: Vec<u8>, rg: RowGroup, fields: [Field], ordinal: u64) {
+priv fn encode_row_group(mut out: Vec<u8>, rg: RowGroup, leaves: [WriteLeaf], ordinal: u64) {
     let last_id: i16 = 0
     thrift_write_field_header(mut out, 1, mut last_id, CT_LIST)
     thrift_write_list_header(mut out, CT_STRUCT, rg.columns.len())
     for i in 0..rg.columns.len() {
-        encode_column_chunk(mut out, rg.columns[i], fields[i].name)
+        encode_column_chunk(mut out, rg.columns[i], leaves[i].path)
     }
     thrift_write_i64_field(mut out, 2, mut last_id, rg.total_byte_size)
     thrift_write_i64_field(mut out, 3, mut last_id, rg.num_rows)
@@ -360,26 +377,25 @@ priv fn encode_dictionary_page_header(
 /// Encode a complete `FileMetaData` Thrift struct (version 1, `TYPE_ORDER` for every leaf column).
 priv fn encode_file_metadata(
     mut out: Vec<u8>,
-    fields: [Field],
+    plan: WritePlan,
     num_rows: i64,
     row_groups: [RowGroup],
     kv: [KeyValue],
     created_by: Option<str>,
 ) fails { Writer.Error } {
-    let num_children: i32 = checked_u64_to_i32(fields.len())?
     let last_id: i16 = 0
     thrift_write_i32_field(mut out, 1, mut last_id, 1) // version = 1
     thrift_write_field_header(mut out, 2, mut last_id, CT_LIST)
-    thrift_write_list_header(mut out, CT_STRUCT, fields.len() + 1)
-    encode_root_schema_element(mut out, num_children)
-    for i in 0..fields.len() {
-        encode_leaf_schema_element(mut out, fields[i])
-    }
+    thrift_write_list_header(mut out, CT_STRUCT, plan.elements)
+    out.push_bytes(plan.schema)
     thrift_write_i64_field(mut out, 3, mut last_id, num_rows)
     thrift_write_field_header(mut out, 4, mut last_id, CT_LIST)
     thrift_write_list_header(mut out, CT_STRUCT, row_groups.len())
     for i in 0..row_groups.len() {
-        encode_row_group(mut out, row_groups[i], fields, i)
+        if row_groups[i].columns.len() != plan.leaves.len() {
+            fail .InvalidData { message: "Row group does not match physical schema" }
+        }
+        encode_row_group(mut out, row_groups[i], plan.leaves, i)
     }
     if !kv.is_empty() {
         thrift_write_field_header(mut out, 5, mut last_id, CT_LIST)
@@ -392,8 +408,8 @@ priv fn encode_file_metadata(
         thrift_write_str_field(mut out, 6, mut last_id, cb)
     }
     thrift_write_field_header(mut out, 7, mut last_id, CT_LIST)
-    thrift_write_list_header(mut out, CT_STRUCT, fields.len())
-    for _ in 0..fields.len() {
+    thrift_write_list_header(mut out, CT_STRUCT, plan.leaves.len())
+    for _ in 0..plan.leaves.len() {
         let cid: i16 = 0
         thrift_write_empty_struct_field(mut out, 1, mut cid) // TYPE_ORDER
         out.push_byte(CT_STOP)

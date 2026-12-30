@@ -1,5 +1,5 @@
 /// Parquet value and level encoders: RLE / Bit-Packed Hybrid, `PLAIN` boolean,
-/// definition levels (V1), and ordered-map dictionary builders.
+/// repetition and definition levels (V1), and ordered-map dictionary builders.
 namespace parquet
 
 /// Maximum 8-value groups in one bit-packed run (keeps the run header to 1 byte).
@@ -144,9 +144,24 @@ priv fn encode_def_levels_v1(
             encode_rle_hybrid(n, 1, { i => if mask[start + i] { 1 } else { 0 } }, mut scratch)
         },
     }
-    let len_i32: i32 = checked_u64_to_i32(scratch.len())?
-    out.push_u32_le(len_i32.to_u32())
-    out.push_bytes(scratch)
+    append_levels_v1(scratch, mut out)?
+}
+
+/// V1 omits levels with maximum zero. Otherwise each stream starts
+/// with the byte length of its hybrid RLE payload.
+priv fn encode_levels_v1(
+    levels: [u32], width: u8, mut scratch: Vec<u8>, mut out: Vec<u8>,
+) fails { Writer.Error } {
+    if width == 0 { return }
+    scratch.clear()
+    encode_rle_hybrid_u32(levels, width, mut scratch)
+    append_levels_v1(scratch, mut out)?
+}
+
+priv fn append_levels_v1(payload: [u8], mut out: Vec<u8>) fails { Writer.Error } {
+    let length = checked_u64_to_i32(payload.len())?
+    out.push_u32_le(length.to_u32())
+    out.push_bytes(payload)
 }
 
 /// Append LSB-first `PLAIN`-encoded booleans for the non-null rows in `[start, end)`.

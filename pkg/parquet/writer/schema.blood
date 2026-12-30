@@ -79,10 +79,10 @@ priv fn column_type_fixed_len(ct: ColumnType) -> Option<i32> {
         .FixedBinary { len } => .Some(len.to_i32()),
         .Uuid => .Some(16),
         .DecimalFixed { len, .. } => .Some(len.to_i32()),
-        .Boolean | .Int8 | .Int16 | .Int32 | .Int64
+        .Null | .Boolean | .Int8 | .Int16 | .Int32 | .Int64
         | .Uint8 | .Uint16 | .Uint32 | .Uint64
         | .Float | .Double | .Binary | .String | .Json | .Bson
-        | .Date | .Time | .Timestamp | .Decimal32 | .Decimal64 => .None,
+        | .Date | .Time | .Timestamp | .Decimal32 | .Decimal64 | .List | .Map | .Struct => .None,
     }
 }
 
@@ -92,6 +92,8 @@ priv fn column_type_fixed_len(ct: ColumnType) -> Option<i32> {
 priv fn column_type_converted(ct: ColumnType) -> Option<i32> {
     match ct {
         .String => .Some(0), // UTF8
+        .Map => .Some(1),
+        .List => .Some(3),
         .Decimal32 | .Decimal64 | .DecimalFixed => .Some(5), // DECIMAL
         .Date => .Some(6), // DATE
         .Time { unit, .. } => match unit {
@@ -114,7 +116,7 @@ priv fn column_type_converted(ct: ColumnType) -> Option<i32> {
         .Int64 => .Some(18),
         .Json => .Some(19),
         .Bson => .Some(20),
-        .Boolean | .Float | .Double | .Binary | .FixedBinary | .Uuid => .None,
+        .Null | .Boolean | .Float | .Double | .Binary | .FixedBinary | .Uuid | .Struct => .None,
     }
 }
 
@@ -123,10 +125,10 @@ priv fn column_type_decimal_params(ct: ColumnType) -> Option<(i32, i32)> {
         .Decimal32 { precision, scale } => .Some((precision.to_i32(), scale.to_i32())),
         .Decimal64 { precision, scale } => .Some((precision.to_i32(), scale.to_i32())),
         .DecimalFixed { precision, scale, .. } => .Some((precision.to_i32(), scale.to_i32())),
-        .Boolean | .Int8 | .Int16 | .Int32 | .Int64
+        .Null | .Boolean | .Int8 | .Int16 | .Int32 | .Int64
         | .Uint8 | .Uint16 | .Uint32 | .Uint64
         | .Float | .Double | .Binary | .String | .Json | .Bson
-        | .FixedBinary | .Uuid | .Date | .Time | .Timestamp => .None,
+        | .FixedBinary | .Uuid | .Date | .Time | .Timestamp | .List | .Map | .Struct => .None,
     }
 }
 
@@ -212,10 +214,10 @@ priv fn validate_column_type(ct: ColumnType, name: str) fails { Writer.Error } {
                 }
             }
         },
-        .Boolean | .Int8 | .Int16 | .Int32 | .Int64
+        .Null | .Boolean | .Int8 | .Int16 | .Int32 | .Int64
         | .Uint8 | .Uint16 | .Uint32 | .Uint64
         | .Float | .Double | .Binary | .String | .Json | .Bson
-        | .Uuid | .Date | .Time | .Timestamp => (),
+        | .Uuid | .Date | .Time | .Timestamp | .List | .Map | .Struct => (),
     }
 }
 
@@ -232,43 +234,107 @@ priv fn validate_writer_options(options: Writer.Options) fails { Writer.Error } 
     }
 }
 
-/// Validate `schema` and return `(schema_footer_bound, row_group_base_bound)`,
-/// rejecting schemas whose serialized footer already exceeds `footer_cap` before cloning names.
-priv fn validate_schema(schema: [Field], footer_cap: u64) -> (u64, u64) fails { Writer.Error } {
-    if schema.is_empty() {
-        fail .InvalidSchema { message: "schema must contain at least one column" }
-    }
-    // Root element plus leaf elements must fit in MAX_SCHEMA_ELEMENTS.
-    if schema.len() >= MAX_SCHEMA_ELEMENTS {
-        fail .SizeLimit
-    }
-    // 64 B FileMetaData envelope + 16 B root SchemaElement; 64 B RowGroup envelope.
-    let schema_bound: u64 = 80
-    let rg_base: u64 = 64
-    for i in 0..schema.len() {
-        let nlen: u64 = schema[i].name.len()
-        // Leaf SchemaElement (<= 64 + name) + ColumnOrder (3 B); ColumnChunk (<= 128 + name).
-        schema_bound = std.u64.saturating_add(schema_bound, std.u64.saturating_add(67, nlen))
-        rg_base = std.u64.saturating_add(rg_base, std.u64.saturating_add(128, nlen))
-        if schema_bound > footer_cap {
-            fail .SizeLimit
-        }
-    }
+// Logical child indices address the input vectors. Physical paths also
+// include the repeated wrapper of each LIST and MAP.
+priv struct WriteLeaf {
+    priv field: Field,
+    priv path: Vec<str>,
+    priv steps: Vec<u64>,
+    priv levels: LevelSpec,
+}
+
+priv struct WritePlan {
+    priv leaves: Vec<WriteLeaf> = [],
+    priv schema: Vec<u8> = [],
+    priv elements: u64 = 1,
+    // Metadata envelope and root element, then the row group envelope.
+    priv schema_bound: u64 = 80,
+    priv group_bound: u64 = 64,
+}
+
+priv fn plan_element(mut plan: WritePlan, name: str, cap: u64) fails { Writer.Error } {
+    if plan.elements >= MAX_SCHEMA_ELEMENTS { fail .SizeLimit }
+    plan.elements += 1
+    // Allow 64 bytes per element and three for the leaf's ColumnOrder.
+    plan.schema_bound = check_footer_budget(plan.schema_bound, 0, std.u64.saturating_add(67, name.len()), cap)?
+}
+
+priv fn plan_fields(
+    mut plan: WritePlan, fields: [Field], cap: u64, mut path: Vec<str>, mut steps: Vec<u64>,
+    levels: LevelSpec, codec: Option<CompressionCodec>, dictionary: Option<bool>,
+) fails { Writer.Error } {
+    if fields.is_empty() { fail .InvalidSchema { message: "Expected at least one field" } }
+    if path.len() >= MAX_SCHEMA_DEPTH || fields.len() > MAX_SCHEMA_ELEMENTS - plan.elements { fail .SizeLimit }
     let seen: std.BTreeSet<str> = std.BTreeSet.new()
-    for i in 0..schema.len() {
-        let f = schema[i]
-        if f.name.is_empty() {
-            fail .InvalidSchema { message: "column name must not be empty" }
+    let depth = path.len()
+    let index = steps.len()
+    for i in 0..fields.len() {
+        let field: view Field = fields[i]
+        if field.name.is_empty() { fail .InvalidSchema { message: "column name must not be empty" } }
+        plan_element(mut plan, field.name, cap)?
+        if !seen.insert(field.name.clone()) { fail .InvalidSchema { message: "duplicate column name '${field.name}'" } }
+        if field.column_type == .Null && !field.nullable {
+            fail .InvalidSchema { message: "A NULL field must be optional" }
         }
-        if !seen.insert(f.name.clone()) {
-            fail .InvalidSchema { message: "duplicate column name '${f.name}'" }
+        validate_column_type(field.column_type, field.name)?
+        if field.codec is .Some(c) { check_write_codec(c)? }
+        let compression = if field.codec.is_some() { field.codec } else { codec }
+        let dict = if field.dictionary.is_some() { field.dictionary } else { dictionary }
+        path.push(field.name.clone())
+        steps.push(i)
+        let child = levels
+        if field.nullable { child.definition += 1 }
+        let n = field.children.len()
+        if field.column_type.physical_type() is .Some(pt) {
+            if n != 0 { fail .InvalidSchema { message: "A scalar field cannot have children" } }
+            // Charge the complete path before copying it for this leaf. A
+            // large ancestor name can otherwise expand across many leaves.
+            plan.group_bound = check_footer_budget(plan.group_bound, 0, 128, MAX_FOOTER_BYTES)?
+            for name in path {
+                plan.group_bound = check_footer_budget(plan.group_bound, 0, 5 + name.len(), MAX_FOOTER_BYTES)?
+            }
+            encode_leaf_schema_element(mut plan.schema, field, pt)
+            let scalar = field.to_owned()
+            scalar.codec = compression
+            scalar.dictionary = dict
+            plan.leaves.push(WriteLeaf { field: move scalar, path: path.clone(), steps: steps.clone(), levels: child })
+        } else {
+            let list = field.column_type == .List
+            let map = field.column_type == .Map
+            if list && (n != 1 || field.children[0].name != "element") {
+                fail .InvalidSchema { message: "LIST requires one child named element" }
+            }
+            if map && (n != 2 || field.children[0].name != "key" || field.children[0].nullable ||
+                field.children[1].name != "value") {
+                fail .InvalidSchema { message: "MAP requires a non-nullable key followed by a value" }
+            }
+            let count = checked_u64_to_i32(n)?
+            encode_group_element(mut plan.schema, field.name, field.column_type, field.field_id,
+                if field.nullable { 1 } else { 0 }, if list || map { 1 } else { count })
+            if list || map {
+                let wrapper = if list { "list" } else { "key_value" }
+                plan_element(mut plan, wrapper, cap)?
+                encode_group_element(mut plan.schema, wrapper, .Struct, .None, 2, count)
+                path.push(move wrapper)
+                child.definition += 1
+                child.repetition += 1
+            }
+            plan_fields(mut plan, field.children, cap, mut path, mut steps, child, compression, dict)?
         }
-        validate_column_type(f.column_type, f.name)?
-        if f.codec is .Some(c) {
-            check_write_codec(c)?
-        }
+        path.truncate(depth)
+        steps.truncate(index)
     }
-    (schema_bound, rg_base)
+}
+
+// Compile once in schema order. All row groups share the same paths.
+priv fn write_plan(schema: [Field], footer_cap: u64) -> WritePlan fails { Writer.Error } {
+    let plan = WritePlan {}
+    let path: Vec<str> = []
+    let steps: Vec<u64> = []
+    encode_root_schema_element(mut plan.schema, checked_u64_to_i32(schema.len())?)
+    plan_fields(mut plan, schema, footer_cap, mut path, mut steps,
+        LevelSpec { definition: 0, repetition: 0 }, .None, .None)?
+    move plan
 }
 
 @inline
@@ -430,11 +496,12 @@ priv fn validate_utf8_binary(
 }
 
 priv fn validate_column_data(
-    field: Field,
+    leaf: WriteLeaf,
     col: Column,
     expected_rows: u64,
     mut dec_cache: Option<DecimalBounds>,
 ) fails { Writer.Error } {
+    let field: view Field = leaf.field
     let n: u64 = col.len()
     if n != expected_rows {
         fail .InvalidData {
@@ -447,7 +514,7 @@ priv fn validate_column_data(
                 message: "column '${field.name}': validity mask length ${mask.len()} != $n",
             }
         }
-        if !field.nullable {
+        if leaf.levels.definition == 0 {
             for i in 0..n {
                 if !mask[i] {
                     fail .InvalidData {
@@ -459,6 +526,7 @@ priv fn validate_column_data(
     }
     let name = field.name
     match field.column_type {
+        .List | .Map | .Struct => fail .InvalidSchema { message: "Expected a scalar leaf" },
         .Boolean => {
             if !(col.values is .Boolean) {
                 fail .InvalidData { message: "column '$name': expected Boolean values" }
@@ -476,7 +544,12 @@ priv fn validate_column_data(
             }
             validate_i32_range(xs, col.valid, -32768, 32767, name)?
         },
-        .Int32 | .Date => {
+        .Null | .Int32 | .Date => {
+            if field.column_type == .Null && n > 0 {
+                if col.valid is .None || (col.valid is .Some(mask) && mask.contains(true)) {
+                    fail .InvalidData { message: "column '$name': expected only null values" }
+                }
+            }
             if !(col.values is .Int32) {
                 fail .InvalidData { message: "column '$name': expected Int32 values" }
             }
@@ -580,6 +653,7 @@ priv fn validate_column_data(
 priv fn validate_row_group(
     schema: [Field],
     columns: [Column],
+    leaves: [WriteLeaf],
     mut dec_bounds: Vec<Option<DecimalBounds>>,
 ) -> u64 fails { Writer.Error } {
     if columns.len() != schema.len() {
@@ -592,9 +666,19 @@ priv fn validate_row_group(
         fail .SizeLimit
     }
     for i in 0..schema.len() {
-        let slot = std.mem.replace<Option<DecimalBounds>>(mut dec_bounds[i], .None)
-        defer { dec_bounds[i] = move slot }
-        validate_column_data(schema[i], columns[i], num_rows, mut slot)?
+        if schema[i].column_type.physical_type().is_none() {
+            validate_nested_column(schema[i], columns[i], num_rows)?
+        }
+    }
+    for i in 0..leaves.len() {
+        if leaves[i].steps.len() == 1 {
+            validate_column_data(leaves[i], columns[leaves[i].steps[0]], num_rows, mut dec_bounds[i])?
+        } else if num_rows == 0 {
+            // A one-shot empty file has no chunks. Check the physical
+            // child storage here since it will never reach the page writer.
+            let events = flatten_leaf(schema, columns, leaves[i])?
+            validate_column_data(leaves[i], events.column, 0, mut dec_bounds[i])?
+        }
     }
     num_rows
 }

@@ -118,42 +118,104 @@ priv fn parquet_temporal_storage(col: Column, unit: TemporalUnit) -> (parquet.Co
     (kind, .Int64(move ticks))
 }
 
+priv fn parquet_scalar(col: Column) -> (parquet.Field, parquet.Column) fails { Error } {
+    let (column_type, values): (parquet.ColumnType, parquet.Column.Values) = match col.ty {
+        .Bool => (.Boolean, .Boolean(col.values.map { v => v is .Bool(b) && b })),
+        .TinyInt | .SmallInt | .Integer => {
+            // check_table has checked each non-null cell against the SQL width.
+            let kind: parquet.ColumnType = if col.ty == .TinyInt { .Int8 }
+                else if col.ty == .SmallInt { .Int16 } else { .Int32 }
+            (kind, .Int32(col.values.map { v => if v is .Int(n) { n.to_i32() } else { 0i32 } }))
+        },
+        .Int => (.Int64, .Int64(col.values.map { v => if v is .Int(n) { n } else { 0 } })),
+        .UTinyInt | .USmallInt | .UInteger => {
+            let kind: parquet.ColumnType = if col.ty == .UTinyInt { .Uint8 }
+                else if col.ty == .USmallInt { .Uint16 } else { .Uint32 }
+            (kind, .Uint32(col.values.map { v => if v is .Int(n) { n.to_u32() } else { 0u32 } }))
+        },
+        .UBigInt => (.Uint64, .Uint64(col.values.map { v => if v is .UInt(n) { n } else { 0u64 } })),
+        // DuckDB writes both 128-bit integer types as Parquet DOUBLE.
+        // Project VARCHAR explicitly to retain every decimal digit.
+        .HugeInt => (.Double, .Double(col.values.map { v => if v is .HugeInt(n) { n.to_f64() } else { 0.0 } })),
+        .UHugeInt => (.Double, .Double(col.values.map { v => if v is .UHugeInt(n) { n.to_f64() } else { 0.0 } })),
+        .Float => (.Float, .Float(col.values.map { v => if v is .Real(x) { x.to_f32() } else { 0.0f32 } })),
+        .Real => (.Double, .Double(col.values.map { v => if v is .Real(x) { x } else { 0.0 } })),
+        .Decimal(scale) => parquet_decimal_storage(col, scale),
+        .Temporal(unit) => parquet_temporal_storage(col, unit)?,
+        .Blob => (.Binary, .Binary(col.values.map { v => if v is .Blob(data) { data.clone() } else { [] } })),
+        .Interval => fail .Unsupported("Cannot export INTERVAL to Parquet. Use Arrow to retain signed fields and microseconds."),
+        .NoCaseText => fail .Unsupported("Parquet export cannot preserve COLLATE NOCASE"),
+        .List | .Struct | .Map => fail .Invalid("Expected a scalar Parquet leaf"),
+        .Null => (.Null, .Int32(col.values.map { _ => 0i32 })),
+        .Text => (.String, .String(col.values.map { v => if v is .Text(s) { s.clone() } else { "" } })),
+    }
+    let valid = col.values.map { v => !(v is .Null) }
+    let field = parquet.Field { name: col.name.clone(), column_type, nullable: true }
+    (move field, parquet.Column { values: move values, valid: .Some(move valid) })
+}
+
+priv fn parquet_offsets(bytes: [u8]) -> Vec<u64> {
+    // NestedBuffers stores one little-endian Arrow offset per boundary.
+    // The validated batch limit bounds every child count below 2^31.
+    let offsets: Vec<u64> = Vec.with_capacity(bytes.len() / 4)
+    for i in 0..bytes.len() / 4 { offsets.push(std.bytes.load_u32_le(bytes, i * 4).to_u64()) }
+    move offsets
+}
+
+priv fn finish_parquet_field(mut nodes: [NestedBuffers], index: u64, in_key: bool)
+    -> (parquet.Field, parquet.Column) fails { Error } {
+    let node = std.mem.replace(mut nodes[index], NestedBuffers {})
+    if node.shape is .Leaf {
+        // A conversion to DOUBLE can collapse distinct MAP keys, even
+        // when the wide integer is inside another container in the key.
+        if in_key && node.column.ty is .HugeInt | .UHugeInt {
+            fail .Unsupported("Parquet DOUBLE cannot preserve 128-bit integer MAP keys")
+        }
+        return parquet_scalar(node.column)?
+    }
+    let nulls = node.nulls.finish()
+    let valid: Vec<bool> = Vec.with_capacity(nulls.len())
+    for i in 0..nulls.len() { valid.push(nulls.is_valid(i)) }
+    let children: Vec<parquet.Field> = []
+    let (column_type, values): (parquet.ColumnType, parquet.Column.Values) = if node.shape is .List {
+        let (child, elements) = finish_parquet_field(mut nodes, node.children[0], in_key)?
+        children.push(move child)
+        (.List, .List { offsets: parquet_offsets(node.offsets), elements: Box.new(move elements) })
+    } else if node.shape is .Map {
+        let (key, keys) = finish_parquet_field(mut nodes, node.children[0], true)?
+        let (item, items) = finish_parquet_field(mut nodes, node.children[1], in_key)?
+        key.nullable = false
+        if keys.valid is .Some(mask) && mask.contains(false) { fail .Invalid("MAP keys cannot be NULL") }
+        keys.valid = .None
+        children.push(move key)
+        children.push(move item)
+        (.Map, .Map { offsets: parquet_offsets(node.offsets), keys: Box.new(move keys), values: Box.new(move items) })
+    } else {
+        let fields: Vec<parquet.Column> = []
+        for child in node.children {
+            let (field, column) = finish_parquet_field(mut nodes, child, in_key)?
+            children.push(move field)
+            fields.push(move column)
+        }
+        (.Struct, .Struct(move fields))
+    }
+    let field = parquet.Field { name: move node.column.name, column_type, nullable: true, children: move children }
+    (move field, parquet.Column { values: move values, valid: .Some(move valid) })
+}
+
 priv fn encode_parquet(batch: Batch) -> Vec<u8> fails { Error } {
+    let padding = MAX_MATERIALIZED_BYTES - check_table(batch)?
     let fields: Vec<parquet.Field> = []
     let columns: Vec<parquet.Column> = []
     for col in batch.columns {
-        let (column_type, values): (parquet.ColumnType, parquet.Column.Values) = match col.ty {
-            .Bool => (.Boolean, .Boolean(col.values.map { v => v is .Bool(b) && b })),
-            .TinyInt | .SmallInt | .Integer => {
-                // check_table has checked each non-null cell against the SQL width.
-                let kind: parquet.ColumnType = if col.ty == .TinyInt { .Int8 }
-                    else if col.ty == .SmallInt { .Int16 } else { .Int32 }
-                (kind, .Int32(col.values.map { v => if v is .Int(n) { n.to_i32() } else { 0i32 } }))
-            },
-            .Int => (.Int64, .Int64(col.values.map { v => if v is .Int(n) { n } else { 0 } })),
-            .UTinyInt | .USmallInt | .UInteger => {
-                let kind: parquet.ColumnType = if col.ty == .UTinyInt { .Uint8 }
-                    else if col.ty == .USmallInt { .Uint16 } else { .Uint32 }
-                (kind, .Uint32(col.values.map { v => if v is .Int(n) { n.to_u32() } else { 0u32 } }))
-            },
-            .UBigInt => (.Uint64, .Uint64(col.values.map { v => if v is .UInt(n) { n } else { 0u64 } })),
-            // DuckDB writes both 128-bit integer types as Parquet DOUBLE.
-            // Project VARCHAR explicitly to retain every decimal digit.
-            .HugeInt => (.Double, .Double(col.values.map { v => if v is .HugeInt(n) { n.to_f64() } else { 0.0 } })),
-            .UHugeInt => (.Double, .Double(col.values.map { v => if v is .UHugeInt(n) { n.to_f64() } else { 0.0 } })),
-            .Float => (.Float, .Float(col.values.map { v => if v is .Real(x) { x.to_f32() } else { 0.0f32 } })),
-            .Real => (.Double, .Double(col.values.map { v => if v is .Real(x) { x } else { 0.0 } })),
-            .Decimal(scale) => parquet_decimal_storage(col, scale),
-            .Temporal(unit) => parquet_temporal_storage(col, unit)?,
-            .Blob => (.Binary, .Binary(col.values.map { v => if v is .Blob(data) { data.clone() } else { [] } })),
-            .Interval => fail .Unsupported("Cannot export INTERVAL to Parquet. Use Arrow to retain signed fields and microseconds."),
-            .NoCaseText => fail .Unsupported("Parquet export cannot preserve COLLATE NOCASE"),
-            .List | .Struct | .Map => fail .Unsupported("Cannot export nested columns to Parquet. Use Arrow to retain nested values."),
-            .Text | .Null => (.String, .String(col.values.map { v => if v is .Text(s) { s.clone() } else { "" } })),
-        }
-        let valid = col.values.map { v => !(v is .Null) }
-        fields.push(parquet.Field { name: col.name.clone(), column_type, nullable: true })
-        columns.push(parquet.Column { values: move values, valid: .Some(move valid) })
+        let (field, column) = if col.ty is .List | .Struct | .Map {
+            let nodes: Vec<NestedBuffers> = []
+            let root = nested_buffers(mut nodes, col.name, col.ty, col.precision, false)
+            for value in col.values { append_nested(mut nodes, root, value, mut padding)? }
+            finish_parquet_field(mut nodes, root, false)?
+        } else { parquet_scalar(col)? }
+        fields.push(move field)
+        columns.push(move column)
     }
     parquet.encode(fields, columns) catch { e => fail .Invalid("Parquet export failed: $e") }
 }
@@ -206,7 +268,7 @@ priv fn copy_to(db: Database, mut p: Parser, params: [Value]) -> Batch needs { s
         check_duckdb_export(relation, name)?
     }
     let batch = run_query(db, mut p, id, params)?
-    if format != .Duckdb { let _ = check_table(batch)? }
+    if format is .Csv | .Arrow { let _ = check_table(batch)? }
     let bytes = match format {
         .Csv => encode_csv(batch)?,
         .Parquet => encode_parquet(batch)?,

@@ -1,0 +1,52 @@
+namespace parquet
+
+test "V1 page splits preserve repeated rows and count null and empty list markers" {
+    let fields: Vec<Field> = [
+        Field { name: "xs", column_type: .List, nullable: true, children: [
+            Field { name: "element", column_type: .Int32, nullable: true },
+        ] },
+    ]
+    let values: Vec<i32> = []
+    let valid: Vec<bool> = []
+    for i in 0..18 {
+        values.push((i % 2).to_i32())
+        valid.push(i != 6)
+    }
+    let elements = Column { values: .Int32(move values), valid: .Some(move valid) }
+    let columns: Vec<Column> = [Column {
+        values: .List { offsets: [0,0,0,0,0,0,0,0,0,18], elements: Box.new(move elements) },
+        valid: .Some([false,true,false,true,false,true,false,true,true]),
+    }]
+    // The first page holds eight markers. The ninth row alone spans
+    // multiple pages even with one-bit dictionary codes.
+    for codec in all_write_codecs() {
+        for dictionary in [false, true] {
+            let file = encode(fields, columns, Writer.Options { codec, dictionary, max_page_bytes: 17, page_crc: true })?
+            let meta = read_metadata_slice(file)?
+            assert meta.num_rows == 9
+            let .Some(cm) = meta.row_groups[0].columns[0].meta_data else { fail Error.InvalidThrift }
+            assert cm.path_in_schema == ["xs", "list", "element"] && cm.num_values == 26
+            let .Some(stats) = cm.statistics else { fail Error.InvalidThrift }
+            assert stats.null_count == .Some(9) && cm.dictionary_page_offset.is_some() == dictionary
+            verify_chunk_crcs(file, cm)?
+            let (start, len) = column_chunk_span(cm, file.len())?
+            let pos = cm.data_page_offset.to_u64()
+            let pages: u64 = 0
+            let events: u64 = 0
+            while pos < start + len {
+                let (hdr, body) = parse_page_header(file, pos)?
+                let .Some(data) = hdr.data_v1 else { fail Error.InvalidPage }
+                assert hdr.uncompressed_page_size <= 17
+                if pages == 0 {
+                    let .Some(page_stats) = read_data_page_stats(file, pos, body)? else { fail Error.InvalidPage }
+                    assert data.num_values == 8 && data.encoding == .Plain && page_stats.null_count == .Some(8)
+                }
+                events += data.num_values.to_u64()
+                pages += 1
+                pos = body + hdr.compressed_page_size.to_u64()
+            }
+            assert pages >= 4 && events == 26
+            assert read_projected_slice(file, meta, 0, [.Field(0)])? == columns
+        }
+    }
+}

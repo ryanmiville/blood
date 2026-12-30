@@ -6,7 +6,7 @@ priv struct WriteScratch {
     priv raw_page: Vec<u8>,
     priv comp_page: Vec<u8>,
     priv header_buf: Vec<u8>,
-    priv def_buf: Vec<u8>,
+    priv level_buf: Vec<u8>,
     priv codes: Vec<u32>,
     priv snappy: Option<snappy.CompressScratch>,
     priv deflate: Option<std.compress.deflate.CompressScratch>,
@@ -18,7 +18,7 @@ priv fn write_scratch_new() -> WriteScratch {
         raw_page: [],
         comp_page: [],
         header_buf: [],
-        def_buf: [],
+        level_buf: [],
         codes: [],
         snappy: .None,
         deflate: .None,
@@ -176,8 +176,8 @@ priv fn push_unique_encoding(mut encodings: Vec<Encoding>, enc: Encoding) {
 }
 
 @inline
-priv fn def_level_budget(nullable: bool, rows: u64) -> u64 {
-    if !nullable { 0 } else { 4 + rle_hybrid_bound(rows, 1) }
+priv fn level_budget(width: u8, events: u64) -> u64 {
+    if width == 0 { 0 } else { 4 + rle_hybrid_bound(events, width) }
 }
 
 @inline
@@ -186,10 +186,12 @@ priv fn dict_values_budget(non_null: u64, bit_width: u8) -> u64 {
 }
 
 /// Choose `(page_end, non_null)` for the next data page starting at `start` (`start < num_rows`).
-/// Always advances by at least 1 row and uses provable hybrid-RLE upper bounds.
+/// Advances by at least one event. A repeated row may continue onto the
+/// next V1 page, retaining the first event's original repetition level.
 priv fn next_page_end(
     col: Column,
-    nullable: bool,
+    rep_width: u8,
+    def_width: u8,
     fixed_len: Option<i32>,
     dict_bw: Option<u8>,
     start: u64,
@@ -226,7 +228,9 @@ priv fn next_page_end(
                 next_plain
             },
         }
-        let est: u64 = std.u64.saturating_add(val_bytes, def_level_budget(nullable, end - start + 1))
+        let events = end - start + 1
+        let levels = level_budget(rep_width, events) + level_budget(def_width, events)
+        let est = std.u64.saturating_add(val_bytes, levels)
         if end > start && est > target_bytes {
             break
         }
@@ -247,7 +251,7 @@ priv fn encode_plain_values(
     mut out: Vec<u8>,
 ) fails { Writer.Error } {
     match col.values {
-        .List | .Map | .Struct => fail .InvalidData { message: "Nested columns cannot be written" },
+        .List | .Map | .Struct => fail .InvalidData { message: "Expected a scalar leaf" },
         .Boolean(xs) => encode_plain_bools(xs, col.valid, start, end, mut out),
         .Int32(xs) => {
             for i in start..end {
@@ -322,23 +326,31 @@ priv fn build_column_dict(
     }
 }
 
-/// Encode and append one column chunk to `out`, advancing `file_offset`.
-/// Leaves `path_in_schema` empty on the returned metadata; `encode_file_metadata` writes
-/// `fields[i].name` directly so long column names are not cloned per row group.
+/// Encode one physical leaf. For nested leaves `num_rows` counts level events,
+/// including empty collections and null ancestors. Footer serialization uses
+/// `leaf.path` directly so long names are not cloned per row group.
 priv fn write_column_chunk(
-    field: Field,
+    leaf: WriteLeaf,
     col: Column,
     num_rows: u64,
+    repetitions: [u32],
+    definitions: [u32],
     options: Writer.Options,
     page_cap: u64,
     mut file_offset: u64,
     mut sc: WriteScratch,
     mut out: Vec<u8>,
 ) -> ColumnChunk fails { Writer.Error } {
-    let pt: PhysicalType = field.column_type.physical_type()
-    let codec: CompressionCodec = field.codec ?? options.codec
-    let use_dict: bool = (field.dictionary ?? options.dictionary) && pt != .Boolean && num_rows > 0
-    let fixed_len: Option<i32> = column_type_fixed_len(field.column_type)
+    let pt = leaf.field.column_type.physical_type() ?? fail .InvalidSchema { message: "Expected a scalar leaf" }
+    let nested = leaf.steps.len() > 1
+    if nested && (repetitions.len() != num_rows || definitions.len() != num_rows) {
+        fail .InvalidData { message: "Level count does not match leaf event count" }
+    }
+    let rep_width = bit_width_for_max(leaf.levels.repetition.to_u32())
+    let def_width = bit_width_for_max(leaf.levels.definition.to_u32())
+    let codec: CompressionCodec = leaf.field.codec ?? options.codec
+    let use_dict: bool = (leaf.field.dictionary ?? options.dictionary) && pt != .Boolean && num_rows > 0
+    let fixed_len: Option<i32> = column_type_fixed_len(leaf.field.column_type)
     let target_bytes: u64 = std.num.min(options.max_page_bytes, codec_raw_cap(codec, page_cap))
     let encodings: Vec<Encoding> = []
     let total_uncomp: u64 = 0
@@ -347,7 +359,7 @@ priv fn write_column_chunk(
     let dict_bw: Option<u8> = .None
 
     let chunk_stats: Option<Statistics> = if options.statistics {
-        .Some(compute_column_stats(field.column_type, col, 0, num_rows, options.max_statistics_bytes))
+        .Some(compute_column_stats(leaf.field.column_type, col, 0, num_rows, options.max_statistics_bytes))
     } else {
         .None
     }
@@ -391,10 +403,13 @@ priv fn write_column_chunk(
     let row: u64 = 0
     let code_pos: u64 = 0
     while row < num_rows {
-        let (page_end, page_nn) = next_page_end(col, field.nullable, fixed_len, dict_bw, row, num_rows, target_bytes)
+        let (page_end, page_nn) = next_page_end(col, rep_width, def_width, fixed_len, dict_bw, row, num_rows, target_bytes)
         sc.raw_page.clear()
-        if field.nullable {
-            encode_def_levels_v1(col.valid, row, page_end, mut sc.def_buf, mut sc.raw_page)?
+        if nested {
+            encode_levels_v1(repetitions[row..page_end], rep_width, mut sc.level_buf, mut sc.raw_page)?
+            encode_levels_v1(definitions[row..page_end], def_width, mut sc.level_buf, mut sc.raw_page)?
+        } else if def_width > 0 {
+            encode_def_levels_v1(col.valid, row, page_end, mut sc.level_buf, mut sc.raw_page)?
         }
         let page_enc: Encoding = match dict_bw {
             .Some(bw) if page_nn > 0 => {
@@ -410,7 +425,7 @@ priv fn write_column_chunk(
         }
         let is_whole: bool = row == 0 && page_end == num_rows
         let sub_stats: Option<Statistics> = if options.statistics && !is_whole {
-            .Some(compute_column_stats(field.column_type, col, row, page_end, options.max_statistics_bytes))
+            .Some(compute_column_stats(leaf.field.column_type, col, row, page_end, options.max_statistics_bytes))
         } else {
             .None
         }

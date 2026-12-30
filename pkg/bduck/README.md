@@ -46,7 +46,7 @@ COPY (SELECT * FROM orders ORDER BY id) TO 'orders.arrow' (FORMAT ARROW);
 ```
 
 * CSV input expects a header. Inference examines all records. Use `all_varchar = true` to preserve leading zeros before casting. Plain empty fields are NULL and quoted empty fields are empty strings.
-* [Parquet](../parquet/README.md) reads top-level scalars, LIST, STRUCT and MAP fields. A selected nested field reads all its children for each requested row group. NULL containers, empty lists, NULL elements and absent structs remain distinct. Use `parquet.find_field` for field indices passed to `Batch.read_parquet_with` and `bduck.remote.File.read`. A selected MAP requires both key and value fields. The writer accepts flat columns. The engine reads the footer, filters row groups using available scalar statistics and requests the column chunks it needs. A count from metadata can succeed without inspecting data pages. Unannotated `BYTE_ARRAY` columns read as `BLOB`. Use `read_parquet(?, binary_as_string=true)` to read them as UTF-8 text. The decoder validates strings as it reads them. Explicit annotations such as BSON keep their original interpretation.
+* [Parquet](../parquet/README.md) reads top-level scalars, LIST, STRUCT and MAP fields. A selected nested field reads all its children for each requested row group. NULL containers, empty lists, NULL elements and absent structs remain distinct. Use `parquet.find_field` for field indices passed to `Batch.read_parquet_with` and `bduck.remote.File.read`. A selected MAP requires both key and value fields. The writer accepts flat and nested columns. Untyped NULL leaves retain the Parquet `UNKNOWN` annotation. The engine reads the footer, filters row groups using available scalar statistics and requests the column chunks it needs. A count from metadata can succeed without inspecting data pages. Unannotated `BYTE_ARRAY` columns read as `BLOB`. Use `read_parquet(?, binary_as_string=true)` to read them as UTF-8 text. The decoder validates strings as it reads them. Explicit annotations such as BSON keep their original interpretation.
 * Use `db.query_params("CREATE TEMP VIEW sales AS SELECT * FROM read_parquet(?)", [.Text(path)])?` to name a local file for this session. Queries reopen it through the caller's filesystem. Keep the file stable during reads. If its identity or metadata changes, use `DROP VIEW sales` and create the view again. Create and drop views outside transactions. Checkpoints and exports of the database omit them.
 * `read_arrow` accepts Arrow IPC files and streams. Use `Database.register` for an Arrow record batch or `register_ipc` for bytes. Both can replace an unconstrained table. `Batch.to_arrow` returns a record batch.
 * `BLOB` uses `Value.Blob(Vec<u8>)` and compares bytes in unsigned lexicographic order. Native storage and Arrow export use `Binary`. Arrow input also accepts `LargeBinary`. Parquet export uses unannotated `BYTE_ARRAY`. Older native readers reject tables containing binary fields. DuckDB checkpoints and WALs preserve arbitrary bytes. Only VARCHAR values require valid UTF-8.
@@ -101,7 +101,7 @@ let point = bduck.ListValue.new(pair, [.Int(4), .Int(5)])?
 let result = db.query_params("SELECT ?[2]", [.List(move point)])?
 ```
 
-Native tables retain list types and dimensions through checkpoint and reopen. Arrow exports use List and FixedSizeList. Imports also accept LargeList. Nested tables decode Arrow buffers during validation and read. Flat tables keep their existing layout. Native list defaults use a checked, single-cell Arrow stream capped at 64 MiB. Older readers reject tables with nested fields. Nested columns cannot be exported to Parquet or DuckDB checkpoints.
+Native tables retain list types and dimensions through checkpoint and reopen. Arrow exports use List and FixedSizeList. Imports also accept LargeList. Nested tables decode Arrow buffers during validation and read. Flat tables keep their existing layout. Native list defaults use a checked, single-cell Arrow stream capped at 64 MiB. Older readers reject tables with nested fields. Parquet export stores LIST and ARRAY as standard variable-length LIST. Array lengths in the schema are lost. DuckDB checkpoint export requires scalar columns.
 
 ## Named structs
 
@@ -121,7 +121,7 @@ Use `destination.*` to project the fields, or select a table alias to return the
 
 A text cast can use field names or positions. For example, `CAST('{id:7, stops:[2,4]}' AS STRUCT(id INTEGER, stops INTEGER[]))` and `CAST('(7,[2,4])' AS STRUCT(id INTEGER, stops INTEGER[]))` return the same value. Text keys must match the declared spelling. Missing fields become NULL. With `TRY_CAST`, a failed child conversion becomes NULL and valid siblings are kept. A malformed outer container makes the whole result NULL.
 
-Native databases and Arrow preserve named fields, nested lists, decimal precision and NULL values. Parquet and DuckDB checkpoint export do not yet support nested columns.
+Native databases and Arrow preserve named fields, nested lists, decimal precision and NULL values. Parquet export stores the field names in order and preserves the parent validity mask independently of the child values.
 
 ## Maps
 
@@ -137,7 +137,7 @@ FROM settings;
 
 The query returns `west`, `true`, `[NULL]` and `[]`. Bracket lookup and `map_extract_value` return NULL for both a missing key and an entry with a NULL value. `map_extract` and `element_at` distinguish the cases by returning a list.
 
-Use `MapType.new` and `MapValue.new` to bind a typed map, including one with no entries. Native storage and Arrow preserve entry order, key and value types, and the difference between a NULL map and an empty map. Parquet input requires key and value fields. Parquet and DuckDB checkpoint export do not support MAP columns.
+Use `MapType.new` and `MapValue.new` to bind a typed map, including one with no entries. Native storage and Arrow preserve entry order, key and value types, and the difference between a NULL map and an empty map. Parquet input and output require key and value fields. Export rejects keys containing 128-bit integers because converting them to `DOUBLE` could make distinct keys equal. DuckDB checkpoint export does not support MAP columns.
 
 ## Opening databases
 

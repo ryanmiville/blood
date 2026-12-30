@@ -1,0 +1,204 @@
+namespace parquet
+
+// One slot per level event, including null ancestors and empty collections.
+priv struct LeafEvents {
+    priv column: Column,
+    priv repetitions: Vec<u32>,
+    priv definitions: Vec<u32>,
+}
+
+priv fn validate_nested_column(field: Field, col: Column, rows: u64) fails { Writer.Error } {
+    validate_nested_slots(field, col, rows, [])?
+}
+
+// A STRUCT child still has a slot where its parent is absent. A repeated
+// child has no such slots, so the inherited mask ends at each offset vector.
+priv fn validate_nested_slots(field: Field, col: Column, rows: u64, parents: [bool]) fails { Writer.Error } {
+    if rows > MAX_RG_ROWS { fail .SizeLimit }
+    if col.valid is .Some(mask) {
+        if mask.len() != rows { fail .InvalidData { message: "Invalid validity length for '${field.name}'" } }
+        if !field.nullable {
+            for i in 0..rows {
+                if !mask[i] && (parents.is_empty() || parents[i]) {
+                    fail .InvalidData { message: "Null in required field '${field.name}' at row $i" }
+                }
+            }
+        }
+    }
+    match field.column_type {
+        .Struct => {
+            let .Struct(children) = col.values else { fail .InvalidData { message: "Expected STRUCT '${field.name}'" } }
+            if children.len() != field.children.len() { fail .InvalidData { message: "Wrong number of STRUCT children" } }
+            let visible: Vec<bool> = []
+            if col.valid is .Some(mask) {
+                visible = Vec.with_capacity(rows)
+                for i in 0..rows { visible.push(mask[i] && (parents.is_empty() || parents[i])) }
+            }
+            let active = if visible.is_empty() { parents } else { visible.view_of() }
+            for i in 0..children.len() {
+                validate_nested_slots(field.children[i], children[i], rows, active)?
+            }
+        }
+        .List => {
+            let .List { offsets, elements } = col.values else { fail .InvalidData { message: "Expected LIST '${field.name}'" } }
+            if elements.is_empty() { fail .InvalidData { message: "Missing LIST child" } }
+            let count = repeated_count(offsets, rows, col.valid, parents)?
+            validate_nested_column(field.children[0], elements.view(), count)?
+        }
+        .Map => {
+            let .Map { offsets, keys, values } = col.values else { fail .InvalidData { message: "Expected MAP '${field.name}'" } }
+            if keys.is_empty() || values.is_empty() { fail .InvalidData { message: "Missing MAP child" } }
+            let count = repeated_count(offsets, rows, col.valid, parents)?
+            validate_nested_column(field.children[0], keys.view(), count)?
+            validate_nested_column(field.children[1], values.view(), count)?
+        }
+        _ => {
+            if col.values is .List | .Map | .Struct || col.len() != rows {
+                fail .InvalidData { message: "Expected $rows scalar values for '${field.name}'" }
+            }
+            // The ordinary scalar validator checks the flattened payload,
+            // where placeholders hidden by an absent parent are masked.
+        }
+    }
+}
+
+priv fn repeated_count(offsets: [u64], rows: u64, valid: Option<Vec<bool>>, parents: [bool])
+    -> u64 fails { Writer.Error } {
+    if offsets.len() != rows + 1 || offsets[0] != 0 { fail .InvalidData { message: "Invalid repeated offsets" } }
+    for i in 0..rows {
+        if offsets[i] > offsets[i + 1] { fail .InvalidData { message: "Decreasing repeated offsets" } }
+        if offsets[i] != offsets[i + 1] && (!row_is_valid(valid, i) || (!parents.is_empty() && !parents[i])) {
+            fail .InvalidData { message: "Null collection at row $i has child values" }
+        }
+    }
+    offsets[rows]
+}
+
+// MAX_RG_ROWS bounds both source indices and event counts. The unused
+// index marks an event without a physical value.
+priv struct LeafSlots {
+    priv indices: Vec<u32> = [],
+    priv repetitions: Vec<u32> = [],
+    priv definitions: Vec<u32> = [],
+}
+
+priv fn LeafSlots.emit(mut slots: LeafSlots, rep: u64, def: u64, index: u32 = std.u32.MAX) fails { Writer.Error } {
+    if slots.indices.len() >= MAX_RG_ROWS { fail .SizeLimit }
+    slots.indices.push(index)
+    slots.repetitions.push(rep.to_u32())
+    slots.definitions.push(def.to_u32())
+}
+
+// The first element inherits the repetition of the enclosing row. Later
+// elements restart at this collection's own repetition depth.
+priv fn emit_leaf_row(field: Field, col: Column, steps: [u64], row: u64, rep: u64, levels: LevelSpec,
+    mut slots: LeafSlots) fails { Writer.Error } {
+    if !row_is_valid(col.valid, row) {
+        slots.emit(rep, levels.definition)?
+        return
+    }
+    let next = levels
+    if field.nullable { next.definition += 1 }
+    if steps.is_empty() {
+        slots.emit(rep, next.definition, row.to_u32())?
+        return
+    }
+    let i = steps[0]
+    let rest = steps[1..steps.len()]
+    match col.values {
+        .Struct(children) => emit_leaf_row(field.children[i], children[i], rest, row, rep, next, mut slots)?
+        .List { offsets, elements } => {
+            emit_repeated(field.children[i], elements.view(), rest, offsets, row, rep, next, mut slots)?
+        }
+        .Map { offsets, keys, values } => {
+            let child = if i == 0 { keys.view() } else { values.view() }
+            emit_repeated(field.children[i], child, rest, offsets, row, rep, next, mut slots)?
+        }
+        _ => fail .InvalidData { message: "Expected a nested Parquet column" }
+    }
+}
+
+priv fn emit_repeated(field: Field, col: Column, steps: [u64], offsets: [u64], row: u64, rep: u64,
+    levels: LevelSpec, mut slots: LeafSlots) fails { Writer.Error } {
+    let start = offsets[row]
+    let end = offsets[row + 1]
+    if start == end {
+        slots.emit(rep, levels.definition)?
+        return
+    }
+    let next = LevelSpec { definition: levels.definition + 1, repetition: levels.repetition + 1 }
+    for i in start..end {
+        let repetition = if i == start { rep } else { next.repetition }
+        emit_leaf_row(field, col, steps, i, repetition, next, mut slots)?
+    }
+}
+
+priv fn gather_slots<T: std.Clone>(xs: [T], indices: [u32], pad: T) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(indices.len())
+    for i in indices {
+        if i == std.u32.MAX { out.push(pad.clone()) }
+        else { out.push(xs[i.to_u64()].clone()) }
+    }
+    out
+}
+
+priv fn gather_leaf(col: Column, steps: [u64], indices: [u32]) -> Column.Values fails { Writer.Error } {
+    if !steps.is_empty() {
+        let i = steps[0]
+        let rest = steps[1..steps.len()]
+        match col.values {
+            .Struct(children) => return gather_leaf(children[i], rest, indices)?
+            .List { elements, .. } => return gather_leaf(elements.view(), rest, indices)?
+            .Map { keys, values, .. } => {
+                if i == 0 { return gather_leaf(keys.view(), rest, indices)? }
+                return gather_leaf(values.view(), rest, indices)?
+            }
+            _ => fail .InvalidData { message: "Expected a nested Parquet column" }
+        }
+    }
+    match col.values {
+        .Boolean(xs) => .Boolean(gather_slots(xs, indices, false)),
+        .Int32(xs) => .Int32(gather_slots(xs, indices, 0i32)),
+        .Int64(xs) => .Int64(gather_slots(xs, indices, 0i64)),
+        .Uint32(xs) => .Uint32(gather_slots(xs, indices, 0u32)),
+        .Uint64(xs) => .Uint64(gather_slots(xs, indices, 0u64)),
+        .Float(xs) => .Float(gather_slots(xs, indices, 0.0f32)),
+        .Double(xs) => .Double(gather_slots(xs, indices, 0.0f64)),
+        .String(xs) => {
+            for i in indices {
+                if i != std.u32.MAX && xs[i.to_u64()].len() > MAX_PAGE_BYTES { fail .SizeLimit }
+            }
+            .String(gather_slots(xs, indices, ""))
+        }
+        .Binary(xs) => {
+            for i in indices {
+                if i != std.u32.MAX && xs[i.to_u64()].len() > MAX_PAGE_BYTES { fail .SizeLimit }
+            }
+            .Binary(gather_slots(xs, indices, []))
+        }
+        .Struct | .List | .Map => fail .InvalidData { message: "Expected a scalar Parquet leaf" }
+    }
+}
+
+// Both schema paths and column shapes have been validated before this pass.
+priv fn flatten_leaf(schema: [Field], columns: [Column], leaf: WriteLeaf) -> LeafEvents fails { Writer.Error } {
+    let root = leaf.steps[0]
+    let steps = leaf.steps.view_of()[1..leaf.steps.len()]
+    let slots = LeafSlots {}
+    let start = LevelSpec { definition: 0, repetition: 0 }
+    for row in 0..columns[root].len() {
+        emit_leaf_row(schema[root], columns[root], steps, row, 0, start, mut slots)?
+    }
+    let valid: Vec<bool> = Vec.with_capacity(slots.indices.len())
+    for i in 0..slots.indices.len() {
+        let present = slots.indices[i] != std.u32.MAX
+        if present != (slots.definitions[i].to_u64() == leaf.levels.definition) ||
+            slots.repetitions[i].to_u64() > leaf.levels.repetition {
+            fail .InvalidData { message: "Invalid nested leaf levels" }
+        }
+        valid.push(present)
+    }
+    let values = gather_leaf(columns[root], steps, slots.indices)?
+    let column = Column { values: move values, valid: .Some(move valid) }
+    LeafEvents { column: move column, repetitions: move slots.repetitions, definitions: move slots.definitions }
+}

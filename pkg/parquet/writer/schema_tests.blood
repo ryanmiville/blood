@@ -1,0 +1,70 @@
+namespace parquet
+
+test "UNKNOWN fields cannot contain a present value" {
+    let field = Field { name: "n", column_type: .Null }
+    assert (try Writer.new([field.clone()])) is .Err(.InvalidSchema)
+    field.nullable = true
+    let data = Column { values: .Int32([0, 0]) }
+    assert (try encode([field.clone()], [data.clone()])) is .Err(.InvalidData)
+    data.valid = .Some([false, true])
+    assert (try encode([field.clone()], [data.clone()])) is .Err(.InvalidData)
+    data.valid = .Some([false, false])
+    let file = encode([field], [data])?
+    let meta = read_metadata_slice(file)?
+    assert meta.schema[1].is_null_type()
+    assert meta.schema[1].converted_type.is_none()
+}
+
+test "writer plans canonical MAP and LIST paths and keeps scalar positions after groups" {
+    let fields: Vec<Field> = [
+        Field { name: "m", column_type: .Map, nullable: true, field_id: .Some(10), codec: .Some(.Snappy), children: [
+            Field { name: "key", column_type: .String },
+            Field { name: "value", column_type: .List, nullable: true, children: [
+                Field { name: "element", column_type: .Struct, field_id: .Some(11), children: [
+                    Field { name: "a", column_type: .Int32, nullable: true, codec: .Some(.Uncompressed) },
+                ] },
+            ] },
+        ] },
+        Field { name: "id", column_type: .Int64 },
+    ]
+    let w = Writer.new(fields)?
+    assert w.plan.elements == 9 && w.plan.leaves.len() == 3
+    assert w.plan.leaves[0].path == ["m", "key_value", "key"]
+    assert w.plan.leaves[0].field.codec == .Some(.Snappy)
+    assert w.plan.leaves[0].levels.definition == 2 && w.plan.leaves[0].levels.repetition == 1
+    assert w.plan.leaves[1].path == ["m", "key_value", "value", "list", "element", "a"]
+    assert w.plan.leaves[1].steps == [0, 1, 0, 0]
+    assert w.plan.leaves[1].field.codec == .Some(.Uncompressed)
+    assert w.plan.leaves[1].levels.definition == 5 && w.plan.leaves[1].levels.repetition == 2
+    assert w.plan.leaves[2].steps == [1] && w.plan.leaves[2].path == ["id"]
+    let bytes: Vec<u8> = []
+    w.finish(mut bytes)?
+    let meta = read_metadata_slice(bytes)?
+    assert meta.schema.len() == 9 && meta.fields.len() == 2 && meta.leaves.len() == 3
+    assert meta.schema[1].field_id == .Some(10) && meta.schema[6].field_id == .Some(11)
+    assert meta.fields[0].kind == .Map && meta.fields[0].children[1].kind == .List
+    assert find_column(meta, "id")? == 2
+    for leaf in meta.leaves { assert leaf.has_type_defined_order }
+}
+
+test "writer rejects malformed nested schemas and mismatched empty child vectors" {
+    let item = Field { name: "element", column_type: .Int32 }
+    for bad in [
+        Field { name: "empty", column_type: .Struct },
+        Field { name: "duplicate", column_type: .Struct, children: [item.clone(), item.clone()] },
+        Field { name: "scalar", column_type: .Int32, children: [item.clone()] },
+        Field { name: "items", column_type: .List, children: [item.clone(), item.clone()] },
+        Field { name: "m", column_type: .Map, children: [
+            Field { name: "key", column_type: .String, nullable: true },
+            Field { name: "value", column_type: .String },
+        ] },
+    ] { assert (try Writer.new([bad.clone()])) is .Err(.InvalidSchema) }
+    let field = Field { name: "items", column_type: .List, children: [item.clone()] }
+    let wrong = Column { values: .List { offsets: [0], elements: Box.new(Column { values: .Boolean([]) }) } }
+    assert (try encode([move field], [move wrong])) is .Err(.InvalidData)
+    let nested = item.clone()
+    for _ in 0..MAX_SCHEMA_DEPTH / 2 {
+        nested = Field { name: "element", column_type: .List, children: [move nested] }
+    }
+    assert (try Writer.new([move nested])) is .Err(.SizeLimit)
+}

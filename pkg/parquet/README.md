@@ -94,11 +94,10 @@ The reader compares sibling validity and repeated boundaries at each shared ance
 Nested projections require whole row groups without sparse selection or block byte
 tracking. The projection budget includes child slots, masks, offsets and byte payloads.
 Schema paths and logical field paths are each limited to 32 levels below the root.
-The flat writer rejects nested vectors.
 
 ## Writing
 
-`parquet.Writer` writes flat format-version-1 Parquet files (`DataPageV1`) with zero capabilities,
+`parquet.Writer` writes flat and nested format-version-1 Parquet files (`DataPageV1`) with zero capabilities,
 so it works in memory, streamed across row groups, and on `wasm32`. Each `write_row_group` and
 `finish` appends to a caller-supplied `Vec<u8>` while tracking exact cumulative file offsets; drain
 and `clear()` the buffer between calls to stream large files with bounded memory, or call
@@ -126,15 +125,31 @@ fn encode_orders() -> Vec<u8> fails { parquet.Writer.Error } {
 }
 ```
 
-Writer capabilities and limits:
+### Nested fields
 
-- **Schema:** flat `REQUIRED` and `OPTIONAL` columns with unique non-empty names, optional `field_id`, per-column `codec` and `dictionary` overrides, file-level `key_value_metadata`, and `created_by` (default `"blood parquet"`).
+For nested data, use the same column vectors as the reader and describe the children
+in `Field.children`. A LIST has one child named `element`. A MAP has two children
+named `key` and `value`, with a required key. A STRUCT has at least one named
+child. Set `nullable` independently at each level. The writer adds the repeated
+groups for standard three-level LIST and MAP encoding. A null collection must
+span zero entries. A null struct still has a placeholder in each child vector.
+Use `ColumnType.Null` with an optional field, `Int32` placeholders and an
+all-false validity mask for the logical `UNKNOWN` annotation.
+
+Group codec and dictionary settings apply to descendant leaves unless overridden.
+The writer builds one leaf's repetition and definition levels at a time.
+Each page counts level events, while the row group counts top-level rows.
+`ColumnType.physical_type()` returns `None` for groups.
+
+### Writer capabilities and limits
+
+- **Schema:** `REQUIRED` and `OPTIONAL` columns with unique non-empty names, optional `field_id`, per-column `codec` and `dictionary` overrides, file-level `key_value_metadata`, and `created_by` (default `"blood parquet"`).
 - **Physical types:** `BOOLEAN`, `INT32`, `INT64`, `FLOAT`, `DOUBLE`, `BYTE_ARRAY`, `FIXED_LEN_BYTE_ARRAY(len)` (deprecated `INT96` is omitted).
 - **Logical types:** `STRING`, `INTEGER` (`Int8`..`Int64`, `Uint8`..`Uint64`), `DATE`, `TIME` (`Millis`/`Micros`/`Nanos`, `utc`), `TIMESTAMP` (`Millis`/`Micros`/`Nanos`, `utc`), `DECIMAL` (`Decimal32`, `Decimal64`, `DecimalFixed` with `len` in `1..=1024`), `UUID`, `JSON`, `BSON`, plus unannotated `Binary` and `FixedBinary`. Emits both `LogicalType` and compatible `ConvertedType` annotations.
 - **Encodings & pages:** `DataPageV1`, `PLAIN` (including LSB-first `BOOLEAN`), RLE/bit-packed hybrid definition levels, and `PLAIN` dictionary pages + `RLE_DICTIONARY` data pages (bit-exact float keying) with automatic fallback to `PLAIN` when a column chunk exceeds `max_dictionary_bytes` or `max_dictionary_entries`. Splits pages at `max_page_bytes` (capped at `MAX_PAGE_BYTES` and `MAX_PAGE_VALUES`). Optional IEEE CRC-32 (`page_crc`) over compressed page payloads.
 - **Compression:** `Uncompressed`, `Snappy` (raw block via `pkg/snappy`), `Gzip` (`std.compress.gzip`), and `Zstd` (`std.compress.zstd`), reusing lazily allocated scratch buffers across pages.
 - **Statistics:** emits `ColumnOrder.TYPE_ORDER`, `null_count`, and modern `min_value`/`max_value` (with `is_min_value_exact`/`is_max_value_exact`), including unsigned integer ordering, unsigned lexicographic byte ordering, signed big-endian two's-complement ordering for `DecimalFixed`, and IEEE-754 float handling (`NaN` skipped; `min` `+0.0 -> -0.0`, `max` `-0.0 -> +0.0`). Byte-array bounds longer than `max_statistics_bytes` are omitted rather than truncated.
-- **Not yet in the writer:** nested `LIST`/`MAP`/`STRUCT` or `REPEATED` columns, `DataPageV2`, `DELTA_*`/`BYTE_STREAM_SPLIT` encodings, Bloom filters, `ColumnIndex`/`OffsetIndex`, modular encryption, and `LZ4`/`BROTLI`/`LZO`.
+- **Not yet in the writer:** bare `REPEATED` columns, `DataPageV2`, `DELTA_*`/`BYTE_STREAM_SPLIT` encodings, Bloom filters, `ColumnIndex`/`OffsetIndex`, modular encryption, and `LZ4`/`BROTLI`/`LZO`.
 
 ## Modules
 
@@ -144,7 +159,7 @@ Writer capabilities and limits:
 - `snappy.blood` — pure-Blood raw Snappy block decompressor (with 22x expansion-ratio guard) and page codec dispatch reusing `std.compress.zstd` and `std.compress.gzip`.
 - `encoding.blood` — selection/null bitsets, RLE/Bit-Packed hybrid decoder, SWAR dictionary-code filter and sum kernels, and `DELTA_BINARY_PACKED` decoder.
 - `reader.blood` — pure byte-slice reader (`read_metadata_slice`, `sum_column_slice`, `stats_column_slice`, `filter_sum_slice`), dictionary pushdown, late materialization, and row-group pruning.
-- `writer.blood` (and `writer/{thrift,schema,encode,stats,page}.blood`) — streaming and one-shot flat Parquet writer (`Writer`, `Writer.Options`, `Writer.Error`, `Field`, `ColumnType`, `TimeUnit`, `Column`, `Column.Values`, `encode`).
+- `writer.blood` (and `writer/{thrift,schema,nested,encode,stats,page}.blood`) — streaming and one-shot Parquet writer (`Writer`, `Writer.Options`, `Writer.Error`, `Field`, `ColumnType`, `TimeUnit`, `Column`, `Column.Values`, `encode`).
 
 ## Supported vs Missing (Reader)
 

@@ -1,0 +1,103 @@
+namespace parquet
+
+test "ragged lists distinguish nulls and empty collections at both levels" {
+    // NULL, [], [NULL, [], [NULL, 7], [8]], [[9, 10]]
+    let schema = [Field { name: "xs", column_type: .List, nullable: true, children: [
+        Field { name: "element", column_type: .List, nullable: true, children: [
+            Field { name: "element", column_type: .Int32, nullable: true },
+        ] },
+    ] }]
+    let plan = write_plan(schema, MAX_FOOTER_BYTES)?
+    let values = Column { values: .Int32([99,7,8,9,10]), valid: .Some([false,true,true,true,true]) }
+    let inner = Column {
+        values: .List { offsets: [0,0,0,2,3,5], elements: Box.new(move values) },
+        valid: .Some([false,true,true,true,true]),
+    }
+    let input = [Column {
+        values: .List { offsets: [0,0,0,4,5], elements: Box.new(move inner) },
+        valid: .Some([false,true,true,true]),
+    }]
+    validate_nested_column(schema[0], input[0], 4)?
+    let events = flatten_leaf(schema, input, plan.leaves[0])?
+    assert events.definitions == [0,1,2,3,4,5,5,5,5]
+    assert events.repetitions == [0,0,0,1,1,2,1,0,2]
+    assert events.column.valid == .Some([false,false,false,false,false,true,true,true,true])
+    assert events.column.values == .Int32([0,0,0,0,0,7,8,9,10])
+}
+
+test "masked STRUCT placeholders are ignored while required live children must be present" {
+    let schema = [Field { name: "s", column_type: .Struct, nullable: true, children: [
+        Field { name: "id", column_type: .Int8 }, Field { name: "label", column_type: .String },
+    ] }]
+    let plan = write_plan(schema, MAX_FOOTER_BYTES)?
+    let input = [Column { values: .Struct([
+        Column { values: .Int32([999,7]), valid: .Some([false,true]) },
+        Column { values: .String(["ignored","x"]) },
+    ]), valid: .Some([false,true]) }]
+    validate_nested_column(schema[0], input[0], 2)?
+    let ids = flatten_leaf(schema, input, plan.leaves[0])?
+    assert ids.column.values == .Int32([0,7]) && ids.column.valid == .Some([false,true])
+    let labels = flatten_leaf(schema, input, plan.leaves[1])?
+    assert labels.column.values == .String(["","x"])
+    assert labels.definitions == [0,1] && labels.repetitions == [0,0]
+    input[0].valid = .None
+    assert (try validate_nested_column(schema[0], input[0], 2)) is .Err(.InvalidData)
+}
+
+test "required STRUCT leaf levels align even when both maxima are zero" {
+    let schema = [Field { name: "s", column_type: .Struct, children: [Field { name: "b", column_type: .Boolean }] }]
+    let plan = write_plan(schema, MAX_FOOTER_BYTES)?
+    let input = [Column { values: .Struct([Column { values: .Boolean([true,false]) }]) }]
+    validate_nested_column(schema[0], input[0], 2)?
+    let events = flatten_leaf(schema, input, plan.leaves[0])?
+    assert events.definitions == [0,0] && events.repetitions == [0,0]
+    assert events.column.valid == .Some([true,true]) && events.column.values == .Boolean([true,false])
+    let empty = [Column { values: .Struct([Column { values: .Boolean([]) }]) }]
+    validate_nested_column(schema[0], empty[0], 0)?
+    let none = flatten_leaf(schema, empty, plan.leaves[0])?
+    assert none.column.len() == 0 && none.repetitions.is_empty() && none.definitions.is_empty()
+}
+
+test "MAP entry columns share repetition levels and reject absent keys or mismatched value counts" {
+    let schema = [Field { name: "m", column_type: .Map, nullable: true, children: [
+        Field { name: "key", column_type: .String },
+        Field { name: "value", column_type: .Uint64, nullable: true },
+    ] }]
+    let plan = write_plan(schema, MAX_FOOTER_BYTES)?
+    let key = Column { values: .String(["b","a"]) }
+    let value = Column { values: .Uint64([42,0]), valid: .Some([true,false]) }
+    let input = [Column {
+        values: .Map { offsets: [0,0,0,2], keys: Box.new(key.clone()), values: Box.new(value.clone()) },
+        valid: .Some([false,true,true]),
+    }]
+    validate_nested_column(schema[0], input[0], 3)?
+    let keys = flatten_leaf(schema, input, plan.leaves[0])?
+    let values = flatten_leaf(schema, input, plan.leaves[1])?
+    assert keys.repetitions == [0,0,0,1] && values.repetitions == keys.repetitions
+    assert keys.definitions == [0,1,2,2] && values.definitions == [0,1,3,2]
+    assert keys.column.values == .String(["","","b","a"]) && values.column.values == .Uint64([0,0,42,0])
+    let short = Column { values: .Map {
+        offsets: [0,2], keys: Box.new(key.clone()), values: Box.new(Column { values: .Uint64([42]) }),
+    } }
+    assert (try validate_nested_column(schema[0], short, 1)) is .Err(.InvalidData)
+    key.valid = .Some([true,false])
+    let missing = Column { values: .Map { offsets: [0,2], keys: Box.new(move key), values: Box.new(move value) } }
+    assert (try validate_nested_column(schema[0], missing, 1)) is .Err(.InvalidData)
+}
+
+test "nested writer rejects malformed offsets and masks before indexing a child" {
+    let field = Field { name: "xs", column_type: .List, nullable: true,
+        children: [Field { name: "element", column_type: .Int32 }] }
+    let values = Column { values: .Int32([1,2]) }
+    let bad: Vec<Vec<u64>> = [[], [0,2], [1,1,2], [0,2,1], [0,0,1], [0,1,3]]
+    for offsets in bad {
+        let col = Column { values: .List { offsets: offsets.clone(), elements: Box.new(values.clone()) } }
+        assert (try validate_nested_column(field, col, 2)) is .Err(.InvalidData)
+    }
+    let col = Column { values: .List { offsets: [0,1,2], elements: Box.new(move values) }, valid: .Some([true]) }
+    assert (try validate_nested_column(field, col, 2)) is .Err(.InvalidData)
+    col.valid = .Some([false,true])
+    assert (try validate_nested_column(field, col, 2)) is .Err(.InvalidData)
+    let huge = Column { values: .List { offsets: [0,MAX_RG_ROWS + 1], elements: Box.new(Column { values: .Int32([]) }) } }
+    assert (try validate_nested_column(field, huge, 1)) is .Err(.SizeLimit)
+}

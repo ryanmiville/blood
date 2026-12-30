@@ -1,0 +1,75 @@
+namespace bduck
+
+test "Parquet COPY preserves the NULL type of untyped scalars and list elements" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("COPY (SELECT NULL AS n, [NULL,NULL] AS a, [] AS b, NULL::INTEGER AS c) TO '/null.parquet'")?
+        let out = db.query("FROM '/null.parquet'")?
+        assert out.columns[0].ty == .Null && out.columns[0].values[0] is .Null
+        for c in [1u64, 2] {
+            assert out.columns[c].ty is .List(t) && t.element() == .Null
+        }
+        assert out.columns[1].values[0].format() == "[NULL, NULL]"
+        assert out.columns[2].values[0].format() == "[]"
+        assert out.columns[3].ty == .Integer && out.columns[3].values[0] is .Null
+        let column = Column { name: "n", ty: .Null }
+        let input = parquet.Column { values: .Int32([0, 7]), valid: .Some([false, true]) }
+        assert (try append_parquet(mut column, mut input, 0..2, .None)) is .Err(.Invalid)
+    }
+}
+
+test "Parquet COPY round trips nested DuckDB data and empty schemas" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        for (name, bytes) in [("records", nested_parquet_bytes()?), ("maps", parquet_map_bytes()?)] {
+            std.sys.Fs.write("/$name.parquet", bytes)?
+            for (part, filter) in [("all", ""), ("empty", "WHERE false")] {
+                let sql = "SELECT * FROM '/$name.parquet' $filter"
+                let path = "/$name-$part.parquet"
+                let expected = db.query(sql)?
+                let copy = db.query("COPY ($sql) TO '$path'")?
+                assert copy.changed == expected.rows
+                check_vector_batch(db.query("FROM '$path'")?, expected)?
+            }
+        }
+    }
+}
+
+test "Parquet COPY lowers fixed arrays to LIST without padding null arrays or masked children" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE arrays(a INTEGER[2], s STRUCT(items INTEGER[2]));
+            INSERT INTO arrays VALUES (NULL,NULL), ([1,NULL], {'items':NULL}), (NULL, {'items':[2,3]});
+            COPY arrays TO '/arrays.parquet'
+            """)?
+        let bytes = std.sys.Fs.read("/arrays.parquet")?
+        let meta = parquet.read_metadata_slice(bytes)?
+        let columns = parquet.read_projected_slice(bytes, meta, 0, [.Field(0), .Field(1)])?
+        assert columns[0].values is .List { offsets, .. } && offsets == [0, 0, 2, 2]
+        let .Struct(fields) = columns[1].values else { fail Error.Invalid("Expected a STRUCT") }
+        assert fields[0].values is .List { offsets, .. } && offsets == [0, 0, 0, 2]
+        let out = db.query("FROM '/arrays.parquet'")?
+        assert out.columns[0].ty is .List(list) && list.length().is_none()
+        assert out.columns[0].values[1].format() == "[1, NULL]"
+        assert out.columns[1].values[0] is .Null
+        assert out.columns[1].values[1] is .Struct(v) && v.values()[0] is .Null
+        assert out.columns[1].values[2] is .Struct(v) && v.values()[0].format() == "[2, 3]"
+    }
+}
+
+test "Parquet COPY rejects lossy MAP keys and unsupported descendants before publication" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("COPY (SELECT [1,NULL] AS a) TO '/saved.parquet'")?
+        let original = std.sys.Fs.read("/saved.parquet")?
+        for ty in ["MAP(HUGEINT,INT)", "MAP(UHUGEINT[],INT)", "STRUCT(x INTERVAL[])"] {
+            let sql = "COPY (SELECT NULL::$ty AS token) TO"
+            assert (try db.query("$sql '/saved.parquet'")) is .Err(.Unsupported)
+            assert (try db.query("$sql '/partial.parquet'")) is .Err(.Unsupported)
+        }
+        assert (try db.query("COPY (SELECT [2] AS a) TO '/saved.parquet'")) is .Err(.Io)
+        assert std.sys.Fs.read("/saved.parquet")? == original
+        assert std.sys.Fs.list("/")?.len() == 1
+    }
+}
