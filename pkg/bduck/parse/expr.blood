@@ -42,15 +42,28 @@ priv fn parse_expr_list(mut p: Parser, named: bool = false) -> Vec<u64> fails { 
     args
 }
 
-priv fn sort_term(mut p: Parser, id: u64) -> Sort fails { Error } {
-    let desc = eat(mut p, "desc")
-    if !desc { let _ = eat(mut p, "asc") }
-    let nulls_first = false
-    if eat(mut p, "nulls") {
-        nulls_first = eat(mut p, "first")
-        if !nulls_first { expect(mut p, "last")? }
+priv fn apply_order_defaults(mut term: Sort, defaults: OrderDefaults) {
+    if !term.explicit_direction { term.desc = defaults.desc }
+    if !term.explicit_nulls {
+        term.nulls_first = match defaults.nulls {
+            .First => true,
+            .Last => false,
+            .FirstOnAsc => !term.desc,
+            .FirstOnDesc => term.desc,
+        }
     }
-    Sort { id, desc, nulls_first }
+}
+
+priv fn sort_term(mut p: Parser, id: u64) -> Sort fails { Error } {
+    let term = Sort { id, desc: eat(mut p, "desc") }
+    term.explicit_direction = term.desc || eat(mut p, "asc")
+    term.explicit_nulls = eat(mut p, "nulls")
+    if term.explicit_nulls {
+        term.nulls_first = eat(mut p, "first")
+        if !term.nulls_first { expect(mut p, "last")? }
+    }
+    apply_order_defaults(mut term, p.ordering)
+    term
 }
 
 @derive(Copy, Eq)

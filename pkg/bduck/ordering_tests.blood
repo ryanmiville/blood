@@ -1,0 +1,159 @@
+namespace bduck
+
+priv fn ordered_cells(batch: Batch) -> Vec<str> {
+    let cells: Vec<str> = []
+    for row in 0..batch.rows {
+        for column in batch.columns { cells.push(column.values[row].format()) }
+    }
+    cells
+}
+
+test "order defaults resolve each clause independently and accept dialect settings" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let sql = "SELECT i FROM (VALUES (1),(NULL),(2)) t(i) ORDER BY i"
+        assert ordered_cells(db.query(sql)?) == ["1", "2", "NULL"]
+        let _ = db.query("SET default_order TO 'DESC'; SET default_null_order = Postgres")?
+        assert ordered_cells(db.query(sql)?) == ["NULL", "2", "1"]
+        assert ordered_cells(db.query("$sql ASC")?) == ["1", "2", "NULL"]
+        assert ordered_cells(db.query("$sql NULLS LAST")?) == ["2", "1", "NULL"]
+        assert ordered_cells(db.query("$sql ASC NULLS FIRST")?) == ["NULL", "1", "2"]
+        for mode in ["SQLite", "MySQL", "NULLS_FIRST_ON_ASC_LAST_ON_DESC"] {
+            let _ = db.query("SET null_order='$mode'")?
+            assert ordered_cells(db.query(sql)?) == ["2", "1", "NULL"]
+            assert ordered_cells(db.query("$sql ASC")?) == ["NULL", "1", "2"]
+        }
+        assert (try db.query("SET default_order=DEFAULT; SET default_null_order='unknown'")) is .Err(.Invalid)
+        assert ordered_cells(db.query(sql)?) == ["NULL", "1", "2"]
+        assert ordered_cells(db.query("SET default_null_order='NULLS_LAST_ON_ASC_FIRST_ON_DESC'; $sql DESC")?)
+            == ["NULL", "2", "1"]
+        assert ordered_cells(db.query("SET default_null_order='NULLS FIRST'; $sql")?) == ["NULL", "1", "2"]
+        assert ordered_cells(db.query("RESET null_order; $sql")?) == ["1", "2", "NULL"]
+    }
+}
+
+test "ordering changes survive rollback and validate each statement before applying settings" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let sql = "SELECT i FROM (VALUES (1),(NULL),(2)) t(i) ORDER BY i"
+        let _ = db.query("BEGIN; SET default_order=descending; SET default_null_order=nulls_first; ROLLBACK")?
+        for invalid in [
+            "SET default_order='ASC' extra", "SET default_null_order=last extra", "RESET default_order extra",
+            "SET default_order='up'", "SET default_order=ASC", "SET default_null_order='postgresql'",
+            "SET LOCAL default_order='ASC'", "RESET all",
+        ] {
+            assert (try db.query(invalid)).is_err()
+            assert ordered_cells(db.query(sql)?) == ["NULL", "2", "1"]
+        }
+        let _ = db.query("SET SESSION default_order='asc'; SET SESSION default_null_order=last")?
+        assert ordered_cells(db.query(sql)?) == ["1", "2", "NULL"]
+        assert ordered_cells(db.query("RESET SESSION default_order; $sql")?) == ["2", "1", "NULL"]
+        assert ordered_cells(db.query("RESET SESSION default_null_order; $sql")?) == ["NULL", "2", "1"]
+        assert ordered_cells(db.query("RESET default_order; RESET default_null_order; $sql")?) == ["1", "2", "NULL"]
+    }
+}
+
+test "ordered aggregates and windows bind defaults without changing expression labels" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let _ = db.query("SET default_order='desc'; SET default_null_order=postgres")?
+        let results = db.query("""
+            SELECT first(i ORDER BY x), first(i ORDER BY x ASC),
+                   first(i ORDER BY x NULLS LAST), first(i ORDER BY x ASC NULLS FIRST)
+            FROM (VALUES (1,1),(2,NULL),(3,2)) t(i,x)
+            """)?
+        assert ordered_cells(results) == ["2", "1", "3", "2"]
+        assert results.columns[0].name == "\"first\"(i ORDER BY x)"
+        assert results.columns[1].name == "\"first\"(i ORDER BY x ASC)"
+        assert results.columns[2].name == "\"first\"(i ORDER BY x NULLS LAST)"
+        let windows = db.query("""
+            SELECT i, rank() OVER w, rank(ORDER BY x) OVER (), first_value(i ORDER BY x) OVER ()
+            FROM (VALUES (1,1),(2,NULL),(3,2)) t(i,x) WINDOW w AS (ORDER BY x) ORDER BY i ASC
+            """)?
+        assert ordered_cells(windows) == ["1", "3", "3", "2", "2", "1", "1", "2", "3", "2", "2", "2"]
+        let dates = db.query("""
+            SELECT i, sum(i) OVER (ORDER BY x RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW)
+            FROM (VALUES (1,DATE '2024-02-28'),(2,DATE '2024-02-29'),(3,DATE '2024-03-01'),(4,NULL)) t(i,x)
+            ORDER BY i ASC
+            """)?
+        assert ordered_cells(dates) == ["1", "3", "2", "5", "3", "3", "4", "4"]
+    }
+}
+
+test "prepared and streaming queries resolve omitted clauses on each database binding" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let sql = """
+            WITH c AS (SELECT i,x FROM (VALUES (1,1),(2,NULL),(3,2)) t(i,x) ORDER BY x LIMIT 2)
+            SELECT i, rank() OVER (ORDER BY x), first(i ORDER BY x) OVER () FROM c ORDER BY x
+            """
+        let q = prepare(sql)?
+        let explicit = prepare("""
+            SELECT i, rank() OVER (ORDER BY x ASC), first(i ORDER BY x NULLS LAST) OVER ()
+            FROM (VALUES (1,1),(2,NULL),(3,2)) t(i,x) ORDER BY x DESC NULLS LAST
+            """)?
+        assert ordered_cells(explicit.query(db)?) == ["3", "2", "1", "1", "1", "1", "2", "3", "1"]
+        assert ordered_cells(q.query(db)?) == ["1", "1", "1", "3", "2", "1"]
+        let _ = db.query("SET default_order='desc'; SET default_null_order=postgres")?
+        assert ordered_cells(explicit.query(db)?) == ["3", "2", "3", "1", "1", "3", "2", "3", "3"]
+        let expected = ["2", "1", "2", "3", "2", "2"]
+        assert ordered_cells(q.query(db)?) == expected
+        assert ordered_cells(db.query_params(sql, [])?) == expected
+        let direct = db.query_batches(sql, []) { page =>
+            assert ordered_cells(Batch.from_arrow(page)?) == expected
+            true
+        }?
+        let planned = q.query_batches(db, []) { page =>
+            assert ordered_cells(Batch.from_arrow(page)?) == expected
+            true
+        }?
+        assert direct == 2 && planned == 2
+        assert ordered_cells(q.query(Database.memory())?) == ["1", "1", "1", "3", "2", "1"]
+    }
+}
+
+test "stored and attached views use the referring handle's order settings across refresh" {
+    provide { std.sys.MemFs } {
+        let writer = Database.open("/ordered")?
+        let reader = Database.open("/ordered")?
+        let _ = reader.query("SET default_order='desc'; SET default_null_order=postgres")?
+        let _ = writer.query("""
+            CREATE TABLE t AS SELECT * FROM (VALUES (1),(NULL),(2)) d(i);
+            CREATE VIEW v AS SELECT i FROM t ORDER BY i;
+            CREATE VIEW w AS SELECT * FROM v
+            """)?
+        writer.checkpoint()?
+        reader.refresh()?
+        assert ordered_cells(reader.query("FROM w")?) == ["NULL", "2", "1"]
+        assert ordered_cells(writer.query("FROM w")?) == ["1", "2", "NULL"]
+        let db = Database.memory()
+        db.attach_read_only("/ordered", "other")?
+        assert ordered_cells(db.query("SET default_order='desc'; FROM other.w")?) == ["2", "1", "NULL"]
+        assert ordered_cells(db.query("RESET default_order; FROM other.w")?) == ["1", "2", "NULL"]
+    }
+}
+
+test "nullable join, grouping sets, spill sorting, top N and parallel orders share defaults" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let db = Database.memory()
+        let _ = db.query("SET default_order='desc'; SET default_null_order=postgres")?
+        for limit in 0..2 {
+            db.options = Options { sort_rows: limit, scratch: "/" }
+            let joined = db.query("""
+                SELECT a.i,b.x FROM (VALUES (1),(2),(3),(4)) a(i)
+                LEFT JOIN (VALUES (1,1),(2,NULL),(3,2)) b(i,x) USING (i) ORDER BY b.x,a.i ASC
+                """)?
+            assert ordered_cells(joined) == ["2", "NULL", "4", "NULL", "3", "2", "1", "1"]
+            let groups = db.query("""
+                SELECT x,count(*) AS n FROM (VALUES (1,1),(2,NULL),(3,2)) t(i,x)
+                GROUP BY GROUPING SETS ((x),()) ORDER BY x,n
+                """)?
+            assert ordered_cells(groups) == ["NULL", "3", "NULL", "1", "2", "1", "1", "1"]
+            assert ordered_cells(db.query("SELECT i,x FROM (VALUES (1,1),(2,NULL),(3,2)) t(i,x) ORDER BY x LIMIT 2")?) == ["2", "NULL", "3", "2"]
+            assert ordered_cells(db.query("SELECT x,i FROM (VALUES (1,1),(2,NULL),(3,2)) t(i,x) ORDER BY ALL")?) == ["NULL", "2", "2", "3", "1", "1"]
+        }
+        db.options = Options {}
+        let parallel = db.query_parallel("SELECT i % 3 AS x,count(*) FROM range(6000)t(i) GROUP BY x ORDER BY x", [], 2)?
+        assert ordered_cells(parallel) == ["2", "2000", "1", "2000", "0", "2000"]
+    }
+}

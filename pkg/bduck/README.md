@@ -32,6 +32,12 @@ Prepare a reusable query with `let report = bduck.prepare("SELECT sum(price) FRO
 
 `SHOW TABLES` lists tables and temporary views in name order. Use `SHOW TABLES FROM main` for tables alone. `DESCRIBE main.orders`, `DESC orders` and `PRAGMA table_info('orders')` inspect types, nullability, keys and defaults in column order. Native defaults show the converted value, so an expression like `18 + 1` appears as `19`. These statements read catalog metadata or a temporary view's Parquet footer.
 
+## Ordering defaults
+
+Use `db.query("SET default_order = 'DESC'; SET default_null_order = 'NULLS FIRST'")?` to change omitted ordering clauses on a database handle. Explicit `ASC`, `DESC` and `NULLS FIRST` or `NULLS LAST` clauses take precedence. The initial settings are ascending order with NULLs last. The `SQLite` and `Postgres` presets switch NULL placement with sort direction.
+
+Use `SET SESSION` for a per-setting override and `RESET SESSION default_order` to remove it. Unqualified and `GLOBAL` settings belong to this handle. They survive rollback and are not saved to disk. A Blood prepared query resolves omitted ordering clauses each time it binds to a database. DuckDB's SQL `PREPARE` fixes the defaults during preparation.
+
 ## Temporary scalar macros
 
 A session can name a scalar expression and reuse it in queries or writes.

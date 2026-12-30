@@ -111,6 +111,64 @@ priv fn end_statement(p: Parser) fails { Error } {
 @derive(Copy, Eq)
 priv enum Mode { Script, Bound }
 
+// A Database is an independent handle. Unqualified SET changes its base
+// defaults. SET SESSION shadows each setting until RESET SESSION. Neither
+// scope is part of a table transaction or a persisted catalog.
+@derive(Copy)
+priv struct OrderSettings {
+    priv base: OrderDefaults = OrderDefaults {},
+    priv desc: Option<bool> = .None,
+    priv nulls: Option<NullOrder> = .None,
+}
+
+priv fn order_defaults(settings: OrderSettings) -> OrderDefaults {
+    OrderDefaults { desc: settings.desc ?? settings.base.desc, nulls: settings.nulls ?? settings.base.nulls }
+}
+
+priv fn setting_value(mut p: Parser) -> Option<str> fails { Error } {
+    if !eat(mut p, "=") { expect(mut p, "to")? }
+    if eat(mut p, "default") { return .None }
+    if p.at >= p.tokens.len() || !(p.tokens[p.at].kind is .Word | .String | .Quoted) || peek(p) is "asc" | "desc" {
+        fail .Syntax("Expected an ordering setting value")
+    }
+    p.at += 1
+    .Some(std.text.ascii_lower_str(p.tokens[p.at - 1].text))
+}
+
+priv fn order_statement(mut settings: OrderSettings, mut p: Parser) -> Batch fails { Error } {
+    let reset = eat(mut p, "reset")
+    if !reset { expect(mut p, "set")? }
+    if eat(mut p, "local") { fail .Unsupported("SET LOCAL is not supported") }
+    let session = eat(mut p, "session")
+    if !session { let _ = eat(mut p, "global") }
+    let name = std.text.ascii_lower_str(identifier(mut p)?)
+    if !(name is "default_order" | "default_null_order" | "null_order") { fail .Unsupported("Unknown setting '$name'") }
+    let value: Option<str> = if reset { .None } else { setting_value(mut p)? }
+    end_statement(p)?
+    if name == "default_order" {
+        let desc: Option<bool> = match value {
+            .None => .None,
+            .Some("asc" | "ascending") => .Some(false),
+            .Some("desc" | "descending") => .Some(true),
+            _ => fail .Invalid("Expected ASC or DESC for default_order"),
+        }
+        if session { settings.desc = desc }
+        else { settings.base.desc = desc ?? OrderDefaults {}.desc }
+    } else {
+        let nulls: Option<NullOrder> = match value {
+            .None => .None,
+            .Some("first" | "nulls first" | "nulls_first") => .Some(.First),
+            .Some("last" | "nulls last" | "nulls_last") => .Some(.Last),
+            .Some("sqlite" | "mysql" | "nulls_first_on_asc_last_on_desc") => .Some(.FirstOnAsc),
+            .Some("postgres" | "nulls_last_on_asc_first_on_desc") => .Some(.FirstOnDesc),
+            _ => fail .Invalid("Expected NULLS FIRST, NULLS LAST, SQLite, MySQL or Postgres for default_null_order"),
+        }
+        if session { settings.nulls = nulls }
+        else { settings.base.nulls = nulls ?? OrderDefaults {}.nulls }
+    }
+    Batch {}
+}
+
 priv fn is_mutation(command: str) -> bool {
     match command {
         "create" | "alter" | "drop" | "insert" | "update" | "delete" | "truncate" | "merge" => true,
@@ -119,6 +177,7 @@ priv fn is_mutation(command: str) -> bool {
 }
 
 priv fn statement(mut db: Database, mut p: Parser, params: [Value], mode: Mode) -> Batch needs { std.sys.Fs } fails { Error } {
+    p.ordering = order_defaults(db.ordering)
     let command = peek(p)
     match command {
         cmd if cmd == "(" || starts_subquery(p) => {
@@ -131,6 +190,10 @@ priv fn statement(mut db: Database, mut p: Parser, params: [Value], mode: Mode) 
             let id = parse_query(mut p)?
             end_statement(p)?
             explain(p, id)
+        },
+        "set" | "reset" => {
+            if mode == .Bound { fail .Unsupported("SET and RESET require a session") }
+            order_statement(mut db.ordering, mut p)?
         },
         "attach" | "detach" => {
             if mode == .Bound { fail .Unsupported("ATTACH and DETACH require a session") }
