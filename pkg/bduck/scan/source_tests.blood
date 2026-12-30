@@ -1,5 +1,46 @@
 namespace bduck
 
+test "window projections keep frame filter and argument ordering dependencies" {
+    let sql = """
+        SELECT label,
+               sum(measure) FILTER (WHERE enabled) OVER (
+                   PARTITION BY category ORDER BY seq ROWS BETWEEN distance PRECEDING AND CURRENT ROW
+               ) AS rolling,
+               first_value(label ORDER BY priority) OVER (PARTITION BY category) AS best,
+               count(*) OVER (PARTITION BY category) AS total
+        FROM reports ORDER BY seq
+        """
+    let p = bound_parser(sql, [])?
+    let id = parse_query(mut p)?
+    let q: view Query = p.queries[id]
+    let projection = scan_plan(p.nodes, q, q.sources[0], [])?
+    assert !projection.all
+    let names = projected_names(projection.names)
+    assert names.len() == 7 && !names.contains("unused")
+    provide { std.sys.MemFs } {
+        let db = Database.open("/window")?
+        let _ = db.query("""
+            CREATE TABLE reports AS SELECT * FROM (VALUES
+                ('a', 3, true, 1, 1, 0, 4, 'ignore'),
+                ('b', 7, false, 1, 2, 1, 3, 'ignore'),
+                ('c', 8, true, 1, 3, 2, 1, 'ignore'),
+                ('d', 9, true, 2, 4, 3, 2, 'ignore')
+            ) t(label,measure,enabled,category,seq,distance,priority,unused);
+            CHECKPOINT
+        """)?
+        let loaded = db.query(sql)?
+        assert loaded.rows == 4 && loaded.columns[1].values[2].format() == "11"
+        assert loaded.columns[2].values[0].format() == "c"
+        let reopened = Database.open("/window")?
+        check_vector_batch(reopened.query(sql)?, loaded)?
+        let counts = reopened.query("SELECT count(*) OVER (),row_number() OVER () FROM reports")?
+        assert counts.rows == 4 && counts.columns[0].values[0] is .Int(4)
+        assert counts.columns[1].values[3] is .Int(4)
+        let all = reopened.query("SELECT *,row_number() OVER (ORDER BY seq) AS n FROM reports")?
+        assert all.columns.len() == 9
+    }
+}
+
 test "repeat table derives the column label and schema from its value even with no rows" {
     provide { std.sys.Fs.Empty } {
         let db = Database.memory()
