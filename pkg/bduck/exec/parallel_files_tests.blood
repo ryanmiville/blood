@@ -1,0 +1,120 @@
+namespace bduck
+
+priv fn parallel_file_data() -> Vec<u8> fails { parquet.Writer.Error } {
+    let writer = parquet.Writer.new([
+        parquet.Field { name: "k", column_type: .Int32, nullable: true },
+        parquet.Field { name: "v", column_type: .Int64, nullable: true },
+    ])?
+    let bytes: Vec<u8> = []
+    for i in 0..4 {
+        writer.write_row_group([
+            parquet.Column { values: .Int32([3, 0, 8, 3]), valid: .Some([true, false, true, true]) },
+            parquet.Column { values: .Int64([i.to_i64(), 1, 0, 4]), valid: .Some([i != 2, true, false, true]) },
+        ], mut bytes)?
+    }
+    writer.finish(mut bytes)?
+    bytes
+}
+
+test "parallel Parquet lists merge nullable integer groups in file and row group order" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bduck-files")?
+        defer dir.close_quiet()
+        let a = "${dir.path()}/a.parquet"
+        let b = "${dir.path()}/b.parquet"
+        std.sys.Fs.write(a, parallel_file_data()?)?
+        let db = Database.memory()
+        let _ = db.query("COPY (SELECT 7 AS v, i AS k FROM range(5) t(i)) TO '$b'")?
+        let paths = "['$a','$b','$a']"
+        let source = "read_parquet($paths)"
+        let by_name = "read_parquet($paths,union_by_name=true)"
+        for sql in [
+            "SELECT count(*) AS n FROM $source",
+            "SELECT k, count(*), count(v), sum(v), min(v), max(v), avg(v) FROM $source GROUP BY k",
+            "SELECT k, count(*), sum(v) FROM $source WHERE v IS NOT NULL GROUP BY k ORDER BY sum(v), k LIMIT 4 OFFSET 1",
+            "SELECT k, sum(v), count(*), max(v) FROM $by_name GROUP BY k ORDER BY k",
+            "SELECT a, count(b) FROM $by_name t(a,b) WHERE b>2 GROUP BY a ORDER BY a",
+            "SELECT sum(v), count(v) FROM $source WHERE k>999",
+            "SELECT sum(v), sum(v+1), count(*) FROM $source WHERE k IS NULL",
+        ] {
+            let expected = db.query(sql)?
+            for workers in [1u64, 2, 8] { check_vector_batch(db.query_parallel(sql, [], workers)?, expected)? }
+        }
+        assert db.query_parallel("SELECT count(*) FROM $source", [], 3)?.columns[0].values[0] is .Int(37)
+        for sql in [
+            "SELECT k FROM $source", "SELECT count(DISTINCT v) FROM $source",
+            "SELECT first(v) FROM $source", "SELECT sum(v::DOUBLE) FROM $source",
+        ] { assert (try db.query_parallel(sql, [], 3)) is .Err(.Unsupported) }
+        let _ = db.query("COPY (SELECT 1 AS v, 2147483648::BIGINT AS k) TO '${dir.path()}/wide.parquet'")?
+        let bad = "SELECT sum(k) FROM read_parquet(['$a','${dir.path()}/wide.parquet'])"
+        assert (try db.query_parallel(bad, [], 3)) is .Err(.Invalid)
+        let overflow = "SELECT sum(k + 2147483647) FROM $source"
+        assert (try db.query_parallel(overflow, [], 3)) is .Err(.Invalid)
+        assert db.query_parallel("$overflow WHERE k=0", [], 3)?.columns[0].values[0].format() == "2147483647"
+        let data = view_fixture()?
+        let meta = parquet.read_metadata_slice(data)?
+        let .Some(chunk) = meta.row_groups[1].columns[0].meta_data else { fail Error.Invalid("Missing chunk") }
+        data[chunk.data_page_offset.to_u64()] = 0
+        std.sys.Fs.write(a, data)?
+        let filtered = "SELECT sum(k) FROM read_parquet(['$a','$a'])"
+        assert db.query_parallel("$filtered WHERE k<3", [], 3)?.columns[0].values[0].format() == "6"
+        assert (try db.query_parallel(filtered, [], 3)) is .Err(.Invalid)
+    }
+}
+
+test "parallel projections align virtual Parquet columns and union gaps before grouping" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bduck-partitions")?
+        defer dir.close_quiet()
+        std.sys.Fs.make_dir_all("${dir.path()}/yr=2024")?
+        std.sys.Fs.make_dir_all("${dir.path()}/yr=2025")?
+        let a = "${dir.path()}/yr=2024/a.parquet"
+        let b = "${dir.path()}/yr=2025/b.parquet"
+        std.sys.Fs.write(a, parallel_file_data()?)?
+        let db = Database.memory()
+        let _ = db.query("COPY (SELECT i AS k, i+1 AS extra FROM range(5) t(i)) TO '$b'")?
+        let source = "read_parquet(['$a','$b','$a'],union_by_name=true,filename='src')"
+        for sql in [
+            "SELECT src, count(*), sum(v), min(extra) FROM $source GROUP BY src",
+            "SELECT yr, k, count(extra), sum(v) FROM $source GROUP BY yr,k ORDER BY yr,k",
+            "SELECT k, sum(extra), sum(v) FROM $source GROUP BY k ORDER BY k",
+            "SELECT yr, count(*), sum(k) FROM $source WHERE v IS NULL GROUP BY yr ORDER BY yr",
+            "SELECT yr, count(*) FROM $source GROUP BY yr ORDER BY yr",
+            "SELECT src, count(*) FROM $source GROUP BY src ORDER BY src",
+            "SELECT sum(v), count(extra) FROM $source WHERE yr=2001",
+        ] {
+            let expected = db.query(sql)?
+            for workers in [1u64, 3] { check_vector_batch(db.query_parallel(sql, [], workers)?, expected)? }
+        }
+        let bytes = std.sys.Fs.read(a)?
+        let meta = parquet.read_metadata_slice(bytes)?
+        let .Some(chunk) = meta.row_groups[1].columns[0].meta_data else { fail Error.Invalid("Missing chunk") }
+        bytes[chunk.data_page_offset.to_u64()] = 0
+        std.sys.Fs.write(a, bytes)?
+        let sql = "SELECT sum(k) FROM $source WHERE yr=?"
+        assert db.query_parallel(sql, [.Int(2025)], 3)?.columns[0].values[0].format() == "10"
+        assert (try db.query_parallel(sql, [.Int(2024)], 3)) is .Err(.Invalid)
+    }
+}
+
+priv layer ReplaceParquetPart(path: str): std.sys.Fs needs { std.sys.Fs } {
+    let opens: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn open(name: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if name == path && opens.fetch_add(1, .Relaxed) == 1 { return std.sys.Fs.open("/replacement.parquet", how)? }
+        std.sys.Fs.open(name, how)?
+    }
+    ..
+}
+
+test "parallel Parquet lists revalidate file identities even for footer-only counts" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let db = Database.memory()
+        std.sys.Fs.write("/a.parquet", view_fixture()?)?
+        std.sys.Fs.write("/b.parquet", view_fixture()?)?
+        std.sys.Fs.write("/replacement.parquet", parallel_file_data()?)?
+        provide { ReplaceParquetPart("/b.parquet") } {
+            let sql = "SELECT count(*) FROM read_parquet(['/a.parquet','/b.parquet'])"
+            assert (try db.query_parallel(sql, [], 3)) is .Err(.Io)
+        }
+    }
+}

@@ -188,13 +188,17 @@ priv struct ParquetRange {
 // prevents further decoding, including the next file's data pages.
 priv fn visit_parquet_vectors(
     file: ParquetPlan, fd: std.os.Fd, size: u64, path: str, expected: Option<std.sys.Stat>,
-    mut rows: ParquetRange, visit: (move Batch) -> bool fails E,
+    mut rows: ParquetRange, visit: (move Batch) -> bool fails E, selected: Option<[u64]> = .None,
 ) -> bool needs { std.sys.Fs } fails { Error, E } {
     let columns = parquet_columns(file)
-    for rg in 0..file.meta.row_groups.len() {
+    let total = if selected is .Some(ids) { ids.len() } else { file.meta.row_groups.len() }
+    for i in 0..total {
         if rows.left == 0 { return false }
-        let keep = parquet.row_group_can_match(file.meta, rg, file.preds) catch { e => fail Error.Invalid("Parquet: $e") }
-        if !keep { continue }
+        let rg = if selected is .Some(ids) { ids[i] } else { i }
+        if selected.is_none() {
+            let keep = parquet.row_group_can_match(file.meta, rg, file.preds) catch { e => fail Error.Invalid("Parquet: $e") }
+            if !keep { continue }
+        }
         let count = file.meta.row_groups[rg].num_rows.to_u64()
         let at = std.num.min(count, rows.skip)
         rows.skip -= at
@@ -285,12 +289,13 @@ priv fn align_parquet_batch(move input: Batch, layout: ParquetLayout, slots: [Pa
     out
 }
 
-priv fn visit_parquet_files(
-    files: ParquetFiles, layout: ParquetLayout, requested: ParquetRange, visit: (move Batch) -> bool fails E,
+// All consumers reopen one file at a time and validate the same identity,
+// SQL-to-physical mapping and constant filters before reading any pages.
+priv fn visit_parquet_plans(
+    files: ParquetFiles, layout: ParquetLayout,
+    visit: (move ParquetPlan, std.os.Fd, u64, str, [ParquetSlot]) -> bool fails E,
 ) needs { std.sys.Fs } fails { Error, E } {
-    let rows = requested
     for i in 0..files.paths.len() {
-        if rows.left == 0 { break }
         let path = files.paths[i]
         let fd = open_parquet(path, .None)?
         defer std.sys.Fs.close_quiet(move fd)
@@ -300,11 +305,20 @@ priv fn visit_parquet_files(
             ParquetPlan { meta: move meta, schema: Batch {}, indices: [], preds: [] }
         } else { parquet_projection(move meta, layout.names, [])? }
         let slots = parquet_file_slots(mut file, files, layout, i)? ?? continue
-        let more = visit_parquet_vectors(file, fd, stamp.len, path, .None, mut rows) { move input =>
+        if !visit(move file, fd, stamp.len, path, slots)? { break }
+    }
+}
+
+priv fn visit_parquet_files(
+    files: ParquetFiles, layout: ParquetLayout, requested: ParquetRange, visit: (move Batch) -> bool fails E,
+) needs { std.sys.Fs } fails { Error, E } {
+    let rows = requested
+    if rows.left == 0 { return }
+    visit_parquet_plans(files, layout) { move file, fd, size, path, slots =>
+        visit_parquet_vectors(file, fd, size, path, .None, mut rows) { move input =>
             visit(align_parquet_batch(move input, layout, slots)?)?
         }?
-        if !more { break }
-    }
+    }?
 }
 
 priv fn scan_parquet_files(files: ParquetFiles, mut nodes: Vec<Expr>, q: Query, source: Source, params: [Value], options: Options)

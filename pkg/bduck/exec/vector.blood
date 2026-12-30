@@ -535,6 +535,10 @@ priv fn index_vector(mut groups: IntGroups, keys: IntVector, mut ids: Vec<u64>) 
         groups.counts[id] += 1
         ids[i] = id
     }
+    charge_integer_groups(mut groups, start)?
+}
+
+priv fn charge_integer_groups(mut groups: IntGroups, start: u64) fails { Error } {
     // File vectors replace a streaming GroupedScan. Keep its original
     // state and encoded key budget before allocating aggregate arrays.
     if groups.state_bytes != 0 {
@@ -734,6 +738,7 @@ priv fn merge_partition(mut plan: IntPlan, mut groups: IntGroups, part: IntParti
     let n = part.groups.counts.len()
     if n == 0 || part.groups.counts[0] == 0 { return }
     let ids: Vec<u64> = Vec.with_capacity(n)
+    let start = groups.counts.len()
     for i in 0..n {
         let id = if plan.key.is_none() { 0u64 }
             else if part.groups.key(i) is .Some(key) { groups.intern(key) }
@@ -742,6 +747,7 @@ priv fn merge_partition(mut plan: IntPlan, mut groups: IntGroups, part: IntParti
         ids.push(id)
     }
     plan.result.rows = groups.counts.len()
+    charge_integer_groups(mut groups, start)?
     let _ = check_batch_size(plan.result.rows, plan.outputs.len())?
     for i in 0..plan.outputs.len() {
         let .Some(agg) = plan.outputs[i].aggregate else { continue }
@@ -913,7 +919,7 @@ priv fn parallel_select(db: Option<view Database>, sql: str, params: [Value], th
         } else if parallel_stored(session, p.nodes, q, params, threads)? is .Some(batch) {
             move batch
         } else {
-            finish_partition(parallel_parquet(session, p.nodes, q, params, threads)?)?
+            parallel_parquet(session, p.nodes, q, params, threads)?
         }
     } else {
         fail .Unsupported("Expected an integer projection or reduction over a sequence")
@@ -930,13 +936,17 @@ priv fn parallel_select(db: Option<view Database>, sql: str, params: [Value], th
 }
 
 priv fn parallel_parquet(db: Database, nodes: [Expr], q: Query, params: [Value], threads: u64)
-    -> IntPartition needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    -> Batch needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let source: view Source = q.sources[0]
-    let .Some((path, expected, strings)) = single_parquet_source(db, nodes, q, params)? else {
+    let .Some(files) = parquet_source(db, nodes, source, params)? else {
         fail .Unsupported("Expected an integer sequence, local Parquet file or temporary Parquet view")
     }
-    with_parquet_file<IntPartition>(path, expected) { fd =>
-        let (file, size) = local_parquet(fd, path, source, strings) { _ => parquet_scan_projection(nodes, q, source, params)? }?
+    if !single_parquet_file(files, nodes, q, source, params)? {
+        return parallel_parquet_files(nodes, q, params, files, threads)?
+    }
+    let path: view str = files.paths[0]
+    let part = with_parquet_file<IntPartition>(path, files.expected) { fd =>
+        let (file, size) = local_parquet(fd, path, source, files.binary_as_string) { _ => parquet_scan_projection(nodes, q, source, params)? }?
         let .Some((plan, columns)) = plan_parquet_vectors(nodes, q, params, file)? else {
             fail .Unsupported("Expected an integer or fixed-point projection or reduction over Parquet")
         }
@@ -944,6 +954,7 @@ priv fn parallel_parquet(db: Database, nodes: [Expr], q: Query, params: [Value],
         let input = VectorSource.Parquet { file, fd, size, columns, groups }
         scan_partitions(move plan, input, groups.len(), threads)?
     }?
+    finish_partition(move part)?
 }
 
 // A multi-column star changes the positions of later SELECT items. The
@@ -1052,6 +1063,43 @@ priv fn consume_integer_columns(
     }
 }
 
+// Checkpoint reads and aligned Parquet columns provide typed SQL values.
+// Build a validity vector only when a NULL is encountered. The input lanes
+// are writable because predicate compaction moves surviving rows in place.
+priv fn consume_integer_batch(
+    input: Batch, mut batch: IntBatch, mut plan: IntPlan, mut groups: IntGroups,
+) fails { Error } {
+    if input.columns.is_empty() {
+        groups.counts[0] += input.rows.to_i64()
+        return
+    }
+    let lanes = vector_lanes(input.columns.len())
+    let at: u64 = 0
+    while at < input.rows {
+        let n = std.num.min(input.rows - at, lanes)
+        if batch.input.is_empty() || batch.input[0].len() < n { batch.input = vector_inputs(input.columns.len(), n) }
+        for slot in 0..input.columns.len() {
+            let values = input.columns[slot].values.view_of()[at..at + n]
+            let nullable = false
+            for i in 0..n {
+                if values[i] is .Int(x) { batch.input[slot][i] = x }
+                else {
+                    if !(values[i] is .Null) { fail .Invalid("Expected an integer column") }
+                    batch.input[slot][i] = 0
+                    nullable = true
+                }
+            }
+            if nullable {
+                if batch.masks.is_empty() { batch.masks = Vec.filled(input.columns.len(), []) }
+                batch.masks[slot].clear()
+                for value in values { batch.masks[slot].push(!(value is .Null)) }
+            } else if !batch.masks.is_empty() { batch.masks[slot].clear() }
+        }
+        run_vector(mut plan, mut groups, mut batch, n)?
+        at += n
+    }
+}
+
 priv fn plan_parquet_vectors(nodes: [Expr], q: Query, params: [Value], scan: ParquetPlan)
     -> Option<(IntPlan, Vec<parquet.Projection>)> fails { Error } {
     if !supports_vector_scan(nodes, q) || vector_lanes(scan.indices.len()) == 0 { return .None }
@@ -1099,6 +1147,14 @@ priv fn parquet_partition(
     read_group: (u64, [parquet.Projection]) -> Vec<parquet.Column> fails E,
 ) -> Option<IntPartition> fails { Error, E } {
     let groups = initial_groups(mut plan)
+    if !consume_parquet_partition(mut plan, mut groups, scan, projection, selected, read_group)? { return .None }
+    .Some(IntPartition { plan: move plan, groups: move groups })
+}
+
+priv fn consume_parquet_partition(
+    mut plan: IntPlan, mut groups: IntGroups, scan: ParquetPlan, projection: [parquet.Projection], selected: [u64],
+    read_group: (u64, [parquet.Projection]) -> Vec<parquet.Column> fails E,
+) -> bool fails { Error, E } {
     // A wide schema need not allocate a full vector per column for a tiny
     // file. Bound scratch independently of the row group's decoded storage.
     let lanes = vector_lanes(scan.indices.len())
@@ -1120,7 +1176,7 @@ priv fn parquet_partition(
             // every decoded value before a filter or LIMIT discards it.
             let ty = scan.schema.columns[i].ty
             if ty is .Decimal(scale) {
-                let .Some(width) = scan.schema.columns[i].precision else { return .None }
+                let .Some(width) = scan.schema.columns[i].precision else { return false }
                 let limit = decimal_power(width)?.low_u64()
                 match columns[i].values {
                     .Int32(xs) => {
@@ -1137,13 +1193,13 @@ priv fn parquet_partition(
                             }
                         }
                     },
-                    _ => return .None,
+                    _ => return false,
                 }
             } else if ty is .TinyInt | .SmallInt {
-                let .Int32(xs) = columns[i].values else { return .None }
+                let .Int32(xs) = columns[i].values else { return false }
                 for x in xs { let _ = checked_integer(x.to_i64(), ty)? }
             } else if ty is .UTinyInt | .USmallInt {
-                let .Uint32(xs) = columns[i].values else { return .None }
+                let .Uint32(xs) = columns[i].values else { return false }
                 for x in xs { let _ = checked_integer(x.to_i64(), ty)? }
             }
         }
@@ -1166,13 +1222,13 @@ priv fn parquet_partition(
                         for row in 0..n { batch.input[i][row] = xs[at + row].to_i64() }
                     },
                     .Int64(xs) => batch.input[i].items.copy_from_slice(0, xs, at, n),
-                    _ => return .None,
+                    _ => return false,
                 }
             }
             run_vector(mut plan, mut groups, mut batch, n)?
             at += n
         }
     }
-    if projection.is_empty() { groups.counts[0] = total }
-    .Some(IntPartition { plan: move plan, groups: move groups })
+    if projection.is_empty() { groups.counts[0] = groups.counts[0].checked_add(total) ?? fail Error.Limit("COUNT exceeds BIGINT") }
+    true
 }

@@ -15,43 +15,6 @@ priv fn checkpoint_input(table: StoredTable, scan: Scan, source: Source) -> (Bat
     (move input, move indices)
 }
 
-// Each row group arrives validated and compacted by the checkpoint reader.
-// Build a validity vector only when a NULL is encountered. The input lanes
-// are writable because predicate compaction moves surviving rows in place.
-priv fn consume_checkpoint_vectors(
-    input: Batch, mut batch: IntBatch, mut plan: IntPlan, mut groups: IntGroups,
-) fails { Error } {
-    if input.columns.is_empty() {
-        groups.counts[0] += input.rows.to_i64()
-        return
-    }
-    let lanes = vector_lanes(input.columns.len())
-    let at: u64 = 0
-    while at < input.rows {
-        let n = std.num.min(input.rows - at, lanes)
-        if batch.input.is_empty() || batch.input[0].len() < n { batch.input = vector_inputs(input.columns.len(), n) }
-        for slot in 0..input.columns.len() {
-            let values = input.columns[slot].values.view_of()[at..at + n]
-            let nullable = false
-            for i in 0..n {
-                if values[i] is .Int(x) { batch.input[slot][i] = x }
-                else {
-                    if !(values[i] is .Null) { fail .Invalid("Expected integer checkpoint column") }
-                    batch.input[slot][i] = 0
-                    nullable = true
-                }
-            }
-            if nullable {
-                if batch.masks.is_empty() { batch.masks = Vec.filled(input.columns.len(), []) }
-                batch.masks[slot].clear()
-                for value in values { batch.masks[slot].push(!(value is .Null)) }
-            } else if !batch.masks.is_empty() { batch.masks[slot].clear() }
-        }
-        run_vector(mut plan, mut groups, mut batch, n)?
-        at += n
-    }
-}
-
 priv struct CheckpointVectors {
     priv bytes: [u8],
     priv table: view StoredTable,
@@ -72,7 +35,7 @@ priv fn checkpoint_partition(
     let remaining: u64 = 0
     let _ = read_checkpoint_range(mut db, source.bytes, source.table, source.indices, mut input,
         mut remaining, .Stream, source.directory, range) { rows =>
-        consume_checkpoint_vectors(rows, mut batch, mut plan, mut groups)?
+        consume_integer_batch(rows, mut batch, mut plan, mut groups)?
         true
     }?
     IntPartition { plan: move plan, groups: move groups }
