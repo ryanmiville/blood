@@ -1,5 +1,32 @@
 namespace bduck
 
+// The outer type is still unknown. Even a FLOAT comparison must keep
+// distinct integer keys distinct. A schema alone proves this for 8- and
+// 16-bit columns. Wider keys require the actual values.
+priv fn group_comparison(nodes: [Expr], q: Query, input: Batch, conditions: [Correlation]) -> bool fails { Error } {
+    if q.items.len() != 1 || conditions.is_empty() { return false }
+    // Do not evaluate fallible expressions for keys no probe requests.
+    let call: view Expr = nodes[q.items[0].id]
+    if call.kind != .Call || call.filtered || call.distinct || !call.argument_order.is_empty() { return false }
+    let .Some(kind) = reduction(call.name) else { return false }
+    if !(kind is .Count | .Min | .Max | .Sum | .Avg) { return false }
+    if call.args.len() == 1 && nodes[call.args[0]].kind == .Column {
+        let slot = resolve_column(input, nodes[call.args[0]])?
+        if !integer_cell(input.columns[slot].ty) { return false }
+    } else if kind != .Count || !(call.args.is_empty() || (call.args.len() == 1 && nodes[call.args[0]].kind == .Star)) {
+        return false
+    }
+    for term in conditions {
+        let col: view Column = input.columns[term.column]
+        if col.ty is .TinyInt | .SmallInt | .UTinyInt | .USmallInt { continue }
+        if !integer_cell(col.ty) || col.values.is_empty() { return false }
+        for value in col.values {
+            if value is .Int(n) && (n < -16_777_216 || n > 16_777_216) { return false }
+        }
+    }
+    true
+}
+
 // Turn an equality-correlated scalar aggregate into one group per key.
 // Prepare against the empty projected schema, so a fallback does not
 // modify the original query or leave outer captures on its receiver.

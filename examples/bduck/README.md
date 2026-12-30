@@ -33,7 +33,7 @@ The program prints `West  2 orders  42 total`. The [tests](main.blood) show how 
 - Reopen a stored delivery report that uses a lateral query and list lambdas. Execute the same prepared query with a different session sort order.
 - Group two Parquet exports with different column sets, write the results to a DuckDB checkpoint and consume a filtered Arrow batch.
 - Run a prepared regional rollup before a `MERGE`, reject a foreign key violation and run the same query after reopening the database.
-- Use an ASOF join to price a sale, decode its JSON metadata and export nested fields to Parquet.
+- Use an ASOF join to price a sale, export nested fields to Parquet and read the original typed JSON from a DuckDB checkpoint.
 - Store warehouse counts in a MAP and distinguish a missing key from a stored NULL after reopening.
 - Recover an in-memory DuckDB snapshot and run two `sql.duckdb.with_transaction` callbacks beside a closed checkpoint on macOS or Linux. The first callback creates an adjustments table. The second reads it to correct a sale from the first commit. The test reopens both commits and verifies the original checkpoint is unchanged.
 - Evaluate `gamma` and `nextafter` with the embedded engine.
@@ -43,7 +43,7 @@ The program prints `West  2 orders  42 total`. The [tests](main.blood) show how 
 The example pins all dependencies to the revision below. For direct columnar queries, add the engine to an existing Blood project.
 
 ```sh
-rev=be0e307366250fb28fbd85cd418d730e31ff0fb5
+rev=6cec104e9dcd50b5baccdfe3a68334bcd10432db
 blood pkg add "github:ryanmiville/blood@$rev" --path pkg/bduck --name bduck --caps Fs,Scheduler
 ```
 

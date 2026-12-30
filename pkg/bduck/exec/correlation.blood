@@ -46,7 +46,9 @@ priv struct IntegerEndpoints {
 priv struct Probe {
     priv kind: Quantifier,
     priv conditions: Vec<Correlation> = [],
-    priv empty: Value = .Null,
+    // A grouped global reduction still yields one value for a missing key.
+    // Some(NULL) must remain distinct from an empty comparison set.
+    priv empty: Option<Value> = .None,
     priv table: Batch = Batch {},
     priv index: JoinIndex = JoinIndex { next: [] },
     priv integer_key: Option<u64> = .None,
@@ -180,7 +182,8 @@ priv fn prepare_correlation(mut nodes: Vec<Expr>, mut q: Query, receiver: Subque
     let defer_text = (grouped || q.distinct) && for term in probe.conditions {
         if input.columns[term.column].ty is .Text | .Json | .List | .Struct | .Map { break true }
     } else { false }
-    if receiver.relation || captures > 0 || sliced || defer_text || (grouped && (residual || receiver.kind != .Scalar)) {
+    if receiver.relation || captures > 0 || sliced || defer_text || (grouped && (residual || receiver.kind == .Exists ||
+        (comparison_subquery(receiver.kind) && !group_comparison(nodes, q, input, probe.conditions)?))) {
         if has_unnest(nodes, q.items) { fail .Unsupported("UNNEST in a deferred correlated projection") }
         let filter: Option<u64> = if pending.is_empty() { .None } else { .Some(conjunction(mut nodes, pending)) }
         if sliced {
@@ -209,7 +212,7 @@ priv fn prepare_correlation(mut nodes: Vec<Expr>, mut q: Query, receiver: Subque
         if grouped {
             let scratch = nodes.clone()
             let empty = aggregate(mut scratch, q, empty_like(input), params)?
-            probe.empty = empty.columns[0].values[0].clone()
+            probe.empty = .Some(empty.columns[0].values[0].clone())
             q.groups = keys.clone()
         }
         for i in 0..keys.len() {
@@ -478,17 +481,17 @@ priv fn evaluate_probe(probe: Probe, nodes: [Expr], expr: Expr, input: Batch, ro
         if !comparison { return move result }
         // A global aggregate supplies exactly one comparison, even when
         // its input is empty. An explicit outer group can be absent.
-        let (operand, left) = comparison_input(nodes, args[0], input, row, params, bound.ty)?
-        if decisive(mut state, expr.name, operand, result, comparison_type(left, bound.ty))? {
-            return .Bool(probe.kind != .All)
-        }
-        return comparison_result(state)
+        return compare_probe_result(nodes, expr, input, row, params, probe.kind, result, bound.ty)?
     }
     if probe.projection is .Some(plan) && sliced_projection(plan) {
         return finish_selection(move selection, probe.kind, plan, nodes, expr, input, row, params, mut rows)?
     }
     if move found is .Some(hit) { return move hit }
-    if probe.kind == .Scalar { return probe.empty.clone() }
+    if !prepared && probe.empty is .Some(empty) {
+        if comparison { return compare_probe_result(nodes, expr, input, row, params, probe.kind, empty, bound.ty)? }
+        return empty.clone()
+    }
+    if probe.kind == .Scalar { return .Null }
     if probe.kind == .Exists { return .Bool(false) }
     comparison_result(state)
 }

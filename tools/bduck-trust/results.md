@@ -559,6 +559,29 @@ Two alternating pairs used the same full-file Q35 settings and the same [baselin
 
 One full-file Q34 run with the revised merge matched the same DuckDB reference in 68.16 seconds at 633 MiB peak RSS and left scratch empty.
 
+### Repeated correlated comparisons
+
+This synthetic case reuses 64 keys across 16,384 probes. Create the file once with bduck. Run only the second statement for timing.
+
+```sql
+COPY (SELECT j%64 AS account, j%1000 AS cost FROM range(131072) l(j))
+TO 'order-items.parquet' (ROW_GROUP_SIZE 2048);
+
+SELECT count(*) FROM range(16384) o(i)
+WHERE i > ALL (SELECT avg(cost) FROM read_parquet('order-items.parquet') f
+               WHERE f.account=o.i%64);
+```
+
+The [original comparison implementation](https://github.com/ryanmiville/blood/commit/6cec104e9) evaluated the aggregate for each probe. The revised build groups eligible inner inputs once and uses the empty aggregate value for missing keys. This case uses BIGINT keys whose observed values fit exactly in FLOAT. It still materializes the inner input to verify the keys. The benefit depends on key reuse.
+
+Each engine ran six times in fresh processes, reversing the order of the three engines on alternate runs. Blood used its serial API and DuckDB 2.0.1 used one thread. Elapsed time includes startup, the macOS time wrapper and output. All 18 results were exactly `15888`. The first revised run took 128.80 ms, and the next five took 14.97–15.13 ms.
+
+| Build | Median ms | Median peak MiB |
+| --- | ---: | ---: |
+| Blood before | 1,236.20 | 31.75 |
+| Blood after | 15.11 | 21.14 |
+| DuckDB | 189.62 | 40.95 |
+
 ### TPC-DS follow-up
 
 The [December 30 follow-up](https://github.com/ryanmiville/blood/commit/52d15cf2b) used the same TPC-DS method described above. Each time column sums medians over queries with exact output. Other local builds were running during the comparison, so timing differences between releases are indicative.

@@ -1,5 +1,43 @@
 namespace bduck
 
+test "quantified aggregates preserve keys that merge under floating point comparison" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        for (first, second, ty) in [("16777216","16777217","FLOAT"),("9007199254740992","9007199254740993","DOUBLE")] {
+            let b = db.query("""
+                SELECT 2 IN (SELECT count(*) FROM (VALUES ($first),($second)) t(j) WHERE j=x)
+                FROM (VALUES ($first::$ty)) o(x)
+                """)?
+            assert b.columns[0].values[0] is .Bool(true)
+        }
+    }
+}
+
+test "quantified Parquet groups share repeated keys and compare empty aggregate values" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            COPY (SELECT (j%2)::SMALLINT AS account, j AS cost FROM range(8192) f(j))
+            TO '/orders.parquet' (ROW_GROUP_SIZE 2048)
+            """)?
+        let b = db.query("""
+            SELECT i > ALL (SELECT avg(cost) FROM '/orders.parquet' f WHERE f.account=o.i%3),
+                   0 IN (SELECT count(*) FROM '/orders.parquet' f WHERE f.account=o.i%3),
+                   i = ANY (SELECT max(cost) FROM '/orders.parquet' f WHERE f.account=o.i%3)
+            FROM (VALUES (0),(1),(2),(8190),(8191),(NULL)) o(i) ORDER BY i NULLS LAST
+            """)?
+        assert b.rows == 6
+        for i in 0..6 {
+            let absent = i == 2 || i == 5
+            assert b.columns[1].values[i] is .Bool(zero) && zero == absent
+            for col in [0u64,2u64] {
+                if absent { assert b.columns[col].values[i] is .Null }
+                else { assert b.columns[col].values[i] is .Bool(hit) && hit == (i >= 3) }
+            }
+        }
+    }
+}
+
 test "Parquet scalar groups keep empty aggregates, NULL-safe keys and two-column probes" {
     provide { std.sys.MemFs } {
         let db = Database.memory()
