@@ -170,9 +170,34 @@ priv fn prepare_regex(nodes: [Expr], expr: Expr) -> Option<Box<CompiledRegex>> {
     .Some(Box.new(move compiled))
 }
 
+// The caller evaluates the source first. Even a NULL source still evaluates
+// a replacement expression, preserving row errors and lazy CASE behavior.
+priv fn eval_regex(compiled: CompiledRegex, source: Value, nodes: [Expr], expr: Expr,
+    input: Batch, row: u64, params: [Value]) -> Value fails { Error } {
+    if compiled.options.kind != .Replace { return apply_regex(compiled, source, .Null)? }
+    let rewrite: view Expr = nodes[expr.args[2]]
+    if rewrite.kind == .Literal { return substitute(compiled, source, rewrite.value)? }
+    if rewrite.kind == .Column {
+        let slot = row_column(input, rewrite, row)?
+        return substitute(compiled, source, input.columns[slot].values[row])?
+    }
+    substitute(compiled, source, eval(nodes, expr.args[2], input, row, params)?)?
+}
+
+priv fn check_substitution_size(written: u64, extra: u64) fails { Error } {
+    if extra > 16777216 - written { fail .Limit("regexp_replace exceeds 16 MiB") }
+}
+
 priv fn append_substitution(mut out: std.bytes.Bytes, bytes: [u8]) fails { Error } {
-    if bytes.len() > 16777216 - out.len() { fail .Limit("regexp_replace exceeds 16 MiB") }
+    check_substitution_size(out.len(), bytes.len())?
     out.push_bytes(bytes)
+}
+
+priv fn replacement_group(digit: u8, groups: u64) -> u64 fails { Error } {
+    if !std.text.is_ascii_digit(digit) { fail .Invalid("Expected a digit or backslash in replacement") }
+    let group = (digit - '0').to_u64()
+    if group > groups { fail .Invalid("Replacement refers to missing group $group") }
+    group
 }
 
 // DuckDB recognizes only \\ and \0 through \9. Validate references even if
@@ -192,9 +217,7 @@ priv fn expand_replacement(mut out: std.bytes.Bytes, text: str, groups: u64, byt
         if next == '\\' {
             if captures.is_some() { append_substitution(mut out, rewrite[start..i - 1])? }
         } else {
-            if !std.text.is_ascii_digit(next) { fail .Invalid("Expected a digit or backslash in replacement") }
-            let group = (next - '0').to_u64()
-            if group > groups { fail .Invalid("Replacement refers to missing group $group") }
+            let group = replacement_group(next, groups)?
             if captures is .Some(found) {
                 append_substitution(mut out, rewrite[start..i - 2])?
                 if column_alias && group == 0 { append_substitution(mut out, bytes)? }
@@ -221,6 +244,15 @@ priv fn substitute(compiled: CompiledRegex, value: Value, replacement: Value) ->
         let captures = regex.captures_bytes(compiled.pattern, mut work, bytes, at)
         let .Some(found) = captures else { break }
         let .Some(span) = found.get(0) else { fail .Invalid("Missing regular expression match") }
+        // A full match rewritten with one capture needs no concatenation.
+        if !compiled.options.global && span.lo == 0 && span.hi == bytes.len() &&
+            rewrite.len() == 2 && rewrite.byte(0) == '\\' && rewrite.byte(1) != '\\' {
+            let group = replacement_group(rewrite.byte(1), compiled.groups)?
+            let .Some(part) = found.get(group) else { return .Text("") }
+            check_substitution_size(0, part.hi - part.lo)?
+            return .Text(std.bytes.to_str(bytes[part.lo..part.hi]) ??
+                fail .Invalid("Regular expression split a UTF-8 character"))
+        }
         if !matched || span.lo != copied || span.lo != span.hi {
             append_substitution(mut out, bytes[copied..span.lo])?
             expand_replacement(mut out, rewrite, compiled.groups, bytes, captures)?

@@ -101,6 +101,46 @@ test "regex binding prepares literals and handles row patterns and parameters" {
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn eval_borrowed_text(nodes: [Expr], id: u64, input: Batch) -> Value fails { Error } {
+    eval(nodes, id, input, 0, [])?
+}
+
+test "bound byte counts and inline replacement captures borrow a long input" {
+    let text = "cat:${std.text.repeat("é🍎", 128)}"
+    let batch = Batch { rows: 1, columns: [
+        Column { name: "s", ty: .Text, values: [.Text(text.clone())] },
+    ] }
+    for sql in [r"regexp_replace(s, '^([^:]+):(.*)$', '\1')", "strlen(s)", "octet_length(s)"] {
+        let p = Parser { tokens: tokenize(sql)? }
+        let id = parse_expr(mut p)?
+        bind_expr(mut p.nodes, id, batch)?
+        let got = eval_borrowed_text(p.nodes, id, batch)?
+        if sql.starts_with("regexp") { assert got is .Text(s) && s == "cat" }
+        else { assert got is .Int(n) && n == text.len().to_i64() }
+    }
+}
+
+test "whole input replacements handle nulls optional groups and computed rewrites" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let out = db.query(r"SELECT regexp_replace(s, '^(a)?(.*)$', r) FROM (VALUES ('é','\1'),('a🍎','\2'),('tag','\0'),('x','\\'),(NULL,'\3'),('x',NULL)) t(s,r)")?
+        let values: [Value] = out.columns[0].values
+        assert values[0] is .Text(a) && a == ""
+        assert values[1] is .Text(b) && b == "🍎"
+        assert values[2] is .Text(c) && c == "tag"
+        assert values[3] is .Text(d) && d == "\\"
+        assert values[4] is .Null && values[5] is .Null
+        let computed = db.query(r"SELECT regexp_replace(upper(s), '^(.)(.*)$', concat('\', '2')) FROM (VALUES ('abc')) t(s)")?
+        assert computed.columns[0].values[0] is .Text(t) && t == "BC"
+        assert (try db.query(r"SELECT regexp_replace('xyz','^(.*)$','\2')")) is .Err(.Invalid)
+        assert (try db.query("SELECT regexp_replace(NULL, '.*', CAST('bad'::INT AS VARCHAR))")) is .Err
+    }
+    check_substitution_size(0, 16777216)?
+    assert (try check_substitution_size(0, 16777217)) is .Err(.Limit)
+    assert (try check_substitution_size(16777216, 1)) is .Err(.Limit)
+}
+
 test "regexp_replace uses the first successful alternative and replaces once unless global" {
     assert evaluate_expression("regexp_replace('ab ab', 'a|ab', 'x')")?.format() == "xb ab"
     assert evaluate_expression("regexp_replace('ab ab', 'a|ab', 'x', 'g')")?.format() == "xb xb"

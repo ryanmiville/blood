@@ -941,6 +941,21 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
     let expr: view Expr = nodes[id]
     if expr.probe is .Some(probe) { return probe_value(probe.view(), nodes, expr, input, row, params)? }
     check_scalar_call(expr)?
+    if expr.compiled_regex is .Some(compiled) {
+        let source: view Expr = nodes[expr.args[0]]
+        if source.kind == .Column {
+            let slot = row_column(input, source, row)?
+            return eval_regex(compiled.view(), input.columns[slot].values[row], nodes, expr, input, row, params)?
+        }
+        let value = eval(nodes, expr.args[0], input, row, params)?
+        return eval_regex(compiled.view(), value, nodes, expr, input, row, params)?
+    }
+    // When another use needs the original string, projection cannot
+    // replace the column with lengths. Count its bytes by reference.
+    if byte_length_slot(nodes, id) is .Some(slot) && slot < input.columns.len() &&
+        row < input.columns[slot].values.len() && input.columns[slot].values[row] is .Text(text) {
+        return text_byte_length(text)
+    }
     if list_reducer(expr.name) is .Some(call) { return eval_list_reduction(call, nodes, expr, input, row, params)? }
     if arithmetic_alias(expr.name, expr.args.len()) is .Some(op) {
         if expr.args.len() == 1 { return eval_unary(op, nodes, id, input, row, params)? }
@@ -952,13 +967,6 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
         if index.table.rows == 0 { return .Bool(index.kind == .All) }
         let (value, ty) = comparison_input(nodes, expr.args[0], input, row, params, index.table.columns[0].ty)?
         return matches_member(index, expr.name, value, ty)?
-    }
-    if expr.compiled_regex is .Some(compiled) {
-        let text = eval(nodes, expr.args[0], input, row, params)?
-        let replacement: Value = if compiled.view().options.kind == .Replace {
-            eval(nodes, expr.args[2], input, row, params)?
-        } else { .Null }
-        return apply_regex(compiled.view(), text, replacement)?
     }
     if expr.name == "concat" || concat_call(expr.name, expr.args.len()) {
         let ty = infer(nodes, id, input, params)?
