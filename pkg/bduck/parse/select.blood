@@ -62,10 +62,26 @@ priv fn source_argument(mut p: Parser) -> u64 fails { Error } {
 
 priv fn parse_source(mut p: Parser, join: Join) -> Source fails { Error } {
     let source = Source { join }
-    // Table functions already bind references to preceding sources.
-    if peek(p) == "lateral" && peek(p, 1) == "unnest" && peek(p, 2) == "(" { p.at += 1 }
+    // DuckDB also infers lateral references without the keyword.
+    if peek(p) == "lateral" && (peek(p, 1) == "(" || (peek(p, 1) == "unnest" && peek(p, 2) == "(")) { p.at += 1 }
     if eat(mut p, "(") {
-        source.query = .Some(parse_query(mut p)?)
+        let values = peek(p) == "values"
+        let id = parse_query(mut p)?
+        source.query = .Some(id)
+        // A bare VALUES relation can evaluate its cells directly against
+        // the preceding row. Keep query tails in their own SELECT scope.
+        if values && p.queries[id].compound.is_none() && p.queries[id].subqueries.is_empty()
+            && p.queries[id].order.is_empty() && p.queries[id].limit.is_none() && p.queries[id].offset == 0 {
+            for row in p.queries[id].sources[0].values {
+                for cell in row {
+                    if references_column(p.nodes, cell) { source.args.push(cell) }
+                }
+            }
+            if !source.args.is_empty() {
+                source.values = std.mem.take(mut p.queries[id].sources[0].values)
+                source.query = .None
+            }
+        }
         expect(mut p, ")")?
     } else if peek(p) == "<string>" {
         let path = p.tokens[p.at].text.clone()

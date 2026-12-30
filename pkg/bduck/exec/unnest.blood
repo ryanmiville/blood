@@ -84,8 +84,6 @@ priv fn unnest_table(nodes: [Expr], source: Source, params: [Value]) -> Batch fa
 // elements only, then emit an unmatched left row if none passed.
 priv fn join_unnest(mut nodes: Vec<Expr>, q: Query, index: u64, input: Batch, params: [Value]) -> Batch fails { Error } {
     let source: view Source = q.sources[index]
-    if source.asof { fail .Unsupported("ASOF with lateral UNNEST") }
-    if !(source.join is .Cross | .Inner | .Left) { fail .Bind("Lateral UNNEST requires a cross, inner or left join") }
     let arg = source.args[0]
     bind_expr(mut nodes, arg, input)?
     let right = unnest_schema(nodes, source, input, params)?
@@ -94,13 +92,24 @@ priv fn join_unnest(mut nodes: Vec<Expr>, q: Query, index: u64, input: Batch, pa
     let scan = scan_projection(nodes, q, params, "", index + 1)?
     let selected = if scan.all { Batch {} } else { scan_loaded(input, scan) }
     let left: view Batch = if scan.all { input } else { selected }
+    join_lateral(nodes, source, left, move right, params) { mut batch, i =>
+        unnest_rows(mut batch, source, eval(nodes, arg, input, i, params)?)?
+    }?
+}
+
+// ON sees the right rows produced for this left row only. A LEFT JOIN
+// extends it with NULLs when the source or the predicate yields no match.
+priv fn join_lateral(nodes: [Expr], source: Source, left: Batch, move right: Batch, params: [Value],
+    populate: (mut Batch, u64) -> () fails E) -> Batch fails { Error, E } {
+    if source.asof { fail .Unsupported("ASOF with a lateral source") }
+    if !(source.join is .Cross | .Inner | .Left) { fail .Bind("A lateral source requires a cross, inner or left join") }
     let out = join_schema(left, right)
     let condition = join_condition(nodes, source, left, right, out, params)?
     let unconditional = source.join == .Cross || (source.on is .Some(id)
         && nodes[id].kind == .Literal && nodes[id].value is .Bool(true))
     let bytes: u64 = 0
-    for i in 0..input.rows {
-        unnest_rows(mut right, source, eval(nodes, arg, input, i, params)?)?
+    for i in 0..left.rows {
+        populate(mut right, i)?
         // A retained input list can make even one product quadratic in
         // payload bytes. Reject it before copying the row into each match.
         if unconditional && right.rows > 1 { check_cross(slice_batch(left, i, 1), right)? }

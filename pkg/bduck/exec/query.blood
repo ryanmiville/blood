@@ -209,14 +209,21 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
     let input = Batch { rows: 1 }
     let optimize = q.sources.len() > 1 && q.filter.is_some()
     for source in q.sources {
-        if source.join != .Cross || lateral_unnest(p.nodes, source) { optimize = false }
+        if source.join != .Cross || lateral_unnest(p.nodes, source) || lateral_values(source) { optimize = false }
     }
+    let sources = stage_derived(db, mut p, mut q, params, mut scope, depth)?
+    let correlated = sources.any { s => s.derived.is_some() }
+    if correlated { optimize = false }
     let inputs: Vec<Batch> = []
     let defer_inputs = optimize && scope.is_empty() && q.receiver.is_none()
     let stored: Vec<Option<StoredJoinInput>> = []
-    let sources = stage_derived(db, mut p, mut q, params, mut scope, depth)?
-    let joined = sources.any { s => s.derived.is_some() }
+    let joined = correlated && q.receiver.is_some()
     for i in 0..q.sources.len() {
+        if i != 0 && lateral_values(q.sources[i]) {
+            if joined { fail .Unsupported("Lateral VALUES over a deferred correlated table") }
+            input = join_values(mut p.nodes, q.sources[i], input, params)?
+            continue
+        }
         if i != 0 && lateral_unnest(p.nodes, q.sources[i]) {
             if joined { fail .Unsupported("Lateral UNNEST over a deferred correlated table") }
             input = join_unnest(mut p.nodes, q, i, input, params)?
@@ -234,6 +241,11 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
         }
         let scanned = if !sources.is_empty() && q.sources[i].query.is_some() {
             if joined { continue }
+            if sources[i].derived is .Some(node) {
+                bind_expr(mut p.nodes, node, input)?
+                input = join_derived(sources[i], node, p.nodes, input, Batch {}, .None, params)?
+                continue
+            }
             Scanned.Input(std.mem.replace(mut sources[i].table, Batch {}))
         } else { read_source(db, mut p, q, q.sources[i], params, mut scope, depth, mut keys)? }
         let batch = match move scanned {
@@ -267,9 +279,13 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
             input = join_batches(p.nodes, q.sources[i], input, batch, params, db.options)?
         }
     }
-    if joined {
-        optimize = false
-        input = join_sources(sources, p.nodes, Batch {}, .None, params, .Names)?
+    if joined && q.receiver is .Some(receiver) {
+        let before = p.nodes[receiver.node].args.len()
+        input = bind_sources(mut sources, mut p.nodes, receiver, params)?
+        if p.nodes[receiver.node].args.len() == before {
+            input = join_sources(sources, p.nodes, Batch {}, .Some(0), params)?
+            sources.clear()
+        }
     } else { sources.clear() }
     // UPDATE FROM and DELETE USING pass a bare star with no filter.
     // Retain the FROM scope, including qualifiers and hidden identifiers,

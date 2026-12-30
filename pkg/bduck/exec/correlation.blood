@@ -214,7 +214,7 @@ priv fn prepare_correlation(mut nodes: Vec<Expr>, mut q: Query, receiver: Subque
     nodes[receiver.node].probe = .Some(Box.new(move probe))
 }
 
-priv fn index_probe(move probe: Probe, move result: Batch) -> Probe fails { Error } {
+priv fn index_probe(move probe: Probe, move result: Batch, join_rows: u64 = 0) -> Probe fails { Error } {
     if probe.projection.is_none() {
         let base: u64 = if probe.kind == .Exists { 0 } else { 1 }
         if result.columns.len() != base + probe.conditions.len() { fail .Invalid("Unexpected subquery shape") }
@@ -231,7 +231,11 @@ priv fn index_probe(move probe: Probe, move result: Batch) -> Probe fails { Erro
         }
     }
     if keys.len() == 1 && integral_type(keys[0].ty) { probe.integer_key = .Some(keys[0].left) }
-    if !keys.is_empty() { probe.index = join_index(keys, result, .Right)? }
+    // The index is optional. Oversized relation probes scan their input
+    // directly, so no hash chains exceed the configured join budget.
+    if !keys.is_empty() && (join_rows == 0 || result.rows <= join_rows) {
+        probe.index = join_index(keys, result, .Right)?
+    }
     probe.table = move result
     probe
 }

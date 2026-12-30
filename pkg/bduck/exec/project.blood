@@ -386,7 +386,8 @@ priv fn append_union(mut left: Batch, move right: Batch) {
     left.rows += right.rows
 }
 
-priv fn values_batch(nodes: [Expr], source: Source, params: [Value]) -> Batch fails { Error } {
+priv fn values_batch(nodes: [Expr], source: Source, params: [Value], unit: Batch = Batch { rows: 1 },
+    at: Option<u64> = .Some(0)) -> Batch fails { Error } {
     let rows = source.values.view_of()
     if rows.is_empty() { fail .Bind("VALUES requires rows") }
     let typed = !source.targets.is_empty()
@@ -394,8 +395,7 @@ priv fn values_batch(nodes: [Expr], source: Source, params: [Value]) -> Batch fa
         fail .Bind("Expected ${source.targets.len()} columns but got ${rows[0].len()}")
     }
     let remaining = check_batch_size(rows.len(), rows[0].len())?
-    let unit = Batch { rows: 1 }
-    let out = Batch { rows: rows.len() }
+    let out = Batch { rows: if at.is_some() { rows.len() } else { 0 } }
     for c in 0..rows[0].len() {
         let types = ResultTypes {}
         for row in rows {
@@ -404,14 +404,15 @@ priv fn values_batch(nodes: [Expr], source: Source, params: [Value]) -> Batch fa
             if !typed { include_result(mut types, nodes, row[c], ty, false, p)? }
         }
         let (ty, precision) = if typed { (source.targets[c].ty.clone(), source.targets[c].precision) } else { (types.ty, types.precision) }
-        let values: Vec<Value> = Vec.with_capacity(rows.len())
+        let values: Vec<Value> = Vec.with_capacity(out.rows)
         for row in rows {
+            let .Some(index) = at else { break }
             if typed && nodes[row[c]].kind == .Default {
                 charge_default(mut remaining, source.targets[c].fallback, 1)?
                 values.push(source.targets[c].fallback.clone())
                 continue
             }
-            let value = eval(nodes, row[c], unit, 0, params)?
+            let value = eval(nodes, row[c], unit, index, params)?
             let source_type = if text_type(ty) && value is .Real { infer(nodes, row[c], unit, params)? } else { Type.Null }
             let result = cast_result(value, ty, precision, source_type)?
             remaining = remaining.checked_sub(payload_bytes(result)) ?? fail .Limit("VALUES exceed the materialization limit")
