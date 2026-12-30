@@ -307,6 +307,19 @@ These are separate single runs on 99,997,497 rows under the full-dataset setting
 | 29 | 131.80 | 18.30 | 668 | 2,830 |
 | 34 | 105.34 | 5.89 | 687 | 3,723 |
 
+### Merge fan-in and join filtering
+
+The [updated spill merge](https://github.com/ryanmiville/blood/commit/7cfbe9663) can combine up to 256 sorted runs per pass within the same logical page budget. It skips the string dictionary probe on temporary runs, which can increase scratch space for repeated text. The same four grouped queries ran once each on the full dataset. All four outputs matched DuckDB byte for byte. Other builds were active during both sets of measurements. The lower times here came with higher peak memory on queries 29 and 34. On one million rows with forced spilling, queries 13 and 17 were slightly slower than before.
+
+| Query | Blood s | DuckDB s | Blood MiB | DuckDB MiB |
+| --- | ---: | ---: | ---: | ---: |
+| 13 | 8.30 | 1.56 | 312 | 1,322 |
+| 17 | 28.07 | 2.56 | 347 | 2,605 |
+| 29 | 87.26 | 15.54 | 697 | 2,812 |
+| 34 | 66.44 | 5.42 | 775 | 3,610 |
+
+The same executable also includes [earlier filtering of native join inputs](https://github.com/ryanmiville/blood/commit/3a3648bb0). All 22 TPC-H queries at scale factor 0.1 on the writable database kept the previous output. In six alternating pairs after warmup, median peak RSS fell from 185.3 to 95.6 MiB on query 12 and from 160.2 to 92.1 MiB on query 14. Host load made the timing comparison inconclusive.
+
 ## Moving windows on 30 December 2026 UTC
 
 Two queries over `range(8192) t(i)` used the same frame for every expression, `ORDER BY i ROWS BETWEEN 1024 PRECEDING AND 1024 FOLLOWING`. An outer query summed each output column. Both sums of extrema and all three totals for the second query matched DuckDB 2.0.1. The measurements compare release builds of bduck before and after the window changes, on the same machine as above. Each `blood profile --bin` result is the median of three runs after one warmup. The profile checksums matched across builds.
