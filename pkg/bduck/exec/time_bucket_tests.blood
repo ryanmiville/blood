@@ -1,0 +1,122 @@
+namespace bduck
+
+test "time_bucket floors fixed durations from Monday and custom epochs" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT time_bucket(INTERVAL 2 WEEKS, DATE '1999-12-28'),
+                   time_bucket(INTERVAL 2 WEEKS, DATE '2000-01-03'),
+                   time_bucket(INTERVAL 3 WEEKS, DATE '1969-12-31', DATE '1970-01-01'),
+                   time_bucket(INTERVAL 7 HOURS, DATE 'epoch'),
+                   time_bucket(INTERVAL '1 day -1 hour', TIMESTAMP '1969-12-31 23:59:59.999999'),
+                   time_bucket(INTERVAL '-1 day 25 hours', TIMESTAMP '1969-12-31 23:59:59.999999')
+            """)?
+        let expected = ["1999-12-20", "2000-01-03", "1969-12-11", "1969-12-31",
+                        "1969-12-31 12:00:00", "1969-12-31 23:00:00"]
+        for i in 0..expected.len() {
+            assert out.columns[i].ty == .Temporal(if i < 4 { .Date } else { .Timestamp })
+            assert out.columns[i].values[0].format() == expected[i]
+        }
+    }
+}
+
+test "time_bucket distinguishes month alignment from shifting by a calendar offset" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT time_bucket(INTERVAL 7 MONTHS, DATE '1900-02-27'),
+                   time_bucket(INTERVAL 2 MONTHS, DATE '2024-02-03', DATE '1999-12-31'),
+                   time_bucket(INTERVAL 2 MONTHS, TIMESTAMP '2024-02-03', TIMESTAMP '1999-12-31 17:01:00'),
+                   time_bucket(INTERVAL 2 MONTHS, TIMESTAMP '2024-02-03', INTERVAL '1 month 5 days 3 hours'),
+                   time_bucket(INTERVAL 10 DAYS, DATE '2024-03-31', INTERVAL '1 month'),
+                   time_bucket(INTERVAL 1 MONTH, DATE '2024-02-29', INTERVAL '30 days'),
+                   time_bucket(INTERVAL 1 DAY, DATE '2024-03-01', INTERVAL 3 HOURS)
+            """)?
+        let expected = ["1899-09-01", "2024-02-01", "2024-02-01 00:00:00", "2023-12-06 03:00:00",
+                        "2024-03-26", "2024-01-31", "2024-02-29"]
+        for i in 0..expected.len() { assert out.columns[i].values[0].format() == expected[i] }
+    }
+}
+
+test "time_bucket uses microsecond timestamps and promotes a date with a timestamp origin" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT time_bucket(INTERVAL 1 MICROSECOND, make_timestamp_ns(-501)),
+                   time_bucket(INTERVAL 1 DAY, TIMESTAMP_NS '2024-02-29 23:59:59.999999999'),
+                   time_bucket(INTERVAL 3 HOURS, TIMESTAMP_S '1969-12-31 23:59:59'),
+                   time_bucket(INTERVAL 3 SECONDS, TIMESTAMP_MS '1970-01-01 00:00:03.001'),
+                   time_bucket(INTERVAL 1 DAY, DATE '1970-01-01', TIMESTAMP '1969-12-31 04:00:00'),
+                   time_bucket('5 days', '2024-01-01', DATE '2024-01-05')
+            """)?
+        let expected = ["1969-12-31 23:59:59.999999", "2024-03-01 00:00:00", "1969-12-31 21:00:00",
+                        "1970-01-01 00:00:03", "1969-12-31 04:00:00", "2023-12-31"]
+        for i in 0..expected.len() {
+            assert out.columns[i].ty == .Temporal(if i == 5 { .Date } else { .Timestamp })
+            assert out.columns[i].values[0].format() == expected[i]
+        }
+    }
+}
+
+test "time_bucket accepts per-row widths, offsets, origins and bound parameters" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT time_bucket(w,d,o), time_bucket(w,d,k) FROM (VALUES
+                (INTERVAL 10 MINUTE, TIMESTAMP '1969-12-31 23:59:59.999999', INTERVAL '-5 minutes', TIMESTAMP '2000-01-01 00:03:00'),
+                (INTERVAL 3 MONTHS, TIMESTAMP '2024-02-29', INTERVAL '1 month 1 day', TIMESTAMP '2023-02-20'),
+                (NULL, TIMESTAMP 'epoch', INTERVAL 0 DAY, TIMESTAMP 'epoch')
+            ) t(w,d,o,k)
+            """)?
+        assert out.columns[0].values[0].format() == "1969-12-31 23:55:00"
+        assert out.columns[1].values[0].format() == "1969-12-31 23:53:00"
+        assert out.columns[0].values[1].format() == "2024-02-02 00:00:00"
+        assert out.columns[1].values[1].format() == "2024-02-01 00:00:00"
+        for col in out.columns { assert col.values[2] is .Null }
+        let q = prepare("SELECT time_bucket(?, ?, ?)")?
+        let date = Temporal.parse(.Date, "2024-02-03")?
+        let bound = q.query(db, [.Interval(Interval { months: 2 }), .Temporal(date), .Interval(Interval { days: 20 })])?
+        assert bound.columns[0].values[0].format() == "2024-01-21"
+    }
+}
+
+test "time_bucket checks infinite values, finite range, widths and overloads" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT time_bucket(INTERVAL 3 MONTHS, DATE '0001-01-01 (BC)'),
+                   time_bucket(INTERVAL 1 MONTH, DATE '600000-03-05'),
+                   time_bucket(INTERVAL 1 MICROSECOND, make_timestamp(-9223372036854775806), make_timestamp(9223372036854775806)),
+                   time_bucket(INTERVAL '2147483647 months', DATE '2024-02-29'),
+                   time_bucket(INTERVAL 1 MONTH, DATE '-infinity', INTERVAL 3 HOURS),
+                   time_bucket(INTERVAL 1 DAY, TIMESTAMP 'infinity'),
+                   time_bucket(INTERVAL 1 DAY, DATE 'epoch', DATE 'infinity'),
+                   time_bucket(INTERVAL 1 DAY, NULL::DATE),
+                   time_bucket(INTERVAL 1 DAY, TIMESTAMP 'epoch', NULL::INTERVAL)
+            """)?
+        assert out.columns[0].values[0].format() == "0001-01-01 (BC)"
+        assert out.columns[1].values[0].format() == "600000-03-01"
+        assert out.columns[2].values[0] is .Temporal(t) && t.raw() == -9223372036854775806
+        assert out.columns[3].values[0].format() == "2000-01-01"
+        assert out.columns[4].values[0].format() == "-infinity"
+        assert out.columns[5].values[0].format() == "infinity"
+        for i in 6..9 { assert out.columns[i].values[0] is .Null }
+        for args in [
+            "INTERVAL 0 DAY, DATE 'epoch'", "INTERVAL '-1 month', DATE 'epoch'",
+            "INTERVAL '1 month 1 day', DATE 'epoch'", "INTERVAL '1 month -1 second', DATE 'epoch'",
+            "INTERVAL '1 day -25 hours', DATE 'epoch'", "INTERVAL '2147483647 days', DATE 'epoch'",
+            "INTERVAL '106751992 days -86400000000 microseconds', DATE 'epoch'",
+            "INTERVAL 1 DAY, DATE '600000-03-05'", "INTERVAL 1 DAY, make_timestamp(-9223372036854775806)",
+            "INTERVAL 7 MICROSECONDS, make_timestamp(9223372036854775806), make_timestamp(-9223372036854775806)",
+        ] {
+            assert (try db.query("SELECT time_bucket($args)")) is .Err(.Invalid)
+        }
+        for args in [
+            "1, DATE 'epoch'", "'1 day'::VARCHAR, DATE 'epoch'", "INTERVAL 1 DAY, NULL",
+            "INTERVAL 1 DAY, 1", "INTERVAL 1 DAY, DATE 'epoch', NULL", "INTERVAL 1 DAY, DATE 'epoch', 1",
+            "INTERVAL 1 DAY, DATE 'epoch', '2000-01-01'", "INTERVAL 1 DAY, '2000-01-01'",
+        ] {
+            assert (try db.query("SELECT time_bucket($args) WHERE false")) is .Err(.Bind)
+        }
+    }
+}

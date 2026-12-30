@@ -71,6 +71,7 @@ priv fn scalar_signature(name: str, count: u64) -> Scalar fails { Error } {
         "last_day" if one => .Calendar(.Temporal(.Date))
         "date_part" | "datepart" if two => .Calendar(.Int)
         "date_add" if two => .Calendar(.Null)
+        "time_bucket" if two || three => .Calendar(.Null)
         "to_years" | "to_months" | "to_weeks" | "to_days" | "to_quarters" | "to_decades" |
         "to_centuries" | "to_millennia" | "to_hours" | "to_minutes" | "to_seconds" |
         "to_milliseconds" | "to_microseconds" if one => .Calendar(.Interval)
@@ -194,6 +195,7 @@ priv fn scalar_type(name: str, args: [Type], places: i64 = 0) -> Type fails { Er
         }
         .Calendar(ty) => {
             if name == "date_add" { return date_operation_type("+", args[0], args[1])? }
+            if name == "time_bucket" { return time_bucket_type(args)? }
             if ty == .Interval {
                 if name == "to_seconds" || name == "to_milliseconds" { let _ = numeric_type(name, args[0])? }
                 else if !integer_cell(args[0]) && args[0] != .Null { fail .Bind("$name requires an integer") }
@@ -241,6 +243,13 @@ priv fn round_places(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> O
 }
 
 priv fn scalar_call_type(nodes: [Expr], expr: Expr, args: [Type], input: Batch, params: [Value]) -> Type fails { Error } {
+    if expr.name == "time_bucket" {
+        for i in 0..args.len() {
+            if args[i] == .Text && nodes[expr.args[i]].kind != .Literal {
+                fail .Bind("TIME_BUCKET requires an explicit cast for VARCHAR arguments")
+            }
+        }
+    }
     if expr.name == "log" || expr.name == "log10" || expr.name == "log2" || expr.name == "ln" {
         // A string literal can bind to DOUBLE. A VARCHAR column needs a cast.
         let types: Vec<Type> = []

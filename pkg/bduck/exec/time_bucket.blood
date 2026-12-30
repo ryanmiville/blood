@@ -1,0 +1,88 @@
+namespace bduck
+
+// A date and a timestamp origin select the timestamp overload. All timestamp
+// precisions bind to microseconds before finding the bucket, including NS.
+priv fn bucket_unit(input: Type, origin: Option<TemporalUnit>) -> TemporalUnit fails { Error } {
+    let unit = match input {
+        .Temporal(u) => u,
+        .Null | .Text => origin ?? fail .Bind("TIME_BUCKET requires a typed date or timestamp"),
+        _ => fail .Bind("TIME_BUCKET requires a date or timestamp"),
+    }
+    if clock_unit(unit) || clock_unit(origin ?? unit) { fail .Bind("TIME_BUCKET requires a date or timestamp") }
+    if unit == .Date && (origin ?? .Date) == .Date { .Date } else { .Timestamp }
+}
+
+priv fn time_bucket_type(args: [Type]) -> Type fails { Error } {
+    if !(args[0] is .Interval | .Null | .Text) { fail .Bind("TIME_BUCKET requires an INTERVAL width") }
+    let origin: Option<TemporalUnit> = .None
+    if args.len() == 3 {
+        if args[2] is .Temporal(unit) { origin = .Some(unit) }
+        else if args[2] != .Interval { fail .Bind("TIME_BUCKET requires an INTERVAL offset or a typed origin") }
+    }
+    .Temporal(bucket_unit(args[1], origin)?)
+}
+
+// Month buckets start at midnight on the first of the month. Only the
+// origin's year and month affect alignment. Stay in calendar days so a
+// DATE need not fit within the narrower TIMESTAMP range.
+priv fn month_bucket(input: Temporal, origin: Temporal, months: i64) -> Temporal fails { Error } {
+    let stamp = temporal_stamp(input)?
+    let distance = date_difference("month", temporal_stamp(origin)?, stamp)?
+    let first = truncate_date("month", stamp.date)?
+    let date = std.time.add_months_checked(first, -distance.rem_floor(months)) ?? fail .Invalid("TIME_BUCKET month overflow")
+    from_stamp(input.unit(), CalendarStamp { date })?
+}
+
+priv fn fixed_bucket(input: Temporal, origin: Temporal, width: i64) -> Temporal fails { Error } {
+    let raw = input.cast(.Timestamp)?.raw()
+    let start = origin.cast(.Timestamp)?.raw()
+    // DuckDB reduces the origin to a signed remainder before shifting.
+    // Check the shift and rounding separately at the timestamp limits.
+    let phase = start % width
+    let shifted = raw.checked_sub(phase) ?? fail .Invalid("TIME_BUCKET origin overflow")
+    let aligned = shifted.checked_sub(shifted.rem_floor(width)) ?? fail .Invalid("TIME_BUCKET timestamp overflow")
+    let ticks = aligned.checked_add(phase) ?? fail .Invalid("TIME_BUCKET timestamp overflow")
+    let result = Temporal.from_raw(.Timestamp, ticks)?
+    if result.is_infinite() { fail .Invalid("TIME_BUCKET timestamp overflow") }
+    result
+}
+
+priv fn time_bucket(args: [Value]) -> Value fails { Error } {
+    let .Interval(width) = cast(args[0], .Interval)? else { fail .Bind("TIME_BUCKET requires an INTERVAL width") }
+    let custom: Option<Temporal> = .None
+    let offset: Option<Interval> = .None
+    if args.len() == 3 {
+        if args[2] is .Temporal(t) {
+            if t.is_infinite() { return .Null }
+            custom = .Some(t)
+        } else if args[2] is .Interval(i) { offset = .Some(i) }
+        else { fail .Bind("TIME_BUCKET requires an INTERVAL offset or a typed origin") }
+    }
+    let months = width.months != 0
+    if months && (width.days != 0 || width.micros != 0) {
+        fail .Invalid("TIME_BUCKET cannot mix months with days or time in the width")
+    }
+    let period = if months { width.months.to_i64() } else {
+        // DuckDB checks the day conversion even when the clock has the opposite sign.
+        let days = width.days.to_i64().checked_mul(DAY_US) ?? fail .Invalid("TIME_BUCKET day overflow")
+        days.checked_add(width.micros) ?? fail .Invalid("TIME_BUCKET width overflow")
+    }
+    if period <= 0 { fail .Invalid("TIME_BUCKET width must be positive") }
+    let unit = bucket_unit(type_of(args[1]), if custom is .Some(t) { .Some(t.unit()) } else { .None })?
+    let .Temporal(input) = cast(args[1], .Temporal(unit))? else { fail .Bind("TIME_BUCKET requires a temporal value") }
+    if input.is_infinite() { return .Temporal(input) }
+    let origin = if custom is .Some(t) { t.cast(unit)? } else {
+        // Fixed durations start on Monday. Calendar months start on January 1.
+        let date = checked_date(2000, 1, if months { 1 } else { 3 })?
+        from_stamp(unit, CalendarStamp { date })?
+    }
+    // An offset moves the input and the boundary in opposite directions.
+    // Keep sub-day components until the final conversion back to DATE.
+    if offset is .Some(delta) {
+        let .Temporal(shifted) = shift_temporal(input, delta, true)? else { fail .Invalid("Invalid TIME_BUCKET offset") }
+        input = shifted
+    }
+    let result = if months { month_bucket(input, origin, period)? } else { fixed_bucket(input, origin, period)? }
+    if offset is .Some(delta) { return cast(shift_temporal(result, delta, false)?, .Temporal(unit))? }
+    .Temporal(result.cast(unit)?)
+}
