@@ -54,21 +54,43 @@ priv fn group_output(nodes: [Expr], q: Query, plan: GroupPlan, schema: Batch, pa
     })
 }
 
-priv fn emit_group_rows(mut output: GroupOutput, grouped: Batch, ordinals: [u64], params: [Value]) fails { Error } {
-    if ordinals.len() != grouped.rows { fail .Invalid("Missing group ordinals") }
+priv fn rank_group_rows(mut output: GroupOutput, rows: Batch, ordinals: Option<[u64]>, params: [Value]) fails { Error } {
     let sort = SortPlan {
         nodes: output.nodes, params, order: output.order, columns: std.mem.take(mut output.columns),
     }
+    keep_top_rows(mut output.top, sort, rows, .None, ordinals)?
+    output.columns = move sort.columns
+}
+
+priv fn emit_group_rows(mut output: GroupOutput, grouped: Batch, ordinals: [u64], params: [Value]) fails { Error } {
+    if ordinals.len() != grouped.rows { fail .Invalid("Missing group ordinals") }
     if output.identity {
-        keep_top_rows(mut output.top, sort, grouped, .None, .Some(ordinals))?
-        output.columns = move sort.columns
+        rank_group_rows(mut output, grouped, .Some(ordinals), params)?
         return
     }
     let selected: Vec<u64> = []
     let projected = project_group_page(output, grouped, ordinals, params, mut selected)?
     let ids: [u64] = if output.having.is_some() { selected.view_of() } else { ordinals }
-    keep_top_rows(mut output.top, sort, projected, .None, .Some(ids))?
-    output.columns = move sort.columns
+    rank_group_rows(mut output, projected, .Some(ids), params)?
+}
+
+// A hash scan has already put the groups in encounter order. Rank borrowed
+// columns only when projection leaves them unchanged. The caller still
+// performs the final ORDER BY and OFFSET on the retained rows.
+priv fn bounded_hash_output(nodes: [Expr], q: Query, plan: GroupPlan, grouped: Batch, params: [Value])
+    -> Option<Batch> fails { Error } {
+    let .Some(limit) = q.limit else { return .None }
+    if limit.saturating_add(q.offset) >= grouped.rows || q.having.is_some() { return .None }
+    let candidate = group_output(nodes, q, plan, empty_like(grouped), params) ?? .None
+    let .Some(output) = move candidate else { return .None }
+    if !output.identity { return .None }
+    // Saving full rows beside their sort keys can exceed the heap budget
+    // even when the ordinary ordinal-only sort fits.
+    rank_group_rows(mut output, grouped, .None, params) catch {
+        Error.Limit => return .None,
+        e => fail move e,
+    }
+    .Some(finish_group_output(move output))
 }
 
 priv fn project_group_page(output: GroupOutput, grouped: Batch, ordinals: [u64], params: [Value], mut selected: Vec<u64>)

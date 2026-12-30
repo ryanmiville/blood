@@ -1,0 +1,93 @@
+namespace bduck
+
+// A bound VARCHAR column compares by its bytes. Intern each spelling once
+// and use its dense ID instead of formatting a composite SQL key per row.
+// A second column may carry a text ID or the full bits of an integer.
+priv struct TextGroups {
+    priv slots: Vec<u64>,
+    priv text: u64,
+    priv null_id: Option<u64> = .None,
+    priv pairs: Map<(u64, u64, bool), bool> = Map.new(),
+}
+
+priv fn plan_text_groups(nodes: [Expr], plan: GroupPlan, input: Batch) -> Option<TextGroups> fails { Error } {
+    if plan.keys.len() > 2 { return .None }
+    let text: Option<u64> = .None
+    let slots: Vec<u64> = []
+    for id in plan.keys {
+        let expr: view Expr = nodes[id]
+        if expr.kind != .Column { return .None }
+        let slot = resolve_column(input, expr)?
+        let ty = input.columns[slot].ty
+        if ty == .Text { text = .Some(slots.len()) }
+        else if !integer_cell(ty) && ty != .UBigInt { return .None }
+        slots.push(slot)
+    }
+    let .Some(i) = text else { return .None }
+    .Some(TextGroups { slots: move slots, text: i })
+}
+
+priv fn intern_text(mut scan: GroupedScan, word: str) -> u64 fails { Error } {
+    let charge = std.mem.size_of<str>() + std.mem.size_of<u64>() + word.len()
+    if charge > scan.remaining {
+        return scan.index.index_of_str_opt(word) ?? fail .Limit("GROUP BY exceeds the materialization limit")
+    }
+    let size = scan.index.len()
+    let id = scan.index.ensure_str(word, scan.grouped.rows)
+    if id == size { scan.remaining -= charge }
+    id
+}
+
+priv fn text_group(mut index: TextGroups, mut scan: GroupedScan, input: Batch, row: u64) -> u64 fails { Error } {
+    let first: view Value = input.columns[index.slots[index.text]].values[row]
+    if index.slots.len() == 1 {
+        if first is .Text(s) {
+            let word = intern_text(mut scan, s)?
+            return scan.index.values_view()[word]
+        }
+        if index.null_id is .Some(id) { return id }
+        index.null_id = .Some(scan.grouped.rows)
+        return scan.grouped.rows
+    }
+    // Dictionary indices start at zero. Reserve code zero for NULL,
+    // and keep the second validity bit separate from all integer bits.
+    let code = if first is .Text(s) { intern_text(mut scan, s)? + 1 } else { 0u64 }
+    let second: view Value = input.columns[index.slots[1 - index.text]].values[row]
+    let bits: u64 = match second {
+        .Text(s) => intern_text(mut scan, s)?,
+        .Int(n) => n.to_u64(),
+        .UInt(n) => n,
+        .Null => 0,
+        _ => fail .Invalid("Unexpected text grouping column"),
+    }
+    index.pairs.ensure((code, bits, second is .Null), true)
+}
+
+priv fn hash_text_groups(
+    mut index: TextGroups, mut scan: GroupedScan, input: Batch, selection: Option<[u64]>,
+) -> Vec<u64> fails { Error } {
+    let count = if selection is .Some(rows) { rows.len() } else { input.rows }
+    let groups = Vec.with_capacity<u64>(count)
+    for i in 0..count {
+        let row = if selection is .Some(rows) { rows[i] } else { i }
+        let id = text_group(mut index, mut scan, input, row)?
+        groups.push(id)
+        if id != scan.grouped.rows { continue }
+        scan.grouped.rows += 1
+        // With one key the dictionary itself owns the output strings.
+        if index.slots.len() == 1 { continue }
+        for k in 0..index.slots.len() {
+            scan.grouped.columns[k].values.push(input.columns[index.slots[k]].values[row].clone())
+        }
+    }
+    groups
+}
+
+// The separate NULL group has no dictionary entry. Restoring group IDs
+// instead of using dictionary positions keeps NULL in encounter order.
+priv fn finish_text_groups(move words: Map<str, u64>, rows: u64) -> Vec<Value> {
+    let entries = words.into_entries()
+    let values = Vec.filled<Value>(rows, .Null)
+    for (word, id) in move entries { values[id] = .Text(move word) }
+    values
+}

@@ -1,0 +1,113 @@
+namespace bduck
+
+test "Parquet text and paired keys preserve nulls, first occurrence and stable bounded output" {
+    provide { std.sys.MemFs } {
+        let writer = parquet.Writer.new([
+            parquet.Field { name: "label", column_type: .String, nullable: true },
+            parquet.Field { name: "tag", column_type: .String, nullable: true },
+            parquet.Field { name: "n", column_type: .Int64, nullable: true },
+        ])?
+        let bytes: Vec<u8> = []
+        let labels = ["β", "", "", "A", "a", "x:y", "x", "β", "β", "β"]
+        let tags = ["", "Q", "", "β", "β", "z", "y:z", "", "Q", ""]
+        let nums = [0i64, 1, -1, 1, 1, std.i64.MIN, std.i64.MAX, 0, 0, 0]
+        for rows in [VECTOR_ROWS + 2, 19u64] {
+            writer.write_row_group([
+                parquet.Column { values: .String(Vec.from_fn(rows) { i => labels[i%10].clone() }),
+                    valid: .Some(Vec.from_fn(rows) { i => i%10 != 1 }) },
+                parquet.Column { values: .String(Vec.from_fn(rows) { i => tags[i%10].clone() }),
+                    valid: .Some(Vec.from_fn(rows) { i => i%10 != 7 }) },
+                parquet.Column { values: .Int64(Vec.from_fn(rows) { i => nums[i%10] }),
+                    valid: .Some(Vec.from_fn(rows) { i => i%10 != 9 }) },
+            ], mut bytes)?
+        }
+        writer.finish(mut bytes)?
+        std.sys.Fs.write("/labels.parquet", bytes)?
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE ref AS SELECT * FROM '/labels.parquet'")?
+        for (fields, clause) in [
+            ("label, count(*), first(n), last(tag), count(DISTINCT tag)", "GROUP BY label"),
+            ("label AS k, count(*) AS c", "GROUP BY k ORDER BY c DESC LIMIT 3 OFFSET 1"),
+            ("label, count(*)", "GROUP BY label LIMIT 4 OFFSET 1"),
+            ("label, count(*)", "GROUP BY label ORDER BY 2 DESC, 1 LIMIT 0"),
+            ("label, n, count(*)", "GROUP BY ALL ORDER BY count(*) DESC, n LIMIT 4"),
+            ("n, label, count(*)", "GROUP BY n, label ORDER BY count(*) DESC, n, label LIMIT 5"),
+            ("label, tag, count(*)", "GROUP BY ALL ORDER BY ALL LIMIT 3 OFFSET 2"),
+            ("tag, label, count(*)", "GROUP BY tag, label"),
+            ("tag, count(*)", "WHERE label IS NULL GROUP BY tag"),
+            ("label, count(*)", "WHERE label='absent' GROUP BY label ORDER BY 2 LIMIT 1"),
+            ("label, count(*) AS c", "GROUP BY label HAVING c>0 ORDER BY 2 DESC LIMIT 3"),
+            ("label", "GROUP BY label ORDER BY count(*) DESC, label LIMIT 3"),
+            ("label COLLATE NOCASE AS k, count(*)", "GROUP BY k ORDER BY 2 DESC, k LIMIT 3"),
+        ] {
+            let expected = db.query("SELECT $fields FROM ref $clause")?
+            let actual = db.query("SELECT $fields FROM '/labels.parquet' $clause")?
+            check_vector_batch(actual, expected)?
+        }
+    }
+}
+
+test "compact text groups charge the dictionary and paired outputs once across vectors" {
+    let input = Batch { rows: 3, columns: [
+        Column { name: "label", ty: .Text, values: [.Text("cat"), .Text("cat"), .Null] },
+        Column { name: "n", ty: .Int, values: [.Int(0), .Null, .Int(0)] },
+    ] }
+    for keys in ["label", "label,n"] {
+        let p = Parser { tokens: tokenize("SELECT $keys, count(*) GROUP BY $keys")? }
+        let id = parse_query(mut p)?
+        let plan = plan_groups(mut p.nodes, p.queries[id], input, [])?
+        let words = std.mem.size_of<str>() + std.mem.size_of<u64>() + 3
+        let width = std.mem.size_of<i64>() + (plan.keys.len()+1)*std.mem.size_of<Value>()
+        let budget = words + if keys == "label" { 2 * width }
+            else { 3 * (width + std.mem.size_of<(u64, u64, bool)>() + std.mem.size_of<bool>()) + 6 }
+        let scan = group_scan(p.nodes, plan, input, [])?
+        scan.text = plan_text_groups(p.nodes, plan, input)?
+        assert scan.text.is_some()
+        scan.remaining = budget
+        for _ in 0..2 {
+            consume_groups(mut scan, p.nodes, plan, .None, input, [])?
+            assert scan.remaining == 0
+        }
+        let short = group_scan(p.nodes, plan, input, [])?
+        short.text = plan_text_groups(p.nodes, plan, input)?
+        short.remaining = budget - 1
+        assert (try consume_groups(mut short, p.nodes, plan, .None, input, [])) is .Err(.Limit)
+    }
+}
+
+test "plain text selection matches scalar predicates and respects collated strings" {
+    let input = Batch { rows: 5, columns: [
+        Column { name: "label", ty: .Text, values: [.Null, .Text("A"), .Text("a"), .Text("β"), .Text("")] },
+    ] }
+    let params: Vec<Value> = [.Text("a")]
+    for ty in [Type.Text, Type.NoCaseText] {
+        input.columns[0].ty = ty.clone()
+        for sql in ["label <> ''", "label = ?", "label > ?", "label < 'a'", "label <= ?",
+            "label >= 'β'", "label <> ? COLLATE NOCASE", "label = NULL"] {
+            let p = parsed_expr(sql)?
+            let id = p.nodes.len() - 1
+            let expected: Vec<u64> = []
+            for row in 0..input.rows {
+                if truth(eval(p.nodes, id, input, row, params)?)? { expected.push(row) }
+            }
+            assert select_rows(p.nodes, id, input, params)? == expected
+        }
+    }
+}
+
+test "dictionary pruning retains NULL for scalar evaluation and text selection excludes it" {
+    for wide in [false, true] {
+        let bytes = stored_label_file(wide)?
+        let (stored, _) = inspect_arrow(bytes)?
+        let .Flat(layout) = stored else { assert false }
+        let fields = arrow_columns(layout.schema(), 0)?
+        let p = parsed_expr("label = ?")?
+        let id = p.nodes.len() - 1
+        let params: Vec<Value> = [.Text("a")]
+        let selection = StoredSelection {}
+        assert prune_stored(p.nodes, id, params, fields, bytes, layout, mut selection)?
+        let batch = load_stored(bytes, stored, [], .Some(selection.rows.view_of()))?
+        assert batch.rows == 3 && batch.columns[0].values[1] is .Null
+        assert select_rows(p.nodes, id, batch, params)? == [0,2]
+    }
+}

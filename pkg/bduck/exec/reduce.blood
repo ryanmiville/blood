@@ -82,6 +82,7 @@ priv fn GroupReduction.grow(mut reduction: GroupReduction, groups: u64) {
 // Only the current vector needs a selection or a row-to-group mapping.
 priv struct GroupedScan {
     priv index: Map<str, u64> = Map.new(),
+    priv text: Option<TextGroups> = .None,
     priv grouped: Batch,
     priv totals: DecimalTotals,
     priv ordinary: Vec<GroupReduction> = [],
@@ -109,18 +110,23 @@ priv fn charge_distinct(mut remaining: u64, bytes: u64) fails { Error } {
 // projected values. Reserve space for the result alongside live states.
 priv fn grow_groups(mut scan: GroupedScan, start: u64, keys: u64) fails { Error } {
     let width = scan.grouped.columns.len() * std.mem.size_of<Value>() +
-        scan.totals.reductions.len() * std.mem.size_of<DecimalSum>() +
-        std.mem.size_of<str>() + std.mem.size_of<u64>()
+        scan.totals.reductions.len() * std.mem.size_of<DecimalSum>()
+    // Direct text groups charge each word when it is interned. Pairs
+    // additionally retain a fixed-width entry per distinct combination.
+    if scan.text.is_none() { width += std.mem.size_of<str>() + std.mem.size_of<u64>() }
+    else if keys == 2 { width += std.mem.size_of<(u64, u64, bool)>() + std.mem.size_of<bool>() }
     for reduction in scan.ordinary { width += reduction.storage.extra_bytes() }
     let encoded: [str] = scan.index.keys_view()
     for group in start..scan.grouped.rows {
         let bytes = width
-        if keys != 0 {
+        if keys != 0 && scan.text.is_none() {
             let key: view str = encoded[group]
             bytes += key.len()
         }
-        for i in 0..keys {
-            bytes += payload_bytes(scan.grouped.columns[i].values[group])
+        if keys != 1 || scan.text.is_none() {
+            for i in 0..keys {
+                bytes += payload_bytes(scan.grouped.columns[i].values[group])
+            }
         }
         if bytes > scan.remaining { fail .Limit("GROUP BY exceeds the materialization limit") }
         scan.remaining -= bytes
@@ -138,7 +144,11 @@ priv fn consume_groups(
     let rows: Vec<u64> = if filter is .Some(id) { select_rows(nodes, id, input, params)? } else { [] }
     let selection: Option<[u64]> = if filter.is_some() { .Some(rows.view_of()) } else { .None }
     let start = scan.grouped.rows
-    let groups = hash_groups(nodes, plan.keys, input, params, selection, mut scan.index, mut scan.grouped)?
+    let groups = if std.mem.replace(mut scan.text, .None) is .Some(text) {
+        let ids = hash_text_groups(mut text, mut scan, input, selection)?
+        scan.text = .Some(move text)
+        move ids
+    } else { hash_groups(nodes, plan.keys, input, params, selection, mut scan.index, mut scan.grouped)? }
     let n = if filter.is_some() { rows.len() } else { input.rows }
     if n > std.i64.MAX.to_u64() - scan.count { fail .Limit("COUNT exceeds BIGINT") }
     scan.count += n
@@ -222,6 +232,9 @@ priv fn GroupReduction.finish(mut reduction: GroupReduction, agg: Aggregate, row
 }
 
 priv fn finish_groups(move scan: GroupedScan, plan: GroupPlan) -> Batch fails { Error } {
+    if scan.text.is_some() && plan.keys.len() == 1 {
+        scan.grouped.columns[0].values = finish_text_groups(move scan.index, scan.grouped.rows)
+    }
     finish_decimal_totals(scan.totals, plan, mut scan.grouped)?
     for i in 0..scan.ordinary.len() {
         let output = scan.ordinary[i].output
@@ -342,10 +355,14 @@ priv fn reduce_parquet(
     let reduction = prepare_reduction(nodes, q, params, file.schema, options.group_rows == 0)?
     let .Some(BoundReduction { bound, query, plan }) = move reduction else { return .None }
     let scan = group_scan(bound, plan, file.schema, params)?
+    scan.text = plan_text_groups(bound, plan, file.schema)?
     let columns = lower_lengths(mut bound, plan, file, q.filter)
     visit_parquet(file, { rg => read_group(rg, columns)? }) { input =>
         consume_groups(mut scan, bound, plan, q.filter, input, params)?
     }?
     let grouped = finish_groups(move scan, plan)?
+    if options.sort_rows == 0 && bounded_hash_output(bound, query, plan, grouped, params)? is .Some(out) {
+        return .Some(move out)
+    }
     .Some(project_groups(mut bound, plan, query, move grouped, params)?)
 }

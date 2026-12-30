@@ -25,6 +25,22 @@ priv fn take_rows(input: Batch, rows: [u64]) -> Batch {
 priv fn select_rows(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> Vec<u64> fails { Error } {
     let _ = infer(nodes, id, input, params)?
     let selected: Vec<u64> = []
+    // A plain VARCHAR compared to a constant uses byte order throughout
+    // the vector. Borrow both strings and let NULL fail the WHERE test.
+    // Collated or cast operands still use the scalar evaluator.
+    let expr: view Expr = nodes[id]
+    if expr.kind == .Binary && comparison_test(expr.name) is .Some((order, invert)) &&
+        nodes[expr.args[0]].kind == .Column && nodes[expr.args[1]].kind is .Literal | .Param {
+        let slot = resolve_column(input, nodes[expr.args[0]])?
+        let column: view Column = input.columns[slot]
+        if column.ty == .Text && column.values.len() == input.rows &&
+            eval(nodes, expr.args[1], input, 0, params)? is .Text(bound) {
+            for row in 0..input.rows {
+                if column.values[row] is .Text(text) && (text.cmp(bound) == order) != invert { selected.push(row) }
+            }
+            return selected
+        }
+    }
     for row in 0..input.rows {
         if truth(eval(nodes, id, input, row, params)?)? { selected.push(row) }
     }
