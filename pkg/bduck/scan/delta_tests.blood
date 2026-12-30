@@ -71,6 +71,30 @@ test "Delta and Iceberg retain decimal scale 38 and reject mismatched Parquet sc
     }
 }
 
+test "Delta and Iceberg distinguish FLOAT and DOUBLE in their shared Parquet reader" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/prices/_delta_log")?
+        let bytes = parquet.encode([
+            parquet.Field { name: "f", column_type: .Float, field_id: .Some(1) },
+            parquet.Field { name: "d", column_type: .Double, field_id: .Some(2) },
+        ], [parquet.Column { values: .Float([0.1f32]) }, parquet.Column { values: .Double([0.1]) }])?
+        std.sys.Fs.write("/prices/a.parquet", bytes)?
+        let log = delta_header(r#"{"type":"struct","fields":[{"name":"f","type":"float","nullable":false,"metadata":{}},{"name":"d","type":"double","nullable":false,"metadata":{}}]}"#)
+        log.push(delta_add("a.parquet", bytes.len()))
+        std.sys.write_text("/prices/_delta_log/00000000000000000000.json", log)?
+        let delta = read_delta("/prices")?
+        let text = r#"{"schema-id":1,"type":"struct","fields":[{"id":1,"name":"f","type":"float","required":true},{"id":2,"name":"d","type":"double","required":true}]}"#
+        let schema = iceberg_schema(iceberg_json(std.bytes.of_str(text))?)?
+        let ice = Batch { columns: schema.columns.clone() }
+        append_local_parquet(mut ice, "/prices", "a.parquet", schema.ids, .None, schema.physical)?
+        for batch in [move delta, move ice] {
+            assert batch.columns[0].ty == .Float && batch.columns[1].ty == .Real
+            assert batch.columns[0].values[0] is .Real(x) && x == 0.1f32.to_f64()
+            assert batch.columns[1].values[0] is .Real(x) && x == 0.1
+        }
+    }
+}
+
 test "Delta preserves the declared schema when no files remain" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/empty/_delta_log")?

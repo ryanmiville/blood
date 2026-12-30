@@ -32,6 +32,12 @@ priv fn validate_batch(batch: Batch) -> u64 fails { Error } {
         for value in column.values {
             if value is .Int(n) {
                 let _ = checked_integer(n, column.ty)?
+            } else if column.ty == .Float && value is .Real(x) {
+                // FLOAT cells are widened for execution. An export must never
+                // silently round a caller-supplied DOUBLE to fit this column.
+                if !x.is_nan() && x.to_f32().to_f64().to_bits() != x.to_bits() {
+                    fail .Invalid("Value in ${column.name} is not exactly representable as FLOAT")
+                }
             } else if !(value is .Null) && type_of(value) != column.ty {
                 fail .Invalid("wrong value type for ${column.name}")
             }
@@ -113,7 +119,8 @@ priv fn arrow_type(ty: arrow.DataType, hugeint: Option<Type>) -> (Type, Option<u
         .UInt16 => (.USmallInt, .None),
         .UInt32 => (.UInteger, .None),
         .UInt64 => (.UBigInt, .None),
-        .Float32 | .Float64 => (.Real, .None),
+        .Float32 => (.Float, .None),
+        .Float64 => (.Real, .None),
         .Decimal128 { scale, precision } => {
             if scale < 0 || scale > decimal.Decimal128.MAX_SCALE.to_i8() {
                 fail .Unsupported("Arrow Decimal128 scale $scale is outside 0..${decimal.Decimal128.MAX_SCALE}")
@@ -290,8 +297,8 @@ priv fn append_arrow(mut out: Batch, batch: arrow.RecordBatch, mut remaining: u6
     }
 }
 
-/// Import scalar Arrow columns, preserving integer widths and signedness.
-/// Dictionaries are decoded and Float32 widens to DOUBLE.
+/// Import scalar Arrow columns, preserving numeric widths and signedness.
+/// Dictionaries are decoded. Float32 produces FLOAT and Float64 produces DOUBLE.
 /// Date64 must hold whole days. Time32 widens to microseconds, while Time64
 /// and timestamps without a time zone retain their resolution.
 /// Standard Arrow dates and timestamps that collide with SQL infinity fail.
@@ -434,6 +441,13 @@ priv fn arrow_array(column: Column, encoding: ArrowEncoding) -> arrow.Array fail
             }
             builder.finish()
         },
+        .Float => {
+            let builder = arrow.PrimitiveBuilder.with_capacity<f32>(n)
+            for value in column.values {
+                if value is .Real(v) { builder.append(v.to_f32()) } else { builder.append_null() }
+            }
+            builder.finish()
+        },
         .Real => {
             let builder = arrow.PrimitiveBuilder.with_capacity<f64>(n)
             for value in column.values {
@@ -458,6 +472,7 @@ priv fn arrow_array(column: Column, encoding: ArrowEncoding) -> arrow.Array fail
 }
 
 /// Export columns in order, preserving nulls and row counts even for zero columns.
+/// FLOAT uses Float32. Each non-NaN cell must already fit exactly in f32.
 /// HUGEINT and UHUGEINT use `bduck.hugeint` and `bduck.uhugeint` respectively
 /// on FixedSizeBinary(16), with little-endian two's-complement or unsigned
 /// values and no extension parameters.

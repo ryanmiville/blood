@@ -331,7 +331,7 @@ test "Arrow dictionary integers use the value width independently of the index w
     assert batch.columns[0].values[1] is .Null
 }
 
-test "Arrow imports dictionary strings and widens numeric values" {
+test "Arrow imports dictionary strings and keeps Float32 width" {
     let keys = arrow.PrimitiveBuilder.new<i8>()
     keys.append(1)
     keys.append_null()
@@ -353,8 +353,30 @@ test "Arrow imports dictionary strings and widens numeric values" {
     assert batch.columns[0].values[0] is .Null
     assert batch.columns[0].values[1] is .Null
     assert batch.columns[0].values[2] is .Text(s) && s == "red"
+    assert batch.columns[1].ty == .Float
     assert batch.columns[1].values[0] is .Real(x) && x == 1.5
     assert batch.columns[1].values[1] is .Null
+}
+
+test "Arrow FLOAT retains IEEE values and rejects cells that require rounding" {
+    let input = Batch { rows: 8, columns: [Column { name: "x", ty: .Float, values: [
+        .Real(0.1f32.to_f64()), .Real(-0.0), .Real(std.f32.from_bits(1).to_f64()), .Real(std.f32.MAX.to_f64()),
+        .Real(std.f64.NEG_INFINITY), .Real(std.f64.INFINITY), .Real(std.f64.NAN), .Null,
+    ] }] }
+    let record = input.to_arrow()?
+    assert record.schema().fields[0].data_type == .Float32
+    let restored = Batch.from_arrow(record)?
+    assert restored.columns[0].ty == .Float
+    for row in 0..6 {
+        let .Real(x) = input.columns[0].values[row] else { assert false }
+        assert restored.columns[0].values[row] is .Real(y) && x.to_bits() == y.to_bits()
+    }
+    assert restored.columns[0].values[6] is .Real(n) && n.is_nan()
+    assert restored.columns[0].values[7] is .Null
+    for invalid in [0.1f64, std.f64.MAX, std.f64.from_bits(1)] {
+        input.columns[0].values[0] = .Real(invalid)
+        assert (try input.to_arrow()) is .Err(.Invalid)
+    }
 }
 
 test "Arrow rejects inconsistent batches, mismatched unsigned cells, and oversized nulls" {

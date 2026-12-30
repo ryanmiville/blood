@@ -19,7 +19,7 @@ priv fn inspect_arrow(bytes: [u8]) -> (arrow.BatchLayout, u64) fails { Error } {
         match layout.schema().fields[i].data_type {
             // arrow_columns verified the 128-bit extensions and slot width.
             .Null | .Boolean | .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 |
-                .UInt32 | .UInt64 | .Float64 | .Utf8 | .FixedSizeBinary => (),
+                .UInt32 | .UInt64 | .Float32 | .Float64 | .Utf8 | .FixedSizeBinary => (),
             .Date32 | .Time64 | .Duration | .Timestamp => {
                 let values = layout.primitive_view(bytes, i) catch { e => fail arrow_error(e) }
                 let field: view arrow.Field = layout.schema().fields[i]
@@ -84,13 +84,14 @@ priv fn load_stored(bytes: [u8], layout: arrow.BatchLayout, names: [str], select
                 }
             },
             .TinyInt | .SmallInt | .Integer | .Int | .UTinyInt | .USmallInt | .UInteger | .UBigInt |
-                .Real | .Decimal | .Temporal => {
+                .Float | .Real | .Decimal | .Temporal => {
                 let data = layout.primitive_view(bytes, i) catch { e => fail arrow_error(e) }
                 let encoding = temporal_encoding(field)
                 for pos in 0..out.rows {
                     let row = if selection is .Some(rows) { rows[pos] } else { pos }
                     if !data.is_valid(row) { values.push(.Null); continue }
-                    if ty == .Real { values.push(.Real(data.f64_at(row))) }
+                    if ty == .Float { values.push(.Real(data.f32_at(row).to_f64())) }
+                    else if ty == .Real { values.push(.Real(data.f64_at(row))) }
                     else if ty is .Temporal(unit) { values.push(.Temporal(stored_time(unit, data, row, encoding)?)) }
                     else if ty is .Decimal(scale) {
                         // inspect_arrow checked the precision of every valid slot

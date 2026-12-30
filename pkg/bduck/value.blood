@@ -88,7 +88,8 @@ priv fn parse_type(name: str) -> Type fails { Error } {
         "ubigint" | "uint64" => .UBigInt
         "uhugeint" | "uint128" => .UHugeInt
         "decimal" | "dec" | "numeric" => .Decimal(3)
-        "double" | "double precision" | "float8" | "float" | "real" | "float4" => .Real
+        "float" | "real" | "float4" => .Float
+        "double" | "double precision" | "float8" => .Real
         "varchar" | "text" | "string" | "char" | "bpchar" | "nvarchar" => .Text
         "date" => .Temporal(.Date)
         "time" | "time without time zone" => .Temporal(.Time)
@@ -138,6 +139,7 @@ priv fn common_type(a: Type, b: Type) -> Type {
     if a is .Temporal { return a }
     if b is .Temporal { return b }
     if a is .Real || b is .Real { return .Real }
+    if a is .Float || b is .Float { return .Float }
     if a is .Decimal(x) && b is .Decimal(y) { return .Decimal(std.num.max(x, y)) }
     if a is .Decimal { return a }
     if b is .Decimal { return b }
@@ -316,11 +318,33 @@ pub fn Value.to_u64(v: Value) -> u64 fails { Error } {
     cast_uhuge_integer(v)?.to_u64_checked() ?? fail .Invalid("UBIGINT out of range")
 }
 
+// Text rounds once, directly to f32. Overflow to infinity is valid for
+// text and arithmetic, but a finite DOUBLE must remain finite when cast.
+priv fn cast_float(v: Value) -> f32 fails { Error } {
+    match v {
+        .Null => fail .Invalid("cannot convert NULL to FLOAT")
+        .Bool(b) => if b { 1.0 } else { 0.0 }
+        .Int(i) => i.to_f32()
+        .UInt(i) => i.to_f32()
+        // Preserve the exact decimal digits across a binary32 midpoint.
+        // Rounding these wider inputs to f64 first can lose the final bit.
+        .HugeInt | .UHugeInt | .Decimal => std.num.parse_f32(v.format()) ?? fail .Invalid("cannot cast number to FLOAT")
+        .Real(x) => {
+            let narrowed = x.to_f32()
+            if x.is_finite() && !narrowed.is_finite() { fail .Invalid("FLOAT out of range") }
+            narrowed
+        }
+        .Temporal(t) => fail .Invalid("cannot cast ${temporal_name(t.unit())} to FLOAT")
+        .Text(s) => std.num.parse_f32(numeric_text(s.trim(), 10)?) ?? fail .Invalid("cannot cast '$s' to FLOAT")
+    }
+}
+
 /// Apply SQL CAST conversion, preserving NULL for every destination type.
 pub fn cast(v: Value, ty: Type) -> Value fails { Error } {
     if v is .Null { return .Null }
     if ty is .Null { fail .Invalid("cannot cast a non-NULL value to NULL") }
     if ty is .Bool { return .Bool(truth(v)?) }
+    if ty is .Float { return .Real(cast_float(v)?.to_f64()) }
     if ty is .Text { return .Text(v.format()) }
     if ty is .Temporal(unit) {
         if v is .Temporal(t) { return .Temporal(t.cast(unit)?) }
@@ -373,7 +397,7 @@ priv fn compare(a: Value, b: Value) -> Ordering fails { Error } {
 }
 
 // When a column supplies the width, use its declared comparison type.
-// The runtime Int cell alone cannot distinguish INTEGER from UINTEGER.
+// Int cells share all narrow integer widths, Real cells share FLOAT and DOUBLE.
 priv fn compare_as(a: Value, b: Value, ty: Type) -> Ordering fails { Error } {
     if a is .Null { return if b is .Null { .Equal } else { .Greater } }
     if b is .Null { return .Less }
@@ -442,10 +466,11 @@ priv fn key(v: Value) -> str {
     }
 }
 
-priv fn format_real(x: f64) -> str {
+priv fn format_real(x: f64, ty: Type) -> str {
     if x.is_nan() { return "nan" }
     let text = ""
-    std.text.push_f64_shortest(mut text, x)
+    if ty == .Float { std.text.push_f32_shortest(mut text, x.to_f32()) }
+    else { std.text.push_f64_shortest(mut text, x) }
     let at = text.find("e") ?? text.len()
     if at == text.len() { return text }
     let exponent = text[at + 1..text.len()]
@@ -457,7 +482,8 @@ priv fn format_real(x: f64) -> str {
 /// The SQL display text for one value, with NULL written as `NULL`.
 /// Pass the column precision to match DuckDB's leading decimal point
 /// for DECIMAL(p,p). A standalone decimal includes the leading zero.
-pub fn Value.format(v: Value, precision: Option<u8> = .None) -> str {
+/// Pass the column type for the shortest round-trip spelling of FLOAT.
+pub fn Value.format(v: Value, precision: Option<u8> = .None, ty: Type = .Real) -> str {
     match v {
         .Null => "NULL"
         .Bool(b) => if b { "true" } else { "false" }
@@ -465,7 +491,7 @@ pub fn Value.format(v: Value, precision: Option<u8> = .None) -> str {
         .HugeInt(i) => "$i"
         .UInt(i) => "$i"
         .UHugeInt(i) => "$i"
-        .Real(x) => format_real(x)
+        .Real(x) => format_real(x, ty)
         .Decimal(d) => {
             let text = d.to_str()
             if d.scale() > 0 && precision == .Some(d.scale()) {

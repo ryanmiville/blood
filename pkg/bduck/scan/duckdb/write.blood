@@ -157,6 +157,7 @@ priv fn MetadataWriter.column(mut w: MetadataWriter, column: Column) fails { Err
         .UInteger => w.property(100, 30),
         .UBigInt => w.property(100, 31),
         .UHugeInt => w.property(100, 49),
+        .Float => w.property(100, 22),
         .Real => w.property(100, 23),
         .Text | .Null => w.property(100, 25),
         .Temporal(unit) => {
@@ -307,7 +308,7 @@ priv fn duckdb_fixed_segment(column: Column, values: [Value]) -> (Vec<u8>, u64) 
     let width: u64 = match column.ty {
         .Bool | .TinyInt | .UTinyInt => 1,
         .SmallInt | .USmallInt => 2,
-        .Integer | .UInteger => 4,
+        .Integer | .UInteger | .Float => 4,
         .HugeInt | .UHugeInt => 16,
         .Temporal(unit) => if unit == .Date { 4 } else { 8 },
         .Decimal(_) => scalar_width(duckdb_decimal_kind(duckdb_precision(column)?))?,
@@ -329,7 +330,7 @@ priv fn duckdb_fixed_segment(column: Column, values: [Value]) -> (Vec<u8>, u64) 
                 high = n.hi.to_u64()
                 n.lo
             },
-            .Real(x) => x.to_bits(),
+            .Real(x) => if column.ty is .Float { x.to_f32().to_bits().to_u64() } else { x.to_bits() },
             .Temporal(t) => t.raw().to_u64(),
             .Decimal(d) => {
                 let coefficient = d.coefficient()
@@ -418,7 +419,7 @@ priv fn CheckpointWriter.table(mut db: CheckpointWriter, batch: Batch) -> u64 fa
 
 /// Encodes a fresh, unencrypted DuckDB v2.0 checkpoint with one main-schema
 /// table and uncompressed data. Untyped NULL columns become nullable VARCHAR.
-/// Preserves signed and unsigned integer widths through 128 bits. Supports dates,
+/// Preserves FLOAT, DOUBLE and signed and unsigned integer widths through 128 bits. Supports dates,
 /// times and timestamps at their original precision,
 /// explicit DECIMAL precision through 38, up to 256 columns,
 /// 4095-byte strings, 4096-byte names, one 256 KiB metadata block and

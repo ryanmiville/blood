@@ -1,0 +1,99 @@
+namespace bduck
+
+// DuckDB v2.0.1 checkpoint and matching WAL.
+// ATTACH 'float.duckdb' AS fixture (BLOCK_SIZE 65536);
+// USE fixture;
+// CREATE TABLE numbers(f FLOAT, d DOUBLE);
+// INSERT INTO numbers VALUES
+//  (0.1,0.1), ('-0','-0'), (NULL,NULL), ('NaN','NaN'), ('Infinity','Infinity'),
+//  ('-Infinity','-Infinity'), (1.401298464324817e-45,1.401298464324817e-45),
+//  (3.4028234663852886e38,3.4028234663852886e38);
+// CHECKPOINT;
+// SET force_compression='rle';
+// CREATE TABLE runs AS SELECT ((i//32)::FLOAT - 2.5::FLOAT) AS x, 0.1::FLOAT AS y
+//  FROM range(128) t(i);
+// CHECKPOINT;
+// PRAGMA disable_checkpoint_on_shutdown;
+// INSERT INTO numbers VALUES (16777217,16777217),(NULL,42.25),(-0.75,NULL);
+priv fn float_snapshot() -> Vec<u8> fails { std.Malformed, std.compress.gzip.Error } {
+    let data = ""
+    data.push("H4sIAAAAAAACA+3aTWwUVRwA8Pemhe7BA9HwZTz0ogdNChg/MIZQP4iJxIuGE9EE2Nm2xBYslgCR7Hoz8UC8EPTUg2cvJCZ4oRxM")
+    data.push("ICknPXiQBL0QESKRxNRgGedjt/QLWjQmVH6/djvzPub938zOm/032duHjn768+5jn7y+67WdV7rCshx+tm9z35a7t2+tv7h1y5bn")
+    data.push("0pc233ucA9fOnBg/fenm9Lm1VwdP7e4LAAAAwH/isY21vh+nx76Mizcnycxuu0et2uxw6QAAAGDF+PitV+t/vP/kT8nc6s43AVZ1")
+    data.push("+f8fAAAAVryvvz/4xOFrm77J2uoh2ReSeoj5zlAIB0K+7R7eMzQSqvZ9RUvxmzcOh3I379EIZZ8sS0NPY+jIh2OjadG5OLqrU1H2")
+    data.push("6BkZG96bjh7KsvOhs3+hGCEfqZHmO+uybCCEwRCKqcR6UbX+TlWhqGq1xTT8GbOsEWpVj6FQK7p4W2FZ7qz7fC3VGsWKLpZbHAxl")
+    data.push("TWyEMBDOV4UQWnnPC53CRLM6dH+IvdWynBkiDb0LR2n3bSULIqZhPLlH1MKN2ZELU3ei9y+IfjlZRvikfHZV7auXOsm0eNLVygjF")
+    data.push("ozEN/S/Pu5LxHqVOTYzzr/ysOfQs95SXnsucWcSuZOF04iJ3QTnuTLSiNq85H1pryom2K+shlJGTOU/hWnFBZ5WPtZ/ZcX9xP1lm")
+    data.push("D+y6n38/dLbdi9zDU/OOAVbq533XSs/z/+UUu0fHRsr5lTudyR1ZOLmj86rmT647DVfLybViZ3at6DnJA5vnt2KRJ5c5ctdgldHN")
+    data.push("S7l7J2bnntsXSfSrMZrFGMmcMRZL8+/auR3w4uTktpmAVaE9zKP/IGCV2Fft3UudVJn0ttrjt9Pp+7qyRZY08y2JpCzMSu2rWcSl")
+    data.push("zvT+ZxGX+ZYvP6kvQidzHmtzsvq8fFRW/zDk+d/K8wEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    data.push("AAAAAAAAAAAAAAAAAAC4i+/euf5r32cjhy9OTm7Li60QJprVq1W8sphXZlmzeSt7uH3xeeHM9vZla1Wbqebc7Y3ONqu24y/kfy5n")
+    data.push("2W9vPOzXz0oDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAH3/Fn")
+    data.push("fjn5w0dfPbVhpqZ3IoSJs/lO8dreG6ofAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    data.push("AAAAAAAAAAAAAAAA/t/qYW8akkZYc+BaPBNPxPF4Ol6KN+N0PBfXXo2Dp+LuvoGQZNnG9gEfDNVO/v70u7V62DiQH510D+8ZGukZ")
+    data.push("GRvem44eynKNdse33/xr1+rn152sh8fTvGNXHqYe1mVZPawvOuWFmIbadFZphEdCaO0MYaIZQv/ZolvRfGumeUM+5JoQDr5SDt67")
+    data.push("o7+KMtWsOqxqR71y+/jopuvb3quHepb9DeJ7M9DdMAMA")
+    std.compress.gzip.decompress(std.enc.base64_decode_vec(data, .Standard)?, 209117)?
+}
+
+test "DuckDB FLOAT preserves binary32 values across plain, RLE, constant and WAL segments" {
+    let bytes = float_snapshot()?
+    let db = bytes[0..208896]
+    let numbers = read_duckdb(db, "numbers")?
+    assert numbers.rows == 8
+    let single = numbers.columns[0]
+    let double = numbers.columns[1]
+    assert single.ty == .Float
+    assert double.ty == .Real
+    assert single.values[0] is .Real(x) && x == 0.10000000149011612
+    assert double.values[0] is .Real(x) && x == 0.1
+    assert single.values[1] is .Real(x) && x.to_bits() == std.f64.SIGN
+    assert single.values[2] is .Null
+    assert single.values[3] is .Real(x) && x.is_nan()
+    assert single.values[4] is .Real(x) && x == std.f64.INFINITY
+    assert single.values[5] is .Real(x) && x == std.f64.NEG_INFINITY
+    assert single.values[6] is .Real(x) && x == std.f32.from_bits(1).to_f64()
+    assert single.values[7] is .Real(x) && x == std.f32.MAX.to_f64()
+    let runs = read_duckdb(db, "runs")?
+    assert runs.rows == 128
+    assert runs.columns[0].ty == .Float
+    assert runs.columns[1].ty == .Float
+    for i in 0..runs.rows {
+        assert runs.columns[0].values[i] is .Real(x) && x == (i / 32).to_f64() - 2.5
+        assert runs.columns[1].values[i] is .Real(x) && x == 0.10000000149011612
+    }
+    let replayed = read_duckdb_snapshot(db, bytes[208896..209117], "numbers")?
+    assert replayed.rows == 11
+    assert replayed.columns[0].ty == .Float
+    assert replayed.columns[0].values[8] is .Real(x) && x == 16777216.0
+    assert replayed.columns[1].values[8] is .Real(x) && x == 16777217.0
+    assert replayed.columns[0].values[9] is .Null
+    assert replayed.columns[0].values[10] is .Real(x) && x == -0.75
+    assert replayed.columns[1].values[10] is .Null
+}
+
+test "DuckDB export writes four-byte FLOAT slots and retains DOUBLE precision" {
+    let bytes = float_snapshot()?
+    let source = read_duckdb_snapshot(bytes[0..208896], bytes[208896..209117], "numbers")?
+    let exported = encode_duckdb(source, "numbers")?
+    let catalog = duckdb_file_columns(exported)?
+    assert catalog.columns[3].values[0] is .Text("FLOAT")
+    assert catalog.columns[3].values[1] is .Text("DOUBLE")
+    let data = 12288 + DUCK_BLOCK + 8
+    assert std.bytes.load_u32_le(exported, data) == 0x3dcc_cccd
+    assert std.bytes.load_u32_le(exported, data + 4) == 0x8000_0000
+    assert std.bytes.load_u32_le(exported, data + 24) == 1
+    assert std.bytes.load_u32_le(exported, data + 28) == 0x7f7f_ffff
+    let restored = read_duckdb(exported, "numbers")?
+    assert restored.rows == source.rows
+    for i in 0..source.columns.len() {
+        assert restored.columns[i].ty == source.columns[i].ty
+        for row in 0..source.rows {
+            if source.columns[i].values[row] is .Real(expected) {
+                assert restored.columns[i].values[row] is .Real(x) && x.to_bits() == expected.to_bits()
+            } else { assert restored.columns[i].values[row] is .Null }
+        }
+    }
+    source.columns[0].values[0] = .Real(0.1)
+    assert (try encode_duckdb(source, "numbers")) is .Err(.Invalid)
+}

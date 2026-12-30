@@ -321,6 +321,35 @@ test "native unsigned widths and sparse row IDs survive projection, reopen and c
     }
 }
 
+test "native FLOAT survives projection, reordered selection, reopen and checkpoint" {
+    let batch = Batch { rows: 3, columns: [
+        Column { name: "f", ty: .Float, values: [.Real(0.1f32.to_f64()), .Null, .Real(-0.0)] },
+        Column { name: "d", ty: .Real, values: [.Real(0.1), .Null, .Real(-0.0)] },
+    ] }
+    let bytes = encode_arrow(batch, .Native)?
+    let (layout, charged) = inspect_arrow(bytes)?
+    assert charged == validate_batch(batch)?
+    assert layout.primitive_view(bytes, 0)?.byte_width() == 4
+    assert layout.primitive_view(bytes, 1)?.byte_width() == 8
+    let selected = load_stored(bytes, layout, ["f"], .Some([2, 1, 0]))?
+    assert selected.columns.len() == 1 && selected.columns[0].ty == .Float
+    assert selected.columns[0].values[0] is .Real(n) && n.to_bits() == (-0.0f64).to_bits()
+    assert selected.columns[0].values[1] is .Null
+    assert selected.columns[0].values[2] is .Real(n) && n == 0.1f32.to_f64()
+    provide { std.sys.MemFs } {
+        let db = Database.open("/floats")?
+        put_table(mut db, "t", .Some(move batch))?
+        let saved = Database.open("/floats")?
+        saved.checkpoint()?
+        let reopened = Database.open("/floats")?
+        for out in [get_table(saved, "t")?, get_table(reopened, "t")?] {
+            assert out.columns[0].ty == .Float && out.columns[1].ty == .Real
+            assert out.columns[0].values[0] is .Real(x) && x == 0.1f32.to_f64()
+            assert out.columns[1].values[0] is .Real(x) && x == 0.1
+        }
+    }
+}
+
 test "Native inspection rejects extra records, compressed bodies and unsupported encodings" {
     let schema = arrow.Schema.new([arrow.Field.new("id", .Int64, false)])
     let record = arrow.RecordBatch.new(schema.clone(), [arrow.Array.from_i64s([1, 2])])?
@@ -328,11 +357,12 @@ test "Native inspection rejects extra records, compressed bodies and unsupported
     assert (try inspect_arrow(data)).is_err()
     let compressed = arrow.write_file_with(schema, [move record], arrow.IpcWriteOptions { compression: .Zstd })?
     assert (try inspect_arrow(compressed)).is_err()
-    let narrow = arrow.Schema.new([arrow.Field.new("id", .Float32, false)])
-    let floats = arrow.PrimitiveBuilder.new<f32>()
-    floats.append(1.0f32)
-    let other = arrow.RecordBatch.new(narrow.clone(), [floats.finish()])?
-    let other_file = arrow.write_file(narrow, [move other])?
+    // Native dates always use Date32, although interchange accepts Date64.
+    let dates = arrow.Schema.new([arrow.Field.new("d", .Date64, false)])
+    let days = arrow.PrimitiveBuilder.new<i64>()
+    days.append(0)
+    let other = arrow.RecordBatch.new(dates.clone(), [days.finish_as(.Date64)?])?
+    let other_file = arrow.write_file(dates, [move other])?
     assert (try inspect_arrow(other_file)).is_err()
 }
 

@@ -1,0 +1,23 @@
+namespace sql.duckdb
+
+@derive(Copy, sql.Row)
+priv struct FloatRow {
+    priv single: f32,
+    priv widened: f64,
+    priv missing: Option<f32>,
+}
+
+test "FLOAT results decode as f32 or exactly widened f64 through sql.Db" {
+    provide { Memory } {
+        let _ = sql.exec("CREATE TABLE readings (x REAL)", [])?
+        let _ = sql.exec("INSERT INTO readings VALUES (?)", [sql.real(0.1)])?
+        let row = sql.query_one<FloatRow>("SELECT x AS single, x AS widened, NULL::FLOAT AS missing FROM readings", [])?
+        assert row.single == 0.1f32
+        assert row.widened == row.single.to_f64()
+        assert row.missing.is_none()
+        assert sql.scalar<f64>("SELECT ?::FLOAT", [sql.text("1e308")])? == std.f64.INFINITY
+        assert (try sql.scalar<f64>("SELECT ?::FLOAT", [sql.real(1e308)])) is .Err(.Decode)
+        assert sql.scalar<f64>("SELECT ?::FLOAT + 1", [sql.real(16777216.0)])? == 16777216.0
+        assert sql.scalar<f64>("SELECT ? + 1", [sql.real(16777216.0)])? == 16777217.0
+    }
+}

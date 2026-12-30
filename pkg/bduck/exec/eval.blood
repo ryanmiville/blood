@@ -33,7 +33,7 @@ priv fn parameter_index(expr: Expr, params: [Value]) -> u64 fails { Error } {
 }
 
 priv fn numeric_type(op: str, ty: Type) -> Type fails { Error } {
-    if integral_type(ty) || ty is .Real | .Decimal | .Null { return ty }
+    if integral_type(ty) || ty is .Float | .Real | .Decimal | .Null { return ty }
     fail .Bind("Operator '$op' requires numeric arguments")
 }
 
@@ -63,7 +63,8 @@ priv fn cast_fixed_decimal(value: Value, scale: u8, precision: u8) -> Value fail
     result
 }
 
-priv fn cast_result(value: Value, ty: Type, precision: Option<u8>) -> Value fails { Error } {
+priv fn cast_result(value: Value, ty: Type, precision: Option<u8>, source: Type = .Real) -> Value fails { Error } {
+    if ty == .Text && source == .Float && value is .Real { return .Text(value.format(.None, source)) }
     if ty is .Decimal(scale) && precision is .Some(width) { return cast_fixed_decimal(value, scale, width)? }
     cast(value, ty)?
 }
@@ -142,6 +143,7 @@ priv fn binary_type(op: str, left: Type, right: Type) -> Type fails { Error } {
     match op {
         "+" | "-" | "*" | "/" | "//" | "%" => {
             let ty = arithmetic_type(numeric_type(op, left)?, numeric_type(op, right)?)
+            if ty == .Float { return .Float }
             if op == "/" || (op == "//" && ty is .Decimal) { return .Real }
             if op == "%" {
                 if ty is .Null { return .Int }
@@ -211,10 +213,12 @@ priv fn include_result(mut types: ResultTypes, nodes: [Expr], id: u64, ty: Type,
         types.ty = ty
     } else if number && adopts_width(nodes, id, types.ty) {
         return
-    } else if literal && integral_type(types.ty) {
+    } else if literal && (integral_type(types.ty) || types.ty is .Float | .Real) {
         return
-    } else if integral_type(ty) && types.ty == .Text && types.flexible {
+    } else if (integral_type(ty) || ty is .Float | .Real) && types.ty == .Text && types.flexible {
         types.ty = ty
+    } else if (types.ty == .Text && ty is .Float | .Real) || (ty == .Text && types.ty is .Float | .Real) {
+        fail .Bind("Combining VARCHAR and floating-point results requires an explicit cast")
     } else if (types.ty == .Text && integral_type(ty)) || (ty == .Text && integral_type(types.ty)) {
         fail .Bind("Combining VARCHAR and integer results requires an explicit cast")
     } else {
@@ -252,10 +256,10 @@ priv fn binary_info(op: str, nodes: [Expr], a: u64, b: u64, input: Batch, params
     if (left is .Decimal || right is .Decimal) && is_arithmetic(op) {
         return decimal_binary_info(op, nodes, a, b, left, right, lp, rp)?
     }
-    if left == .Text && integral_type(right) && nodes[a].kind == .Literal {
+    if left == .Text && (integral_type(right) || right is .Float | .Real) && nodes[a].kind == .Literal {
         return (binary_type(op, right, right)?, .None)
     }
-    if right == .Text && integral_type(left) && nodes[b].kind == .Literal {
+    if right == .Text && (integral_type(left) || left is .Float | .Real) && nodes[b].kind == .Literal {
         return (binary_type(op, left, left)?, .None)
     }
     (expression_binary_type(op, nodes, a, b, left, right)?, .None)
@@ -298,7 +302,8 @@ priv fn infer_info(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> (Ty
             include_result(mut types, nodes, fallback, ty, true, p)?
             for i in 0..last {
                 let (arg, precision) = infer_info(nodes, expr.args[i], input, params)?
-                if (last - i) % 2 == 1 { include_result(mut types, nodes, expr.args[i], arg, false, precision)? }
+                // A simple CASE's subject participates only in comparisons.
+                if i > 0 && (last - i) % 2 == 1 { include_result(mut types, nodes, expr.args[i], arg, false, precision)? }
             }
             (types.ty, types.precision)
         },
@@ -330,9 +335,9 @@ priv fn call_info(nodes: [Expr], expr: Expr, input: Batch, params: [Value]) -> (
     if expr.name == "in" {
         if expr.members is .Some(members) {
             let ty = members.view().column.ty
-            if (integral_type(args[0]) && ty == .Text) ||
-                (args[0] == .Text && integral_type(ty) && !(nodes[expr.args[0]].kind is .Literal | .Param)) {
-                fail .Bind("Comparing VARCHAR and integer values in an IN subquery requires an explicit cast")
+            if ((integral_type(args[0]) || args[0] is .Float | .Real) && ty == .Text) ||
+                (args[0] == .Text && (integral_type(ty) || ty is .Float | .Real) && !(nodes[expr.args[0]].kind is .Literal | .Param)) {
+                fail .Bind("Comparing VARCHAR and numeric values in an IN subquery requires an explicit cast")
             }
         }
         return (.Bool, .None)
@@ -554,11 +559,6 @@ priv fn binary_value(op: str, a: Value, b: Value) -> Value fails { Error } {
         ">" => .Bool(compare(a, b)? is .Greater),
         "<=" => .Bool(!(compare(a, b)? is .Greater)),
         ">=" => .Bool(!(compare(a, b)? is .Less)),
-        "||" => {
-            let text = a.format()
-            text.push(b.format())
-            .Text(move text)
-        },
         "like" | "ilike" => like_value(op, a, b, "")?,
         _ => fail .Unsupported("Unknown binary operator '$op'"),
     }
@@ -610,15 +610,26 @@ priv fn typed_compare(op: str, left: Value, right: Value, ty: Type) -> Value fai
     })
 }
 
+priv fn format_operand(value: Value, nodes: [Expr], id: u64, input: Batch, params: [Value]) -> str fails { Error } {
+    if value is .Real { return value.format(.None, infer(nodes, id, input, params)?) }
+    value.format()
+}
+
 // Cells can share a representation even when the operator's SQL type differs.
 priv fn typed_binary(op: str, nodes: [Expr], a: u64, b: u64, left: Value, right: Value, input: Batch, params: [Value]) -> Value fails { Error } {
-    if op != "||" && op != "and" && op != "or" {
+    if op == "||" {
+        if left is .Null || right is .Null { return .Null }
+        let text = format_operand(left, nodes, a, input, params)?
+        text.push(format_operand(right, nodes, b, input, params)?)
+        return .Text(move text)
+    }
+    if op != "and" && op != "or" {
         if is_arithmetic(op) && (left is .Decimal || right is .Decimal) &&
             (op == "%" || left is .Text || right is .Text) {
             let (ty, _) = binary_info(op, nodes, a, b, input, params)?
             return typed_arithmetic(op, left, right, ty)?
         }
-        if left is .UInt | .UHugeInt || right is .UInt | .UHugeInt {
+        if left is .UInt | .UHugeInt | .Real || right is .UInt | .UHugeInt | .Real {
             let l = infer(nodes, a, input, params)?
             let r = infer(nodes, b, input, params)?
             if l == .Text || (!literal_number(nodes, b) && adopts_width(nodes, a, r)) { l = r }
@@ -704,7 +715,7 @@ priv fn membership_item(nodes: [Expr], expr: Expr, index: u64, input: Batch, row
     value: Value, mut target: Option<Type>) -> Value fails { Error } {
     let candidate = eval(nodes, expr.args[index], input, row, params)?
     if candidate is .Null { return .Null }
-    if target.is_none() && (value is .UInt | .UHugeInt || candidate is .UInt | .UHugeInt ||
+    if target.is_none() && (value is .UInt | .UHugeInt | .Real || candidate is .UInt | .UHugeInt | .Real ||
         (value is .Int | .HugeInt && candidate is .Text) || (value is .Text && candidate is .Int | .HugeInt)) {
         target = .Some(comparison_width(nodes, expr, input, params)?)
     }
@@ -735,7 +746,7 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
             let value = eval(nodes, expr.args[0], input, row, params)?
             let lo = eval(nodes, expr.args[1], input, row, params)?
             let hi = eval(nodes, expr.args[2], input, row, params)?
-            if value is .UInt | .UHugeInt || lo is .UInt | .UHugeInt || hi is .UInt | .UHugeInt ||
+            if value is .UInt | .UHugeInt | .Real || lo is .UInt | .UHugeInt | .Real || hi is .UInt | .UHugeInt | .Real ||
                 ((value is .Text || lo is .Text || hi is .Text) && (value is .Int | .HugeInt || lo is .Int | .HugeInt || hi is .Int | .HugeInt)) {
                 let ty = comparison_width(nodes, expr, input, params)?
                 return binary_value("and", typed_compare(">=", value, lo, ty)?, typed_compare("<=", value, hi, ty)?)?
@@ -758,12 +769,17 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
         },
         _ => {
             let args: Vec<Value> = []
-            for arg in expr.args { args.push(eval(nodes, arg, input, row, params)?) }
+            for arg in expr.args {
+                let value = eval(nodes, arg, input, row, params)?
+                if value is .Real && (expr.name == "concat" || expr.name == "concat_ws") {
+                    args.push(.Text(format_operand(value, nodes, arg, input, params)?))
+                } else { args.push(move value) }
+            }
             // Resolve temporal literals before comparing. A typed NULL
             // also contributes to the result type of an extremum.
             if expr.name == "greatest" || expr.name == "least" {
                 let (ty, precision) = infer_info(nodes, id, input, params)?
-                if ty is .Temporal | .Decimal || integral_type(ty) {
+                if ty is .Temporal | .Decimal | .Float | .Real || integral_type(ty) {
                     for i in 0..args.len() { args[i] = cast_result(args[i], ty, precision)? }
                 }
                 return cast(scalar(expr.name, args)?, ty)?
@@ -772,7 +788,14 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
                 let ty = infer(nodes, id, input, params)?
                 return typed_arithmetic("%", args[0], args[1], ty)?
             }
+            if expr.name == "nullif" && (args[0] is .Real || args[1] is .Real) {
+                if typed_binary("=", nodes, expr.args[0], expr.args[1], args[0], args[1], input, params)? is .Bool(true) {
+                    return .Null
+                }
+                return args[0].clone()
+            }
             let result = scalar(expr.name, args)?
+            if result is .Real && infer(nodes, id, input, params)? == .Float { return cast(result, .Float)? }
             if (expr.name == "date_part" || expr.name == "datepart") && nodes[expr.args[0]].kind != .Literal {
                 return cast(result, .Real)?
             }
@@ -843,8 +866,9 @@ priv fn eval(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value]) ->
                 return cast_fixed_decimal(value, scale, precision)?
             }
             let ty = parse_type(expr.name)?
-            if ty == .Text && value is .Decimal {
-                return .Text(value.format(expr_precision(nodes, expr.args[0], input, params)?))
+            if ty == .Text && value is .Decimal | .Real {
+                let (source, precision) = infer_info(nodes, expr.args[0], input, params)?
+                return .Text(value.format(precision, source))
             }
             if expr.qualifier == "try" { cast(value, ty) ?? .Null } else { cast(value, ty)? }
         },

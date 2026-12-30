@@ -1,0 +1,116 @@
+namespace bduck
+
+test "FLOAT rounds once and distinguishes text overflow from finite DOUBLE overflow" {
+    for name in ["float", "REAL", "float4"] { assert parse_type(name)? == .Float }
+    for name in ["double", "DOUBLE PRECISION", "float8"] { assert parse_type(name)? == .Real }
+    assert cast(.Null, .Float)? is .Null
+    for sign in ["", "-"] {
+        let text = "${sign}1e308"
+        let large = cast(.Text(text.clone()), .Real)?
+        assert (try cast(large, .Float)) is .Err(.Invalid)
+        let infinity = cast(.Text(text), .Float)?
+        assert infinity.format(.None, .Float) == "${sign}inf"
+        assert cast(infinity, .Float)?.format() == "${sign}inf"
+        assert cast(.Text("${sign}1e-46"), .Float)?.format() == "${sign}0.0"
+    }
+    assert cast(.Text("nan"), .Float)? is .Real(x) && x.is_nan()
+    assert cast(.Text("1e-45"), .Float)? is .Real(x) && x == std.f32.from_bits(1).to_f64()
+    let exact = "1.00000005960464477539062500000001"
+    let higher = std.f32.from_bits(0x3f800001).to_f64()
+    assert cast(.Text(exact.clone()), .Float)? is .Real(x) && x == higher
+    assert cast(cast(.Text(exact.clone()), .Decimal(32))?, .Float)? is .Real(x) && x == higher
+    assert cast(cast(.Text(exact), .Real)?, .Float)? is .Real(x) && x == 1.0
+    let below: i64 = 9223371761976868863
+    assert cast(.HugeInt(uint.I128.from_i64(below)), .Float)? is .Real(x) && x == below.to_f32().to_f64()
+}
+
+test "FLOAT arithmetic rounds operands and intermediate results at binary32 width" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT 16777217::FLOAT, 16777217 - 16777216::REAL,
+                   16777216::FLOAT + 1 - 16777216, 1::FLOAT / 3, 1::FLOAT // 3,
+                   16777217 % 2::FLOAT, mod(16777217, 2::FLOAT),
+                   3e38::FLOAT * 2, 0::FLOAT / 0, 0.1::FLOAT + 0.2,
+                   16777216::FLOAT + 1::DOUBLE, TRY_CAST(1e308 AS FLOAT), '1e308'::FLOAT,
+                   0.1::FLOAT::DOUBLE, (SELECT 1::FLOAT4)
+            """)?
+        let _ = validate_batch(out)?
+        for i in 0..out.columns.len() {
+            let expected = if i == 10 || i == 13 { Type.Real } else { Type.Float }
+            assert out.columns[i].ty == expected
+        }
+        assert out.columns[0].values[0] is .Real(x) && x == 16777216.0
+        for i in [1u64, 2, 5, 6] { assert out.columns[i].values[0] is .Real(x) && x == 0.0 }
+        for i in [3u64, 4] { assert out.columns[i].values[0] is .Real(x) && x == (1.0f32 / 3.0f32).to_f64() }
+        for i in [7u64, 12] { assert out.columns[i].values[0] is .Real(x) && x == std.f64.INFINITY }
+        assert out.columns[8].values[0] is .Real(x) && x.is_nan()
+        assert out.columns[9].values[0] is .Real(x) && x == 0.3f32.to_f64()
+        assert out.columns[10].values[0] is .Real(x) && x == 16777217.0
+        assert out.columns[11].values[0] is .Null
+        assert out.columns[13].values[0] is .Real(x) && x == 0.1f32.to_f64()
+        assert (try db.query("SELECT 1e308::FLOAT")) is .Err(.Invalid)
+        assert (try db.query("SELECT 1::FLOAT // 0")) is .Err(.Invalid)
+    }
+}
+
+test "FLOAT comparisons, joins and conditional expressions honor the bound type" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT x = 0.1, x <> 0.1::DOUBLE, x IS NOT DISTINCT FROM '0.1',
+                   x IN (0.1, 0.2), x IN (SELECT 0.1), x BETWEEN 0.1 AND 0.1,
+                   NULLIF(x, 0.1) IS NULL, CASE x WHEN 0.1 THEN true ELSE false END,
+                   '1e308'::FLOAT <> '1e308'::DOUBLE
+            FROM (SELECT 0.1::REAL AS x)
+            """)?
+        for col in out.columns { assert col.values[0] is .Bool(true) }
+        let joined = db.query("""
+            SELECT a.x FROM (VALUES (16777216::REAL)) a(x)
+            JOIN (VALUES (16777217), (16777218)) b(x) ON a.x = b.x
+            """)?
+        assert joined.rows == 1 && joined.columns[0].ty == .Float
+        let branches = db.query("""
+            SELECT coalesce(NULL::FLOAT, '0.1'), greatest(0.1::REAL, 0.1),
+                   CASE WHEN false THEN 0::FLOAT ELSE 0.1 END
+            """)?
+        for col in branches.columns {
+            assert col.ty == .Float
+            assert col.values[0] is .Real(x) && x == 0.1f32.to_f64()
+        }
+    }
+}
+
+test "FLOAT scalars, aggregates and windows retain widths and short spellings" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT abs(-x), floor(x), ceil(x), trunc(x), round(x, 2), round_even(x, 2),
+                   sqrt(x), x::VARCHAR, 'x=' || x, concat('[', x, ']')
+            FROM (SELECT 2.675::FLOAT AS x)
+            """)?
+        let _ = validate_batch(out)?
+        for i in 0..6 { assert out.columns[i].ty == .Float }
+        for i in [4u64, 5] { assert out.columns[i].values[0] is .Real(x) && x == 2.67f32.to_f64() }
+        assert out.columns[6].ty == .Real
+        assert out.columns[7].values[0] is .Text("2.675")
+        assert out.columns[8].values[0] is .Text("x=2.675")
+        assert out.columns[9].values[0] is .Text("[2.675]")
+        let reduced = db.query("""
+            SELECT min(x), max(x), median(x), quantile_cont(x, 0.5),
+                   sum(x), avg(x), stddev_pop(x), string_agg(x, ',' ORDER BY x)
+            FROM (VALUES (0.1::FLOAT), (0.3::FLOAT), (NULL)) t(x)
+            """)?
+        let _ = validate_batch(reduced)?
+        for i in 0..4 { assert reduced.columns[i].ty == .Float }
+        for i in 4..7 { assert reduced.columns[i].ty == .Real }
+        for i in [2u64, 3] { assert reduced.columns[i].values[0] is .Real(x) && x == 0.2f32.to_f64() }
+        let total = 0.1f32.to_f64() + 0.3f32.to_f64()
+        assert reduced.columns[4].values[0] is .Real(x) && x == total
+        assert reduced.columns[5].values[0] is .Real(x) && x == total / 2.0
+        assert reduced.columns[7].values[0] is .Text("0.1,0.3")
+        let window = db.query("SELECT lag(x,1,0.1::DOUBLE) OVER (), avg(x) OVER () FROM (SELECT 1::FLOAT AS x)")?
+        assert window.columns[0].ty == .Float && window.columns[0].values[0] is .Real(x) && x == 0.1f32.to_f64()
+        assert window.columns[1].ty == .Real
+    }
+}

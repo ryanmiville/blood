@@ -101,7 +101,7 @@ COPY (SELECT id, amount FROM orders WHERE amount > 0)
 EXPORT DATABASE 'snapshot.duckdb' (FORMAT DUCKDB);
 ```
 
-`encode_duckdb(batch, table)` and `db.encode_duckdb()` produce the corresponding bytes in memory. Identical snapshots share a deterministic database ID. The writer supports BOOLEAN, signed and unsigned integers through 128 bits, DOUBLE, VARCHAR, the seven unzoned temporal types below and fixed decimals with explicit precision through 38. Untyped NULL columns become nullable VARCHAR. Identifiers may be up to 4,096 bytes and text values up to 4,095 bytes. Each table is limited to 256 columns. The snapshot shares one 256 KiB metadata block and a 256 MiB file limit.
+`encode_duckdb(batch, table)` and `db.encode_duckdb()` produce the corresponding bytes in memory. Identical snapshots share a deterministic database ID. The writer supports BOOLEAN, signed and unsigned integers through 128 bits, FLOAT, DOUBLE, VARCHAR, the seven unzoned temporal types below and fixed decimals with explicit precision through 38. Untyped NULL columns become nullable VARCHAR. Identifiers may be up to 4,096 bytes and text values up to 4,095 bytes. Each table is limited to 256 columns. The snapshot shares one 256 KiB metadata block and a 256 MiB file limit.
 
 ## Execution limits
 
@@ -137,6 +137,10 @@ CSV inference preserves integers through `HUGEINT` and selects `UHUGEINT` for la
 A bound `Value.Int` has type `BIGINT`. Bind with `?::INTEGER` for a checked 32-bit operand. Ordinary integer literals start at `INTEGER` and can adopt a narrower operand's type when they fit. Widen the operand before arithmetic to change the overflow boundary. For example, `127::TINYINT + 1` overflows, while `127::SMALLINT + 1` returns 128. A later cast cannot recover an overflow.
 
 `HUGEINT` and `INT128` use [uint.I128](../uint/README.md). Signed integer and boolean sums, unsigned sums through `UBIGINT`, `count_if`, `factorial(n)` and `n!` return `Value.HugeInt`. Factorials accept integers from 0 through 33. For those integer widths, `avg` accumulates a signed 128-bit total before converting to double. As in DuckDB, `UHUGEINT` sums and averages use `DOUBLE`, as do comparisons mixing `UHUGEINT` with `HUGEINT`. These operations can lose precision. A sum of `HUGEINT` inputs can overflow. Window frames check the rows included in the frame, so an overflow on an excluded row can differ from DuckDB.
+
+`FLOAT`, `REAL` and `FLOAT4` use `Type.Float` and round to 32 bits. `DOUBLE` and `FLOAT8` use `Type.Real` and retain 64 bits. Both return `Value.Real(f64)` cells. For a hand-built `FLOAT` column, use `cast(value, .Float)?` or widen an `f32` exactly. Use `value.format(column.precision, column.ty)` for the shortest SQL spelling at the column’s width. Arrow, Parquet, native tables and DuckDB checkpoints preserve both widths. Earlier tables recorded as `DOUBLE` retain that type.
+
+Bound `Value.Real` parameters have type `DOUBLE`. Use `?::FLOAT` to round before arithmetic. A finite `DOUBLE` that overflows `FLOAT` fails the cast, while text such as `'1e308'::FLOAT` yields infinity. Single-precision arithmetic rounds after each operation. A `DOUBLE` operand promotes the result to `DOUBLE`. Sums and averages of `FLOAT` also use `DOUBLE`.
 
 Fixed-point columns use [decimal.Decimal128](../decimal/README.md) with a precision of 1 through 38 and a scale from zero through the precision. Bind a `Value.Decimal` directly or pass text to `?::DECIMAL(p,s)` to specify the width. The [SQL adapter](../sql/duckdb/README.md#exact-decimals) accepts `sql.duckdb.Decimal` parameters. Decode the result as `sql.duckdb.Decimal` or `str`. A bare decimal value retains its scale. To reproduce the SQL spelling of `DECIMAL(p,p)`, pass the result column’s precision to `value.format(column.precision)`.
 
