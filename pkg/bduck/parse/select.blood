@@ -230,7 +230,7 @@ priv fn parse_count(mut p: Parser) -> u64 fails { Error } {
 priv fn parse_ctes(mut p: Parser) -> Vec<Cte> fails { Error } {
     let ctes: Vec<Cte> = []
     if !eat(mut p, "with") { return ctes }
-    if eat(mut p, "recursive") { fail .Unsupported("recursive CTEs") }
+    let recursive = eat(mut p, "recursive")
     loop {
         let name = identifier(mut p)?
         for cte in ctes {
@@ -239,9 +239,10 @@ priv fn parse_ctes(mut p: Parser) -> Vec<Cte> fails { Error } {
         let columns: Vec<str> = if eat(mut p, "(") { parse_names(mut p)? } else { [] }
         expect(mut p, "as")?
         expect(mut p, "(")?
-        let query = parse_query(mut p)?
+        let query = parse_query(mut p, recursive)?
         expect(mut p, ")")?
-        ctes.push(Cte { name: move name, query, columns: move columns })
+        let step = recursive && p.queries[query].compound is .Some(op) && op.kind == .Union
+        ctes.push(Cte { name: move name, query, columns: move columns, recursive: step })
         if !eat(mut p, ",") { break }
     }
     ctes
@@ -276,20 +277,25 @@ priv fn parse_compound(mut p: Parser, minimum: u64) -> Query fails { Error } {
         let all = eat(mut p, "all")
         if !all { let _ = eat(mut p, "distinct") }
         p.subqueries.push([])
+        let first_node = p.nodes.len()
         let right = parse_compound(mut p, priority + 1)?
         right.subqueries = p.subqueries.pop() ?? fail .Invalid("Missing set operation scope")
-        q.compound = .Some(SetOperation { kind, all, right: append_query(mut p, move right) })
+        let id = append_query(mut p, move right)
+        q.compound = .Some(SetOperation { kind, all, right: id, first_node, end_node: p.nodes.len() })
     }
     q
 }
 
-priv fn parse_query(mut p: Parser) -> u64 fails { Error } {
+priv fn parse_query(mut p: Parser, recursive: bool = false) -> u64 fails { Error } {
     enter_parse(mut p)?
     defer p.depth -= 1
     p.subqueries.push([])
     let ctes = parse_ctes(mut p)?
     let q = parse_compound(mut p, 1)?
     q.ctes = move ctes
+    if recursive && q.compound is .Some(op) && op.kind == .Union && peek(p) is "order" | "limit" | "offset" {
+        fail .Syntax("ORDER BY, LIMIT and OFFSET are not allowed on a recursive UNION")
+    }
     if eat(mut p, "order") {
         expect(mut p, "by")?
         // Keep the wildcard until the final projection is known. This also

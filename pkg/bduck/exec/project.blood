@@ -203,8 +203,9 @@ priv fn combined_type(left: Type, lp: Option<u8>, right: Type, rp: Option<u8>) -
 }
 
 priv fn promote_column(mut column: Column, ty: Type, precision: Option<u8>) fails { Error } {
+    let fits = (column.precision ?? decimal.Decimal128.MAX_PRECISION) <= (precision ?? decimal.Decimal128.MAX_PRECISION)
     column.precision = precision
-    if ty == column.ty { return }
+    if ty == column.ty && fits { return }
     for i in 0..column.values.len() {
         column.values[i] = cast_result(column.values[i], ty, precision, column.ty)?
     }
@@ -247,15 +248,20 @@ priv fn combine_batches(move left: Batch, move right: Batch, op: SetOperation) -
         let (ty, precision) = set_column_type(left.columns[i], right.columns[i])
         promote_column(mut left.columns[i], ty, precision)?
         promote_column(mut right.columns[i], ty, precision)?
-        if op.kind == .Union {
-            let values = std.mem.take(mut right.columns[i].values)
-            left.columns[i].values.append_move(move values)
-        }
     }
     if op.kind != .Union { return take_rows(left, matching_rows(left, right, op)) }
-    left.rows += right.rows
+    append_union(mut left, move right)
     if op.all { return move left }
     distinct_rows(left)
+}
+
+// Both inputs already have the same schema and fit the caller's budget.
+priv fn append_union(mut left: Batch, move right: Batch) {
+    for i in 0..left.columns.len() {
+        let values = std.mem.take(mut right.columns[i].values)
+        left.columns[i].values.append_move(move values)
+    }
+    left.rows += right.rows
 }
 
 priv fn values_batch(nodes: [Expr], source: Source, params: [Value]) -> Batch fails { Error } {

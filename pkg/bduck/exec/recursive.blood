@@ -1,0 +1,69 @@
+namespace bduck
+
+// Shared by all recursive terms of one statement, including nested WITHs.
+priv const MAX_RECURSIVE_STEPS: u64 = 100_000
+
+priv struct RecursiveRows {
+    priv seen: std.BTreeSet<str> = std.BTreeSet.new(),
+    priv remaining: u64 = MAX_MATERIALIZED_BYTES,
+}
+
+priv fn RecursiveRows.charge(mut state: RecursiveRows, bytes: u64) fails { Error } {
+    if bytes > state.remaining { fail .Limit("Recursive CTE exceeds the materialization limit") }
+    state.remaining -= bytes
+}
+
+// The anchor fixes the schema. Convert before comparing whole rows so a
+// value rounded to an existing key never feeds the next iteration.
+priv fn accept_recursive_rows(mut state: RecursiveRows, move batch: Batch, schema: Batch, all: bool) -> Batch fails { Error } {
+    if batch.columns.len() != schema.columns.len() { fail .Bind("UNION requires equal column counts") }
+    for i in 0..schema.columns.len() {
+        let column: view Column = schema.columns[i]
+        promote_column(mut batch.columns[i], column.ty, column.precision)?
+        batch.columns[i].name = column.name.clone()
+    }
+    if !all {
+        let rows: Vec<u64> = []
+        for row in 0..batch.rows {
+            let encoded = row_key(batch, row)
+            let bytes = distinct_string_bytes(encoded)
+            if state.seen.insert(move encoded) {
+                state.charge(bytes)?
+                rows.push(row)
+            }
+        }
+        if rows.len() != batch.rows { batch = take_rows(batch, rows) }
+    }
+    state.charge(validate_batch(batch)?)?
+    move batch
+}
+
+priv fn execute_recursive(db: Database, mut p: Parser, cte: Cte, op: SetOperation, move anchor: Batch,
+    params: [Value], mut scope: Vec<Relation>, depth: u64) -> Batch needs { std.sys.Fs } fails { Error } {
+    qualify_cte(mut anchor, cte)?
+    let result = empty_like(anchor)
+    let state = RecursiveRows {}
+    let original = p.nodes.slice(op.first_node, op.end_node)
+    let before = p.nodes.len()
+    let name = std.text.ascii_lower_str(cte.name)
+    loop (rows: Batch = accept_recursive_rows(mut state, move anchor, result, op.all)?) {
+        if p.recursive_steps >= MAX_RECURSIVE_STEPS { fail .Limit("Recursive CTE iteration limit exceeded") }
+        p.recursive_steps += 1
+        // Only the previous pass is visible to recursive references.
+        // Evaluate once even for an empty anchor to bind the right operand.
+        scope.push(Relation { name: name.clone(), table: move rows })
+        let step = execute_query(db, mut p, op.right, params, mut scope, depth)?
+        // Drop transient star expansions and undo in-place rewrites (column
+        // slots, aliases, window results and lowered scalar subqueries).
+        p.nodes.truncate(before)
+        for i in 0..original.len() { p.nodes[op.first_node + i] = original[i].clone() }
+        let previous = scope.pop() ?? fail .Invalid("Missing recursive CTE")
+        append_union(mut result, move previous.table)
+        let next = accept_recursive_rows(mut state, move step, result, op.all)?
+        if !previous.referenced || next.rows == 0 {
+            append_union(mut result, move next)
+            return move result
+        }
+        continue(move next)
+    }
+}
