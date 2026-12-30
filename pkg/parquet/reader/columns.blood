@@ -12,11 +12,20 @@ pub enum Projection {
     Utf8ByteLength(u64),
 }
 
+/// Share one projection limit across consecutive reads of a row group.
+/// With block_rows > 0, byte_totals counts original UTF-8 payload bytes
+/// per block, including rows omitted by a sparse selection.
+pub struct ProjectionBudget {
+    pub remaining: u64 = MAX_PROJECTION_BYTES,
+    pub block_rows: u64 = 0,
+    pub byte_totals: Vec<u64> = [],
+}
+
 priv struct ColumnDecoder {
     priv codec: CompressionCodec,
     priv projection: Projection,
     priv rows: u64,
-    priv remaining: u64,
+    priv budget: ProjectionBudget,
     priv valid: Vec<bool>,
 }
 
@@ -31,8 +40,9 @@ pub fn read_row_group_slice(
     rg_idx: u64,
     columns: [u64],
 ) -> Vec<Column> fails { Error } {
-    project_columns(file.len(), meta, rg_idx, columns.len(), { i => Projection.Value(columns[i]) }) { d, leaf, start, len, sc =>
-        d.decode(file[start..start + len], leaf, mut sc)?
+    let budget = ProjectionBudget {}
+    project_columns(file.len(), meta, rg_idx, columns.len(), { i => Projection.Value(columns[i]) }, .None, mut budget) { d, leaf, start, len, sc =>
+        d.decode(file[start..start + len], leaf, mut sc, .None)?
     }?
 }
 
@@ -43,7 +53,19 @@ pub fn read_row_group_with(
     file_len: u64, meta: FileMetaData, rg_idx: u64, columns: [u64],
     read: (u64, u64) -> Vec<u8> fails E,
 ) -> Vec<Column> fails { Error, E } {
-    read_columns_with(file_len, meta, rg_idx, columns.len(), { i => Projection.Value(columns[i]) }, read)?
+    let budget = ProjectionBudget {}
+    read_columns_with(file_len, meta, rg_idx, columns.len(), { i => Projection.Value(columns[i]) }, .None, mut budget, read)?
+}
+
+/// Decode selected row offsets in strictly increasing order. None selects
+/// every row. An empty selection still validates all pages, value bounds,
+/// dictionary references and UTF-8 and charges the full projection size.
+/// Share a fresh budget across calls for the same group. Discard it on error.
+pub fn read_selected_with(
+    file_len: u64, meta: FileMetaData, rg_idx: u64, columns: [Projection],
+    selected: Option<[u64]>, mut budget: ProjectionBudget, read: (u64, u64) -> Vec<u8> fails E,
+) -> Vec<Column> fails { Error, E } {
+    read_columns_with(file_len, meta, rg_idx, columns.len(), { i => columns[i] }, selected, mut budget, read)?
 }
 
 /// Read projections in order, including duplicates, with the same range and
@@ -53,31 +75,49 @@ pub fn read_projected_with(
     file_len: u64, meta: FileMetaData, rg_idx: u64, columns: [Projection],
     read: (u64, u64) -> Vec<u8> fails E,
 ) -> Vec<Column> fails { Error, E } {
-    read_columns_with(file_len, meta, rg_idx, columns.len(), { i => columns[i] }, read)?
+    let budget = ProjectionBudget {}
+    read_selected_with(file_len, meta, rg_idx, columns, .None, mut budget, read)?
 }
 
 priv fn read_columns_with(
     file_len: u64, meta: FileMetaData, rg_idx: u64, count: u64, select: (u64) -> Projection,
-    read: (u64, u64) -> Vec<u8> fails E,
+    selected: Option<[u64]>, mut budget: ProjectionBudget, read: (u64, u64) -> Vec<u8> fails E,
 ) -> Vec<Column> fails { Error, E } {
-    project_columns(file_len, meta, rg_idx, count, select) { d, leaf, start, len, sc =>
+    project_columns(file_len, meta, rg_idx, count, select, selected, mut budget) { d, leaf, start, len, sc =>
         if len > MAX_PROJECTION_BYTES { fail Error.SizeLimit }
         let chunk = read(start, len)?
         if chunk.len() != len { fail Error.Truncated }
-        d.decode(chunk, leaf, mut sc)?
+        d.decode(chunk, leaf, mut sc, selected)?
     }?
 }
 
 priv fn project_columns(
     file_len: u64, meta: FileMetaData, rg_idx: u64, count: u64, select: (u64) -> Projection,
+    selected: Option<[u64]>, mut budget: ProjectionBudget,
     decode: (mut ColumnDecoder, LeafColumn, u64, u64, mut QueryScratch) -> Column fails E,
 ) -> Vec<Column> fails { Error, E } {
     if rg_idx >= meta.row_groups.len() {
         fail Error.InvalidQuery { msg: "row group index out of range" }
     }
+    let n = meta.row_groups[rg_idx].num_rows.to_u64()
+    if n > MAX_RG_ROWS || budget.remaining > MAX_PROJECTION_BYTES { fail Error.SizeLimit }
+    if selected is .Some(rows) {
+        for i in 0..rows.len() {
+            if rows[i] >= n || (i > 0 && rows[i - 1] >= rows[i]) {
+                fail Error.InvalidQuery { msg: "selected rows must be in range and strictly increasing" }
+            }
+        }
+    }
+    if budget.block_rows > 0 && n > 0 {
+        let blocks = 1 + (n - 1) / budget.block_rows
+        if budget.byte_totals.is_empty() { budget.byte_totals = Vec.filled(blocks, 0u64) }
+        if budget.byte_totals.len() != blocks { fail Error.InvalidQuery { msg: "invalid block count" } }
+        for bytes in budget.byte_totals {
+            if bytes > MAX_PROJECTION_BYTES - budget.remaining { fail Error.SizeLimit }
+        }
+    }
     let out: Vec<Column> = []
     let sc = QueryScratch.new()
-    let remaining = MAX_PROJECTION_BYTES
     for i in 0..count {
         let projection = select(i)
         let ci = match projection { .Value(index) | .Utf8ByteLength(index) => index }
@@ -87,29 +127,30 @@ priv fn project_columns(
             fail Error.InvalidQuery { msg: "byte length requires a UTF-8 column" }
         }
         let (codec, rows, start, len) = resolve_chunk_loc(meta, rg_idx, ci, file_len)?
-        let d = ColumnDecoder { codec, projection, rows, remaining, valid: [] }
+        let limits = std.mem.replace(mut budget, ProjectionBudget { remaining: 0 })
+        let d = ColumnDecoder { codec, projection, rows, budget: move limits, valid: [] }
         out.push(decode(mut d, leaf, start, len, mut sc)?)
-        remaining = d.remaining
+        budget = move d.budget
     }
     out
 }
 
 priv fn ColumnDecoder.decode(
-    mut d: ColumnDecoder, chunk: [u8], leaf: LeafColumn, mut sc: QueryScratch,
+    mut d: ColumnDecoder, chunk: [u8], leaf: LeafColumn, mut sc: QueryScratch, selected: Option<[u64]>,
 ) -> Column fails { Error } {
     let values: Column.Values = match leaf.phys_type {
-        .Boolean => .Boolean(d.read(chunk, leaf, mut sc) { bits, _ => bits != 0 }?),
-        .Int32 if leaf.is_unsigned => .Uint32(d.read(chunk, leaf, mut sc) { bits, _ => bits.to_u32() }?),
-        .Int32 => .Int32(d.read(chunk, leaf, mut sc) { bits, _ => bits.to_i32() }?),
-        .Int64 if leaf.is_unsigned => .Uint64(d.read(chunk, leaf, mut sc) { bits, _ => bits }?),
-        .Int64 => .Int64(d.read(chunk, leaf, mut sc) { bits, _ => bits.to_i64() }?),
-        .Float => .Float(d.read(chunk, leaf, mut sc) { bits, _ => std.f32.from_bits(bits.to_u32()) }?),
-        .Double => .Double(d.read(chunk, leaf, mut sc) { bits, _ => std.f64.from_bits(bits) }?),
-        .ByteArray if d.projection is .Utf8ByteLength => .Int64(d.read(chunk, leaf, mut sc) { _, bytes => bytes.len().to_i64() }?),
-        .ByteArray if leaf.is_utf8 => .String(d.read(chunk, leaf, mut sc) { _, bytes =>
+        .Boolean => .Boolean(d.read(chunk, leaf, mut sc, selected) { bits, _ => bits != 0 }?),
+        .Int32 if leaf.is_unsigned => .Uint32(d.read(chunk, leaf, mut sc, selected) { bits, _ => bits.to_u32() }?),
+        .Int32 => .Int32(d.read(chunk, leaf, mut sc, selected) { bits, _ => bits.to_i32() }?),
+        .Int64 if leaf.is_unsigned => .Uint64(d.read(chunk, leaf, mut sc, selected) { bits, _ => bits }?),
+        .Int64 => .Int64(d.read(chunk, leaf, mut sc, selected) { bits, _ => bits.to_i64() }?),
+        .Float => .Float(d.read(chunk, leaf, mut sc, selected) { bits, _ => std.f32.from_bits(bits.to_u32()) }?),
+        .Double => .Double(d.read(chunk, leaf, mut sc, selected) { bits, _ => std.f64.from_bits(bits) }?),
+        .ByteArray if d.projection is .Utf8ByteLength => .Int64(d.read(chunk, leaf, mut sc, selected) { _, bytes => bytes.len().to_i64() }?),
+        .ByteArray if leaf.is_utf8 => .String(d.read(chunk, leaf, mut sc, selected) { _, bytes =>
             std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail Error.InvalidPage }
         }?),
-        .FixedLenByteArray | .ByteArray => .Binary(d.read(chunk, leaf, mut sc) { _, bytes => bytes.to_vec() }?),
+        .FixedLenByteArray | .ByteArray => .Binary(d.read(chunk, leaf, mut sc, selected) { _, bytes => bytes.to_vec() }?),
         .Int96 => fail .UnsupportedType { code: physical_type_code(leaf.phys_type) },
     }
     let mask: Option<Vec<bool>> = if leaf.repetition == .Optional { .Some(std.mem.take(mut d.valid)) } else { .None }
@@ -224,6 +265,7 @@ priv fn ColumnDecoder.read<T>(
     chunk: [u8],
     leaf: LeafColumn,
     mut sc: QueryScratch,
+    selected: Option<[u64]>,
     decode: (u64, [u8]) -> T from {} fails E,
 ) -> Vec<T> fails { Error, E } {
     let rows = d.rows
@@ -232,47 +274,72 @@ priv fn ColumnDecoder.read<T>(
     let binary = pt == .ByteArray || pt == .FixedLenByteArray
     let optional = leaf.repetition == .Optional
     let slots = rows * std.mem.size_of<T>() + (if optional { rows } else { 0 })
-    if slots > d.remaining { fail .SizeLimit }
-    d.remaining -= slots
-    let out: Vec<T> = Vec.with_capacity(capped_reserve(rows))
+    if slots > d.budget.remaining { fail .SizeLimit }
+    d.budget.remaining -= slots
+    let wanted = if selected is .Some(ids) { ids.len() } else { rows }
+    let out: Vec<T> = Vec.with_capacity(capped_reserve(wanted))
     let scan = ChunkScan {}
     let lengths = d.projection is .Utf8ByteLength
+    let check_text = lengths || (selected.is_some() && leaf.is_utf8)
     let validated: Vec<u64> = []
     let generation: u64 = 0
-    while out.len() < rows {
-        let (hdr, start, end, n) = next_data_page(mut scan, chunk, d.codec, pt, rows - out.len(), mut sc)?
+    let seen: u64 = 0
+    while seen < rows {
+        let (hdr, start, end, n) = next_data_page(mut scan, chunk, d.codec, pt, rows - seen, mut sc)?
+        let base = seen
+        seen += n
         let body = chunk[start..end]
         let page = prepare_data_page(hdr, body, d.codec, optional, mut sc)?
         let pay = page_payload(page, body, sc.page_buf.view_of())
         let src = prepare_values(page, pay, leaf, scan.dict_len, mut sc.codes, mut sc.delta_vals)?
-        if lengths && generation != scan.dict_gen && src is .Dictionary { len } {
+        // Plain and delta pages were bounds checked by prepare_values. Code
+        // streams still need validation even when no value will be retained.
+        if !binary && selected is .Some(ids) && (out.len() == wanted || ids[out.len()] >= seen) {
+            let limit = match src {
+                .Dictionary { len } => len,
+                .RleBoolean => 2,
+                _ => continue,
+            }
+            for code in sc.codes[0..page.non_null] {
+                if code.to_u64() >= limit {
+                    if src is .RleBoolean { fail Error.InvalidRle }
+                    fail Error.InvalidDictionary
+                }
+            }
+            continue
+        }
+        if check_text && generation != scan.dict_gen && src is .Dictionary { len } {
             bitset_reset(mut validated, len, false)?
             generation = scan.dict_gen
         }
         let pos: u64 = 0
         let i: u64 = 0
         for j in 0..n {
+            let retain = if selected is .Some(ids) { out.len() < wanted && ids[out.len()] == base + j } else { true }
             let present = page.all_valid || bitset_test(sc.def_bits, j)
-            if optional { d.valid.push(present) }
+            if optional && retain { d.valid.push(present) }
             if !present {
-                out.push(decode(0, b"")?)
+                if retain { out.push(decode(0, b"")?) }
                 continue
             }
             if binary {
                 let (bytes, code) = value_bytes(leaf, src, pay, sc, i, mut pos)?
-                if lengths {
+                if check_text {
                     // Match string decoding: unused dictionary entries need not be valid.
                     if !(code is .Some(index) && bitset_test(validated, index)) {
                         std.bytes.validate_utf8(bytes) catch { std.Malformed { .. } => fail Error.InvalidPage }
                         if code is .Some(index) { bitset_set(mut validated, index) }
                     }
-                } else {
-                    if bytes.len() > d.remaining { fail .SizeLimit }
-                    d.remaining -= bytes.len()
                 }
-                out.push(decode(0, bytes)?)
+                if !lengths {
+                    if bytes.len() > d.budget.remaining { fail .SizeLimit }
+                    d.budget.remaining -= bytes.len()
+                    if d.budget.block_rows > 0 && leaf.is_utf8 { d.budget.byte_totals[(base + j) / d.budget.block_rows] += bytes.len() }
+                }
+                if retain { out.push(decode(0, bytes)?) }
             } else {
-                out.push(decode(numeric_bits(pt, src, pay, sc, i)?, b"")?)
+                let bits = numeric_bits(pt, src, pay, sc, i)?
+                if retain { out.push(decode(bits, b"")?) }
             }
             i += 1
         }

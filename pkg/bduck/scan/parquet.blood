@@ -265,8 +265,16 @@ priv fn parquet_columns(file: ParquetPlan, lengths: bool = false) -> Vec<parquet
 
 priv fn read_local_group(file: ParquetPlan, fd: std.os.Fd, size: u64, rg: u64, columns: [parquet.Projection])
     -> Vec<parquet.Column> needs { std.sys.Fs } fails { Error } {
+    let budget = parquet.ProjectionBudget {}
+    read_local_rows(file, fd, size, rg, columns, .None, mut budget)?
+}
+
+priv fn read_local_rows(
+    file: ParquetPlan, fd: std.os.Fd, size: u64, rg: u64, columns: [parquet.Projection],
+    selected: Option<[u64]>, mut budget: parquet.ProjectionBudget,
+) -> Vec<parquet.Column> needs { std.sys.Fs } fails { Error } {
     if columns.is_empty() { return [] }
-    parquet.read_projected_with(size, file.meta, rg, columns) { at, len =>
+    parquet.read_selected_with(size, file.meta, rg, columns, selected, mut budget) { at, len =>
         std.sys.Fs.read_exact_at(fd, at, len)?
     } catch {
         std.sys.IoError { kind, .. } => fail Error.Io("Reading Parquet row group $rg: $kind"),
@@ -276,18 +284,19 @@ priv fn read_local_group(file: ParquetPlan, fd: std.os.Fd, size: u64, rg: u64, c
 
 // The decoder owns the row group. Only the current vector is expanded
 // into SQL values, with the same physical indices for every column.
-priv fn parquet_batch(file: ParquetPlan, cols: [parquet.Column], at: u64, n: u64) -> Batch fails { Error } {
+priv fn parquet_batch(file: ParquetPlan, cols: [parquet.Column], at: u64, n: u64, slots: [u64] = []) -> Batch fails { Error } {
     let input = empty_like(file.schema)
     input.rows = n
     let remaining = check_batch_size(n, input.columns.len())?
-    for i in 0..cols.len() {
+    for j in 0..cols.len() {
+        let i = if slots.is_empty() { j } else { slots[j] }
         let temporal = file.meta.schema[file.indices[i] + 1].temporal
         // A projected UTF-8 byte length is an integer slot in the execution batch.
-        if input.columns[i].ty == .Text && cols[i].values is .Int64 {
+        if input.columns[i].ty == .Text && cols[j].values is .Int64 {
             input.columns[i].ty = .Int
         }
         input.columns[i].values = Vec.with_capacity(n)
-        append_parquet(mut input.columns[i], cols[i], std.iter.range(at, at + n), temporal)?
+        append_parquet(mut input.columns[i], cols[j], std.iter.range(at, at + n), temporal)?
         if input.columns[i].ty == .Text {
             for value in input.columns[i].values {
                 if value is .Text(s) {
@@ -310,12 +319,18 @@ priv fn visit_parquet(
         if !keep { continue }
         let rows = file.meta.row_groups[rg].num_rows.to_u64()
         let columns = read_group(rg)?
-        let at: u64 = 0
-        while at < rows {
-            let n = std.num.min(rows - at, VECTOR_ROWS)
-            visit(parquet_batch(file, columns, at, n)?)?
-            at += n
-        }
+        visit_group_vectors(file, rows, columns, [], visit)?
+    }
+}
+
+priv fn visit_group_vectors(
+    file: ParquetPlan, rows: u64, columns: [parquet.Column], slots: [u64], visit: (Batch) -> () fails E,
+) fails { Error, E } {
+    let at: u64 = 0
+    while at < rows {
+        let n = std.num.min(rows - at, VECTOR_ROWS)
+        visit(parquet_batch(file, columns, at, n, slots)?)?
+        at += n
     }
 }
 
@@ -336,7 +351,9 @@ priv fn execute_parquet_scan(
     fd: std.os.Fd, size: u64, move file: ParquetPlan, nodes: [Expr], q: Query, params: [Value], options: Options,
 ) -> Scanned needs { std.sys.Fs } fails { Error } {
     let columns = parquet_columns(file)
-    let bounded = topk_parquet(nodes, q, params, file, options) { rg => read_local_group(file, fd, size, rg, columns)? }?
+    let bounded = topk_parquet(nodes, q, params, file, columns, options) { rg, requested, selected, budget =>
+        read_local_rows(file, fd, size, rg, requested, selected, mut budget)?
+    }?
     if move bounded is .Some(result) { return .Input(move result) }
     if allow_vectors(q, options) {
         let projected = vector_parquet(nodes, q, params, file) { rg, requested => read_local_group(file, fd, size, rg, requested)? }?

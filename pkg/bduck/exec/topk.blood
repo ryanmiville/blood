@@ -25,7 +25,7 @@ priv fn beats_root(plan: SortPlan, input: Batch, row: u64, ordinal: u64, root: R
 priv fn top_row_bytes(plan: SortPlan, input: Batch, row: u64) -> u64 fails { Error } {
     let left = check_batch_size(1, input.columns.len() + plan.columns.len())?
     for col in input.columns {
-        if col.values[row] is .Text(s) {
+        if !col.values.is_empty() && col.values[row] is .Text(s) {
             if s.len() > left { fail .Limit("ORDER BY strings exceed the materialization limit") }
             left -= s.len()
         }
@@ -62,7 +62,7 @@ priv fn keep_top_rows(
         entry.row = ordinal
         entry.slot = slot
         for i in 0..input.columns.len() {
-            let value = input.columns[i].values[row].clone()
+            let value = if input.columns[i].values.is_empty() { Value.Null } else { input.columns[i].values[row].clone() }
             if full { top.saved.columns[i].values[slot] = move value }
             else { top.saved.columns[i].values.push(move value) }
         }
@@ -94,9 +94,32 @@ priv fn finish_top_rows(move top: TopRows) -> Batch {
     top.saved
 }
 
+// Deferred columns have placeholder NULLs in the saved rows until the
+// decoder has validated the group and returned its winners in row order.
+priv fn save_top_payload(
+    mut top: TopRows, winners: [(u64, u64)], outputs: [u64], values: [parquet.Column],
+) fails { Error } {
+    if winners.is_empty() { return }
+    for i in 0..outputs.len() {
+        let index = outputs[i]
+        if values[i].values is .String(texts) {
+            for s in texts {
+                if s.len() > top.remaining { fail .Limit("ORDER BY exceeds the materialization limit") }
+                top.remaining -= s.len()
+            }
+        }
+        let col = Column { name: "", ty: top.saved.columns[index].ty }
+        append_parquet(mut col, values[i], std.iter.range(0, winners.len()), .None)?
+        for j in 0..winners.len() {
+            let slot = winners[j].1
+            top.saved.columns[index].values[slot] = std.mem.replace(mut col.values[j], Value.Null)
+        }
+    }
+}
+
 priv fn topk_parquet(
-    nodes: [Expr], q: Query, params: [Value], file: ParquetPlan, options: Options,
-    read_group: (u64) -> Vec<parquet.Column> fails E,
+    nodes: [Expr], q: Query, params: [Value], file: ParquetPlan, all: [parquet.Projection], options: Options,
+    read_group: (u64, [parquet.Projection], Option<[u64]>, mut parquet.ProjectionBudget) -> Vec<parquet.Column> fails E,
 ) -> Option<Batch> fails { Error, E } {
     let .Some(limit) = q.limit else { return .None }
     if limit == 0 || q.order.is_empty() || q.sources.len() != 1 || q.receiver.is_some() || !q.subqueries.is_empty() ||
@@ -130,6 +153,64 @@ priv fn topk_parquet(
         plan.columns.push(.Some(resolve_column(file.schema, bound[query.items[slot].id])?))
     }
     let top = TopRows { keep, saved: empty_like(file.schema) }
-    visit_parquet(file, read_group) { input => keep_top_rows(mut top, plan, input, q.filter)? }?
+    let eager = Vec.filled(file.schema.columns.len(), false)
+    if q.filter is .Some(id) {
+        let refs = []
+        collect_references(bound, id, mut refs)
+        for ref in refs { eager[ref.slot] = true }
+    }
+    for key in plan.columns {
+        if key is .Some(slot) { eager[slot] = true }
+    }
+    let keys: Vec<parquet.Projection> = []
+    let slots: Vec<u64> = []
+    let payload: Vec<parquet.Projection> = []
+    let outputs: Vec<u64> = []
+    for i in 0..file.indices.len() {
+        let index = file.indices[i]
+        let leaf: view parquet.LeafColumn = file.meta.leaves[index]
+        // The SQL layer also validates temporal, decimal and unsigned 64-bit
+        // conversions. Check them for every row, even those outside the heap.
+        if eager[i] || file.schema.columns[i].ty is .Temporal | .Decimal ||
+            (leaf.is_unsigned && leaf.phys_type == .Int64) {
+            keys.push(all[i])
+            slots.push(i)
+        } else {
+            payload.push(all[i])
+            outputs.push(i)
+        }
+    }
+    for rg in 0..file.meta.row_groups.len() {
+        let matched = parquet.row_group_can_match(file.meta, rg, file.preds) catch { e => fail Error.Invalid("Parquet: $e") }
+        if !matched { continue }
+        let rows = file.meta.row_groups[rg].num_rows.to_u64()
+        // Never traverse a heap larger than the group to find its winners.
+        let sparse = !payload.is_empty() && keep < rows
+        let budget = parquet.ProjectionBudget { block_rows: if sparse { VECTOR_ROWS } else { 0 } }
+        let requested: [parquet.Projection] = if sparse { keys.view_of() } else { all }
+        let positions: [u64] = if sparse { slots.view_of() } else { [] }
+        let columns = read_group(rg, requested, .None, mut budget)?
+        let start = top.seen
+        visit_group_vectors(file, rows, columns, positions) { input =>
+            keep_top_rows(mut top, plan, input, q.filter)?
+        }?
+        if !sparse { continue }
+        let winners: Vec<(u64, u64)> = []
+        for entry in top.heap {
+            if entry.row >= start { winners.push((entry.row - start, entry.slot)) }
+        }
+        winners.sort_by { a, b => a.0.cmp(b.0) }
+        let ids: Vec<u64> = []
+        for (row, _) in winners { ids.push(row) }
+        // Even an empty selection reads and validates every payload page.
+        let values = read_group(rg, payload, .Some(ids.view_of()), mut budget)?
+        for block in 0..budget.byte_totals.len() {
+            let n = std.num.min(rows - block * VECTOR_ROWS, VECTOR_ROWS)
+            if budget.byte_totals[block] > check_batch_size(n, file.indices.len())? {
+                fail Error.Limit("Parquet exceeds the materialization limit")
+            }
+        }
+        save_top_payload(mut top, winners, outputs, values)?
+    }
     .Some(finish_top_rows(move top))
 }

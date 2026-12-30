@@ -87,9 +87,11 @@ test "ineligible ordered limits decline before reading row groups" {
         let q = p.queries[id].clone()
         let _ = add_sort_keys(p.nodes, mut q)?
         let reads: u64 = 0
-        let scan = topk_parquet(p.nodes, q, [], file, Options { sort_rows: 3 }) { rg =>
+        let scan = topk_parquet(p.nodes, q, [], file, parquet_columns(file), Options { sort_rows: 3 }) { rg, requested, selected, budget =>
             reads += 1
-            parquet.read_row_group_slice(bytes, file.meta, rg, file.indices)?
+            parquet.read_selected_with(bytes.len(), file.meta, rg, requested, selected, mut budget) { at, len =>
+                bytes.slice(at, at + len)
+            }?
         }?
         assert scan.is_none() && reads == 0
     }
@@ -122,4 +124,57 @@ test "ordered limit charges text for payload and repeated keys and credits evict
     assert top.saved.columns[0].values[0] is .Text(s) && s == "aaa"
     let small = TopRows { saved: empty_like(input), keep: 1, remaining: bytes - 1 }
     assert (try keep_top_rows(mut small, plan, input, .None)) is .Err(.Limit)
+}
+
+test "ordered scan fetches only winning payload rows and validates groups with no winners" {
+    let bytes = topk_file()?
+    let file = plan_parquet(bytes, [], [])?
+    let all = parquet_columns(file)
+    for predicate in ["score IS NOT NULL", "score < 0"] {
+        let sql = "SELECT * FROM '/scores.parquet' WHERE $predicate ORDER BY score DESC LIMIT 2"
+        let p = Parser { tokens: tokenize(sql)? }
+        let id = parse_query(mut p)?
+        let selections: Vec<Vec<u64>> = []
+        let reads: u64 = 0
+        let result = topk_parquet(p.nodes, p.queries[id], [], file, all, Options {}) { rg, requested, selected, budget =>
+            reads += 1
+            if selected is .Some(rows) {
+                assert requested.len() == 2 && requested[0] == .Value(0) && requested[1] == .Value(2)
+                selections.push(rows.to_vec())
+            } else { assert requested.len() == 1 && requested[0] == .Value(1) }
+            parquet.read_selected_with(bytes.len(), file.meta, rg, requested, selected, mut budget) { at, len =>
+                bytes.slice(at, at + len)
+            }?
+        }?
+        assert reads == 4 && selections.len() == 2
+        let .Some(batch) = result else { fail Error.Invalid("Missing ordered scan") }
+        if predicate == "score < 0" {
+            assert selections[0].is_empty() && selections[1].is_empty() && batch.rows == 0
+        } else {
+            assert selections[0] == [2048, 2049] && selections[1] == [0]
+            assert batch.rows == 2
+            assert batch.columns[0].values[0] is .Int(2048)
+            assert batch.columns[0].values[1] is .Int(2050)
+            assert batch.columns[2].values[0] is .Text(a) && a == "first"
+            assert batch.columns[2].values[1] is .Text(b) && b == "end"
+        }
+    }
+}
+
+test "ordered scans validate fallible conversions even on unselected payload rows" {
+    let fields = [
+        parquet.Field { name: "k", column_type: .Int64 },
+        parquet.Field { name: "s", column_type: .String },
+        parquet.Field { name: "payload", column_type: .Uint64 },
+    ]
+    let data = parquet.encode(fields, [
+        parquet.Column { values: .Int64([0, 1, 2]) },
+        parquet.Column { values: .String(["first", "next", "last"]) },
+        parquet.Column { values: .Uint64([0, 1, std.u64.MAX]) },
+    ])?
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/invalid.parquet", data)?
+        let db = Database.memory()
+        assert (try db.query("SELECT * FROM '/invalid.parquet' ORDER BY k LIMIT 1")) is .Err(.Invalid)
+    }
 }
