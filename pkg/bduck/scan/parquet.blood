@@ -89,7 +89,7 @@ priv fn parquet_predicate(filter: ScanFilter, leaf: parquet.LeafColumn, ty: Type
         .Blob(v) => .Bytes { v: v.clone() }
         // Parquet predicates use signed i64 literals. Temporal statistics
         // may also differ from the SQL unit.
-        .Null | .Bool | .HugeInt | .UInt | .UHugeInt | .Decimal | .Temporal | .Interval | .List | .Struct => return .None
+        .Null | .Bool | .HugeInt | .UInt | .UHugeInt | .Decimal | .Temporal | .Interval | .List | .Struct | .Map => return .None
     }
     .Some(parquet.Predicate { col_index: leaf.col_index, op, value: move value })
 }
@@ -211,7 +211,7 @@ priv fn append_parquet(
             append_present(mut out, col.valid, rows) { i => Value.Blob(std.mem.take(mut xs[i])) }
             col.values = .Binary(move xs)
         }
-        .List | .Struct => fail .Invalid("Expected a scalar Parquet column")
+        .List | .Struct | .Map => fail .Invalid("Expected a scalar Parquet column")
     }
 }
 
@@ -250,8 +250,8 @@ priv fn parquet_projection(move meta: parquet.FileMetaData, names: [str], filter
 /// Read selected row groups and top-level fields in the supplied order, including
 /// duplicates. Pass metadata from the same file. The callback returns exactly
 /// the requested byte range. The combined result must fit the batch limit.
-/// LIST and STRUCT preserve child types and container nulls. Fields containing
-/// MAP can be omitted but cannot be selected.
+/// LIST, STRUCT and MAP preserve child types and container nulls. MAP keys
+/// must be present and unique. Key-only MAP fields cannot be selected.
 /// Integer annotations preserve signedness and width. Unsigned 64-bit
 /// columns return Value.UInt with all 64 bits, including the high bit.
 /// Unannotated BYTE_ARRAY columns preserve arbitrary bytes as Value.Blob.

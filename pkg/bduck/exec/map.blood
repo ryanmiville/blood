@@ -1,0 +1,211 @@
+namespace bduck
+
+@derive(Copy, Eq)
+priv enum MapCall {
+    Build, FromEntries, Keys, Values, Entries, Size, Lookup, Extract, Contains, ContainsValue, ContainsEntry, Concat,
+}
+
+priv fn map_call(expr: Expr, map: bool) -> Option<MapCall> fails { Error } {
+    let call: MapCall = match expr.name {
+        "map" => .Build,
+        "map_from_entries" => .FromEntries,
+        "map_keys" => .Keys,
+        "map_values" => .Values,
+        "map_entries" => .Entries,
+        "map_concat" => .Concat,
+        "cardinality" => .Size,
+        "map_extract_value" => .Lookup,
+        "list_extract" if map && expr.qualifier == "[]" => .Lookup,
+        "element_at" | "map_extract" => .Extract,
+        "map_contains" => .Contains,
+        "contains" if map => .Contains,
+        "map_contains_value" => .ContainsValue,
+        "map_contains_entry" => .ContainsEntry,
+        _ => return .None,
+    }
+    let n = expr.args.len()
+    let valid = match call {
+        .Build => n == 0 || n == 2,
+        .FromEntries | .Keys | .Values | .Entries | .Size => n == 1,
+        .Lookup | .Extract | .Contains | .ContainsValue => n == 2,
+        .ContainsEntry => n == 3,
+        .Concat => n >= 2,
+    }
+    if !valid { fail .Bind("Invalid number of arguments to ${expr.name}") }
+    .Some(call)
+}
+
+priv fn map_input_list(ty: Type) -> (Type, Option<u8>) fails { Error } {
+    if ty is .Null { return (.Null, .None) }
+    let .List(list) = ty else { fail .Bind("Expected a LIST or ARRAY for MAP construction") }
+    (list.element().to_owned(), list.precision())
+}
+
+priv fn map_constructor_type(call: MapCall, args: [Type]) -> MapType fails { Error } {
+    if args.is_empty() { return MapType.new(.Null, .Null)? }
+    let (key, kp) = map_input_list(args[0])?
+    if call == .Build {
+        let (value, vp) = map_input_list(args[1])?
+        return MapType.new(key, value, kp, vp)?
+    }
+    if key is .Null { return MapType.new(.Null, .Null)? }
+    let .Struct(record) = key else { fail .Bind("map_from_entries expects a list of two-field STRUCTs") }
+    if record.fields().len() != 2 { fail .Bind("Expected two fields per MAP entry") }
+    let fields = record.fields()
+    MapType.new(fields[0].ty, fields[1].ty, fields[0].precision, fields[1].precision)?
+}
+
+priv fn map_entry_type(ty: MapType) -> StructType fails { Error } {
+    StructType.new([
+        StructField { name: "key", ty: ty.key_type().to_owned(), precision: ty.key_precision() },
+        StructField { name: "value", ty: ty.value_type().to_owned(), precision: ty.value_precision() },
+    ])?
+}
+
+priv fn map_info(call: MapCall, args: [Type], nodes: [Expr], expr: Expr) -> (Type, Option<u8>) fails { Error } {
+    if call is .Build | .FromEntries { return (.Map(map_constructor_type(call, args)?), .None) }
+    if call == .Concat {
+        let result = Type.Null
+        for arg in args {
+            if arg is .Null { continue }
+            let .Map(other) = arg else { fail .Bind("map_concat expects MAP arguments") }
+            if result is .Map(found) && found != other && !(found.key_type() is .Null) {
+                if other.key_type() is .Null { continue }
+                fail .Invalid("map_concat expects the same MAP types")
+            }
+            result = arg.clone()
+        }
+        return (move result, .None)
+    }
+    let ty = match args[0] {
+        .Map(ty) => ty.clone(),
+        .Null => MapType.new(.Null, .Null)?,
+        _ => fail .Bind("${expr.name} expects a MAP"),
+    }
+    for i in 1..args.len() {
+        if args[i] == .Text && nodes[expr.args[i]].kind is .Literal | .Param { continue }
+        if i == 2 || call == .ContainsValue { check_nested_mix(ty.value_type(), args[i])? }
+        else { check_nested_mix(ty.key_type(), args[i])? }
+    }
+    match call {
+        .Keys => (.List(ListType.new(ty.key_type(), ty.key_precision())?), .None),
+        .Values | .Extract => (.List(ListType.new(ty.value_type(), ty.value_precision())?), .None),
+        .Entries => (.List(ListType.new(.Struct(map_entry_type(ty)?))?), .None),
+        .Lookup => (ty.value_type().to_owned(), ty.value_precision()),
+        .Contains | .ContainsEntry | .ContainsValue => (.Bool, .None),
+        .Size => (.UBigInt, .None),
+        .Build | .FromEntries | .Concat => fail .Bind("Expected a MAP accessor"),
+    }
+}
+
+priv fn build_map(call: MapCall, args: [Value], ty: MapType) -> Value fails { Error } {
+    if args.is_empty() { return .Map(MapValue.new(ty, [])?) }
+    for arg in args { if arg is .Null { return .Null } }
+    let .List(first) = args[0] else { fail .Bind("Expected a list of keys or entries") }
+    let n = first.values().len()
+    let remaining = map_budget(ty, n)?
+    let entries: Vec<(Value, Value)> = Vec.with_capacity(n)
+    if call == .Build {
+        let .List(second) = args[1] else { fail .Bind("Expected a list of values") }
+        if n != second.values().len() { fail .Invalid("MAP key and value lists must have equal length") }
+        for i in 0..n {
+            charge_element(mut remaining, first.values()[i])?
+            charge_element(mut remaining, second.values()[i])?
+            entries.push((first.values()[i].clone(), second.values()[i].clone()))
+        }
+    } else {
+        for item in first.values() {
+            let .Struct(pair) = item else { fail .Invalid("Expected a non-null MAP entry") }
+            if pair.values().len() != 2 { fail .Invalid("Expected two fields per MAP entry") }
+            charge_element(mut remaining, pair.values()[0])?
+            charge_element(mut remaining, pair.values()[1])?
+            entries.push((pair.values()[0].clone(), pair.values()[1].clone()))
+        }
+    }
+    .Map(MapValue.new(ty, move entries)?)
+}
+
+// Later values overwrite the existing slot without reordering keys.
+priv fn concat_maps(args: [Value], ty: MapType) -> Value fails { Error } {
+    let positions: Map<str, u64> = Map.new()
+    let entries: Vec<(Value, Value)> = []
+    let remaining = map_budget(ty, 0)?
+    let present = false
+    for arg in args {
+        if arg is .Null { continue }
+        let .Map(map) = arg else { fail .Bind("map_concat expects MAP arguments") }
+        present = true
+        for (k, v) in map.entries() {
+            let encoded = key(k)
+            if positions.lookup(encoded) is .Some(i) {
+                remaining += payload_bytes(entries[i].1)
+                charge_element(mut remaining, v)?
+                entries[i].1 = v.clone()
+            } else {
+                remaining = remaining.checked_sub(2 * std.mem.size_of<Value>()) ?? fail .Limit("Too many MAP entries")
+                charge_element(mut remaining, k)?
+                charge_element(mut remaining, v)?
+                positions.insert(move encoded, entries.len())
+                entries.push((k.clone(), v.clone()))
+            }
+        }
+    }
+    if !present { return .Null }
+    .Map(MapValue.new(ty, move entries)?)
+}
+
+priv fn map_items(call: MapCall, map: MapValue, ty: ListType) -> Value fails { Error } {
+    let remaining = list_budget(ty, map.entries().len())?
+    let items: Vec<Value> = Vec.with_capacity(map.entries().len())
+    for (k, v) in map.entries() {
+        let item = if call == .Keys { k.clone() } else if call == .Values { v.clone() }
+        else {
+            let .Struct(record) = ty.element() else { fail .Invalid("Expected a MAP entry type") }
+            Value.Struct(StructValue.new(record, [k.clone(), v.clone()])?)
+        }
+        charge_element(mut remaining, item)?
+        items.push(move item)
+    }
+    .List(ListValue.new(ty, move items)?)
+}
+
+priv fn map_scalar(call: MapCall, args: [Value], nodes: [Expr], id: u64, input: Batch, params: [Value]) -> Value fails { Error } {
+    if call is .Build | .FromEntries | .Concat {
+        let result = infer(nodes, id, input, params)?
+        if result is .Null { return .Null }
+        let .Map(ty) = result else { fail .Bind("Expected a MAP result") }
+        if call == .Concat { return concat_maps(args, ty)? }
+        return build_map(call, args, ty)?
+    }
+    if args[0] is .Null { return .Null }
+    let .Map(map) = args[0] else { fail .Bind("Expected a MAP") }
+    if call == .Size { return .UInt(map.entries().len()) }
+    if call is .Keys | .Values | .Entries {
+        let .List(ty) = infer(nodes, id, input, params)? else { fail .Bind("Expected a LIST result") }
+        return map_items(call, map, ty)?
+    }
+    if args[1] is .Null && !(call is .Extract | .ContainsEntry) { return .Null }
+    let value = call == .ContainsValue
+    let target = if value { map.ty().value_type().to_owned() } else { map.ty().key_type().to_owned() }
+    let ty = comparison_type(target, infer(nodes, nodes[id].args[1], input, params)?)
+    let found: Option<u64> = .None
+    for i in 0..map.entries().len() {
+        let pair = map.entries()
+        let order = if value { compare_as(pair[i].1, args[1], ty)? } else { compare_as(pair[i].0, args[1], ty)? }
+        if order == .Equal { found = .Some(i); break }
+    }
+    if call is .Contains | .ContainsValue { return .Bool(found.is_some()) }
+    if call == .ContainsEntry {
+        let .Some(i) = found else { return .Bool(false) }
+        let item = comparison_type(map.ty().value_type(), infer(nodes, nodes[id].args[2], input, params)?)
+        return .Bool(compare_as(map.entries()[i].1, args[2], item)? == .Equal)
+    }
+    if call == .Lookup {
+        let .Some(i) = found else { return .Null }
+        return map.entries()[i].1.clone()
+    }
+    let list = ListType.new(map.ty().value_type(), map.ty().value_precision())?
+    let values: Vec<Value> = []
+    if found is .Some(i) { values.push(map.entries()[i].1.clone()) }
+    .List(ListValue.new(list, move values)?)
+}

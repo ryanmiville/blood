@@ -14,6 +14,7 @@ priv fn type_of(v: Value) -> Type {
         .Blob => .Blob
         .List(list) => .List(list.ty().to_owned())
         .Struct(record) => .Struct(record.ty().to_owned())
+        .Map(map) => .Map(map.ty().to_owned())
         .Temporal(t) => .Temporal(t.unit())
         .Interval => .Interval
     }
@@ -25,6 +26,7 @@ priv fn payload_bytes(v: Value) -> u64 {
     if v is .Blob(bytes) { return bytes.len() }
     if v is .List(list) { return list.data.view().bytes }
     if v is .Struct(record) { return record.data.view().bytes }
+    if v is .Map(map) { return map.data.view().bytes }
     0
 }
 
@@ -133,6 +135,7 @@ priv fn sql_type_name(ty: Type, precision: Option<u8>) -> str {
         .Blob => "BLOB"
         .List(list) => list_type_name(list)
         .Struct(record) => struct_type_name(record)
+        .Map(map) => map_type_name(map)
         .Float => "FLOAT"
         .Real => "DOUBLE"
         .Decimal(scale) => "DECIMAL(${precision ?? 38},$scale)"
@@ -211,6 +214,9 @@ priv fn common_type(a: Type, b: Type) -> Type {
     if a is .Struct(x) && b is .Struct(y) { return .Struct(common_struct(x, y)) }
     if a is .Struct { return a.clone() }
     if b is .Struct { return b.clone() }
+    if a is .Map(x) && b is .Map(y) { return .Map(common_map(x, y)) }
+    if a is .Map { return a.clone() }
+    if b is .Map { return b.clone() }
     if a is .Blob || b is .Blob { return .Blob }
     if a is .NoCaseText || b is .NoCaseText { return .NoCaseText }
     if a is .Text || b is .Text { return .Text }
@@ -251,7 +257,7 @@ priv fn comparison_type(a: Type, b: Type) -> Type {
 priv fn truth(v: Value) -> bool fails { Error } {
     match v {
         .Blob => fail .Invalid("cannot cast BLOB to BOOLEAN")
-        .List | .Struct => fail .Invalid("cannot cast nested values to BOOLEAN")
+        .List | .Struct | .Map => fail .Invalid("cannot cast nested values to BOOLEAN")
         .Null => false
         .Bool(b) => b
         .Int(i) => i != 0
@@ -363,7 +369,7 @@ priv fn decimal_from_real(x: f64, scale: u8, precision: u8) -> decimal.Decimal12
 priv fn cast_decimal(v: Value, scale: u8) -> decimal.Decimal128 fails { Error } {
     match v {
         .Blob => fail .Invalid("cannot cast BLOB to DECIMAL")
-        .List | .Struct => fail .Invalid("cannot cast nested values to DECIMAL")
+        .List | .Struct | .Map => fail .Invalid("cannot cast nested values to DECIMAL")
         .Null => fail .Invalid("cannot convert NULL to a decimal value")
         .Bool(b) => decimal_scale(if b { decimal.Decimal128.ONE } else { decimal.Decimal128.ZERO }, scale)?
         .Int(i) => decimal_scale(decimal.Decimal128.from_i64(i), scale)?
@@ -383,7 +389,7 @@ priv fn cast_decimal(v: Value, scale: u8) -> decimal.Decimal128 fails { Error } 
 priv fn cast_huge_integer(v: Value) -> uint.I128 fails { Error } {
     match v {
         .Blob => fail .Invalid("cannot cast BLOB to an integer")
-        .List | .Struct => fail .Invalid("cannot cast nested values to an integer")
+        .List | .Struct | .Map => fail .Invalid("cannot cast nested values to an integer")
         .Null => fail .Invalid("cannot convert NULL to an integer")
         .Bool(b) => if b { uint.I128.ONE } else { uint.I128.ZERO }
         .Int(n) => uint.I128.from_i64(n)
@@ -419,7 +425,7 @@ pub fn Value.to_u64(v: Value) -> u64 fails { Error } {
 priv fn cast_float(v: Value) -> f32 fails { Error } {
     match v {
         .Blob => fail .Invalid("cannot cast BLOB to FLOAT")
-        .List | .Struct => fail .Invalid("cannot cast nested values to FLOAT")
+        .List | .Struct | .Map => fail .Invalid("cannot cast nested values to FLOAT")
         .Null => fail .Invalid("cannot convert NULL to FLOAT")
         .Bool(b) => if b { 1.0 } else { 0.0 }
         .Int(i) => i.to_f32()
@@ -447,6 +453,7 @@ pub fn cast(v: Value, ty: Type) -> Value fails { Error } {
     if text_type(ty) { return .Text(v.format()) }
     if ty is .List(list) { return cast_list(v, list, false)? }
     if ty is .Struct(record) { return cast_struct(v, record, false)? }
+    if ty is .Map(map) { return cast_map(v, map, false)? }
     if ty is .Blob {
         if v is .Blob { return v.clone() }
         if v is .Text(s) { return .Blob(parse_blob(s)?) }
@@ -486,7 +493,7 @@ pub fn cast(v: Value, ty: Type) -> Value fails { Error } {
         .Real(x) => .Real(x)
         .Decimal(d) => .Real(d.to_f64())
         .Blob => fail .Invalid("cannot cast BLOB to DOUBLE")
-        .List | .Struct => fail .Invalid("cannot cast nested values to DOUBLE")
+        .List | .Struct | .Map => fail .Invalid("cannot cast nested values to DOUBLE")
         .Temporal(t) => fail .Invalid("cannot cast ${temporal_name(t.unit())} to DOUBLE")
         .Interval => fail .Invalid("cannot cast INTERVAL to DOUBLE")
         .Text(s) => {
@@ -517,6 +524,7 @@ priv fn compare_as(a: Value, b: Value, ty: Type) -> Ordering fails { Error } {
     if b is .Null { return .Less }
     if ty is .List(list) { return compare_lists(a, b, list)? }
     if ty is .Struct(record) { return compare_structs(a, b, record)? }
+    if ty is .Map(map) { return compare_maps(a, b, map)? }
     if text_type(ty) && a is .Text(x) && b is .Text(y) {
         if ty == .NoCaseText { return std.text.lower(x).cmp(std.text.lower(y)) }
         return x.cmp(y)
@@ -557,6 +565,14 @@ priv fn append_text_key(mut encoded: str, s: str) {
 priv fn key(v: Value, ty: Type = .Null) -> str {
     match v {
         .Blob(bytes) => "b${std.enc.hex_str(bytes)}:"
+        .Map(map) => {
+            let out = "m${map.entries().len()}:"
+            for (k, item) in map.entries() {
+                out.push(key(k))
+                out.push(key(item))
+            }
+            move out
+        }
         .Struct(record) => {
             let out = "o${record.values().len()}:"
             for i in 0..record.values().len() {
@@ -641,6 +657,7 @@ pub fn Value.format(v: Value, precision: Option<u8> = .None, ty: Type = .Real) -
         .Text(s) => s.clone()
         .Blob(bytes) => format_blob(bytes)
         .Struct(record) => format_struct(record)
+        .Map(map) => format_map(map)
         .List(list) => {
             let out = "["
             for i in 0..list.values().len() {

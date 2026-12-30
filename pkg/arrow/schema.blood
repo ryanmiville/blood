@@ -59,6 +59,8 @@ pub enum DataType {
     Decimal128 { precision: u8, scale: i8 }
     List { item: Box<Field> }
     LargeList { item: Box<Field> }
+    /// A list of non-null two-field structs. The first field is a non-null key.
+    Map { entries: Box<Field>, keys_sorted: bool }
     FixedSizeList { item: Box<Field>, list_size: i32 }
     Struct { fields: Vec<Field> }
     Dictionary { key_type: DictKeyType, value_type: Box<DataType>, ordered: bool }
@@ -242,7 +244,7 @@ priv fn DataType.with_field_at<R>(
 ) -> R from {} fails { Error } requires pos < path.len() {
     match dt {
         .Dictionary { value_type, .. } => value_type.view().with_field_at<R>(path, pos, visit)?
-        .List { item } | .LargeList { item } | .FixedSizeList { item, .. } => {
+        .List { item } | .LargeList { item } | .FixedSizeList { item, .. } | .Map { entries: item, .. } => {
             item.view().with_field_at<R>(path, pos + 1u64, visit)?
         }
         .Struct { fields } => {
@@ -308,6 +310,10 @@ priv fn DataType.clone_resolved(dt: DataType, refs: [SchemaDictRef], mut cursor:
     match dt {
         .List { item } => .List { item: Box.new(item.view().clone_resolved(refs, mut cursor)?) }
         .LargeList { item } => .LargeList { item: Box.new(item.view().clone_resolved(refs, mut cursor)?) }
+        .Map { entries, keys_sorted } => .Map {
+            entries: Box.new(entries.view().clone_resolved(refs, mut cursor)?),
+            keys_sorted,
+        }
         .FixedSizeList { item, list_size } => .FixedSizeList {
             item: Box.new(item.view().clone_resolved(refs, mut cursor)?),
             list_size,
@@ -370,6 +376,10 @@ priv fn DataType.eq_resolved(dt: DataType, expected: DataType, refs: [SchemaDict
     match (dt, expected) {
         (.List { item: a }, .List { item: b }) => a.view().eq_resolved(b.view(), refs, mut cursor)?
         (.LargeList { item: a }, .LargeList { item: b }) => a.view().eq_resolved(b.view(), refs, mut cursor)?
+        (.Map { entries: a, keys_sorted: ka }, .Map { entries: b, keys_sorted: kb }) => {
+            if ka != kb { return false }
+            a.view().eq_resolved(b.view(), refs, mut cursor)?
+        }
         (.FixedSizeList { item: a, list_size: la }, .FixedSizeList { item: b, list_size: lb }) => {
             if la != lb { return false }
             a.view().eq_resolved(b.view(), refs, mut cursor)?
@@ -385,8 +395,8 @@ priv fn DataType.eq_resolved(dt: DataType, expected: DataType, refs: [SchemaDict
             if ka != kb || oa != ob { return false }
             va.view().eq_resolved(vb.view(), refs, mut cursor)?
         }
-        (.List { .. } | .LargeList { .. } | .FixedSizeList { .. } | .Struct { .. } | .Dictionary { .. }, _) => false
-        (_, .List { .. } | .LargeList { .. } | .FixedSizeList { .. } | .Struct { .. } | .Dictionary { .. }) => false
+        (.List | .LargeList | .FixedSizeList | .Map | .Struct | .Dictionary, _) => false
+        (_, .List | .LargeList | .FixedSizeList | .Map | .Struct | .Dictionary) => false
         _ => dt == expected
     }
 }
@@ -437,6 +447,11 @@ priv fn validate_child_field(f: Field, depth: u64, step: u64, mut walk: DictWalk
     has_auto
 }
 
+priv fn validate_map_entries(entries: Field) fails { Error } {
+    let .Struct { fields } = entries.data_type else { fail .InvalidSchema }
+    if entries.nullable || fields.len() != 2 || fields[0].nullable { fail .InvalidSchema }
+}
+
 priv fn validate_data_type(dt: DataType, depth: u64, mut walk: DictWalk) -> bool fails { Error } {
     if depth > MAX_NESTING_DEPTH {
         fail Error.DepthLimit
@@ -461,6 +476,11 @@ priv fn validate_data_type(dt: DataType, depth: u64, mut walk: DictWalk) -> bool
         .List { item } | .LargeList { item } => {
             if item.is_empty() { fail .InvalidSchema }
             validate_child_field(item.view(), depth + 1u64, 0u64, mut walk)?
+        }
+        .Map { entries, .. } => {
+            if entries.is_empty() { fail .InvalidSchema }
+            validate_map_entries(entries.view())?
+            validate_child_field(entries.view(), depth + 1, 0, mut walk)?
         }
         .FixedSizeList { item, list_size } => {
             if list_size < 0 || item.is_empty() { fail .InvalidSchema }

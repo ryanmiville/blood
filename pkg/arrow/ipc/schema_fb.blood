@@ -16,6 +16,7 @@ priv const FB_TYPE_LIST: u8 = 12u8
 priv const FB_TYPE_STRUCT: u8 = 13u8
 priv const FB_TYPE_FIXED_SIZE_BINARY: u8 = 15u8
 priv const FB_TYPE_FIXED_SIZE_LIST: u8 = 16u8
+priv const FB_TYPE_MAP: u8 = 17u8
 priv const FB_TYPE_DURATION: u8 = 18u8
 priv const FB_TYPE_LARGE_BINARY: u8 = 19u8
 priv const FB_TYPE_LARGE_UTF8: u8 = 20u8
@@ -126,7 +127,7 @@ priv fn decode_field_fb(ft: FbTable, depth: u64, mut budget: SchemaBudget) -> Fi
     // Decode children vector if present.
     let children: Vec<Field> = []
     if ft.get_vec_header(14u64, 4u64)? is .Some((cstart, ccount)) {
-        if (type_tag == FB_TYPE_LIST || type_tag == FB_TYPE_LARGE_LIST || type_tag == FB_TYPE_FIXED_SIZE_LIST)
+        if (type_tag == FB_TYPE_LIST || type_tag == FB_TYPE_LARGE_LIST || type_tag == FB_TYPE_FIXED_SIZE_LIST || type_tag == FB_TYPE_MAP)
             && ccount != 1u64
         {
             fail Error.InvalidSchema
@@ -215,6 +216,11 @@ priv fn decode_field_fb(ft: FbTable, depth: u64, mut budget: SchemaBudget) -> Fi
             let item: Field = try { children.pop()? } catch { _ => fail .InvalidSchema }
             let boxed = Box.new(move item)
             if type_tag == FB_TYPE_LIST { .List { item: move boxed } } else { .LargeList { item: move boxed } }
+        }
+        FB_TYPE_MAP => {
+            let .Some(tt) = ft.get_table(10)? else { fail .InvalidSchema }
+            let entries = children.pop() catch { _ => fail .InvalidSchema }
+            .Map { entries: Box.new(move entries), keys_sorted: tt.get_bool(4, false)? }
         }
         FB_TYPE_FIXED_SIZE_LIST => {
             let .Some(tt) = ft.get_table(10u64)? else { fail Error.InvalidSchema }
@@ -387,6 +393,11 @@ priv fn encode_type_table(mut b: FbBuilder, dt: DataType) -> (u8, u32) fails { E
         .Duration { unit } => encode_i16_type_table(mut b, FB_TYPE_DURATION, time_unit_to_fb(unit))
         .List => encode_empty_type_table(mut b, FB_TYPE_LIST)
         .LargeList => encode_empty_type_table(mut b, FB_TYPE_LARGE_LIST)
+        .Map { keys_sorted, .. } => {
+            b.start_table(1)
+            b.add_bool(0, keys_sorted)
+            (FB_TYPE_MAP, b.end_table())
+        }
         .FixedSizeList { list_size, .. } => encode_i32_type_table(mut b, FB_TYPE_FIXED_SIZE_LIST, list_size)
         .Struct => encode_empty_type_table(mut b, FB_TYPE_STRUCT)
         .Dictionary { value_type, .. } => encode_type_table(mut b, value_type.view())?
@@ -406,7 +417,7 @@ priv fn encode_field_fb(mut b: FbBuilder, f: Field, mut next_dict_id: i64, depth
     }
     let child_offs: Vec<u32> = []
     match child_type {
-        .List { item } | .LargeList { item } | .FixedSizeList { item, .. } => {
+        .List { item } | .LargeList { item } | .FixedSizeList { item, .. } | .Map { entries: item, .. } => {
             child_offs.push(encode_field_fb(mut b, item.view(), mut next_dict_id, depth + 1)?)
         }
         .Struct { fields } => {

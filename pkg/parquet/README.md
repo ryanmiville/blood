@@ -16,7 +16,7 @@ compressed chunk is read separately and limited to `MAX_PROJECTION_BYTES`.
 
 Use `parquet.read_projected_with(size, meta, rg_idx, projections, read)` or
 `parquet.read_projected_slice(file, meta, rg_idx, projections)` to mix scalar,
-LIST and STRUCT fields in any order, including duplicates.
+LIST, MAP and STRUCT fields in any order, including duplicates.
 
 - `.Field(parquet.find_field(meta, name)?)` selects one top-level field in
   `meta.fields`. The reader decodes every leaf of that field.
@@ -84,11 +84,16 @@ offsets `[0, 0, 0, 1]`, parent validity `[false, true, true]` and a single
 invalid element. `Column.Values.Struct(children)` holds one column per field
 in schema order, each as long as the parent. A null struct masks all its child slots.
 
-The reader compares sibling validity and list boundaries at each shared ancestor.
+`Column.Values.Map { offsets, keys, values }` stores one range per row, shared
+by `keys.view()` and `values.view()`. Both children follow file order.
+Keys are required and values may be optional or required. The parent validity
+mask distinguishes a null map from an empty map. The reader preserves duplicate
+keys for callers to validate. A key-only MAP can be skipped during projection.
+
+The reader compares sibling validity and repeated boundaries at each shared ancestor.
 Nested projections require whole row groups without sparse selection or block byte
 tracking. The projection budget includes child slots, masks, offsets and byte payloads.
 Schema paths and logical field paths are each limited to 32 levels below the root.
-MAP fields can be skipped during projection, but reading their values fails.
 The flat writer rejects nested vectors.
 
 ## Writing
@@ -148,7 +153,7 @@ Writer capabilities and limits:
 | Direction | Read (`[u8]` slices); see Writing above for `Writer` | Positioned file I/O (callers wrap `std.sys.Fs`) |
 | Pages | V1 (`DataPage`) and V2 (`DataPageV2`) | External `file_path` chunks |
 | Metadata | Thrift TCompactProtocol footer and page headers, `FileMetaData.column_orders` | Bloom filters, Parquet `ColumnIndex` / `OffsetIndex` |
-| Repetition | `REQUIRED`, `OPTIONAL`, `REPEATED`, LIST and STRUCT vectors | MAP values, projection of individual nested leaves |
+| Repetition | `REQUIRED`, `OPTIONAL`, `REPEATED`, LIST, MAP and STRUCT vectors | Key-only MAPs, projection of individual nested leaves |
 | Physical types | Projection over `BOOLEAN`, `INT32`, `INT64`, `FLOAT`, `DOUBLE`, `BYTE_ARRAY`, `FIXED_LEN_BYTE_ARRAY` (sums over `INT32`/`INT64` into `uint.I128`) | `INT96`, logical `DECIMAL` rescaling |
 | Encodings | `PLAIN`, `PLAIN_DICTIONARY`, `RLE_DICTIONARY`, `RLE` booleans, `RLE` and legacy `BIT_PACKED` levels, `DELTA_BINARY_PACKED` (`INT32`/`INT64`), `DELTA_LENGTH_BYTE_ARRAY` | `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT` |
 | Compression | `UNCOMPRESSED`, `SNAPPY`, `ZSTD` (`std.compress.zstd`), `GZIP` (`std.compress.gzip`) | `LZ4`, `LZ4_RAW`, `BROTLI`, `LZO` |

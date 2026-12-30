@@ -1,13 +1,13 @@
 namespace parquet
 
 // Each physical leaf describes every ancestor on its path. Keep only
-// the parent masks and list boundaries, never an entire row group of
+// the parent masks and repeated boundaries, never an entire row group of
 // repetition and definition streams.
 @derive(Eq)
 priv struct Ancestor {
     priv definition: u64,
     priv repetition: u64,
-    priv list: bool,
+    priv repeated: bool,
     priv valid: Vec<bool> = [],
     priv offsets: Vec<u64> = [],
 }
@@ -20,7 +20,7 @@ priv fn charge_projection(mut budget: ProjectionBudget, bytes: u64) fails { Erro
 // One event can open slots at several depths. A repeated continuation
 // must belong to an existing element on both sides of the boundary,
 // including across a V1 page break. A null STRUCT keeps masked child
-// slots. A null or empty LIST has no child slot at all.
+// slots. A null or empty LIST or MAP has no child slot at all.
 priv fn record_levels(mut d: ColumnDecoder, rep: u64, def: u64, slot: u64) -> bool fails { Error } {
     let .Some(max) = d.nested else { fail .InvalidPage }
     if rep > max.repetition || def > max.definition || (d.previous.is_none() && rep != 0) { fail .InvalidPage }
@@ -30,13 +30,13 @@ priv fn record_levels(mut d: ColumnDecoder, rep: u64, def: u64, slot: u64) -> bo
         if rep <= parent.repetition {
             charge_projection(mut d.budget, 1)?
             parent.valid.push(def >= parent.definition)
-            if parent.list {
+            if parent.repeated {
                 charge_projection(mut d.budget, std.mem.size_of<u64>())?
                 let end = parent.offsets[parent.offsets.len() - 1]
                 parent.offsets.push(end)
             }
         }
-        if !parent.list { continue }
+        if !parent.repeated { continue }
         if rep > parent.repetition && (previous <= parent.definition || def <= parent.definition) {
             fail .InvalidPage
         }
@@ -68,14 +68,13 @@ priv fn read_nested(
     let repeats: u64 = 0
     if !path.is_empty() {
         let parent: view Ancestor = path[path.len() - 1]
-        let step: u64 = if parent.list { 1 } else { 0 }
+        let step: u64 = if parent.repeated { 1 } else { 0 }
         base = parent.definition + step
         repeats = parent.repetition + step
     }
     if field.repetition != repeats || field.definition < base || field.definition > base + 1 {
         fail Error.InvalidThrift
     }
-    if field.kind is .Map { fail Error.UnsupportedSchema { msg: "MAP projection is not supported" } }
     if field.kind is .Scalar(ci) {
         if path.is_empty() || !field.children.is_empty() || ci >= meta.leaves.len() { fail Error.InvalidThrift }
         let leaf: view LeafColumn = meta.leaves[ci]
@@ -88,7 +87,7 @@ priv fn read_nested(
             nested: .Some(levels), parents: path.to_vec(),
         }
         for parent in mut d.parents {
-            if parent.list {
+            if parent.repeated {
                 charge_projection(mut d.budget, std.mem.size_of<u64>())?
                 parent.offsets.push(0)
             }
@@ -98,12 +97,16 @@ priv fn read_nested(
         budget = move d.budget
         return (move column, move d.parents)
     }
-    let list = field.kind is .List
+    let repeated = field.kind is .List | .Map
     let count = field.children.len()
-    if count == 0 || (list && count != 1) || count > meta.schema.len() { fail Error.InvalidThrift }
+    if count == 0 || (field.kind == .List && count != 1) || count > meta.schema.len() { fail Error.InvalidThrift }
+    if field.kind == .Map {
+        if count == 1 { fail Error.UnsupportedSchema { msg: "Key-only MAP projection" } }
+        if count != 2 || field.children[0].definition != field.definition + 1 { fail Error.InvalidThrift }
+    }
     charge_projection(mut budget, count * std.mem.size_of<Column>())?
     let branches = path.to_vec()
-    branches.push(Ancestor { definition: field.definition, repetition: field.repetition, list })
+    branches.push(Ancestor { definition: field.definition, repetition: field.repetition, repeated })
     let parents: Vec<Ancestor> = []
     let children: Vec<Column> = Vec.with_capacity(count)
     for child in field.children {
@@ -113,12 +116,18 @@ priv fn read_nested(
         children.push(move column)
     }
     let node = parents.pop() ?? fail Error.InvalidPage
-    let values: Column.Values = if list {
-        let elements = children.pop() ?? fail Error.InvalidPage
-        if node.offsets.len() != node.valid.len() + 1 || node.offsets[node.valid.len()] != elements.len() {
-            fail Error.InvalidPage
+    let values: Column.Values = if repeated {
+        if node.offsets.len() != node.valid.len() + 1 { fail Error.InvalidPage }
+        let entries = node.offsets[node.valid.len()]
+        let last = children.pop() ?? fail Error.InvalidPage
+        if last.len() != entries { fail Error.InvalidPage }
+        if field.kind == .Map {
+            let keys = children.pop() ?? fail Error.InvalidPage
+            if keys.len() != entries || (keys.valid is .Some(mask) && mask.contains(false)) { fail Error.InvalidPage }
+            Column.Values.Map { offsets: move node.offsets, keys: Box.new(move keys), values: Box.new(move last) }
+        } else {
+            Column.Values.List { offsets: move node.offsets, elements: Box.new(move last) }
         }
-        .List { offsets: move node.offsets, elements: Box.new(move elements) }
     } else {
         for child in children {
             if child.len() != node.valid.len() { fail Error.InvalidPage }

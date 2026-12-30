@@ -1,0 +1,67 @@
+namespace sql.duckdb
+
+@derive(sql.Row)
+priv struct Prices {
+    priv costs: Map,
+    priv other: Option<Map>,
+}
+
+test "MAP bindings preserve order, key spelling and decimal width through checkpoint" {
+    provide { std.sys.MemFs } {
+        let path = "/prices.bduck"
+        let price = decimal.Decimal128.parse_exact("10.25")?
+        let ty = bduck.MapType.new(.Text, .Decimal(2), .None, .Some(8))?
+        let costs = Map { value: bduck.MapValue.new(ty, [(.Text("z"), .Null), (.Text("A"), .Decimal(price))])? }
+        let other: Option<Map> = .None
+        provide { Open(path) } {
+            sql.exec_script("CREATE TABLE prices(costs MAP(VARCHAR, DECIMAL(8,2)), other MAP(INT, INT))")?
+            assert sql"INSERT INTO prices VALUES ($costs, $other)".exec()? == 1
+            sql.exec_script("CHECKPOINT")?
+        }
+        provide { Open(path) } {
+            let row = sql"SELECT other, costs FROM prices".query_one<Prices>()?
+            assert row.other.is_none()
+            assert row.costs.value.ty() == ty
+            assert row.costs.value.entries()[0].0 is .Text("z")
+            assert row.costs.value.entries()[0].1 is .Null
+            assert row.costs.value.entries()[1].0 is .Text("A")
+            assert row.costs.value.entries()[1].1 is .Decimal(d) && d.exact_eq(price)
+        }
+    }
+}
+
+test "MAP key parameters distinguish a missing key from a null entry" {
+    provide { Memory } {
+        sql.exec_script("CREATE TABLE prices(costs MAP(VARCHAR, DECIMAL(8,2)))")?
+        assert sql"INSERT INTO prices VALUES (map(['z','A'], [NULL, 10.25]))".exec()? == 1
+        let key = "A"
+        let price = decimal.Decimal128.parse_exact("10.25")?
+        let cost = sql"SELECT costs[$key] FROM prices".scalar<Decimal>()?
+        assert cost.value.exact_eq(price)
+        assert sql"SELECT costs['z'] IS NULL FROM prices".scalar<bool>()?
+        assert sql"SELECT map_contains(costs, 'z') FROM prices".scalar<bool>()?
+        assert !sql"SELECT map_contains(costs, 'other') FROM prices".scalar<bool>()?
+        assert sql"SELECT cardinality(costs) FROM prices".scalar<i64>()? == 2
+    }
+}
+
+test "prepared MAP cells reject foreign dialects, wrong payload types and malformed data" {
+    let map = Map { value: bduck.MapValue.new(bduck.MapType.new(.Integer, .Text)?, [])? }
+    let cell = sql.ToVal.to_val(map)?
+    let .Some((dialect, tag, binary, bytes)) = cell.as_ext() else { assert false; return }
+    assert dialect == .Duckdb && tag == MAP && binary
+    provide { Memory } {
+        let stmt = sql.frag("SELECT ?").prepare()?
+        let saved = stmt.scalar<Map>([cell.clone()])?
+        assert saved.value.ty() == map.value.ty() && saved.value.entries().is_empty()
+    }
+    for bad in [
+        sql.ext(.Postgres, MAP, true, bytes.to_vec()),
+        sql.ext(.Duckdb, MAP, false, bytes.to_vec()),
+        sql.ext(.Duckdb, MAP, true, bytes[0..bytes.len() - 8].to_vec()),
+        sql.bytes(bytes),
+    ] {
+        assert (try sql.FromVal.from_val<Map>(bad)) is .Err(.Decode)
+        if bad is .Ext { assert (try bind(bad)) is .Err(.Usage) }
+    }
+}

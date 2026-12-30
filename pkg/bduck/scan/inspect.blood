@@ -27,6 +27,7 @@ priv fn native_field(field: arrow.Field) fails { Error } {
     match field.data_type {
         .List { item } | .FixedSizeList { item, .. } => native_field(item.view())?,
         .LargeUtf8 if field.metadata.contains(NOCASE_EXTENSION) => (),
+        .Map { entries, .. } => native_field(entries.view())?,
         .Struct { fields } => for child in fields { native_field(child)? },
         .LargeList | .Dictionary | .Date64 | .Time32 | .LargeUtf8 | .LargeBinary =>
             fail .Invalid("Unexpected Arrow encoding in bduck table"),
@@ -56,7 +57,7 @@ priv fn inspect_arrow(bytes: [u8]) -> (StoredLayout, u64) fails { Error } {
     let reader = arrow.FileReader.new(bytes) catch { e => fail arrow_error(e) }
     if reader.num_batches() != 1 { fail .Invalid("Expected one Arrow record batch per table") }
     let nested = for field in reader.schema().fields {
-        if field.data_type is .List | .FixedSizeList | .Struct { break true }
+        if field.data_type is .List | .FixedSizeList | .Struct | .Map { break true }
     } else { false }
     if nested { return inspect_nested(mut reader, bytes)? }
     let layout = reader.read_batch_layout(bytes, 0) catch { e => fail arrow_error(e) }
@@ -126,7 +127,7 @@ priv fn load_stored(bytes: [u8], stored: StoredLayout, names: [str], selection: 
         let (ty, precision) = arrow_field_type(field)?
         let values: Vec<Value> = Vec.with_capacity(out.rows)
         match ty {
-            .List | .Struct => fail .Invalid("Unexpected nested column in flat Arrow layout"),
+            .List | .Struct | .Map => fail .Invalid("Unexpected nested column in flat Arrow layout"),
             .Null => for _ in 0..out.rows { values.push(.Null) },
             .Bool => {
                 let bits = layout.bool_view(bytes, i) catch { e => fail arrow_error(e) }

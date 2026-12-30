@@ -1,0 +1,46 @@
+namespace bduck
+
+priv fn parse_map_type(mut p: Parser) -> MapType fails { Error } {
+    enter_parse(mut p)?
+    defer p.depth -= 1
+    expect(mut p, "(")?
+    let (_, key, key_precision, _) = parse_declared_type(mut p)?
+    expect(mut p, ",")?
+    let (_, value, value_precision, _) = parse_declared_type(mut p)?
+    expect(mut p, ")")?
+    MapType.new(key, value, key_precision, value_precision)?
+}
+
+// MAP literals bind like map(list_value(...), list_value(...)).
+// Both sides are expressions, including unquoted column references.
+priv fn parse_map_literal(mut p: Parser) -> u64 fails { Error } {
+    let keys: Vec<u64> = []
+    let values: Vec<u64> = []
+    while !eat(mut p, "}") {
+        keys.push(parse_expr(mut p)?)
+        expect(mut p, ":")?
+        values.push(parse_expr(mut p)?)
+        if eat(mut p, "}") { break }
+        expect(mut p, ",")?
+    }
+    let k = append_expr(mut p, Expr { kind: .Call, name: "list_value", args: move keys })?
+    let v = append_expr(mut p, Expr { kind: .Call, name: "list_value", args: move values })?
+    append_expr(mut p, Expr { kind: .Call, name: "map", args: [k, v] })?
+}
+
+// Only map_from_entries supplies positional names for tuple literals.
+// Two new literal names leave each pair's expression height unchanged.
+priv fn name_entry_pairs(mut p: Parser, id: u64) fails { Error } {
+    if p.nodes[id].kind != .Call || !(p.nodes[id].name is "list_value" | "array_value") { return }
+    for i in 0..p.nodes[id].args.len() {
+        let pair = p.nodes[id].args[i]
+        if p.nodes[pair].kind != .Call || p.nodes[pair].name != "row" { continue }
+        if p.nodes[pair].args.len() != 2 { fail .Bind("Expected two fields per MAP entry") }
+        let key = append_expr(mut p, Expr { kind: .Literal, value: .Text("key") })?
+        let value = append_expr(mut p, Expr { kind: .Literal, value: .Text("value") })?
+        let args: Vec<u64> = [key, p.nodes[pair].args[0], value, p.nodes[pair].args[1]]
+        p.nodes[pair].name = "struct_pack"
+        p.nodes[pair].qualifier = "entry"
+        p.nodes[pair].args = move args
+    }
+}

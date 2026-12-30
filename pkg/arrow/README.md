@@ -14,7 +14,7 @@ No capabilities required, no FFI (`caps: []`).
   `Nanosecond`, optional timezone), `Duration`, `Decimal128` (`precision: 1..=38`, `scale`)
 - **Variable & fixed binary / text:** `Utf8`, `LargeUtf8`, `Binary`, `LargeBinary`,
   `FixedSizeBinary`
-- **Nested & dictionary:** `List`, `LargeList`, `FixedSizeList`, `Struct`, `Dictionary`
+- **Nested & dictionary:** `List`, `LargeList`, `FixedSizeList`, `Struct`, `Map`, `Dictionary`
   (`Int8..64` / `UInt8..64` keys, ordered or unordered, IPC replacement and delta dictionaries)
 
 ## Core API
@@ -29,7 +29,7 @@ No capabilities required, no FFI (`caps: []`).
   allocation across top-level and nested structs, plus O(len) per partially null column
   including nested struct children), compact `slice`), `BatchLayout`
 - **Arrays & Builders:** `Array`, `NullArray`, `BooleanArray`, `PrimitiveArray`, `BinaryArray`,
-  `FixedSizeBinaryArray`, `ListArray`, `FixedSizeListArray`, `StructArray`, `DictionaryArray`,
+  `FixedSizeBinaryArray`, `ListArray`, `FixedSizeListArray`, `StructArray`, `MapArray`, `DictionaryArray`,
   `PrimitiveView`, `BoolView`, `BinaryView`, `FixedSizeBinaryView`, typed builders
   (`PrimitiveBuilder<T: Primitive + std.Storable>` over the sealed `Primitive` trait for
   `i8`..`i64`, `u8`..`u64`, `f32`, and `f64`, plus `BooleanBuilder`,
@@ -52,7 +52,10 @@ No capabilities required, no FFI (`caps: []`).
 
 - **Supported endianness:** Little-endian Arrow IPC (`Endianness.Little`) only; big-endian schemas
   fail closed with `Error.UnsupportedType`.
-- **Omitted Arrow types:** `Float16`, `Decimal256`, `Interval`, `Map`, `Union` (dense/sparse),
+- **Map** uses signed 32-bit offsets into a non-nullable two-field struct.
+  Entries and keys must be non-null. IPC preserves the declared `keys_sorted`
+  flag. Callers own key ordering and uniqueness.
+- **Omitted Arrow types:** `Float16`, `Decimal256`, `Interval`, `Union` (dense/sparse),
   `RunEndEncoded`, and `Utf8View` / `BinaryView` / `ListView` / `LargeListView` fail closed with
   `Error.UnsupportedType`; `Tensor` and `SparseTensor` IPC messages fail closed with
   `Error.InvalidHeader`.

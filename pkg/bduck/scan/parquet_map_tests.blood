@@ -1,0 +1,72 @@
+namespace bduck
+
+// DuckDB v2.0.1
+// COPY (SELECT i::INTEGER AS id, CASE i WHEN 0 THEN NULL WHEN 1 THEN MAP() WHEN 2 THEN MAP(['x'], [NULL])
+//   ELSE MAP(['b','a'], [[1.25::DECIMAL(6,2), NULL], []]) END AS attrs, i+100 AS tail FROM range(4) t(i))
+// TO 'maps.parquet' (FORMAT parquet, COMPRESSION snappy);
+priv fn parquet_map_bytes() -> Vec<u8> fails { std.Malformed } {
+    let data = ""
+    data.push("UEFSMRUAFSwVMCwVCBUAFQYVBgAAFlQCAAAACAEAAAAAAQAAAAIAAAADAAAAFQAVuAEVSiwVChUAFQYVBgAAXDwEAAAACAACAUEA")
+    data.push("AABBpAIA8gEAOAEAAAB4AQAAAGIBAAAAYRUAFeACFUYsFQwVABUGFQYAALABIEMAAAAIAEEGAPYBABxhAAAAQYjKAfZGAHoBAAx9")
+    data.push("AAAAFQAVTBVELBUIFQAVBhUGAAAmHAIAAAAIAWQACQEAZQkHQABmAAAAAAAAAGcAAAAAAAAAFQIZnDUAGA1kdWNrZGJfc2NoZW1h")
+    data.push("FQYAFQIlAhgCaWQlIgA1AhgFYXR0cnMVAhUCADUEGAlrZXlfdmFsdWUVBAAVDCUAGANrZXklAAA1AhgFdmFsdWUVAhUGADUEGARs")
+    data.push("aXN0FQIAFQIlAhgHZWxlbWVudCUKFQQVDCxcFQQVDAAAABUEJQIYBHRhaWwlJAAWCBkcGUwmABwVAhkVABkYAmlkFQIWCBZOFlIm")
+    data.push("CDwYBAMAAAAYBAAAAAAWACgEAwAAABgEAAAAABERABkcFQAVABUCAAAAJgAcFQwZFQAZOAVhdHRycwlrZXlfdmFsdWUDa2V5FQIW")
+    data.push("ChbcARZuJlo8GAF4GAFhFgQoAXgYAWEREQAZHBUAFQAVAgAAACYAHBUCGRUAGVgFYXR0cnMJa2V5X3ZhbHVlBXZhbHVlBGxpc3QH")
+    data.push("ZWxlbWVudBUCFgwWhAMWaibIATwYBH0AAAAYBH0AAAAWCigEfQAAABgEfQAAABERABkcFQAVABUCAAAAJgAcFQQZFQAZGAR0YWls")
+    data.push("FQIWCBZuFmYmsgI8GAhnAAAAAAAAABgIZAAAAAAAAAAWACgIZwAAAAAAAAAYCGQAAAAAAAAAEREAGRwVABUAFQIAAAAWnAYWCCYI")
+    data.push("FpADACgoRHVja0RCIHZlcnNpb24gdjIuMC4xIChidWlsZCA4ZDc4MTE0ZTkwKRlMHAAAHAAAHAAAHAAAABQCAABQQVIx")
+    std.enc.base64_decode_vec(data, .Standard)?
+}
+
+test "Parquet MAP preserves nulls, entry order and nested decimal precision" {
+    let bytes = parquet_map_bytes()?
+    let meta = parquet.read_metadata_slice(bytes)?
+    let out = Batch.read_parquet_with(bytes.len(), meta, [0], [2,1,1]) { at, len => bytes.slice(at, at + len) }?
+    assert out.rows == 4 && out.columns[0].values[3] is .Int(103)
+    for slot in [1u64, 2] {
+        let col: view Column = out.columns[slot]
+        let .Map(map) = col.ty else { fail Error.Invalid("Expected MAP") }
+        let .List(list) = map.value_type() else { fail Error.Invalid("Expected LIST values") }
+        assert map.key_type() == .Text && list.element() == .Decimal(2) && list.precision() == .Some(6)
+        assert col.values[0] is .Null
+        assert col.values[1] is .Map(empty) && empty.entries().is_empty()
+        assert col.values[2].format() == "{x=NULL}"
+        assert col.values[3].format() == "{b=[1.25, NULL], a=[]}"
+    }
+    let _ = validate_batch(out)?
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        std.sys.Fs.write("/maps.parquet", bytes)?
+        let result = db.query("SELECT m, n FROM '/maps.parquet' t(i,m,n) WHERE i > 1 ORDER BY n DESC")?
+        assert result.rows == 2 && result.columns[0].values[0].format() == "{b=[1.25, NULL], a=[]}"
+        assert result.columns[1].values[1] is .Int(102)
+    }
+}
+
+test "Parquet MAP vector slices charge paired slots and reject duplicate SQL keys" {
+    let bytes = parquet_map_bytes()?
+    let plan = plan_parquet(bytes, ["attrs"], [])?
+    let columns = parquet_columns(plan)
+    let input = parquet.read_projected_slice(bytes, plan.meta, 0, columns)?
+    let first = parquet_batch(plan, mut input, 0, 3)?
+    assert first.columns[0].values[2].format() == "{x=NULL}"
+    let last = parquet_batch(plan, mut input, 3, 1)?
+    let used = payload_bytes(last.columns[0].values[0])
+    assert used > 0
+    for budget in [used, used - 1] {
+        let data = parquet.read_projected_slice(bytes, plan.meta, 0, columns)?
+        let result = empty_like(plan.schema)
+        let remaining = budget
+        let attempt = try append_parquet_field(mut result.columns[0], mut data[0], std.iter.range(3, 4),
+            plan.meta, plan.meta.fields[1], mut remaining)
+        if budget == used { assert attempt is .Ok && remaining == 0 }
+        else { assert attempt is .Err(.Limit) }
+    }
+    let repeated = parquet.Column { values: .String(["x", "x"]) }
+    let nulls = parquet.Column { values: .List { offsets: [0,0,0], elements: Box.new(parquet.Column { values: .Int32([]) }) },
+        valid: .Some([false, false]) }
+    let invalid = parquet.Column { values: .Map { offsets: [0,2], keys: Box.new(move repeated), values: Box.new(move nulls) } }
+    let malformed = [move invalid]
+    assert (try parquet_batch(plan, mut malformed, 0, 1)) is .Err(.Invalid)
+}

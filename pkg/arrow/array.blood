@@ -3,7 +3,7 @@
 /// Supports Null, Boolean, all fixed-width Primitives (Int8..64, UInt8..64,
 /// Float32/64, Date32/64, Time32/64, Timestamp, Duration, Decimal128),
 /// Utf8/LargeUtf8/Binary/LargeBinary, FixedSizeBinary, List/LargeList,
-/// FixedSizeList, Struct, and Dictionary arrays.
+/// FixedSizeList, Struct, Map, and Dictionary arrays.
 ///
 /// Slicing:
 /// - `Array.into_slice(move a, offset, len)` is zero-copy on underlying buffers: O(1) and
@@ -89,6 +89,12 @@ pub struct ListArray {
     priv offset: u64
 }
 
+/// Arrow Map uses List's signed 32-bit offsets into a key/value struct.
+pub struct MapArray {
+    priv list: ListArray
+    priv keys_sorted: bool
+}
+
 /// Owned fixed-size list array (`list_size` child elements per row).
 pub struct FixedSizeListArray {
     priv item_field: Field
@@ -121,6 +127,7 @@ pub enum Array {
     Binary(BinaryArray)
     FixedSizeBinary(FixedSizeBinaryArray)
     List(ListArray)
+    Map(MapArray)
     FixedSizeList(FixedSizeListArray)
     Struct(StructArray)
     Dictionary(DictionaryArray)
@@ -1094,7 +1101,7 @@ priv fn array_range_all_valid(a: Array, start: u64, end: u64) -> bool {
         .Primitive(x) => x.nulls_view()
         .Binary(x) => x.nulls_view()
         .FixedSizeBinary(x) => x.nulls_view()
-        .List(x) => x.nulls_view()
+        .List(x) | .Map(MapArray { list: x, .. }) => x.nulls_view()
         .FixedSizeList(x) => x.nulls_view()
         .Struct(x) => x.nulls_view()
         .Dictionary(x) => x.keys.nulls_view()
@@ -1129,7 +1136,7 @@ priv fn build_null_check_node(
     let nc: u64 = a.null_count()
     let check_self: bool = !nullable && nc > 0u64
     let first_child: Option<std.NonMaxU64> = if nc == alen { .None } else { match a {
-        .List(x) => build_null_check_node(x.values.view(), x.item_field.nullable, 0u64, mut nodes)?
+        .List(x) | .Map(MapArray { list: x, .. }) => build_null_check_node(x.values.view(), x.item_field.nullable, 0u64, mut nodes)?
         .FixedSizeList(x) => {
             if x.list_size == 0u64 { .None }
             else { build_null_check_node(x.values.view(), x.item_field.nullable, 0u64, mut nodes)? }
@@ -1180,7 +1187,7 @@ priv fn validate_node_range(
     let .Some(fc) = node.first_child else { return }
     let span_all_valid: bool = nc == 0u64 || node.check_self
     match a {
-        .List(x) => {
+        .List(x) | .Map(MapArray { list: x, .. }) => {
             let offs: [u8] = x.offsets.as_bytes()
             let total_cs: u64 = list_offset_at(offs, x.is_large, x.offset + start)
             let total_ce: u64 = list_offset_at(offs, x.is_large, x.offset + end)
@@ -1360,6 +1367,55 @@ pub fn ListArray.slice(a: ListArray, offset: u64, len: u64) -> ListArray fails {
         nulls: move next_nulls,
         offset: 0u64,
     }
+}
+
+priv fn map_array_from_parts(
+    move entries: Field, keys_sorted: bool, move offsets: Buffer, move values: Array,
+    move nulls: NullBuffer, offset: u64, len: u64, check: NullabilityCheck,
+) -> MapArray fails { Error } {
+    validate_map_entries(entries)?
+    let .Struct(pairs) = values else { fail .TypeMismatch }
+    if pairs.num_fields() != 2 { fail .TypeMismatch }
+    // Map entries and keys cannot be null, even in ranges hidden by
+    // a null row. A dictionary key can also refer to a null value.
+    if pairs.null_count() != 0 || pairs.column(0).null_count() != 0 { fail .NullabilityViolation }
+    if pairs.column(0) is .Dictionary(dict) && dict.values().null_count() != 0 {
+        for i in 0..dict.len() {
+            if dict.values().is_null(dict.key_index(i)) { fail .NullabilityViolation }
+        }
+    }
+    let list = list_array_from_parts(move entries, false, move offsets, move values, move nulls, offset, len, check)?
+    MapArray { list: move list, keys_sorted }
+}
+
+/// Construct a Map from a non-nullable entries field and matching Struct
+/// array. Keys must be non-nullable. The keys_sorted flag is a caller
+/// declaration preserved by IPC, and does not sort or deduplicate keys.
+pub fn MapArray.from_parts(
+    move entries: Field, keys_sorted: bool, move offsets: Buffer, move values: Array,
+    move nulls: NullBuffer, offset: u64, len: u64,
+) -> MapArray fails { Error } {
+    map_array_from_parts(move entries, keys_sorted, move offsets, move values, move nulls, offset, len, .Enforce)?
+}
+
+pub fn MapArray.len(a: MapArray) -> u64 { a.list.len() }
+pub fn MapArray.offset(a: MapArray) -> u64 { a.list.offset() }
+pub fn MapArray.keys_sorted(a: MapArray) -> bool { a.keys_sorted }
+pub fn MapArray.entries_field(a: MapArray) -> view Field from { a } { a.list.item_field() }
+/// The complete Struct child, including entries outside a sliced parent's range.
+pub fn MapArray.entries(a: MapArray) -> view Array from { a } { a.list.values() }
+pub fn MapArray.offsets_bytes(a: MapArray) -> [u8] from { a } { a.list.offsets_bytes() }
+pub fn MapArray.nulls_view(a: MapArray) -> NullView from { a } { a.list.nulls_view() }
+pub fn MapArray.null_count(a: MapArray) -> u64 { a.list.null_count() }
+pub fn MapArray.is_valid(a: MapArray, i: u64) -> bool requires i < a.len() { a.list.is_valid(i) }
+pub fn MapArray.value_range(a: MapArray, i: u64) -> (u64, u64) requires i < a.len() { a.list.value_range(i) }
+
+pub fn MapArray.into_slice(move a: MapArray, offset: u64, len: u64) -> MapArray fails { Error } {
+    MapArray { list: a.list.into_slice(offset, len)?, keys_sorted: a.keys_sorted }
+}
+
+pub fn MapArray.slice(a: MapArray, offset: u64, len: u64) -> MapArray fails { Error } {
+    MapArray { list: a.list.slice(offset, len)?, keys_sorted: a.keys_sorted }
 }
 
 priv fn fixed_size_list_array_from_parts(
@@ -1689,6 +1745,7 @@ pub fn Array.len(a: Array) -> u64 {
         .Binary(x) => x.len()
         .FixedSizeBinary(x) => x.len()
         .List(x) => x.len()
+        .Map(x) => x.len()
         .FixedSizeList(x) => x.len()
         .Struct(x) => x.len()
         .Dictionary(x) => x.len()
@@ -1706,6 +1763,7 @@ pub fn Array.null_count(a: Array) -> u64 {
         .Binary(x) => x.null_count()
         .FixedSizeBinary(x) => x.null_count()
         .List(x) => x.null_count()
+        .Map(x) => x.null_count()
         .FixedSizeList(x) => x.null_count()
         .Struct(x) => x.null_count()
         .Dictionary(x) => x.null_count()
@@ -1723,6 +1781,7 @@ pub fn Array.is_valid(a: Array, i: u64) -> bool requires i < a.len() {
         .Binary(x) => x.is_valid(i)
         .FixedSizeBinary(x) => x.is_valid(i)
         .List(x) => x.is_valid(i)
+        .Map(x) => x.is_valid(i)
         .FixedSizeList(x) => x.is_valid(i)
         .Struct(x) => x.is_valid(i)
         .Dictionary(x) => x.is_valid(i)
@@ -1748,6 +1807,7 @@ pub fn Array.data_type(a: Array) -> DataType {
                 DataType.List { item: Box.new(x.item_field.clone()) }
             }
         }
+        .Map(x) => DataType.Map { entries: Box.new(x.entries_field().to_owned()), keys_sorted: x.keys_sorted }
         .FixedSizeList(x) => DataType.FixedSizeList {
             item: Box.new(x.item_field.clone()),
             list_size: x.list_size.to_i32(),
@@ -1768,6 +1828,10 @@ priv fn array_matches_type(a: Array, dt: DataType) -> bool {
         .List(l) => match dt {
             .List { item } => !l.is_large && !item.is_empty() && l.item_field == item.view()
             .LargeList { item } => l.is_large && !item.is_empty() && l.item_field == item.view()
+            _ => false
+        }
+        .Map(m) => match dt {
+            .Map { entries, keys_sorted } => !entries.is_empty() && m.keys_sorted == keys_sorted && m.entries_field() == entries.view()
             _ => false
         }
         .FixedSizeList(l) => match dt {
@@ -1803,6 +1867,7 @@ pub fn Array.into_slice(move a: Array, offset: u64, len: u64) -> Array fails { E
         .Binary(x) => Array.Binary(x.into_slice(offset, len)?)
         .FixedSizeBinary(x) => Array.FixedSizeBinary(x.into_slice(offset, len)?)
         .List(x) => Array.List(x.into_slice(offset, len)?)
+        .Map(x) => Array.Map(x.into_slice(offset, len)?)
         .FixedSizeList(x) => Array.FixedSizeList(x.into_slice(offset, len)?)
         .Struct(x) => Array.Struct(x.into_slice(offset, len)?)
         .Dictionary(x) => Array.Dictionary(x.into_slice(offset, len)?)
@@ -1818,6 +1883,7 @@ pub fn Array.slice(a: Array, offset: u64, len: u64) -> Array fails { Error } {
         .Binary(x) => Array.Binary(x.slice(offset, len)?)
         .FixedSizeBinary(x) => Array.FixedSizeBinary(x.slice(offset, len)?)
         .List(x) => Array.List(x.slice(offset, len)?)
+        .Map(x) => Array.Map(x.slice(offset, len)?)
         .FixedSizeList(x) => Array.FixedSizeList(x.slice(offset, len)?)
         .Struct(x) => Array.Struct(x.slice(offset, len)?)
         .Dictionary(x) => Array.Dictionary(x.slice(offset, len)?)
@@ -1846,6 +1912,11 @@ pub fn Array.new_empty(dt: DataType) -> Array fails { Error } {
             let f: Field = item.get()
             let child: Array = Array.new_empty(f.data_type)?
             Array.List(ListArray.from_parts(move f, true, Buffer.zeroed(8u64), move child, NullBuffer.none(0u64), 0u64, 0u64)?)
+        }
+        .Map { entries, keys_sorted } => {
+            let field = entries.get()
+            let child = Array.new_empty(field.data_type)?
+            .Map(MapArray.from_parts(move field, keys_sorted, Buffer.zeroed(4), move child, NullBuffer.none(0), 0, 0)?)
         }
         .FixedSizeList { item, list_size } => {
             let f: Field = item.get()

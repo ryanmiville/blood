@@ -168,6 +168,17 @@ priv fn arrow_type(ty: arrow.DataType, fixed: Option<Type>) -> (Type, Option<u8>
             }
             (.List(move list), .None)
         },
+        .Map { entries, .. } => {
+            let .Struct { fields } = entries.view().data_type else { fail .Invalid("Expected Arrow MAP entries") }
+            if entries.view().nullable || fields.len() != 2 || fields[0].nullable { fail .Invalid("Invalid Arrow MAP fields") }
+            let (key, kp) = arrow_field_type(fields[0])?
+            let (item, vp) = arrow_field_type(fields[1])?
+            let map = MapType.new(key, item, kp, vp) catch {
+                Error.Bind(msg) => fail .Invalid(msg.clone()),
+                _ => ?,
+            }
+            (.Map(move map), .None)
+        },
         .Struct { fields } => {
             let members: Vec<StructField> = Vec.with_capacity(fields.len())
             for field in fields {
@@ -371,6 +382,29 @@ priv fn arrow_value(ty: Type, precision: Option<u8>, array: arrow.Array, row: u6
             let start = (values.offset() + row) * values.list_size()
             arrow_list_value(ty, values.item_field(), values.values(), start, start + values.list_size(), mut remaining, mode)?
         },
+        .Map(array_map) => {
+            let .Map(map) = ty else { fail .Invalid("Expected Arrow MAP storage") }
+            let .Struct(pairs) = array_map.entries() else { fail .Invalid("Expected Arrow MAP entries") }
+            let (start, end) = array_map.value_range(row)
+            let charge = MAX_MATERIALIZED_BYTES - map_budget(map, end - start)?
+            remaining = remaining.checked_sub(charge) ?? fail .Limit("Arrow MAP exceeds the materialization limit")
+            // Validate keys on open too. Equal keys can be far apart in an
+            // entry range. Keep just this row until the constructor checks it.
+            let items: Vec<(Value, Value)> = Vec.with_capacity(end - start)
+            let keys = temporal_encoding(pairs.fields()[0])
+            let values = temporal_encoding(pairs.fields()[1])
+            for i in start..end {
+                let key = arrow_value(map.key_type(), map.key_precision(), pairs.column(0), i, keys, mut remaining)?
+                let value = arrow_value(map.value_type(), map.value_precision(), pairs.column(1), i, values, mut remaining)?
+                items.push((move key, move value))
+            }
+            let record = MapValue.new(map, move items) catch {
+                Error.Bind(msg) => fail .Invalid(msg.clone()),
+                _ => ?,
+            }
+            if mode == .Inspect { return .Null }
+            .Map(move record)
+        },
         .Struct(columns) => {
             let .Struct(record) = ty else { fail .Invalid("Expected Arrow STRUCT storage") }
             let fields = record.fields()
@@ -417,6 +451,7 @@ priv fn append_arrow(mut out: Batch, batch: arrow.RecordBatch, mut remaining: u6
 
 /// Import Arrow columns, preserving numeric widths and signedness.
 /// List and LargeList become SQL LIST. FixedSizeList becomes SQL ARRAY.
+/// Map preserves entry order and checks key uniqueness. Keys cannot be NULL.
 /// Struct preserves the order and spelling of its named fields. Duplicate
 /// field names ignoring ASCII case are invalid, even in empty batches.
 /// Child slots and nested type descriptors count toward the batch limit.
@@ -623,7 +658,7 @@ priv fn arrow_array(column: Column, encoding: ArrowEncoding, mut padding: u64) -
         },
         .Decimal(scale) => decimal_array(column.values, scale, column.precision ?? decimal.Decimal128.MAX_PRECISION, encoding)?,
         .Temporal(unit) => temporal_array(column.values, unit, encoding)?,
-        .List | .Struct => nested_arrow_array(column.ty, column.values, encoding, mut padding)?,
+        .List | .Struct | .Map => nested_arrow_array(column.ty, column.values, encoding, mut padding)?,
         .Blob => {
             let builder = arrow.BinaryBuilder.with_capacity(n, 0)
             for value in column.values {

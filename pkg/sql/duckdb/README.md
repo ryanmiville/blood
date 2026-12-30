@@ -139,9 +139,22 @@ provide { sql.duckdb.Memory } {
 
 Lists, arrays and structs use a binary `sql.Val.Ext` for each non-null cell. The payload contains one native Arrow IPC stream with a single row and column. The adapter checks the dialect, tag, shape and canonical encoding. Cells above 64 MiB exceed the encoding limit. Invalid extensions return `sql.Error.Usage` on binding or `sql.Error.Decode` on decoding.
 
+## Maps
+
+Use `sql.duckdb.Map` to bind or decode ordered key-value pairs. Use `Option<sql.duckdb.Map>` for a nullable column. The schema stays attached when the map has no entries.
+
+```blood
+provide { sql.duckdb.Memory } {
+    let ty = bduck.MapType.new(.Text, .Integer)?
+    let props = sql.duckdb.Map { value: bduck.MapValue.new(ty, [(.Text("qty"), .Int(7))])? }
+    let result = sql"SELECT $props".scalar<sql.duckdb.Map>()?
+    assert result.value.entries()[0].1 is .Int(7)
+}
+```
+
 ## Statements and transactions
 
-- Bind `NULL`, boolean, integer, `sql.duckdb.HugeInt`, the unsigned wrappers above, `sql.duckdb.Decimal`, `sql.duckdb.Temporal`, `sql.duckdb.Interval`, `sql.duckdb.List`, `sql.duckdb.Struct`, double, UTF-8 text and binary values through `sql"…"`, `?`, `?1` or `$1`. Unrecognized extension values fail with `sql.Error.Usage`. Reusable `sql.Stmt` handles bind fresh values on each call. The engine parses each execution and keeps no plan cache.
+- Bind `NULL`, boolean, integer, `sql.duckdb.HugeInt`, the unsigned wrappers above, `sql.duckdb.Decimal`, `sql.duckdb.Temporal`, `sql.duckdb.Interval`, `sql.duckdb.List`, `sql.duckdb.Struct`, `sql.duckdb.Map`, double, UTF-8 text and binary values through `sql"…"`, `?`, `?1` or `$1`. Unrecognized extension values fail with `sql.Error.Usage`. Reusable `sql.Stmt` handles bind fresh values on each call. The engine parses each execution and keeps no plan cache.
 - Use `Vec<u8>` for a `BLOB` parameter or result. The adapter stores raw bytes in `sql.Val.Bytes`. An empty vector stays distinct from SQL NULL, which decodes to `.None` in `Option<Vec<u8>>`.
 - Signed integer results through `BIGINT` decode into `i8`, `i16`, `i32` and `i64` with range checks. Plain integer parameters bind as `BIGINT`. Use `?::INTEGER` to enforce a signed 32-bit parameter or supply a day offset.
 - `FLOAT` results decode into `f32` or an exactly widened `f64`. Floating-point parameters bind as `DOUBLE`. Use `?::FLOAT` for 32-bit arithmetic.

@@ -7,9 +7,9 @@ test "nested definition events distinguish absent structures from absent and emp
         codec: .Uncompressed, projection: .Value(0), rows: 7, budget: ProjectionBudget {}, valid: [], narrow: false,
         nested: .Some(LevelSpec { definition: 6, repetition: 2 }),
         parents: [
-            Ancestor { definition: 1, repetition: 0, list: true, offsets: [0] },
-            Ancestor { definition: 3, repetition: 1, list: false },
-            Ancestor { definition: 4, repetition: 1, list: true, offsets: [0] },
+            Ancestor { definition: 1, repetition: 0, repeated: true, offsets: [0] },
+            Ancestor { definition: 3, repetition: 1, repeated: false },
+            Ancestor { definition: 4, repetition: 1, repeated: true, offsets: [0] },
         ],
     }
     let reps = [0u64, 0, 0, 0, 1, 1, 2]
@@ -107,13 +107,78 @@ test "struct siblings must agree on absent rows even with different child validi
     assert (try read_projected_slice(file, meta, 0, [.Field(0)])) is .Err(.InvalidPage)
 }
 
+test "MAP requires shared entry boundaries and supports required and nullable values" {
+    for optional in [false, true] {
+        let meta = schema_fixture([
+            TestNode { name: "m", rep: 1, children: 1, logical: 2 },
+            TestNode { name: "entries", rep: 2, children: 2 },
+            TestNode { name: "key" }, TestNode { name: "value", rep: if optional { 1 } else { 0 } },
+        ])?
+        let file: Vec<u8> = [80,65,82,49]
+        let chunks: Vec<ColumnChunk> = []
+        let last_reps: u64 = 0
+        // NULL, {}, two entries, one entry. The middle value may be NULL.
+        for name in ["key", "value"] {
+            let nullable = name == "value" && optional
+            let size: i32 = if nullable { 21 } else { 25 }
+            let start = file.len()
+            encode_data_page_v1_header(mut file, size, size, .None, 5, .Plain, .None)
+            file.push_bytes([2,0,0,0,3])
+            last_reps = file.len()
+            file.push_bytes([8,3,0,0,0,3])
+            if nullable { file.push_bytes([180,3]) } else { file.push_bytes([164,2]) }
+            let base: u32 = if name == "key" { 0 } else { 10 }
+            file.push_u32_le(base + 1)
+            if !nullable { file.push_u32_le(base + 2) }
+            file.push_u32_le(base + 3)
+            let len = (file.len() - start).to_i64()
+            let column = ColumnMetaData {
+                phys_type: .Int32, encodings: [.Plain, .Rle], path_in_schema: ["m", "entries", name.clone()],
+                codec: .Uncompressed, num_values: 5, total_uncompressed_size: len, total_compressed_size: len,
+                data_page_offset: start.to_i64(), index_page_offset: .None, dictionary_page_offset: .None, statistics: .None,
+            }
+            chunks.push(ColumnChunk { file_path: .None, file_offset: 0, meta_data: .Some(move column) })
+        }
+        meta.num_rows = 4
+        meta.row_groups.push(RowGroup {
+            columns: move chunks, total_byte_size: (file.len() - 4).to_i64(), num_rows: 4,
+            file_offset: .None, total_compressed_size: .None,
+        })
+        let columns = read_projected_slice(file, meta, 0, [.Field(0)])?
+        assert columns[0].valid == .Some([false, true, true, true]) && columns[0].len() == 4
+        let .Map { offsets, keys, values } = columns[0].values else { fail Error.InvalidPage }
+        assert offsets == [0,0,0,2,3] && keys.view().values == .Int32([1,2,3])
+        if optional {
+            assert values.view().valid == .Some([true, false, true]) && values.view().values == .Int32([11,0,13])
+        } else { assert values.view().values == .Int32([11,12,13]) }
+        // Values now have one entry then two, even though all totals match.
+        file[last_reps] = 16
+        assert (try read_projected_slice(file, meta, 0, [.Field(0)])) is .Err(.InvalidPage)
+    }
+}
+
+test "key-only MAP can be skipped but has no decodable values" {
+    let meta = schema_fixture([
+        TestNode { name: "m", rep: 1, children: 1, logical: 2 },
+        TestNode { name: "entries", rep: 2, children: 1 }, TestNode { name: "key" },
+    ])?
+    meta.row_groups.push(RowGroup {
+        columns: [], total_byte_size: 0, num_rows: 0, file_offset: .None, total_compressed_size: .None,
+    })
+    let columns = read_projected_slice([], meta, 0, [])?
+    assert columns.is_empty()
+    assert (try read_projected_slice([], meta, 0, [.Field(0)])) is .Err(.UnsupportedSchema)
+}
+
 test "writer rejects nested columns before emitting bytes" {
     let w = Writer.new([Field { name: "s", column_type: .String }])?
     let bytes: Vec<u8> = []
     let scalar = Column { values: .String(["text"]) }
     let record = Column { values: .Struct([scalar.clone()]) }
+    let map = Column { values: .Map { offsets: [0, 1], keys: Box.new(scalar.clone()), values: Box.new(scalar.clone()) } }
     let list = Column { values: .List { offsets: [0, 1], elements: Box.new(move scalar) } }
     assert (try w.write_row_group([move record], mut bytes)) is .Err(.InvalidData)
     assert (try w.write_row_group([move list], mut bytes)) is .Err(.InvalidData)
+    assert (try w.write_row_group([move map], mut bytes)) is .Err(.InvalidData)
     assert bytes.is_empty() && w.num_rows() == 0
 }

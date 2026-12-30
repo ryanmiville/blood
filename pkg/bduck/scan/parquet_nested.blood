@@ -37,7 +37,14 @@ priv fn parquet_field_column(meta: parquet.FileMetaData, field: parquet.ReadFiel
             }
             Column { name: schema.name.clone(), ty: .Struct(StructType.new(move fields)?) }
         }
-        .Map => fail .Unsupported("Parquet MAP column '${schema.name}'")
+        .Map => {
+            if field.children.len() == 1 { fail .Unsupported("Key-only Parquet MAP '${schema.name}'") }
+            if field.children.len() != 2 { fail .Invalid("Expected Parquet MAP keys and values") }
+            let key = parquet_field_column(meta, field.children[0], depth + 1)?
+            let value = parquet_field_column(meta, field.children[1], depth + 1)?
+            let ty = MapType.new(key.ty, value.ty, key.precision, value.precision)?
+            Column { name: schema.name.clone(), ty: .Map(move ty) }
+        }
     }
 }
 
@@ -102,6 +109,38 @@ priv fn append_parquet_field(
             }
             col.values = .Struct(move children)
         }
-        .Map => fail .Unsupported("Parquet MAP column")
+        .Map => {
+            let .Map(map) = out.ty else { fail .Invalid("Expected a Parquet MAP type") }
+            let storage = std.mem.replace(mut col.values, .Int64([]))
+            let .Map { offsets, keys, values } = move storage else { fail .Invalid("Expected Parquet MAP storage") }
+            let key = keys.take()
+            let value = values.take()
+            if key.len() != value.len() { fail .Invalid("Mismatched Parquet MAP children") }
+            // Reuse one slot per child across entries. Only the paired output
+            // owns a buffer proportional to the number of entries.
+            let k = Column { name: "", ty: map.key_type().to_owned(), precision: map.key_precision() }
+            let v = Column { name: "", ty: map.value_type().to_owned(), precision: map.value_precision() }
+            for row in rows.cur..rows.end {
+                if col.valid is .Some(mask) && !mask[row] { out.values.push(.Null); continue }
+                let start = offsets[row]
+                let end = offsets[row + 1]
+                if end < start || end > key.len() { fail .Invalid("Invalid Parquet MAP offsets") }
+                let charge = MAX_MATERIALIZED_BYTES - map_budget(map, end - start)?
+                remaining = remaining.checked_sub(charge) ?? fail .Limit("Parquet MAP exceeds the materialization limit")
+                let entries: Vec<(Value, Value)> = Vec.with_capacity(end - start)
+                for i in start..end {
+                    let slot = std.iter.range(i, i + 1)
+                    append_parquet_field(mut k, mut key, slot, meta, field.children[0], mut remaining)?
+                    append_parquet_field(mut v, mut value, slot, meta, field.children[1], mut remaining)?
+                    let name = k.values.pop() ?? fail .Invalid("Missing Parquet MAP key")
+                    let item = v.values.pop() ?? fail .Invalid("Missing Parquet MAP value")
+                    entries.push((move name, move item))
+                }
+                out.values.push(.Map(MapValue.new(map, move entries)?))
+            }
+            keys.set(move key)
+            values.set(move value)
+            col.values = .Map { offsets: move offsets, keys: move keys, values: move values }
+        }
     }
 }

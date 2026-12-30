@@ -1,0 +1,69 @@
+namespace bduck
+
+test "MAP columns preserve entry order, slices, nulls and empty values through Arrow" {
+    let ty = MapType.new(.Text, .List(ListType.new(.Integer)?))?
+    let values = ListValue.new(ListType.new(.Integer)?, [.Int(5), .Null])?
+    let ordered = MapValue.new(ty, [(.Text("z"), .Null), (.Text("a"), .List(move values))])?
+    let empty = MapValue.new(ty, [])?
+    let input = Batch { rows: 4, columns: [Column {
+        name: "props", ty: .Map(ty.clone()), values: [.Map(ordered.clone()), .Null, .Map(move empty), .Map(ordered.clone())],
+    }] }
+    let batch = input.to_arrow()?
+    let .Map(array) = batch.column(0) else { assert false; return }
+    assert !array.keys_sorted() && !array.entries_field().nullable
+    assert array.value_range(3) == (2u64, 4u64)
+    let recovered = Batch.from_arrow(batch.slice(1, 3)?)?
+    assert recovered.columns[0].ty == .Map(ty.clone())
+    assert recovered.columns[0].values[0] is .Null
+    assert recovered.columns[0].values[1] is .Map(m) && m.entries().is_empty()
+    let .Map(last) = recovered.columns[0].values[2] else { assert false; return }
+    assert last.entries()[0].0 is .Text("z") && last.entries()[0].1 is .Null
+    assert last.entries()[1].0 is .Text("a")
+    assert last.entries()[1].1 is .List(items) && items.values()[0] is .Int(5) && items.values()[1] is .Null
+    let bytes = encode_arrow(input, .Native)?
+    let (layout, _) = inspect_arrow(bytes)?
+    let stored = load_stored(bytes, layout, [])?
+    let encoded = encode_arrow(stored, .Native)?
+    assert std.bytes.eq(encoded, bytes)
+    let ipc = ordered.to_ipc()?
+    assert MapValue.from_ipc(ipc)?.to_ipc()? == ipc
+    assert (try ListValue.from_ipc(ipc)).is_err()
+    assert (try StructValue.from_ipc(ipc)).is_err()
+    assert (try encode_parquet(input)) is .Err(.Unsupported)
+}
+
+test "a MAP under a struct preserves the value collation in native storage" {
+    let ty = MapType.new(.Integer, .NoCaseText)?
+    let props = MapValue.new(ty, [(.Int(4), .Text("Å"))])?
+    let field = StructField { name: "props", ty: .Map(ty.clone()) }
+    let record = StructValue.new(StructType.new([move field])?, [.Map(move props)])?
+    let row = StructValue.from_ipc(record.to_ipc()?)?
+    assert row.to_ipc()? == record.to_ipc()?
+    let batch = Batch { rows: 1, columns: [Column {
+        name: "obj", ty: .Struct(record.ty().to_owned()), values: [.Struct(move record)],
+    }] }
+    assert (try batch.to_arrow()) is .Err(.Unsupported)
+    assert (try encode_csv(batch)) is .Err(.Unsupported)
+}
+
+test "Arrow MAP rejects duplicate keys during inspection and materialization" {
+    let keys = arrow.StringBuilder.new()
+    keys.append_slice(["x", "x"])?
+    let values = arrow.StringBuilder.new()
+    values.append_null()
+    values.append_null()
+    let pairs = arrow.StructArray.from_parts(
+        [arrow.Field.new("key", .Utf8, false), arrow.Field.new("value", .Utf8, true)],
+        [keys.finish(), values.finish()], arrow.NullBuffer.none(2), 2,
+    )?
+    let entries = arrow.Array.Struct(move pairs)
+    let field = arrow.Field.new("entries", entries.data_type(), false)
+    let offsets = arrow.Buffer.from_bytes(std.bytes.Bytes.from_vec([0u8, 0, 0, 0, 2, 0, 0, 0]))
+    let map = arrow.MapArray.from_parts(move field, false, move offsets, move entries, arrow.NullBuffer.none(1), 0, 1)?
+    let column = arrow.Array.Map(move map)
+    let schema = arrow.Schema.new([arrow.Field.new("m", column.data_type(), true)])
+    let batch = arrow.RecordBatch.new(move schema, [move column])?
+    assert (try Batch.from_arrow(batch)) is .Err(.Invalid)
+    let bytes = arrow.write_file(batch.schema(), [batch.clone()])?
+    assert (try inspect_arrow(bytes)) is .Err(.Invalid)
+}

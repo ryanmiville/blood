@@ -1,0 +1,156 @@
+namespace bduck
+
+/// Ordered MAP schema. Depth includes the entry STRUCT in Arrow storage.
+@derive(Eq, Show)
+pub struct MapType {
+    priv data: Box<MapType.Data>,
+}
+
+@derive(Eq, Show)
+priv struct MapType.Data {
+    priv key: Type,
+    priv value: Type,
+    priv key_precision: Option<u8>,
+    priv value_precision: Option<u8>,
+    priv bytes: u64,
+    priv depth: u64,
+}
+
+pub fn MapType.new(key: Type, value: Type, key_precision: Option<u8> = .None,
+    value_precision: Option<u8> = .None) -> MapType fails { Error } {
+    validate_nested_type(key, key_precision)?
+    validate_nested_type(value, value_precision)?
+    let ty = map_type(key.clone(), value.clone(), key_precision, value_precision)
+    if ty.data.view().depth > arrow.MAX_NESTING_DEPTH { fail .Limit("MAP exceeds the Arrow depth limit") }
+    if ty.data.view().bytes > MAX_MATERIALIZED_BYTES { fail .Limit("MAP schema exceeds the materialization limit") }
+    ty
+}
+
+priv fn map_type(move key: Type, move value: Type, kp: Option<u8>, vp: Option<u8>) -> MapType {
+    let depth = 2 + std.num.max(nested_depth(key), nested_depth(value))
+    let bytes = std.mem.size_of<MapType.Data>() + nested_type_bytes(key) + nested_type_bytes(value)
+    let key_precision = if key is .Decimal { Option.Some(kp ?? decimal.Decimal128.MAX_PRECISION) } else { kp }
+    let value_precision = if value is .Decimal { Option.Some(vp ?? decimal.Decimal128.MAX_PRECISION) } else { vp }
+    MapType { data: Box.new(MapType.Data { key: move key, value: move value, key_precision, value_precision, bytes, depth }) }
+}
+
+priv fn common_map(a: MapType, b: MapType) -> MapType {
+    if a == b { return a.clone() }
+    let (k, kp) = combined_type(a.key_type(), a.key_precision(), b.key_type(), b.key_precision())
+    let (v, vp) = combined_type(a.value_type(), a.value_precision(), b.value_type(), b.value_precision())
+    map_type(move k, move v, kp, vp)
+}
+
+pub fn MapType.key_type(ty: MapType) -> view Type from { ty } { ty.data.view().key }
+
+pub fn MapType.value_type(ty: MapType) -> view Type from { ty } { ty.data.view().value }
+
+pub fn MapType.key_precision(ty: MapType) -> Option<u8> { ty.data.view().key_precision }
+
+pub fn MapType.value_precision(ty: MapType) -> Option<u8> { ty.data.view().value_precision }
+
+priv fn map_type_name(ty: MapType) -> str {
+    let k = sql_type_name(ty.key_type(), ty.key_precision())
+    let v = sql_type_name(ty.value_type(), ty.value_precision())
+    "MAP($k, $v)"
+}
+
+/// Non-null MAP with unique keys in insertion order. A null MAP uses Value.Null.
+@derive(Show)
+pub struct MapValue {
+    priv data: Box<MapValue.Data>,
+}
+
+@derive(Show)
+priv struct MapValue.Data {
+    priv ty: MapType,
+    priv entries: Vec<(Value, Value)>,
+    priv bytes: u64,
+}
+
+pub fn MapValue.ty(value: MapValue) -> view MapType from { value } { value.data.view().ty }
+
+pub fn MapValue.entries(value: MapValue) -> [(Value, Value)] from { value } { value.data.view().entries.view_of() }
+
+priv fn map_overhead(ty: MapType) -> u64 {
+    std.mem.size_of<MapValue.Data>() + ty.data.view().bytes
+}
+
+priv fn map_budget(ty: MapType, count: u64) -> u64 fails { Error } {
+    let remaining = check_batch_size(count, 2)?
+    remaining.checked_sub(map_overhead(ty)) ?? fail .Limit("MAP exceeds the materialization limit")
+}
+
+/// Validates already typed entries, including decimal widths and duplicates.
+pub fn MapValue.new(ty: MapType, move entries: Vec<(Value, Value)>) -> MapValue fails { Error } {
+    let remaining = map_budget(ty, entries.len())?
+    let seen: Set<str> = Set.new()
+    for (k, v) in entries {
+        if k is .Null { fail .Invalid("MAP keys cannot be NULL") }
+        validate_value(k, ty.key_type(), ty.key_precision(), "MAP key")?
+        validate_value(v, ty.value_type(), ty.value_precision(), "MAP value")?
+        charge_element(mut remaining, k)?
+        charge_element(mut remaining, v)?
+        if !seen.insert(key(k)) { fail .Invalid("MAP keys must be unique") }
+    }
+    MapValue { data: Box.new(MapValue.Data {
+        ty: ty.clone(), entries: move entries, bytes: MAX_MATERIALIZED_BYTES - remaining,
+    }) }
+}
+
+priv fn format_map(value: MapValue) -> str {
+    let out = "{"
+    for (k, v) in value.entries() {
+        if out.len() > 1 { out.push(", ") }
+        append_nested_item(mut out, k, value.ty().key_type(), value.ty().key_precision())
+        out.push("=")
+        append_nested_item(mut out, v, value.ty().value_type(), value.ty().value_precision())
+    }
+    out.push("}")
+    out
+}
+
+priv fn cast_map(value: Value, ty: MapType, tolerant: bool) -> Value fails { Error } {
+    if value is .Null { return .Null }
+    if value is .Text(text) {
+        return parse_map_text(text, ty, tolerant) catch {
+            Error.Invalid if tolerant => Value.Null,
+            _ => ?,
+        }
+    }
+    let .Map(source) = value else {
+        if tolerant { return .Null }
+        fail .Invalid("Expected a MAP for ${map_type_name(ty)}")
+    }
+    if source.ty() == ty { return value.clone() }
+    let remaining = map_budget(ty, source.entries().len())?
+    let entries: Vec<(Value, Value)> = Vec.with_capacity(source.entries().len())
+    for (k, v) in source.entries() {
+        let converted = cast_child(k, ty.key_type(), ty.key_precision(), source.ty().key_type(), tolerant)?
+        if converted is .Null && tolerant { return .Null }
+        let item = cast_child(v, ty.value_type(), ty.value_precision(), source.ty().value_type(), tolerant)?
+        charge_element(mut remaining, converted)?
+        charge_element(mut remaining, item)?
+        entries.push((move converted, move item))
+    }
+    .Map(MapValue.new(ty, move entries) catch {
+        Error.Invalid if tolerant => return .Null,
+        _ => ?,
+    })
+}
+
+priv fn compare_maps(a: Value, b: Value, ty: MapType) -> Ordering fails { Error } {
+    if !(a is .Map(x) && x.ty() == ty) { return compare_maps(cast_map(a, ty, false)?, b, ty)? }
+    if !(b is .Map(y) && y.ty() == ty) { return compare_maps(a, cast_map(b, ty, false)?, ty)? }
+    let .Map(left) = a else { fail .Invalid("Expected a MAP operand") }
+    let .Map(right) = b else { fail .Invalid("Expected a MAP operand") }
+    let xs = left.entries()
+    let ys = right.entries()
+    for i in 0..std.num.min(xs.len(), ys.len()) {
+        let order = compare_as(xs[i].0, ys[i].0, ty.key_type())?
+        if order != .Equal { return order }
+        let items = compare_as(xs[i].1, ys[i].1, ty.value_type())?
+        if items != .Equal { return items }
+    }
+    xs.len().cmp(ys.len())
+}

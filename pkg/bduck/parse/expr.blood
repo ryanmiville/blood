@@ -190,6 +190,7 @@ priv fn parse_call(mut p: Parser, move name: str) -> u64 fails { Error } {
     } else if !node.argument_order.is_empty() && !is_aggregate(node.name) {
         fail .Bind("ORDER BY requires an aggregate or window function")
     }
+    if node.name == "map_from_entries" && node.args.len() == 1 { name_entry_pairs(mut p, node.args[0])? }
     append_expr(mut p, move node)?
 }
 
@@ -271,6 +272,7 @@ priv fn parse_type_name(mut p: Parser) -> str fails { Error } {
 priv fn parse_declared_type(mut p: Parser) -> (str, Type, Option<u8>, bool) fails { Error } {
     let name = parse_type_name(mut p)?
     let ty: Type = if name == "struct" || name == "row" { .Struct(parse_struct_type(mut p)?) }
+        else if name == "map" { .Map(parse_map_type(mut p)?) }
         else { parse_type(name)? }
     let precision: Option<u8> = .None
     let explicit_width = false
@@ -302,7 +304,7 @@ priv fn parse_cast_target(mut p: Parser, arg: u64, mode: str) -> u64 fails { Err
     let (name, ty, precision, explicit_width) = parse_declared_type(mut p)?
     let node = Expr { kind: .Cast, name: move name, qualifier: mode.clone(), args: [arg], precision, explicit_width }
     if ty is .Decimal(scale) { node.scale = .Some(scale) }
-    if ty is .List | .Struct { node.nested_type = .Some(move ty) }
+    if ty is .List | .Struct | .Map { node.nested_type = .Some(move ty) }
     append_expr(mut p, move node)?
 }
 
@@ -398,6 +400,10 @@ priv fn parse_atom(mut p: Parser) -> u64 fails { Error } {
     let word = peek(p)
     if eat(mut p, "default") { return append_expr(mut p, Expr { kind: .Default })? }
     if eat(mut p, "{") { return parse_struct_pack(mut p, true)? }
+    if word == "map" && peek(p, 1) == "{" {
+        p.at += 2
+        return parse_map_literal(mut p)?
+    }
     if word == "[" || (word == "array" && peek(p, 1) == "[") {
         // ARRAY[...] and [...] both construct LISTs. Only array_value()
         // and fixed-length casts produce ARRAYs.

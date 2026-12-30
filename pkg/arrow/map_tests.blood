@@ -1,0 +1,148 @@
+namespace arrow
+
+priv fn map_entries_field(move key: DataType, move value: DataType) -> Field {
+    Field.new("pairs", .Struct { fields: [
+        Field.new("identifier", move key, false), Field.new("payload", move value, true),
+    ] }, false)
+}
+
+priv fn test_map(move keys: Array, move values: Array, offsets: [u64], move rows: NullBuffer,
+    sorted: bool = false) -> MapArray fails { Error } {
+    let field = map_entries_field(keys.data_type(), values.data_type())
+    let .Struct { fields } = field.data_type else { fail Error.InvalidSchema }
+    let n = keys.len()
+    let pairs = StructArray.from_parts(fields.clone(), [move keys, move values], NullBuffer.new_valid(n), n)?
+    let count = rows.len()
+    MapArray.from_parts(move field, sorted, Buffer.from_bytes(make_le_bytes(offsets, .I32)),
+        .Struct(move pairs), move rows, 0, count)?
+}
+
+test "Map IPC preserves sorted flag, field names, empty and null rows across slices and compression" {
+    for sorted in [false, true] {
+        let map = test_map(Array.from_i32s([1,3,7]), Array.from_str_options([.Some("a"), .None, .Some("λ")])?,
+            [0,1,1,1,3], mask_bits([13], 0, 4)?, sorted)?
+        assert map.len() == 4 && map.null_count() == 1 && map.offsets_bytes().len() == 20
+        let compact = map.slice(1, 3)?
+        assert compact.offset() == 0 && compact.entries().len() == 2 && compact.value_range(2) == (0,2)
+        let window = map.into_slice(1, 3)?
+        assert window.offset() == 1 && window.entries().len() == 3 && window.value_range(2) == (1,3)
+        let array = Array.Map(move window)
+        let schema = Schema.new([Field.new("m", array.data_type(), true)])
+        let batch = RecordBatch.new(schema.clone(), [move array])?
+        let empty = RecordBatch.new_empty(schema.clone())?
+        assert empty.column(0) is .Map(e) && e.len() == 0 && e.keys_sorted() == sorted
+        let batches = [move batch]
+        let codecs: Vec<IpcCompression> = [.None, .Lz4Frame, .Zstd]
+        for codec in codecs {
+            let options = IpcWriteOptions { compression: codec }
+            let file = write_file_with(schema, batches, options)?
+            let stream = write_stream_with(schema, batches, options)?
+            for (decoded, records) in [read_file(file)?, read_stream(stream)?] {
+                assert decoded == schema && records.len() == 1
+                let .Map(m) = records[0].column(0) else { assert false }
+                assert m.keys_sorted() == sorted && m.entries_field().name == "pairs"
+                assert !m.is_valid(0) && m.is_valid(1) && m.value_range(1) == (0,0)
+                assert m.value_range(2) == (0,2) && m.entries().len() == 2
+                let .Struct(pairs) = m.entries() else { assert false }
+                assert pairs.fields()[0].name == "identifier" && pairs.fields()[1].name == "payload"
+                assert pairs.column(0) is .Primitive(keys) && keys.i32_at(0) == 3 && keys.i32_at(1) == 7
+                let .Binary(values) = pairs.column(1) else { assert false }
+                assert values.get_str(0)? == .None && values.get_str(1)? == .Some("λ")
+            }
+        }
+    }
+}
+
+test "Map schema requires a non-nullable entries struct and key, and exactly two fields" {
+    let key = Field.new("key", .Int32, false)
+    let value = Field.new("value", .Utf8, true)
+    for field in [
+        Field.new("entries", .Int64, false),
+        Field.new("entries", .Struct { fields: [] }, false),
+        Field.new("entries", .Struct { fields: [key.clone()] }, false),
+        Field.new("entries", .Struct { fields: [key.clone(),value.clone(),value.clone()] }, false),
+        Field.new("entries", .Struct { fields: [key.clone(),value.clone()] }, true),
+        Field.new("entries", .Struct { fields: [value.clone(),key.clone()] }, false),
+    ] {
+        let ty = DataType.Map { entries: Box.new(field.clone()), keys_sorted: false }
+        assert (try ty.validate()) is .Err(.InvalidSchema)
+        assert (try Array.new_empty(ty)) is .Err(.InvalidSchema)
+        let schema = Schema.new([Field.new("m", move ty, true)])
+        let fb = FbBuilder.with_capacity(256)
+        assert (try encode_schema_fb(mut fb, schema, false)) is .Err(.InvalidSchema)
+    }
+    for offsets in [[0u64,2,1], [0u64,1,3], [0u64,0,0x8000_0000]] {
+        assert (try test_map(Array.from_i32s([1,2]), Array.from_i32s([3,4]), offsets,
+            NullBuffer.new_valid(2))) is .Err(.InvalidOffset)
+    }
+}
+
+test "Map IPC rejects null entries and null keys even under a masked map row" {
+    // Construct the physical record directly. The map row is null and
+    // its range still addresses one entry. Key and value are signed i32.
+    let ty = DataType.Map { entries: Box.new(map_entries_field(.Int32, .Int32)), keys_sorted: false }
+    let schema = Schema.new([Field.new("m", move ty, true)])
+    let scratch = IpcDecompressScratch.new()
+    let desc = make_pair_bytes([(0,1),(8,8),(16,1),(24,1),(32,4),(40,0),(40,4)])
+    for (entry_nulls, key_nulls) in [(0u64,0u64), (1u64,0u64), (0u64,1u64)] {
+        let body = Vec.filled<u8>(48, 0)
+        body[12] = 1
+        body[16] = (1 - entry_nulls).to_u8()
+        body[24] = (1 - key_nulls).to_u8()
+        let nodes = make_pair_bytes([(1,1),(1,entry_nulls),(1,key_nulls),(1,0)])
+        let raw = make_rb_fb(1, nodes, desc)
+        let table = FbTable.root(raw)?
+        let result = try decode_record_batch_ipc(schema, table, body, IpcReadOptions {}, mut scratch, [])
+        if entry_nulls + key_nulls == 0 { assert result.is_ok() }
+        else { assert result is .Err(.NullabilityViolation) }
+    }
+}
+
+test "Map dictionary traversal resolves nested IDs and disallows keys pointing at null values" {
+    let invalid = make_dict_col([0], Array.from_str_options([.None])?)?
+    assert (try test_map(move invalid, Array.from_i32s([3]), [0,1], NullBuffer.new_valid(1))) is .Err(.NullabilityViolation)
+    let map = test_map(make_str_dict([0,1], ["k","v"])?, make_str_dict([1,0], ["α","β"])?,
+        [0,2], NullBuffer.new_valid(1))?
+    let array = Array.Map(move map)
+    let schema = Schema.new([Field.new("m", array.data_type(), true)])
+    let batch = RecordBatch.new(schema.clone(), [move array])?
+    let bytes = write_stream(schema, [move batch])?
+    let (_, records) = read_stream(bytes)?
+    let .Map(m) = records[0].column(0) else { assert false }
+    let .Struct(pairs) = m.entries() else { assert false }
+    assert pairs.fields()[0].dict_id == .Some(0) && pairs.fields()[1].dict_id == .Some(1)
+    assert pairs.column(0) is .Dictionary(d) && d.key_index(0) == 0 && d.key_index(1) == 1
+    assert pairs.column(1) is .Dictionary(d) && d.key_index(0) == 1 && d.key_index(1) == 0
+}
+
+test "Map schema decodes Arrow tag 17 with omitted keysSorted and rejects invalid entries" {
+    // Build the wire field independently of the Map encoder. Schema.fbs
+    // defaults keysSorted to false when its slot is absent.
+    for count in 0..3 {
+        for nullable in [false, true] {
+            let fb = FbBuilder.with_capacity(256)
+            let child = map_entries_field(.Int32, .Utf8)
+            child.nullable = nullable
+            let next_id: i64 = 0
+            let off = encode_field_fb(mut fb, child, mut next_id, 1)?
+            let children = fb.create_offset_vector(Vec.filled(count, off))
+            fb.start_table(1)
+            let type_table = fb.end_table()
+            fb.start_table(7)
+            fb.add_u8(2, 17)
+            fb.add_uoffset(3, type_table)
+            fb.add_uoffset(5, children)
+            let fields = fb.create_offset_vector([fb.end_table()])
+            fb.start_table(4)
+            fb.add_uoffset(1, fields)
+            let bytes = finish_fb_bytes(mut fb, fb.end_table())
+            let raw = FbTable.root(bytes)?
+            if count == 1 && !nullable {
+                let schema = decode_schema_fb(raw)?
+                assert schema.fields[0].data_type is .Map { keys_sorted: false, entries } && entries.view() == child
+            } else {
+                assert (try decode_schema_fb(raw)) is .Err(.InvalidSchema)
+            }
+        }
+    }
+}

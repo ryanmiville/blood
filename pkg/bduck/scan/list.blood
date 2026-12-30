@@ -4,7 +4,7 @@ namespace bduck
 // Row traversal visits each child once, without repeatedly cloning whole
 // subtrees as lists and structures alternate.
 @derive(Copy)
-priv enum NestedShape { Leaf, List(Option<u64>), Struct }
+priv enum NestedShape { Leaf, List(Option<u64>), Struct, Map }
 
 priv struct NestedBuffers {
     priv shape: NestedShape = .Leaf,
@@ -30,6 +30,11 @@ priv fn nested_buffers(mut nodes: Vec<NestedBuffers>, name: str, ty: Type, preci
         if list.length() is .Some(n) {
             node.null_bytes = std.num.min(limit, n * (slot + nodes[child].null_bytes))
         } else { node.offsets.push_u32_le(0) }
+    } else if ty is .Map(map) {
+        node.shape = .Map
+        node.children.push(nested_buffers(mut nodes, "key", map.key_type(), map.key_precision()))
+        node.children.push(nested_buffers(mut nodes, "value", map.value_type(), map.value_precision()))
+        node.offsets.push_u32_le(0)
     } else if ty is .Struct(record) {
         node.shape = .Struct
         for field in record.fields() {
@@ -68,6 +73,18 @@ priv fn append_nested(mut nodes: [NestedBuffers], index: u64, value: Value, mut 
             let end = nodes[index].count
             nodes[index].offsets.push_u32_le(end.to_u32())
         }
+    } else if nodes[index].shape is .Map {
+        let keys = nodes[index].children[0]
+        let values = nodes[index].children[1]
+        if value is .Map(map) {
+            nodes[index].count += map.entries().len()
+            for (k, v) in map.entries() {
+                append_nested(mut nodes, keys, k, mut padding)?
+                append_nested(mut nodes, values, v, mut padding)?
+            }
+        }
+        let end = nodes[index].count
+        nodes[index].offsets.push_u32_le(end.to_u32())
     } else {
         let n = nodes[index].children.len()
         if value is .Null { padding -= n * std.mem.size_of<Value>() }
@@ -100,6 +117,20 @@ priv fn finish_nested(mut nodes: [NestedBuffers], index: u64, encoding: ArrowEnc
             ) catch { e => fail arrow_error(e) }
             .List(move lists)
         }
+    } else if node.shape is .Map {
+        let (key, keys) = finish_nested(mut nodes, node.children[0], encoding, mut padding)?
+        let (item, values) = finish_nested(mut nodes, node.children[1], encoding, mut padding)?
+        key.nullable = false
+        let pairs = arrow.StructArray.from_parts(
+            [move key, move item], [move keys, move values], arrow.NullBuffer.none(node.count), node.count,
+        ) catch { e => fail arrow_error(e) }
+        let entries = arrow.Array.Struct(move pairs)
+        let field = arrow.Field.new("entries", entries.data_type(), false)
+        let offsets = arrow.Buffer.from_bytes(std.bytes.Bytes.from_vec(move node.offsets))
+        let map = arrow.MapArray.from_parts(
+            move field, false, move offsets, move entries, node.nulls.finish(), 0, rows,
+        ) catch { e => fail arrow_error(e) }
+        .Map(move map)
     } else {
         let fields: Vec<arrow.Field> = []
         let columns: Vec<arrow.Array> = []

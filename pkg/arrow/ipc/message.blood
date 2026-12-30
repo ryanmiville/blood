@@ -275,6 +275,7 @@ priv fn array_nulls(arr: Array) -> Option<view NullBuffer> from { arr } {
         .Binary(a) => .Some(a.nulls)
         .FixedSizeBinary(a) => .Some(a.nulls)
         .List(a) => .Some(a.nulls)
+        .Map(a) => .Some(a.list.nulls)
         .FixedSizeList(a) => .Some(a.nulls)
         .Struct(a) => .Some(a.nulls)
         .Dictionary(a) => .Some(a.keys.nulls)
@@ -284,6 +285,7 @@ priv fn array_nulls(arr: Array) -> Option<view NullBuffer> from { arr } {
 priv fn compact_nested_if_offset(arr: Array) -> Option<Array> fails { Error } {
     match arr {
         .List(a) => if a.offset() != 0 { .Some(.List(a.slice(0, a.len())?)) } else { .None }
+        .Map(a) => if a.offset() != 0 { .Some(.Map(a.slice(0, a.len())?)) } else { .None }
         .FixedSizeList(a) => if a.offset() != 0 { .Some(.FixedSizeList(a.slice(0, a.len())?)) } else { .None }
         .Null(_) | .Boolean(_) | .Primitive(_) | .Binary(_)
         | .FixedSizeBinary(_) | .Struct(_) | .Dictionary(_) => .None
@@ -375,7 +377,7 @@ priv fn measure_array_uncompressed(
             measure_buf(data_len, eff_align, mut body_pos, mut buf_descs)?
         }
         .FixedSizeBinary(a) => measure_buf(a.raw_data().len(), eff_align, mut body_pos, mut buf_descs)?
-        .List(a) => {
+        .List(a) | .Map(MapArray { list: a, .. }) => {
             let off_raw = trimmed_offsets_slice(a.offsets_bytes(), a.len(), if a.is_large() { .I64 } else { .I32 })
             measure_buf(off_raw.len(), eff_align, mut body_pos, mut buf_descs)?
             measure_array_uncompressed(a.values(), eff_align, mut body_pos, mut nodes, mut buf_descs)?
@@ -433,7 +435,7 @@ priv fn write_array_direct(
             }
         }
         .FixedSizeBinary(a) => emit_buf_direct(a.raw_data(), eff_align, body_base, mut out)
-        .List(a) => {
+        .List(a) | .Map(MapArray { list: a, .. }) => {
             let off_raw = trimmed_offsets_slice(a.offsets_bytes(), a.len(), if a.is_large() { .I64 } else { .I32 })
             emit_buf_direct(off_raw, eff_align, body_base, mut out)
             write_array_direct(a.values(), eff_align, body_base, mut out)?
@@ -538,7 +540,7 @@ priv fn pack_array_buffers_compressed(
             }
         }
         .FixedSizeBinary(a) => append_ipc_buffer_compressed(a.raw_data(), options, mut scratch, mut body, mut buf_descs)
-        .List(a) => {
+        .List(a) | .Map(MapArray { list: a, .. }) => {
             let off_raw = trimmed_offsets_slice(a.offsets_bytes(), a.len(), if a.is_large() { .I64 } else { .I32 })
             append_ipc_buffer_compressed(off_raw, options, mut scratch, mut body, mut buf_descs)
             pack_array_buffers_compressed(a.values(), options, mut scratch, mut nodes, mut buf_descs, mut body)?
@@ -714,7 +716,7 @@ priv fn charge_type_metadata(
                 charge_metadata_bytes(mut budget, zone.len(), child_copies)?
             }
         }
-        .List { item } | .LargeList { item } | .FixedSizeList { item, .. } => {
+        .List { item } | .LargeList { item } | .FixedSizeList { item, .. } | .Map { entries: item, .. } => {
             if item.is_empty() { fail .InvalidSchema }
             charge_metadata_copies(mut budget.metadata, std.mem.size_of<Field>(), copies.logical)?
             charge_field_contents(mut budget, item.view(), child_copies, arrays, depth + 1)?
@@ -764,7 +766,7 @@ priv fn charge_cached_array_metadata(mut budget: RecordBudget, arr: Array, depth
     let no_arrays = MetadataCopies {}
     match arr {
         .Primitive(p) => charge_type_metadata(mut budget, p.data_type(), field_copy, no_arrays, depth)?
-        .List(l) => {
+        .List(l) | .Map(MapArray { list: l, .. }) => {
             charge_field_contents(mut budget, l.item_field(), field_copy, no_arrays, depth + 1)?
             charge_cached_array_metadata(mut budget, l.values(), depth + 1)?
         }
@@ -992,7 +994,7 @@ priv fn with_array_at<R>(
     }
     match arr {
         .Dictionary(da) => with_array_at<R>(da.values(), path, pos, visit)?
-        .List(la) => with_array_at<R>(la.values(), path, pos + 1u64, visit)?
+        .List(la) | .Map(MapArray { list: la, .. }) => with_array_at<R>(la.values(), path, pos + 1u64, visit)?
         .FixedSizeList(fl) => with_array_at<R>(fl.values(), path, pos + 1u64, visit)?
         .Struct(sa) => {
             let step: u64 = path[pos]
@@ -1363,7 +1365,7 @@ priv fn decode_array_ipc(
             let data: Buffer = materialize_ipc_buffer(body, off, blen, comp, mut scratch, mut budget)?
             Array.FixedSizeBinary(FixedSizeBinaryArray.from_parts(byte_width, move data, move nulls, 0u64, len)?)
         }
-        .List { item } | .LargeList { item } => {
+        .List { item } | .LargeList { item } | .Map { entries: item, .. } => {
             let is_large: bool = field.data_type is .LargeList
             let (o_off, o_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
             let offsets: Buffer = materialize_ipc_buffer(body, o_off, o_len, comp, mut scratch, mut budget)?
@@ -1372,6 +1374,11 @@ priv fn decode_array_ipc(
                 item_f, body, node_bytes, node_count, mut node_idx, buf_bytes, buf_count, mut buf_idx,
                 comp, mut scratch, dicts, depth + 1, mut budget,
             )?
+            if field.data_type is .Map { keys_sorted, .. } {
+                return .Map(map_array_from_parts(
+                    move item_f, keys_sorted, move offsets, move child, move nulls, 0, len, .Defer,
+                )?)
+            }
             .List(list_array_from_parts(
                 move item_f, is_large, move offsets, move child, move nulls, 0, len, .Defer,
             )?)
@@ -1587,7 +1594,7 @@ priv fn array_dict_bytes_at(arr: Array, depth: u64) -> u64 fails { Error } {
             checked_add_u64(checked_add_u64(off_bytes, b.data_bytes().len())?, null_bytes)?
         }
         .FixedSizeBinary(f) => checked_add_u64(checked_mul_u64(f.len(), f.byte_width())?, null_bytes)?
-        .List(l) => {
+        .List(l) | .Map(MapArray { list: l, .. }) => {
             let off_bytes: u64 = checked_offset_bytes(l.len(), if l.is_large() { .I64 } else { .I32 })?
             let meta_bytes: u64 = l.item_field().meta_bytes_at(depth + 1)?
             let child_bytes: u64 = array_dict_bytes_at(l.values(), depth + 1)?
@@ -2027,7 +2034,7 @@ priv fn DataType.with_explicit_dict_value_type<R>(
     if depth > MAX_NESTING_DEPTH { return .None }
     match dt {
         .Struct { fields: cf } => with_explicit_dict_value_type_at<R>(cf.view_of(), target_id, depth + 1u64, visit)
-        .List { item } | .LargeList { item } | .FixedSizeList { item, .. } => {
+        .List { item } | .LargeList { item } | .FixedSizeList { item, .. } | .Map { entries: item, .. } => {
             item.view().with_explicit_dict_value_type<R>(target_id, depth + 1u64, visit)
         }
         .Dictionary { value_type, .. } => {
