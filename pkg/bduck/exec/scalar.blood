@@ -53,7 +53,7 @@ priv fn scalar_signature(name: str, count: u64) -> Scalar fails { Error } {
         "signbit" | "isfinite" | "isinf" | "isnan" if one => .Numeric(.Bool)
         "sqrt" | "cbrt" | "exp" | "ln" | "log" | "log10" | "log2" | "sin" | "cos" | "tan" |
         "asin" | "acos" | "atan" | "degrees" | "radians" if one => .Numeric(.Real)
-        "pow" | "power" | "atan2" if two => .Numeric(.Real)
+        "pow" | "power" | "atan2" | "log" if two => .Numeric(.Real)
         "year" | "quarter" | "month" | "day" | "dayofmonth" | "dayofyear" | "dayofweek" | "dow" |
         "isodow" | "week" | "weekofyear" | "isoyear" | "doy" | "weekday" | "yearweek" |
         "decade" | "century" | "millennium" | "era" if one => .Calendar(.Int)
@@ -191,6 +191,14 @@ priv fn round_places(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> O
 }
 
 priv fn scalar_call_type(nodes: [Expr], expr: Expr, args: [Type], input: Batch, params: [Value]) -> Type fails { Error } {
+    if expr.name == "log" || expr.name == "log10" || expr.name == "log2" || expr.name == "ln" {
+        // A string literal can bind to DOUBLE. A VARCHAR column needs a cast.
+        let types: Vec<Type> = []
+        for i in 0..args.len() {
+            types.push(if args[i] == .Text && nodes[expr.args[i]].kind == .Literal { .Real } else { args[i] })
+        }
+        return scalar_type(expr.name, types)?
+    }
     if timestamp_constructor(expr.name) {
         for i in 0..args.len() {
             if args[i] is .Text && nodes[expr.args[i]].kind != .Literal {
@@ -227,6 +235,9 @@ priv fn scalar_call_type(nodes: [Expr], expr: Expr, args: [Type], input: Batch, 
                 fail .Bind("DECIMAL rounding precision cannot be NULL")
             }
             return scalar_type(expr.name, [args[0], precision], n)?
+        }
+        if args[1] == .Int && kind != .Param && !adopts_width(nodes, expr.args[1], .Integer) {
+            fail .Bind("${expr.name} requires INTEGER precision")
         }
         return scalar_type(expr.name, [args[0], precision])?
     }
@@ -506,11 +517,20 @@ priv fn round_integer(value: uint.I128, places: i64, even: bool) -> uint.I128 fa
 priv fn round_real(value: f64, places: i64, even: bool) -> f64 {
     if !value.is_finite() || places > 308 { return value }
     if places < -308 { return 0.0 }
-    let scale = std.f64.pow(10.0, places.to_f64())
-    let scaled = value * scale
+    let scale = std.f64.pow(10.0, places.abs().to_f64())
+    let scaled = if places < 0 { value / scale } else { value * scale }
     if !scaled.is_finite() { return value }
     let rounded = if even { scaled.round_ties_even() } else { scaled.round() }
-    rounded / scale
+    // DuckDB corrects a product that rounded onto a half when the decimal
+    // multiplier is exact. 10^22 is the largest such binary64 power of ten.
+    // A fused multiply-add recovers the signed residual of the product.
+    if places > 0 && places <= 22 && (scaled - scaled.trunc()).abs() == 0.5 {
+        let error = value.fma(scale, -scaled)
+        if error < 0.0 { rounded = scaled.floor() }
+        if error > 0.0 { rounded = scaled.ceil() }
+    }
+    let result = if places < 0 { rounded * scale } else { rounded / scale }
+    if result.is_finite() { result } else { value }
 }
 
 priv fn numeric_scalar(name: str, args: [Value]) -> Value fails { Error } {
@@ -574,12 +594,10 @@ priv fn numeric_scalar(name: str, args: [Value]) -> Value fails { Error } {
         },
         "cbrt" => .Real(x.cbrt()),
         "exp" => .Real(x.exp()),
-        "ln" | "log" | "log10" | "log2" => {
-            if x <= 0.0 { fail .Invalid("$name requires a positive number") }
-            if name == "ln" { .Real(x.ln()) }
-            else if name == "log2" { .Real(x.log2()) }
-            else { .Real(x.log10()) }
-        },
+        "ln" => .Real(x.ln()),
+        "log2" => .Real(x.log2()),
+        "log" if args.len() == 2 => .Real(scalar_real(args[1])?.log10() / x.log10()),
+        "log" | "log10" => .Real(x.log10()),
         "pow" | "power" => .Real(x.pow(scalar_real(args[1])?)),
         "sin" => .Real(x.sin()),
         "cos" => .Real(x.cos()),

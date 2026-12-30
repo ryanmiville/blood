@@ -1,0 +1,81 @@
+namespace bduck
+
+test "banker's rounding distinguishes binary products from exact decimal ties" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        for name in ["round_even", "roundBankers"] {
+            let out = db.query("""
+                SELECT $name(x::DOUBLE, 1), $name(x::FLOAT, 1), $name(x, 1), round(x::DOUBLE, 1)
+                FROM (VALUES (45.55), (45.45), (-45.55), (-45.45), (1.45), (1.55), (NULL)) t(x)
+                """)?
+            assert out.columns[0].ty == .Real
+            assert out.columns[1].ty == .Float
+            assert out.columns[2].ty == .Decimal(1) && out.columns[2].precision == .Some(4)
+            let binary = ["45.5", "45.5", "-45.5", "-45.5", "1.4", "1.6", "NULL"]
+            let single = ["45.5", "45.5", "-45.5", "-45.5", "1.5", "1.5", "NULL"]
+            let exact = ["45.6", "45.4", "-45.6", "-45.4", "1.4", "1.6", "NULL"]
+            for i in 0..out.rows {
+                assert out.columns[0].values[i].format() == binary[i]
+                assert out.columns[1].values[i].format() == single[i]
+                assert out.columns[2].values[i].format() == exact[i]
+                assert out.columns[3].values[i].format() == binary[i]
+            }
+        }
+    }
+}
+
+test "DOUBLE rounding preserves true ties, signed zero and extreme precisions" {
+    assert round_real(1.125, 2, true) == 1.12
+    assert round_real(-1.125, 2, false) == -1.13
+    assert round_real(1.375, 2, true) == 1.38
+    assert round_real(-2.675, 2, true) == -2.67
+    assert round_real(0.15, 1, true) == 0.1
+    assert round_real(-0.05, 1, true) == -0.1
+    assert round_real(-0.5, 0, true).to_bits() == std.f64.SIGN
+    assert round_real(-5.0, -1, true).to_bits() == std.f64.SIGN
+    assert round_real(45.0, -1, true) == 40.0
+    assert round_real(-55.0, -1, true) == -60.0
+    assert round_real(45.00000000000001, -1, true) == 50.0
+    assert round_real(5e-27, 26, true) == 0.0
+    assert round_real(5e-27, 26, false) == 1.0 / 1e26
+    assert round_real(1.6e308, -308, true) == 1.6e308
+    assert round_real(1.6e308, 308, true) == 1.6e308
+    assert round_real(-3.3, -309, true).to_bits() == 0
+    assert round_real(std.f64.NAN, 1, true).is_nan()
+    assert round_real(-std.f64.INFINITY, 2, true) == -std.f64.INFINITY
+    assert (try evaluate_expression("round_even(1.25::DOUBLE, 2147483648)")) is .Err(.Bind)
+    assert (try evaluate_expression("round_even(1.25::DOUBLE, 0::BIGINT + 1)")) is .Err(.Bind)
+}
+
+test "log accepts one argument or a base followed by a value and binds DOUBLE" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT log(2, 64), log(0.5, 64), log(100), log(2::FLOAT, 1::HUGEINT),
+                   log('2', '64'), log(NULL, -1), log(0, NULL), log(2::UBIGINT, 0.25::DECIMAL(4,2))
+            """)?
+        for col in out.columns { assert col.ty == .Real }
+        let expected = ["6.0", "-6.0", "2.0", "0.0", "6.0", "NULL", "NULL", "-2.0"]
+        for i in 0..expected.len() { assert out.columns[i].values[0].format() == expected[i] }
+        assert db.query_params("SELECT log(?, ?)", [.Int(4), .Real(16.0)])?.columns[0].values[0] is .Real(x) && x == 2.0
+        for expr in ["log()", "log(2, 64, 0)", "log10(2,64)", "log(true,2)", "log('2'::VARCHAR,64)"] {
+            assert (try db.query("SELECT $expr WHERE false")) is .Err(.Bind)
+        }
+        assert (try db.query("SELECT log('bad', 64)")) is .Err(.Invalid)
+    }
+}
+
+test "logarithms use IEEE results for invalid domains, infinities and base one" {
+    for name in ["log", "ln", "log10", "log2"] {
+        assert evaluate_expression("$name(-1)")? is .Real(x) && x.is_nan()
+        assert evaluate_expression("$name(0)")? is .Real(y) && y == -std.f64.INFINITY
+    }
+    for expr in ["log(1,1)", "log(-1,64)", "log(2,-1)", "log(0,0)", "log('NaN',2)", "log(64,'-Infinity')"] {
+        assert evaluate_expression(expr)? is .Real(x) && x.is_nan()
+    }
+    assert evaluate_expression("log(0,64)")? is .Real(z) && z.to_bits() == std.f64.SIGN
+    assert evaluate_expression("log(2,0)")? is .Real(a) && a == -std.f64.INFINITY
+    assert evaluate_expression("log(1,64)")? is .Real(b) && b == std.f64.INFINITY
+    assert evaluate_expression("log('Infinity',64)")? is .Real(c) && c == 0.0
+    assert evaluate_expression("log(64,'Infinity')")? is .Real(d) && d == std.f64.INFINITY
+}
