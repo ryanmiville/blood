@@ -1,0 +1,101 @@
+namespace bduck
+
+// All references expire before the file owner checks its stamp or releases
+// its lock. Catalog tables borrow the handle's snapshot even after a rename.
+priv enum JoinFact {
+    Parquet { file: view ParquetPlan, fd: view std.os.Fd, size: u64 },
+    Checkpoint {
+        file: view Checkpoint, bytes: [u8], table: view StoredTable, schema: view Batch,
+        indices: [u64], directory: [u8], range: CheckpointRange,
+    },
+}
+
+priv fn parquet_fact_rows(file: ParquetPlan) -> u64 fails { Error } {
+    let rows: u64 = 0
+    for group in file.meta.row_groups {
+        rows = rows.checked_add(group.num_rows.to_u64()) ?? fail .Limit("too many Parquet rows")
+    }
+    rows
+}
+
+// Hash join probe order depends on the visible cardinality. Read just the
+// directory and deletion masks for this decision. No column blocks are read.
+priv fn with_checkpoint_fact(
+    mut file: Checkpoint, bytes: [u8], table: StoredTable, scan: Scan, source: Source,
+    run: (JoinFact, Batch, u64) -> () fails E,
+) fails { Error, E } {
+    let (input, indices) = checkpoint_input(table, scan, source)?
+    let (directory, range) = checkpoint_directory(mut file, bytes, table)?
+    let rows: u64 = 0
+    {
+        let counter = file.clone()
+        let empty = Batch {}
+        let remaining: u64 = 0
+        let _ = read_checkpoint_range(mut counter, bytes, table, [], mut empty, mut remaining,
+            .Stream, directory, range) { batch =>
+            rows += batch.rows
+            true
+        }?
+    }
+    let fact = JoinFact.Checkpoint { file, bytes, table, schema: input, indices, directory, range }
+    run(fact, input, rows)?
+}
+
+// The join planner has excluded CTE shadowing and checks the complete
+// namespace before consuming either side. Aliases belong to the full source.
+priv fn with_join_fact(
+    db: Database, nodes: [Expr], q: Query, params: [Value], run: (JoinFact, Batch, u64) -> () fails E,
+) needs { std.sys.Fs } fails { Error, E } {
+    let source: view Source = q.sources[0]
+    if source.query.is_some() || !source.values.is_empty() || source.catalog == .InformationSchema { return }
+    if single_parquet_source(db, nodes, q, params)? is .Some((path, expected, strings)) {
+        with_parquet_file<()>(path, expected) { fd =>
+            let (file, size) = local_parquet(fd, path, source, strings) { _ =>
+                parquet_scan_projection(nodes, q, source, params)?
+            }?
+            run(JoinFact.Parquet { file, fd, size }, file.schema, parquet_fact_rows(file)?)?
+        }?
+        return
+    }
+    if source.function {
+        if source.name != "read_duckdb" { return }
+        let path = scan_path(nodes, source, params)?
+        let (relation, immutable, scan) = checkpoint_arguments(nodes, q, source, params)?
+        with_checkpoint_file<()>(path, immutable) { bytes =>
+            let file = decode_checkpoint(bytes)?
+            let table = checkpoint_relation(mut file, bytes, relation)?
+            with_checkpoint_fact(mut file, bytes, table, scan, source, run)?
+        }?
+        return
+    }
+    if source.catalog == .Temp { return }
+    let name = std.text.ascii_lower_str(source.name)
+    let catalog: view Database = catalog_database(db, source.catalog)?
+    if sql_view(catalog, source.catalog, name).is_some() { return }
+    let .Some(entry) = catalog.tables.get_view(name) else { return }
+    let .Duckdb(table) = entry.data else { return }
+    let scan = table_projection(nodes, q, source, name, params)?
+    if scan.rowid { return }
+    if !source.columns.is_empty() { scan.all = true }
+    let file = checkpoint(catalog.snapshot)?
+    with_checkpoint_fact(mut file, catalog.snapshot, table, scan, source, run)?
+}
+
+priv fn visit_fact_batches(fact: JoinFact, visit: (Batch) -> () fails E) needs { std.sys.Fs } fails { Error, E } {
+    match fact {
+        .Parquet { file, fd, size } => {
+            let columns = parquet_columns(file)
+            visit_parquet(file, { rg => read_local_group(file, fd, size, rg, columns)? }, visit)?
+        },
+        .Checkpoint { file, bytes, table, schema, indices, directory, range } => {
+            let reader = file.to_owned()
+            let batch = empty_like(schema)
+            let remaining: u64 = 0
+            let _ = read_checkpoint_range(mut reader, bytes, table, indices, mut batch, mut remaining,
+                .Stream, directory, range) { input =>
+                visit(input)?
+                true
+            }?
+        },
+    }
+}

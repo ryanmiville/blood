@@ -6,10 +6,8 @@ priv enum GroupDelivery { Stop }
 priv fn build_join_output(db: Database, nodes: [Expr], q: Query, params: [Value], target: std.os.Fd)
     -> Option<GroupOutput> needs { std.sys.Fs } fails { Error } {
     let output: Option<GroupOutput> = .None
-    with_join_file(db, nodes, q, params) { fd, size, file, joined, move join =>
-        output = build_group_output(nodes, q, params, file, joined, .Some(move join), db.options, .Some(target)) { rg, columns =>
-            read_local_group(file, fd, size, rg, columns)?
-        }?
+    with_join_plan(db, nodes, q, params) { fact, joined, move join =>
+        output = build_join_groups(nodes, q, params, fact, joined, move join, db.options, .Some(target))?
     }?
     output
 }
@@ -24,7 +22,7 @@ priv fn build_scan_output(
             let (file, size) = local_parquet(fd, path, source, files.binary_as_string) { _ =>
                 parquet_scan_projection(nodes, q, source, params)?
             }?
-            build_group_output(nodes, q, params, file, file.schema, .None, options, .Some(target)) { rg, columns =>
+            build_group_output(nodes, q, params, file, options, .Some(target)) { rg, columns =>
                 read_local_group(file, fd, size, rg, columns)?
             }?
         }?
@@ -40,7 +38,7 @@ priv fn build_scan_output(
 priv fn visit_group_results(
     db: Database, nodes: [Expr], query: Query, params: [Value], consume: (move Batch) -> bool fails E,
 ) -> bool needs { std.sys.Fs } fails { Error, E } {
-    if query.sources.is_empty() || query.sources.len() > 2 || query.limit.is_some() || query.distinct || query.compound.is_some() ||
+    if query.sources.is_empty() || query.limit.is_some() || query.distinct || query.compound.is_some() ||
         !query.ctes.is_empty() || !query.subqueries.is_empty() || query.qualify.is_some() ||
         allow_vectors(query, db.options) || db.options.scratch.is_empty() || modified_stars(nodes, query) { return false }
     let files: Option<ParquetFiles> = if query.sources.len() == 1 {

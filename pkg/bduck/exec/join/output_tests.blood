@@ -1,5 +1,82 @@
 namespace bduck
 
+priv fn joined_group_files(mut db: Database) needs { std.sys.Fs } fails { Error } {
+    let _ = db.query("""
+        COPY (SELECT i AS n, i%3 AS k, i%11 AS bucket FROM range(121) t(i)) TO '/facts.parquet';
+        CREATE TABLE dim AS SELECT * FROM (VALUES (0,1),(0,2),(1,2),(2,1)) t(k,tag);
+        CREATE TABLE cost AS SELECT * FROM (VALUES (1,7),(1,8),(2,9)) t(tag,amount)
+        """)?
+    db.options = Options { group_rows: 2, sort_rows: 1, join_rows: 7, scratch: "/" }
+}
+
+test "multiway join spills final matches into bounded and streamed groups" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        joined_group_files(mut db)?
+        let tail = """
+            FROM '/facts.parquet' f JOIN dim d ON f.k=d.k JOIN cost e ON d.tag=e.tag
+            WHERE f.n >= ? GROUP BY f.bucket ORDER BY f.bucket DESC
+            """
+        let params: Vec<Value> = [.Int(4)]
+        let sql = "SELECT f.bucket, count(DISTINCT d.tag) AS kinds, sum(e.amount) AS total $tail LIMIT 3 OFFSET 1"
+        assert joined_reduction(db, sql, params)?.is_some()
+        let top = db.query_params(sql, params)?
+        // DuckDB 2.0.1. One fact can match three rows across the dimensions.
+        assert top.rows == 3 && top.columns[0].values[0] is .Int(9) && top.columns[1].values[0] is .Int(2)
+        assert top.columns[2].values[0].format() == "183" && top.columns[2].values[1].format() == "168"
+        assert top.columns[2].values[2].format() == "177"
+        let stream = "SELECT count(*) AS n $tail OFFSET 2"
+        let p = bound_parser(stream, params)?
+        let id = parse_query(mut p)?
+        let .Some(groups) = collect_group_results(db, p.nodes, p.queries[id], params)? else {
+            fail Error.Invalid("Expected a streamed multiway merge")
+        }
+        assert groups.columns.len() == 1 && groups.columns[0].name == "n" && groups.rows == 9
+        let counts: Vec<i64> = [21,22,23,21,22,20,19,21,20]
+        for i in 0..groups.rows {
+            let .Int(n) = groups.columns[0].values[i] else { fail Error.Invalid("Expected a count") }
+            assert n == counts[i]
+        }
+        let seen = 0u64
+        assert db.query_batches(stream, params) { page =>
+            let batch = Batch.from_arrow(page)?
+            check_vector_batch(batch, slice_batch(groups, seen, batch.rows))?
+            seen += batch.rows
+            true
+        }? == groups.rows
+        assert seen == groups.rows && std.sys.Fs.list("/")?.len() == 1
+        assert db.query_batches(stream, [.Int(121)]) { page =>
+            assert page.num_rows() == 0 && page.num_columns() == 1
+            true
+        }? == 0
+    }
+}
+
+test "multiway join scratch cleanup covers write and consumer failures" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        joined_group_files(mut db)?
+        let sql = """
+            SELECT f.bucket, count(*) FROM '/facts.parquet' f
+            JOIN dim d ON f.k=d.k JOIN cost e ON d.tag=e.tag
+            WHERE f.n < ? GROUP BY f.bucket ORDER BY f.bucket
+            """
+        provide { RejectGroupWrite } {
+            // At n=0 one fact yields three matches, exceeding a two-row run.
+            assert (try joined_reduction(db, "$sql LIMIT 1", [.Int(1)])) is .Err(.Io)
+            assert (try db.query_params(sql, [.Int(1)])) is .Err(.Io)
+        }
+        assert std.sys.Fs.list("/")?.len() == 1
+        let seen = db.query_batches(sql, [.Int(121)]) { _ =>
+            fail SinkFailure {}
+        } catch {
+            SinkFailure => 0u64,
+            _ => ?,
+        }
+        assert seen == 0 && std.sys.Fs.list("/")?.len() == 1
+    }
+}
+
 test "ordered unbounded Parquet join output preserves labels, stable ties, OFFSET and hidden keys" {
     provide { std.sys.MemFs } {
         let db = Database.memory()

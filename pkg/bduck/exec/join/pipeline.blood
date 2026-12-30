@@ -1,0 +1,84 @@
+namespace bduck
+
+priv struct JoinStage {
+    priv right: Batch,
+    priv keys: Vec<JoinKey>,
+    priv residual: Vec<u64>,
+}
+
+priv struct JoinFrame {
+    priv page: Batch,
+    priv next: Option<u64> = .None,
+    priv text: u64 = 0,
+}
+
+priv struct JoinPipeline {
+    priv steps: Vec<JoinStage> = [],
+    priv frames: Vec<JoinFrame> = [],
+}
+
+priv fn first_match(stage: JoinStage, index: JoinIndex, left: Batch, row: u64) -> Option<u64> fails { Error } {
+    if stage.right.rows == 0 { return .None }
+    let .Some(k) = join_key(stage.keys, left, .Left, row)? else { return .None }
+    index.heads.lookup(k)
+}
+
+// Walk the chain iteratively. Each intermediate frame owns just the
+// current matched row and its next sibling. Only the final frame batches
+// rows, so a single high-fanout fact cannot create a large intermediate.
+priv fn probe_join_row(
+    steps: [JoinStage], indexes: [JoinIndex], nodes: [Expr], params: [Value],
+    left: Batch, row: u64, mut frames: Vec<JoinFrame>, visit: (Batch) -> () fails E,
+) fails { Error, E } {
+    let depth = 0u64
+    frames[0].next = first_match(steps[0], indexes[0], left, row)?
+    loop {
+        let .Some(j) = frames[depth].next else {
+            if depth == 0 { break }
+            depth -= 1
+            clear_group_page(mut frames[depth].page)
+            frames[depth].text = 0
+            continue
+        }
+        frames[depth].next = indexes[depth].next[j]
+        let step: view JoinStage = steps[depth]
+        let page = std.mem.replace(mut frames[depth].page, Batch {})
+        // Charge intermediate payloads together. A deep chain can hold
+        // multiple copies of the same fact string while exploring siblings.
+        let text = if depth > 0 && depth + 1 < steps.len() { frames[depth - 1].text } else { frames[depth].text }
+        let matched = if depth == 0 {
+            append_match(nodes, step.residual, params, left, step.right, row, j, mut page, mut text)?
+        } else {
+            append_match(nodes, step.residual, params, frames[depth - 1].page, step.right, 0, j, mut page, mut text)?
+        }
+        if matched && depth + 1 == steps.len() && (page.rows == VECTOR_ROWS || text >= GROUP_PAGE_BYTES) {
+            visit(page)?
+            clear_group_page(mut page)
+            text = 0
+        }
+        frames[depth].page = move page
+        frames[depth].text = text
+        if !matched || depth + 1 == steps.len() { continue }
+        let next = depth + 1
+        frames[next].next = first_match(steps[next], indexes[next], frames[depth].page, 0)?
+        depth = next
+    }
+}
+
+priv fn visit_join_inputs(
+    fact: JoinFact, nodes: [Expr], params: [Value], move join: JoinPipeline, visit: (Batch) -> () fails E,
+) needs { std.sys.Fs } fails { Error, E } {
+    let indexes: Vec<JoinIndex> = []
+    for step in join.steps {
+        indexes.push(join_index(step.keys, step.right, .Right)?)
+    }
+    let frames = move join.frames
+    let steps = move join.steps
+    visit_fact_batches(fact) { left =>
+        for row in 0..left.rows {
+            probe_join_row(steps, indexes, nodes, params, left, row, mut frames, visit)?
+        }
+    }?
+    let last = frames.len() - 1
+    if frames[last].page.rows != 0 { visit(frames[last].page)? }
+}

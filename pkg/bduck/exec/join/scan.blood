@@ -1,126 +1,115 @@
 namespace bduck
 
-priv struct ParquetJoin {
-    priv right: Batch,
-    priv keys: Vec<JoinKey>,
-    priv residual: Vec<u64>,
+// Only resident catalog tables can supply an index. Charge all dimensions
+// together before opening a fact file. Checkpoint counts include deletions.
+priv fn join_dimensions(db: Database, q: Query) -> Option<Vec<str>> fails { Error } {
+    if q.sources.len() < 2 || q.receiver.is_some() || !q.outer_keys.is_empty() ||
+        !q.subqueries.is_empty() || !q.ctes.is_empty() { return .None }
+    let names: Vec<str> = []
+    let available = if db.options.join_rows == 0 { std.u64.MAX } else { db.options.join_rows }
+    for i in 1..q.sources.len() {
+        let dim: view Source = q.sources[i]
+        if dim.asof || dim.join != .Inner || dim.on.is_none() || dim.function || dim.query.is_some() ||
+            !dim.values.is_empty() || dim.catalog is .Temp | .InformationSchema { return .None }
+        let name = std.text.ascii_lower_str(dim.name)
+        let catalog: view Database = catalog_database(db, dim.catalog)?
+        if has_view(catalog, name) { return .None }
+        let .Some(table) = catalog.tables.get_view(name) else { return .None }
+        let count = match table.data {
+            .Loaded(data) => data.rows,
+            .Stored { layout, .. } => stored_rows(layout),
+            .Duckdb(stored) => stored.rows,
+        }
+        if count > available { return .None }
+        available -= count
+        names.push(move name)
+    }
+    .Some(move names)
 }
 
-// The caller has ruled out CTE shadowing. Keep the dimension in memory and
-// use the normal source planner for both projections, including join keys.
-priv fn with_join_file(
+priv fn with_join_plan(
     db: Database, nodes: [Expr], q: Query, params: [Value],
-    run: (std.os.Fd, u64, ParquetPlan, Batch, move ParquetJoin) -> () fails E,
+    run: (JoinFact, Batch, move JoinPipeline) -> () fails E,
 ) needs { std.sys.Fs } fails { Error, E } {
-    let fact: view Source = q.sources[0]
-    let dim: view Source = q.sources[1]
-    if dim.asof || dim.join != .Inner || dim.on.is_none() || dim.function || dim.query.is_some() || !dim.values.is_empty() ||
-        q.receiver.is_some() || !q.subqueries.is_empty() ||
-        !q.outer_keys.is_empty() || !needs_grouping(nodes, q) { return }
-    let name = std.text.ascii_lower_str(dim.name)
-    if dim.catalog is .Temp | .InformationSchema { return }
-    let catalog: view Database = catalog_database(db, dim.catalog)?
-    let .Some(table) = catalog.tables.get_view(name) else { return }
-    let count = match table.data {
-        .Loaded(data) => data.rows,
-        .Stored { layout, .. } => stored_rows(layout),
-        .Duckdb(_) => return,
-    }
-    if db.options.join_rows != 0 && count > db.options.join_rows { return }
-    let .Some((path, expected, strings)) = single_parquet_source(db, nodes, q, params)? else { return }
-    with_parquet_file<()>(path, expected) { fd =>
-        let (file, size) = local_parquet(fd, path, fact, strings) { _ => parquet_scan_projection(nodes, q, fact, params)? }?
-        let .Some((joined, join)) = prepare_join_file(db, nodes, q, params, name, count, file)? else { return }
-        run(fd, size, file, joined, move join)?
+    if !needs_grouping(nodes, q) { return }
+    let .Some(names) = join_dimensions(db, q)? else { return }
+    with_join_fact(db, nodes, q, params) { fact, schema, rows =>
+        let .Some((joined, join)) = prepare_join_pipeline(db, nodes, q, params, names, schema, rows)? else { return }
+        run(fact, joined, move join)?
     }?
 }
 
-priv fn prepare_join_file(
-    db: Database, nodes: [Expr], q: Query, params: [Value], name: str, count: u64, file: ParquetPlan,
-) -> Option<(Batch, ParquetJoin)> fails { Error } {
-    let dim: view Source = q.sources[1]
-    // FIRST, LAST and floating sums observe the ordinary hash join's probe
-    // order. If that join would index the file, use it unchanged.
-    let rows: u64 = 0
-    for group in file.meta.row_groups {
-        rows = rows.checked_add(group.num_rows.to_u64()) ?? fail .Limit("too many Parquet rows")
-    }
-    if rows < count { return .None }
-    let scanned = scan_table(db, nodes, q, dim, name, params)?
-    let .Input(right) = move scanned else { return .None }
-    qualify(mut right, if dim.alias.is_empty() { name } else { dim.alias }, dim.columns)?
-    let joined = join_schema(file.schema, right)
-    // The general binder may turn an unresolved column into a STRUCT
-    // field expression, which cannot serve as a direct hash key here.
-    let condition = join_condition(nodes, dim, file.schema, right, joined, params) catch {
-        Error.Bind(_) => return .None
-        error => fail move error
-    }
-    if condition.keys.is_empty() { return .None }
-    let join = ParquetJoin { right: move right, keys: move condition.keys, residual: move condition.residual }
-    .Some((move joined, move join))
-}
-
-priv fn reduce_parquet_join(db: Database, nodes: [Expr], q: Query, params: [Value])
-    -> Option<Batch> needs { std.sys.Fs } fails { Error } {
-    if !allow_vectors(q, db.options) && !can_spill_groups(q, db.options) { return .None }
-    let result: Option<Batch> = .None
-    with_join_file(db, nodes, q, params) { fd, size, file, joined, move join =>
-        result = reduce_join_file(db, nodes, q, params, fd, size, file, joined, move join)?
-    }?
-    result
-}
-
-priv fn reduce_join_file(
-    db: Database, nodes: [Expr], q: Query, params: [Value], fd: std.os.Fd, size: u64,
-    file: ParquetPlan, joined: Batch, move join: ParquetJoin,
-) -> Option<Batch> needs { std.sys.Fs } fails { Error } {
-    // A single dimension key can match many rows. File cardinality alone
-    // cannot bound the number of rows sent to the external grouping runs.
-    if !allow_vectors(q, db.options) {
-        return spill_group_inputs(nodes, q, params, file, joined, .Some(move join), db.options) { rg, columns =>
-            read_local_group(file, fd, size, rg, columns)?
-        }?
-    }
-    let reduction = prepare_reduction(nodes, q, params, joined, db.options.group_rows == 0)?
-    let .Some(BoundReduction { bound, query, plan }) = move reduction else { return .None }
-    let scan = group_scan(bound, plan, joined, params)?
-    let columns = parquet_columns(file)
-    visit_group_inputs(file, nodes, params, .Some(move join), { rg => read_local_group(file, fd, size, rg, columns)? }) { input =>
-        consume_groups(mut scan, bound, plan, q.filter, input, params)?
-    }?
-    let grouped = finish_groups(move scan, plan)?
-    .Some(project_groups(mut bound, plan, query, move grouped, params)?)
-}
-
-priv fn visit_group_inputs(
-    file: ParquetPlan, nodes: [Expr], params: [Value], join: Option<ParquetJoin>,
-    read_group: (u64) -> Vec<parquet.Column> fails E, visit: (Batch) -> () fails E,
-) fails { Error, E } {
-    let .Some(ParquetJoin { right, keys, residual }) = join else {
-        visit_parquet(file, read_group, visit)?
-        return
-    }
-    let index = join_index(keys, right, .Right)?
-    let joined = join_schema(file.schema, right)
-    let text: u64 = 0
-    visit_parquet(file, read_group) { left =>
-        for i in 0..left.rows {
-            if right.rows == 0 { break }
-            let .Some(k) = join_key(keys, left, .Left, i)? else { continue }
-            let candidate = index.heads.lookup(k)
-            while candidate is .Some(j) {
-                candidate = index.next[j]
-                if !append_match(nodes, residual, params, left, right, i, j, mut joined, mut text)? { continue }
-                // Flush inside the chain. One fact row can have more than
-                // a vector's worth of matches even on a small dimension.
-                if joined.rows == VECTOR_ROWS {
-                    visit(joined)?
-                    clear_group_page(mut joined)
-                    text = 0
+priv fn prepare_join_pipeline(
+    db: Database, nodes: [Expr], q: Query, params: [Value], names: [str], schema: Batch, rows: u64,
+) -> Option<(Batch, JoinPipeline)> fails { Error } {
+    let joined = empty_like(schema)
+    let join = JoinPipeline {}
+    let available = MAX_MATERIALIZED_BYTES
+    let prune = names.len() > 1
+    for i in 0..names.len() {
+        let dim: view Source = q.sources[i + 1]
+        let scanned = scan_table(db, nodes, q, dim, names[i], params)?
+        let .Input(right) = move scanned else { return .None }
+        // Keep the ordinary first join's probe side and duplicate order.
+        if i == 0 && rows < right.rows { return .None }
+        qualify(mut right, if dim.alias.is_empty() { names[i] } else { dim.alias }, dim.columns)?
+        let used = validate_batch(right)?
+        if used > available { return .None }
+        available -= used
+        let next = join_schema(joined, right)
+        // Each ON sees exactly the inputs to that step. An unresolved field
+        // may need the general binder's STRUCT rewrite instead of a hash key.
+        let condition = join_condition(nodes, dim, joined, right, next, params) catch {
+            Error.Bind => return .None,
+            _ => ?,
+        }
+        if condition.keys.is_empty() { return .None }
+        // Later build sides depend on intermediate cardinalities. Do not
+        // introduce fallible coercions when a side could have been empty.
+        if names.len() > 1 {
+            for key in condition.keys {
+                let a = joined.columns[key.left].ty
+                let b = right.columns[key.right].ty
+                if a != b && !(integer_cell(a) && integer_cell(b)) {
+                    if i != 0 { return .None }
+                    prune = false
                 }
             }
         }
+        let slots = next.columns.len() * (std.mem.size_of<Column>() + std.mem.size_of<Value>())
+        if slots > available { return .None }
+        available -= slots
+        join.steps.push(JoinStage { right: move right, keys: move condition.keys, residual: move condition.residual })
+        join.frames.push(JoinFrame { page: empty_like(next) })
+        joined = move next
+    }
+    // The number of rows passing a residual is unknown until the probe.
+    // Only reorder later joins when the reductions cannot observe it.
+    if names.len() > 1 && !(reorder_group(nodes, q, joined, params) ?? false) { return .None }
+    if prune && q.filter is .Some(root) {
+        filter_dimensions(nodes, root, params, schema.columns.len(), joined, mut join.steps)?
+    }
+    .Some((move joined, move join))
+}
+
+priv fn reduce_join(db: Database, nodes: [Expr], q: Query, params: [Value])
+    -> Option<Batch> needs { std.sys.Fs } fails { Error } {
+    if !allow_vectors(q, db.options) && !can_spill_groups(q, db.options) { return .None }
+    let result: Option<Batch> = .None
+    with_join_plan(db, nodes, q, params) { fact, joined, move join =>
+        if !allow_vectors(q, db.options) {
+            let output = build_join_groups(nodes, q, params, fact, joined, move join, db.options, .None)?
+            if move output is .Some(grouped) { result = .Some(finish_group_output(move grouped)) }
+            return
+        }
+        let reduction = prepare_reduction(nodes, q, params, joined, db.options.group_rows == 0)?
+        let .Some(BoundReduction { bound, query, plan }) = move reduction else { return }
+        let scan = group_scan(bound, plan, joined, params)?
+        visit_join_inputs(fact, nodes, params, move join) { input =>
+            consume_groups(mut scan, bound, plan, q.filter, input, params)?
+        }?
+        let grouped = finish_groups(move scan, plan)?
+        result = .Some(project_groups(mut bound, plan, query, move grouped, params)?)
     }?
-    if joined.rows != 0 { visit(joined)? }
+    result
 }

@@ -86,30 +86,36 @@ priv fn spill_parquet_groups(
     read_group: (u64, [parquet.Projection]) -> Vec<parquet.Column> fails E,
 ) -> Option<Batch> needs { std.sys.Fs } fails { Error, E } {
     if q.sources.len() != 1 || file.meta.num_rows.to_u64() <= options.group_rows { return .None }
-    spill_group_inputs(nodes, q, params, file, file.schema, .None, options, read_group)?
+    if !can_spill_groups(q, options) { return .None }
+    let .Some(output) = build_group_output(nodes, q, params, file, options, .None, read_group)? else { return .None }
+    .Some(finish_group_output(move output))
 }
 
 priv fn can_spill_groups(q: Query, options: Options) -> bool {
     options.group_rows > 0 && !options.scratch.is_empty() && q.limit.is_some() && !q.distinct && q.compound.is_none()
 }
 
-// Both producers emit batches in encounter order. The projection, run
-// budget and ordinals all apply to the rows surviving the final WHERE.
-priv fn spill_group_inputs(
-    nodes: [Expr], q: Query, params: [Value], file: ParquetPlan, input: Batch, join: Option<ParquetJoin>, options: Options,
-    read_group: (u64, [parquet.Projection]) -> Vec<parquet.Column> fails E,
-) -> Option<Batch> needs { std.sys.Fs } fails { Error, E } {
-    if !can_spill_groups(q, options) { return .None }
-    let .Some(output) = build_group_output(nodes, q, params, file, input, join, options, .None, read_group)? else { return .None }
-    .Some(finish_group_output(move output))
-}
-
 priv fn build_group_output(
-    nodes: [Expr], q: Query, params: [Value], file: ParquetPlan, input: Batch, join: Option<ParquetJoin>, options: Options,
+    nodes: [Expr], q: Query, params: [Value], file: ParquetPlan, options: Options,
     target: Option<view std.os.Fd>, read_group: (u64, [parquet.Projection]) -> Vec<parquet.Column> fails E,
 ) -> Option<GroupOutput> needs { std.sys.Fs } fails { Error, E } {
-    build_group_runs(nodes, q, params, input, options, target, .Some(file)) { bound, columns, fd, mut writer =>
-        visit_group_inputs(file, nodes, params, join, { rg => read_group(rg, columns)? }) { batch =>
+    build_group_runs(nodes, q, params, file.schema, options, target, .Some(file)) { bound, columns, fd, mut writer =>
+        visit_parquet(file, { rg => read_group(rg, columns)? }) { batch =>
+            writer.push(fd, bound, q.filter, batch, params)?
+        }?
+    }?
+}
+
+// Ordinals and spill limits apply to the rows surviving all joins and
+// WHERE. A single fact row can produce multiple runs of matching rows.
+priv fn build_join_groups(
+    nodes: [Expr], q: Query, params: [Value], fact: JoinFact, input: Batch, move join: JoinPipeline,
+    options: Options, target: Option<view std.os.Fd>,
+) -> Option<GroupOutput> needs { std.sys.Fs } fails { Error } {
+    let pipeline = Option.Some(move join)
+    build_group_runs(nodes, q, params, input, options, target, .None) { bound, _, fd, mut writer =>
+        let active = std.mem.take(mut pipeline) ?? fail Error.Invalid("Missing join pipeline")
+        visit_join_inputs(fact, nodes, params, move active) { batch =>
             writer.push(fd, bound, q.filter, batch, params)?
         }?
     }?
@@ -164,8 +170,7 @@ priv fn build_group_runs(
     // Only a direct scan can replace logical columns with physical lengths.
     // Joined slots and aligned file lists need the original values.
     let columns: Vec<parquet.Projection> = if file is .Some(one) {
-        if q.sources.len() == 1 { lower_lengths(mut bound, plan, one, q.filter) }
-        else { parquet_columns(one) }
+        lower_lengths(mut bound, plan, one, q.filter)
     } else { [] }
     let fields = group_fields(mut bound, mut plan, base)
     // A bound source column has one physical type across all runs. Only

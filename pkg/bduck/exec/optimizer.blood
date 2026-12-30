@@ -134,6 +134,50 @@ priv fn input_filter(mut nodes: Vec<Expr>, id: u64, input: u64, slots: [Join.Slo
     .Some(result)
 }
 
+priv fn apply_join_filter(nodes: [Expr], filter: u64, params: [Value], mut input: Batch) fails { Error } {
+    let rows = select_rows(nodes, filter, input, params)?
+    if rows.len() != input.rows {
+        // select_rows returns increasing indices. Swapping each value
+        // into its final slot preserves order and avoids text copies.
+        for col in mut input.columns {
+            for j in 0..rows.len() { col.values.swap(j, rows[j]) }
+            col.values.truncate(rows.len())
+        }
+        input.rows = rows.len()
+    }
+}
+
+// A literal dimension filter can discard a key before any fact rows
+// probe it. Keep the final WHERE and defer to normal binding for aliases.
+priv fn filter_dimensions(nodes: [Expr], root: u64, params: [Value], width: u64, schema: Batch, mut steps: Vec<JoinStage>)
+    fails { Error } {
+    for step in steps { if !step.residual.is_empty() { return } }
+    let bound = nodes.to_vec()
+    bind_expr(mut bound, root, schema) catch { Error.Bind => return, _ => ? }
+    let ids: Vec<u64> = []
+    conjuncts(bound, root, mut ids)
+    let terms: Vec<Join.Predicate> = []
+    for id in ids {
+        let .Some(slot) = literal_filter_column(bound, id, schema) else { continue }
+        if slot < width { continue }
+        let term = Join.Predicate { id, equi: false }
+        collect_references(bound, id, mut term.columns)
+        terms.push(move term)
+    }
+    if terms.is_empty() { return }
+    let slots: Vec<Join.Slot> = []
+    for column in 0..width { slots.push(Join.Slot { input: 0, column }) }
+    for i in 0..steps.len() {
+        for column in 0..steps[i].right.columns.len() { slots.push(Join.Slot { input: i + 1, column }) }
+    }
+    for i in 0..steps.len() {
+        let local = Join.Step { left: i + 1, right: i + 1 }
+        if step_filter(mut bound, mut terms, slots, local, 0) is .Some(predicate) {
+            apply_join_filter(bound, predicate, params, mut steps[i].right)?
+        }
+    }
+}
+
 priv fn optimized_joins(db: Database, mut nodes: Vec<Expr>, mut q: Query, move inputs: Vec<Batch>, params: [Value],
     mut hidden: u64, stored: [Option<StoredJoinInput>] = []) -> Batch needs { std.sys.Fs } fails { Error } {
     let schema = Batch {}
@@ -199,18 +243,7 @@ priv fn join_group(db: Database, mut nodes: Vec<Expr>, q: Query, move inputs: Ve
         if !stored.is_empty() && stored[i] is .Some(scan) {
             read_join_input(db, q.sources[i], scan, nodes, predicate, params, mut inputs[i])?
         }
-        if predicate is .Some(filter) {
-            let rows = select_rows(nodes, filter, inputs[i], params)?
-            if rows.len() != inputs[i].rows {
-                // select_rows returns increasing indices. Swapping each value
-                // into its final slot preserves order and avoids text copies.
-                for col in mut inputs[i].columns {
-                    for j in 0..rows.len() { col.values.swap(j, rows[j]) }
-                    col.values.truncate(rows.len())
-                }
-                inputs[i].rows = rows.len()
-            }
-        }
+        if predicate is .Some(filter) { apply_join_filter(nodes, filter, params, mut inputs[i])? }
         if inputs[i].rows == 0 { return schema }
     }
     while active.len() > 1 {
