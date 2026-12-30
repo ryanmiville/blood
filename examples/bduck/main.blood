@@ -310,3 +310,39 @@ test "match a sale to the latest price, then exchange JSON and nested Parquet" {
         assert out.columns[1].values[0] is .Text("new")
     }
 }
+
+test "reuse a regional rollup before and after a constrained inventory merge" {
+    provide { std.sys.MemFs } {
+        let db = bduck.Database.open("/inventory.bduck")?
+        let _ = db.query("""
+            CREATE TABLE stores(id INT PRIMARY KEY, region VARCHAR);
+            INSERT INTO stores VALUES (1,'east'),(2,'west');
+            CREATE TABLE inventory(store INT PRIMARY KEY REFERENCES stores(id), units INT);
+            INSERT INTO inventory VALUES (1,10);
+        """)?
+        let report = bduck.prepare("""
+            SELECT region, sum(units), grouping(region) AS subtotal
+            FROM inventory JOIN stores ON store=id
+            WHERE units >= ?::INTEGER
+            GROUP BY ROLLUP(region)
+            ORDER BY subtotal,region
+        """)?
+        let before = report.query(db, [.Int(0)])?
+        assert before.rows == 2 && before.columns[1].values[1].format() == "10"
+        let changed = db.query("""
+            MERGE INTO inventory AS t USING (VALUES(1,5),(2,7)) AS s(store,amount)
+            ON t.store = s.store
+            WHEN MATCHED THEN UPDATE SET units=t.units+s.amount
+            WHEN NOT MATCHED THEN INSERT (store,units) VALUES (s.store,s.amount)
+            RETURNING merge_action, store
+        """)?
+        assert changed.changed == 2 && changed.rows == 2
+        assert (try db.query("DELETE FROM stores WHERE id=2")) is .Err(.ForeignKeyViolation)
+        let reopened = bduck.Database.open("/inventory.bduck")?
+        let all = report.query(reopened, [.Int(0)])?
+        assert all.rows == 3 && all.columns[1].values[2].format() == "22"
+        let large = report.query(reopened, [.Int(10)])?
+        assert large.rows == 2 && large.columns[0].values[0] is .Text("east")
+        assert large.columns[1].values[1].format() == "15"
+    }
+}
