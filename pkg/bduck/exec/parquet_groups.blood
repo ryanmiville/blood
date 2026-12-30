@@ -84,14 +84,28 @@ priv fn spill_parquet_groups(
     nodes: [Expr], q: Query, params: [Value], file: ParquetPlan, options: Options,
     read_group: (u64, [parquet.Projection]) -> Vec<parquet.Column> fails E,
 ) -> Option<Batch> needs { std.sys.Fs } fails { Error, E } {
-    if options.group_rows == 0 || options.scratch.is_empty() || file.meta.num_rows.to_u64() <= options.group_rows ||
-        q.limit.is_none() || q.distinct || q.compound.is_some() { return .None }
-    if q.sources.len() != 1 { return .None }
-    let .Some(ParquetReduction { bound, query, plan }) = prepare_reduction(nodes, q, params, file.schema)? else { return .None }
+    if q.sources.len() != 1 || file.meta.num_rows.to_u64() <= options.group_rows { return .None }
+    spill_group_inputs(nodes, q, params, file, file.schema, .None, options, read_group)?
+}
+
+priv fn can_spill_groups(q: Query, options: Options) -> bool {
+    options.group_rows > 0 && !options.scratch.is_empty() && q.limit.is_some() && !q.distinct && q.compound.is_none()
+}
+
+// Both producers emit batches in encounter order. The projection, run
+// budget and ordinals all apply to the rows surviving the final WHERE.
+priv fn spill_group_inputs(
+    nodes: [Expr], q: Query, params: [Value], file: ParquetPlan, input: Batch, join: Option<ParquetJoin>, options: Options,
+    read_group: (u64, [parquet.Projection]) -> Vec<parquet.Column> fails E,
+) -> Option<Batch> needs { std.sys.Fs } fails { Error, E } {
+    if !can_spill_groups(q, options) { return .None }
+    let .Some(ParquetReduction { bound, query, plan }) = prepare_reduction(nodes, q, params, input)? else { return .None }
     if plan.keys.is_empty() || !sorted_aggregates(plan.aggregates) { return .None }
-    let schema = group_schema(bound, plan, file.schema, params)?
+    let schema = group_schema(bound, plan, input, params)?
     let .Some(output) = group_output(bound, query, plan, schema, params)? else { return .None }
-    let columns = lower_lengths(mut bound, plan, file, q.filter)
+    // Joined slots include the right table and ON may still need raw keys.
+    let columns = if join.is_none() { lower_lengths(mut bound, plan, file, q.filter) }
+        else { parquet_columns(file) }
     let fields = group_fields(mut bound, mut plan)
     // A bound source column has one physical type across all runs. Only
     // grouping columns may lead the sort, never an aggregate argument.
@@ -108,8 +122,8 @@ priv fn spill_parquet_groups(
     with_scratch(options.scratch) { fd =>
         started = true
         let runs = GroupRuns { rows_per_run: options.group_rows, order: order.clone(), prefix }
-        visit_parquet(file, { rg => read_group(rg, columns)? }) { input =>
-            let rows = fields.rows(bound, q.filter, input, params)?
+        visit_group_inputs(file, nodes, params, join, { rg => read_group(rg, columns)? }) { batch =>
+            let rows = fields.rows(bound, q.filter, batch, params)?
             push_group_rows(mut runs, fd, move rows)?
         }?
         let fold = GroupFold { grouped: empty_like(schema), keys: fields.keys.clone(), distinct: fields.distinct }

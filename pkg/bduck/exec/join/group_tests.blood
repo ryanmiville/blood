@@ -1,0 +1,95 @@
+namespace bduck
+
+test "external Parquet joins preserve first appearance, ties and filtered rows across vectors and runs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/scores.parquet", topk_file()?)?
+        let writer = Database.open("/db")?
+        let _ = writer.query("""
+            CREATE TABLE dim AS SELECT * FROM (VALUES (1, 'z'), (1, 'a'), (2, NULL), (NULL, 'β')) t(k, tag);
+            CREATE TABLE scores AS SELECT * FROM '/scores.parquet'
+            """)?
+        let db = Database.open("/db")?
+        assert lookup_table(db, "dim")?.data is .Stored
+        let _ = db.query("CREATE TEMP VIEW events AS SELECT * FROM '/scores.parquet'")?
+        let files = std.sys.Fs.list("/")?.len()
+        let join = "f JOIN dim d ON f.score IS NOT DISTINCT FROM d.k AND f.id >= ? WHERE f.id%7 <> 4"
+        for (items, tail) in [
+            ("tag, count(*) AS n, first(f.id), last(f.id)", "GROUP BY tag ORDER BY n DESC LIMIT 3 OFFSET 1"),
+            ("f.label, d.tag, sum(f.id) FILTER (f.id%2=0)", "GROUP BY ALL LIMIT 7"),
+            ("tag, count(DISTINCT f.label) AS n, count(*)", "GROUP BY tag HAVING n>0 ORDER BY n DESC LIMIT 4"),
+            ("tag, sum(strlen(f.label)), max(strlen(tag))", "GROUP BY tag ORDER BY 2 DESC, tag LIMIT 2"),
+            ("tag, count(*)", "GROUP BY tag ORDER BY tag NULLS FIRST LIMIT 2"),
+        ] {
+            for min in [0i64, 2049i64, 4000i64] {
+                let params: Vec<Value> = [.Int(min)]
+                db.options = Options {}
+                let expected = db.query_params("SELECT $items FROM scores $join $tail", params)?
+                db.options = Options { group_rows: 73, join_rows: 4, scratch: "/" }
+                let sql = "SELECT $items FROM events $join $tail"
+                assert joined_reduction(db, sql, params)?.is_some()
+                check_vector_batch(db.query_params(sql, params)?, expected)?
+                assert std.sys.Fs.list("/")?.len() == files
+            }
+        }
+        let hidden = "SELECT tag FROM events $join GROUP BY tag ORDER BY sum(f.id) DESC, tag LIMIT 2"
+        let got = db.query_params(hidden, [.Int(0)])?
+        db.options = Options {}
+        check_vector_batch(got, db.query_params(hidden, [.Int(0)])?)?
+        assert std.sys.Fs.list("/")?.len() == files
+    }
+}
+
+priv layer RejectGroupWrite: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, "unexpected run")
+    }
+
+    ..
+}
+
+test "external joins count matches after WHERE and clean scratch on failed writes" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            COPY (SELECT 1 AS k, i FROM range(4) t(i)) TO '/fact.parquet';
+            CREATE TABLE dim AS SELECT * FROM (VALUES (1), (1), (1)) t(id)
+            """)?
+        // All four source rows fit a single run. Matching one row produces
+        // three joined rows, while matching two requires a second run.
+        let sql = "SELECT k, count(*) FROM '/fact.parquet' JOIN dim ON k=id WHERE i<? GROUP BY k LIMIT 2"
+        db.options = Options { group_rows: 4, scratch: "/" }
+        provide { RejectGroupWrite } {
+            let out = db.query_params(sql, [.Int(1)])?
+            assert out.rows == 1 && out.columns[1].values[0] is .Int(3)
+            assert (try joined_reduction(db, sql, [.Int(2)])) is .Err(.Io)
+        }
+        assert std.sys.Fs.list("/")?.len() == 1
+        db.options.scratch = "/missing"
+        assert db.query_params(sql, [.Int(1)])?.rows == 1
+        assert (try db.query_params(sql, [.Int(2)])) is .Err(.Io)
+        db.options.scratch = ""
+        assert db.query_params(sql, [.Int(1)])?.rows == 1
+        assert (try db.query_params(sql, [.Int(2)])) is .Err(.Limit)
+        assert std.sys.Fs.list("/")?.len() == 1
+    }
+}
+
+test "joined external groups validate late pages and decline unsafe orderings" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let bytes = topk_file()?
+        let meta = parquet.read_metadata_slice(bytes)?
+        let .Some(chunk) = meta.row_groups[1].columns[0].meta_data else { fail Error.Invalid("Missing data page") }
+        bytes[chunk.data_page_offset.to_u64()] = 0
+        std.sys.Fs.write("/fact.parquet", bytes)?
+        let _ = db.query("CREATE TABLE dim AS SELECT 1 AS k")?
+        db.options = Options { group_rows: 71, scratch: "/" }
+        let source = "FROM '/fact.parquet' JOIN dim ON score=k"
+        for items in ["count(DISTINCT id), first(label)", "count(DISTINCT id), count(DISTINCT label)", "string_agg(label)"] {
+            assert joined_reduction(db, "SELECT k, $items $source GROUP BY k LIMIT 1")?.is_none()
+        }
+        let sql = "SELECT k, sum(id) $source GROUP BY k LIMIT 1"
+        assert (try joined_reduction(db, sql)) is .Err(.Invalid)
+        assert std.sys.Fs.list("/")?.len() == 1
+    }
+}

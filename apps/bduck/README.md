@@ -21,7 +21,7 @@ Query a DuckDB checkpoint directly or scan it from another session. See the [sto
 ./target/bduck report.db "EXPORT DATABASE 'snapshot.duckdb' (FORMAT DUCKDB)"
 ```
 
-Use `--scratch DIR` with `--sort-rows N`, `--join-rows N` or `--group-rows N` to spill operator state to an existing private directory. Zero is the default and keeps that operator in memory. Eligible grouped Parquet scans with `LIMIT` spill filtered values and retain only the best rows. Other plans keep input and result batches resident. See [memory and file limits](../../pkg/bduck/README.md).
+Use `--scratch DIR` with `--sort-rows N`, `--join-rows N` or `--group-rows N` to spill operator state to an existing private directory. Zero is the default and keeps that operator in memory. Eligible grouped Parquet scans and inner joins with `LIMIT` spill filtered values and retain only the best rows. Other plans keep input and result batches resident. See [memory and file limits](../../pkg/bduck/README.md).
 
 The default output uses tabs between fields and a newline after each row. Text appears verbatim and SQL nulls appear as `NULL`. Use `--header` to print column names first. Use `--csv` for comma-separated output with quoting for commas, quotes and line breaks.
 

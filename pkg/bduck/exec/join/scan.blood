@@ -1,5 +1,11 @@
 namespace bduck
 
+priv struct ParquetJoin {
+    priv right: Batch,
+    priv keys: Vec<JoinKey>,
+    priv residual: Vec<u64>,
+}
+
 // The caller has ruled out CTE shadowing. Keep the dimension in memory and
 // use the normal source planner for both projections, including join keys.
 priv fn reduce_parquet_join(db: Database, nodes: [Expr], q: Query, params: [Value])
@@ -7,7 +13,7 @@ priv fn reduce_parquet_join(db: Database, nodes: [Expr], q: Query, params: [Valu
     let fact: view Source = q.sources[0]
     let dim: view Source = q.sources[1]
     if dim.join != .Inner || dim.on.is_none() || dim.function || dim.query.is_some() || !dim.values.is_empty() ||
-        !allow_vectors(q, db.options) || q.receiver.is_some() || !q.subqueries.is_empty() ||
+        (!allow_vectors(q, db.options) && !can_spill_groups(q, db.options)) || q.receiver.is_some() || !q.subqueries.is_empty() ||
         !q.outer_keys.is_empty() || !needs_grouping(nodes, q) { return .None }
     let name = std.text.ascii_lower_str(dim.name)
     let .Some(table) = db.tables.get_view(name) else { return .None }
@@ -41,32 +47,53 @@ priv fn reduce_join_file(
     let joined = join_schema(file.schema, right)
     let condition = join_condition(nodes, dim, file.schema, right, joined, params)?
     if condition.keys.is_empty() { return .None }
+    let join = ParquetJoin { right: move right, keys: move condition.keys, residual: move condition.residual }
+    // A single dimension key can match many rows. File cardinality alone
+    // cannot bound the number of rows sent to the external grouping runs.
+    if !allow_vectors(q, db.options) {
+        return spill_group_inputs(nodes, q, params, file, joined, .Some(move join), db.options) { rg, columns =>
+            read_local_group(file, fd, size, rg, columns)?
+        }?
+    }
     let reduction = prepare_reduction(nodes, q, params, joined, db.options.group_rows == 0)?
     let .Some(ParquetReduction { bound, query, plan }) = move reduction else { return .None }
     let scan = group_scan(bound, plan, joined, params)?
-    let index = join_index(condition.keys, right, .Right)?
     let columns = parquet_columns(file)
+    visit_group_inputs(file, nodes, params, .Some(move join), { rg => read_local_group(file, fd, size, rg, columns)? }) { input =>
+        consume_groups(mut scan, bound, plan, q.filter, input, params)?
+    }?
+    let grouped = finish_groups(move scan, plan)?
+    .Some(project_groups(mut bound, plan, query, move grouped, params)?)
+}
+
+priv fn visit_group_inputs(
+    file: ParquetPlan, nodes: [Expr], params: [Value], join: Option<ParquetJoin>,
+    read_group: (u64) -> Vec<parquet.Column> fails E, visit: (Batch) -> () fails E,
+) fails { Error, E } {
+    let .Some(ParquetJoin { right, keys, residual }) = join else {
+        visit_parquet(file, read_group, visit)?
+        return
+    }
+    let index = join_index(keys, right, .Right)?
+    let joined = join_schema(file.schema, right)
     let text: u64 = 0
-    visit_parquet(file, { rg => read_local_group(file, fd, size, rg, columns)? }) { left =>
+    visit_parquet(file, read_group) { left =>
         for i in 0..left.rows {
             if right.rows == 0 { break }
-            let .Some(k) = join_key(condition.keys, left, .Left, i)? else { continue }
+            let .Some(k) = join_key(keys, left, .Left, i)? else { continue }
             let candidate = index.heads.lookup(k)
             while candidate is .Some(j) {
                 candidate = index.next[j]
-                if !append_match(nodes, condition.residual, params, left, right, i, j, mut joined, mut text)? { continue }
+                if !append_match(nodes, residual, params, left, right, i, j, mut joined, mut text)? { continue }
                 // Flush inside the chain. One fact row can have more than
                 // a vector's worth of matches even on a small dimension.
                 if joined.rows == VECTOR_ROWS {
-                    consume_groups(mut scan, bound, plan, q.filter, joined, params)?
-                    for column in mut joined.columns { column.values.clear() }
-                    joined.rows = 0
+                    visit(joined)?
+                    clear_group_page(mut joined)
                     text = 0
                 }
             }
         }
     }?
-    if joined.rows != 0 { consume_groups(mut scan, bound, plan, q.filter, joined, params)? }
-    let grouped = finish_groups(move scan, plan)?
-    .Some(project_groups(mut bound, plan, query, move grouped, params)?)
+    if joined.rows != 0 { visit(joined)? }
 }
