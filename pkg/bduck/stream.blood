@@ -5,11 +5,13 @@ namespace bduck
 /// Empty results deliver one zero-row batch carrying the schema. Failures can
 /// follow earlier batches and stop delivery immediately.
 ///
-/// Unordered projections and filters over a single sequence, read_duckdb,
+/// Unordered projections and filters over a single sequence, CSV, read_duckdb,
 /// Parquet scan or temporary Parquet view stream directly. File scans
-/// decode one projected row group at a time. A mapped DuckDB checkpoint
-/// must remain unchanged during callbacks. Eligible grouped Parquet scans and inner joins without
-/// LIMIT can stream the final merge when group_rows and scratch are set.
+/// decode one projected row group or CSV vector at a time. CSV infers
+/// selected column types before delivery unless all_varchar is enabled.
+/// A mapped DuckDB checkpoint must remain unchanged during callbacks.
+/// Eligible grouped Parquet scans and inner joins without LIMIT can stream
+/// the final merge when group_rows and scratch are set.
 /// Other plans materialize their result before splitting it into batches.
 pub fn Database.query_batches(
     db: Database, sql: str, params: [Value], consume: (arrow.RecordBatch) -> bool fails E,
@@ -30,6 +32,9 @@ priv fn run_query_batches(
     if stream_projection(p.nodes, q) {
         let source: view Source = q.sources[0]
         if is_sequence(source) { return stream_sequence(mut p.nodes, q, params, consume)? }
+        if source.function && source.name is "read_csv" | "read_csv_auto" {
+            return stream_csv(mut p.nodes, q, params, consume)?
+        }
         if source.function && source.name == "read_duckdb" {
             return stream_checkpoint(mut p.nodes, q, params, consume)?
         }
@@ -103,23 +108,44 @@ priv fn bind_projection(mut nodes: Vec<Expr>, q: Query, input: Batch, params: [V
     Projection { items: move items, filter: query.filter, schema: move schema, skip: q.offset, limit: q.limit ?? std.u64.MAX }
 }
 
-priv fn Projection.emit(
-    mut plan: Projection, nodes: [Expr], move input: Batch, params: [Value], consume: (arrow.RecordBatch) -> bool fails E,
-) -> bool fails { Error, E } {
+priv fn project_vector(mut plan: Projection, nodes: [Expr], move input: Batch, params: [Value])
+    -> Option<Batch> fails { Error } {
     if plan.filter is .Some(id) { input = filter_batch(nodes, id, input, params)? }
     let start = std.num.min(plan.skip, input.rows)
     plan.skip -= start
     let count = std.num.min(input.rows - start, plan.limit - plan.sent)
-    if count == 0 { return true }
+    if count == 0 { return .None }
     if count != input.rows { input = slice_batch(input, start, count) }
     let out = project(nodes, plan.items, input, params)?
     plan.sent += count
+    .Some(move out)
+}
+
+priv fn Projection.emit(
+    mut plan: Projection, nodes: [Expr], move input: Batch, params: [Value], consume: (arrow.RecordBatch) -> bool fails E,
+) -> bool fails { Error, E } {
+    let .Some(out) = project_vector(mut plan, nodes, move input, params)? else { return true }
     consume(out.to_arrow()?)? && plan.sent < plan.limit
 }
 
 priv fn Projection.finish(plan: Projection, consume: (arrow.RecordBatch) -> bool fails E) -> u64 fails { Error, E } {
     if plan.sent == 0 { let _ = consume(plan.schema.to_arrow()?)? }
     plan.sent
+}
+
+priv fn stream_csv(
+    mut nodes: Vec<Expr>, q: Query, params: [Value], consume: (arrow.RecordBatch) -> bool fails E,
+) -> u64 needs { std.sys.Fs } fails { Error, E } {
+    let source: view Source = q.sources[0]
+    let path = scan_path(nodes, source, params)?
+    let (fd, file) = open_csv(path, nodes, q, source, params)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let plan = bind_projection(mut nodes, q, file.layout.schema, params)?
+    let rows = csv_input_rows(plan)
+    visit_csv_vectors(fd, move file, rows) { move input =>
+        plan.emit(nodes, move input, params) { record => consume(record)? }?
+    }?
+    plan.finish(consume)?
 }
 
 priv fn stream_checkpoint(

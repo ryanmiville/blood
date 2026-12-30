@@ -62,6 +62,79 @@ priv fn csv_header(data: [u8], fields: [csv.FieldSpan], columns: [Column]) -> bo
     !typed
 }
 
+priv struct CsvLayout {
+    priv schema: Batch,
+    priv indices: Vec<u64>,
+    priv width: u64,
+    priv skip: bool,
+}
+
+priv fn csv_layout(data: [u8], fields: [csv.FieldSpan], all_varchar: bool, projection: [str], all: bool,
+    columns: [Column] = [], header: Option<bool> = .None) -> CsvLayout fails { Error } {
+    if fields.is_empty() { fail .Invalid("empty CSV header") }
+    let out = Batch {}
+    let names = std.BTreeSet.new<str>()
+    let width = fields.len()
+    if !columns.is_empty() && width != columns.len() {
+        fail .Bind("Expected ${columns.len()} CSV columns but got $width")
+    }
+    let skip = if header is .Some(flag) { flag } else { csv_header(data, fields, columns)? }
+    for i in 0..width {
+        let name = if columns.is_empty() && skip { csv_text(data, fields[i])? } else { "column$i" }
+        if name.is_empty() { name = "column$i" }
+        if !names.insert(std.text.ascii_lower_str(name)) { fail .Invalid("duplicate CSV column: $name") }
+        out.columns.push(Column { name: move name, ty: if all_varchar { .Text } else { .Null } })
+    }
+    let (schema, indices) = flat_projection(out, projection, all)
+    CsvLayout { schema: move schema, indices: move indices, width, skip }
+}
+
+priv fn CsvLayout.accept(layout: CsvLayout, fields: [csv.FieldSpan], row: u64) -> bool fails { Error } {
+    if fields.is_empty() { return layout.width == 1 }
+    if fields.len() != layout.width {
+        let line = row + if layout.skip { 2 } else { 1 }
+        fail .Invalid("CSV row $line has ${fields.len()} fields, expected ${layout.width}")
+    }
+    true
+}
+
+// Inspect every selected value before conversion so mixed columns retain
+// their original spelling even when the first non-number is in the last row.
+priv fn CsvLayout.observe(mut layout: CsvLayout, data: [u8], fields: [csv.FieldSpan], mut negative: Vec<bool>) {
+    if fields.is_empty() { return }
+    for i in 0..layout.indices.len() {
+        let current: view Type = layout.schema.columns[i].ty
+        if current == .Text { continue }
+        let field = fields[layout.indices[i]]
+        let bytes = field.slice(data)
+        if bytes.is_empty() && field.quoting == .Plain { continue }
+        let inferred = csv_type(bytes)
+        if signed_integer(inferred) || inferred == .HugeInt {
+            if !bytes.is_empty() && bytes[0] == '-' { negative[i] = true }
+        }
+        if (current == .UHugeInt && integral_type(inferred)) || (inferred == .UHugeInt && integral_type(current)) {
+            layout.schema.columns[i].ty = if negative[i] { .Text } else { .UHugeInt }
+        } else if current != .Null && current != inferred && (current == .Bool || inferred == .Bool) {
+            layout.schema.columns[i].ty = .Text
+        } else {
+            layout.schema.columns[i].ty = common_type(current, inferred)
+        }
+    }
+}
+
+priv fn append_csv_row(data: [u8], fields: [csv.FieldSpan], indices: [u64], mut out: Batch, mut remaining: u64)
+    fails { Error } {
+    remaining = remaining.checked_sub(indices.len() * std.mem.size_of<Value>()) ?? fail .Limit("CSV exceeds the materialization limit")
+    for i in 0..indices.len() {
+        let value = if fields.is_empty() { Value.Null } else { csv_value(data, fields[indices[i]], out.columns[i].ty)? }
+        if value is .Text(s) {
+            remaining = remaining.checked_sub(s.len()) ?? fail .Limit("CSV exceeds the materialization limit")
+        }
+        out.columns[i].values.push(move value)
+    }
+    out.rows += 1
+}
+
 priv fn read_csv(data: [u8], all_varchar: bool = false, projection: [str] = [],
     columns: [Column] = [], header: Option<bool> = .None, delimiter: u8 = ',') -> Batch fails { Error } {
     let options = csv.Options { strict_quotes: true, delimiter }
@@ -69,74 +142,174 @@ priv fn read_csv(data: [u8], all_varchar: bool = false, projection: [str] = [],
     let fields: Vec<csv.FieldSpan> = []
     let record = cursor.next_row(data, options, mut fields) catch { e => fail .Invalid("CSV header: $e") }
     let .Some(first) = record else { fail .Invalid("empty CSV") }
-    if fields.is_empty() { fail .Invalid("empty CSV header") }
-    let out = Batch {}
-    let names = std.BTreeSet.new<str>()
-    let selected = projected_names(projection)
-    let width = fields.len()
-    if !columns.is_empty() && width != columns.len() {
-        fail .Bind("Expected ${columns.len()} CSV columns but got $width")
-    }
-    let skip = if header is .Some(flag) { flag } else { csv_header(data, fields, columns)? }
-    if !skip { cursor = csv.Cursor.new(csv.bom_len(data), 1) }
-    let indices: Vec<u64> = []
-    for i in 0..width {
-        let name = if columns.is_empty() && skip { csv_text(data, fields[i])? } else { "column$i" }
-        if name.is_empty() { name = "column$i" }
-        if !names.insert(std.text.ascii_lower_str(name)) { fail .Invalid("duplicate CSV column: $name") }
-        if !projection.is_empty() && !selected.contains(std.text.ascii_lower_str(name)) { continue }
-        indices.push(i)
-        out.columns.push(Column { name: move name, ty: if all_varchar { .Text } else { .Null } })
-    }
-
-    // Infer from all records before converting so mixed columns retain their original spelling.
-    let negative = Vec.filled(indices.len(), false)
+    let layout = csv_layout(data, fields, all_varchar, projection, projection.is_empty(), columns, header)?
+    let start = if layout.skip { csv.Cursor.new(first.next, first.line) } else { csv.Cursor.new(csv.bom_len(data), 1) }
+    cursor = start.clone()
+    let negative = Vec.filled(layout.indices.len(), false)
+    let rows: u64 = 0
     while (cursor.next_row(data, options, mut fields) catch { e => fail .Invalid("CSV: $e") }) is .Some {
-        if fields.is_empty() {
-            if width == 1 { out.rows += 1 }
-            continue
-        }
-        if fields.len() != width {
-            let line = out.rows + if skip { 2 } else { 1 }
-            fail .Invalid("CSV row $line has ${fields.len()} fields, expected $width")
-        }
-        out.rows += 1
-        if all_varchar { continue }
-        for i in 0..indices.len() {
-            let current: view Type = out.columns[i].ty
-            if current == .Text { continue }
-            let field = fields[indices[i]]
-            let bytes = field.slice(data)
-            if bytes.is_empty() && field.quoting == .Plain { continue }
-            let inferred = csv_type(bytes)
-            if signed_integer(inferred) || inferred == .HugeInt {
-                if !bytes.is_empty() && bytes[0] == '-' { negative[i] = true }
-            }
-            if (current == .UHugeInt && integral_type(inferred)) || (inferred == .UHugeInt && integral_type(current)) {
-                out.columns[i].ty = if negative[i] { .Text } else { .UHugeInt }
-            } else if current != .Null && current != inferred && (current == .Bool || inferred == .Bool) {
-                out.columns[i].ty = .Text
-            } else {
-                out.columns[i].ty = common_type(current, inferred)
-            }
-        }
+        if !layout.accept(fields, rows)? { continue }
+        rows += 1
+        if !all_varchar { layout.observe(data, fields, mut negative) }
     }
-    let remaining = check_batch_size(out.rows, out.columns.len())?
-    for column in mut out.columns { column.values = Vec.with_capacity(out.rows) }
-    cursor = if skip { csv.Cursor.new(first.next, first.line) } else { csv.Cursor.new(csv.bom_len(data), 1) }
+    let _ = check_batch_size(rows, layout.indices.len())?
+    let out = move layout.schema
+    let remaining = MAX_MATERIALIZED_BYTES
+    for column in mut out.columns { column.values = Vec.with_capacity(rows) }
+    cursor = start
     while (cursor.next_row(data, options, mut fields) catch { e => fail .Invalid("CSV: $e") }) is .Some {
-        if fields.is_empty() {
-            if width == 1 && !indices.is_empty() { out.columns[0].values.push(.Null) }
-            continue
-        }
-        for i in 0..indices.len() {
-            let value = csv_value(data, fields[indices[i]], out.columns[i].ty)?
-            if value is .Text(s) {
-                if s.len() > remaining { fail .Limit("CSV exceeds the materialization limit") }
-                remaining -= s.len()
-            }
-            out.columns[i].values.push(move value)
-        }
+        if fields.is_empty() && layout.width != 1 { continue }
+        append_csv_row(data, fields, layout.indices, mut out, mut remaining)?
     }
     out
+}
+
+priv struct CsvRecords {
+    priv reader: csv.StreamReader = csv.StreamReader.new(csv.Options { strict_quotes: true }),
+    priv fields: Vec<csv.FieldSpan> = [],
+    priv at: u64 = 0,
+}
+
+priv fn CsvRecords.next(mut records: CsvRecords, fd: std.os.Fd, size: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    loop {
+        let step = records.reader.next_row(mut records.fields) catch { e => fail Error.Invalid("CSV: $e") }
+        match step {
+            .Row => return true,
+            .Eof => return false,
+            .NeedMore => {
+                if records.at == size { records.reader.finish(); continue }
+                let length = std.num.min(size - records.at, std.sys.COPY_CHUNK)
+                if records.reader.buffered_bytes() > MAX_MATERIALIZED_BYTES - length {
+                    fail .Limit("CSV record exceeds the materialization limit")
+                }
+                let bytes = std.sys.Fs.read_exact_at(fd, records.at, length) catch { e => fail Error.Io("CSV: $e") }
+                let start = if records.at == 0 { csv.bom_len(bytes) } else { 0 }
+                records.reader.feed(bytes[start..])
+                records.at += length
+            },
+        }
+    }
+}
+
+priv fn check_csv_file(fd: std.os.Fd, expected: std.sys.Stat) needs { std.sys.Fs } fails { Error } {
+    let stamp = std.sys.Fs.stat_fd(fd) catch { e => fail Error.Io("CSV: $e") }
+    if stamp != expected { fail .Io("CSV file changed during scan") }
+}
+
+priv struct CsvScan {
+    priv layout: CsvLayout,
+    priv records: CsvRecords,
+    priv stamp: std.sys.Stat,
+}
+
+// Keep the same open file description for both passes. A text-only scan
+// or a row count can continue immediately after the header.
+priv fn open_csv(path: str, nodes: [Expr], q: Query, source: Source, params: [Value])
+    -> (std.os.Fd, CsvScan) needs { std.sys.Fs } fails { Error } {
+    let scan = scan_plan(nodes, q, source, params)?
+    let text = scan_flag(nodes, source, params, "all_varchar")?
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { e => fail Error.Io("$e") }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let stamp = std.sys.Fs.stat_fd(fd) catch { e => fail Error.Io("$e") }
+    if !(stamp.kind is .File) { fail .Io("CSV input must be a regular file: '$path'") }
+    let records = CsvRecords {}
+    if !records.next(fd, stamp.len)? { fail .Invalid("empty CSV") }
+    let layout = csv_layout(records.reader.buffer(), records.fields, text, scan.names, scan.all)?
+    if !text && !layout.indices.is_empty() {
+        let rows: u64 = 0
+        let negative = Vec.filled(layout.indices.len(), false)
+        while records.next(fd, stamp.len)? {
+            if !layout.accept(records.fields, rows)? { continue }
+            layout.observe(records.reader.buffer(), records.fields, mut negative)
+            rows += 1
+        }
+        check_csv_file(fd, stamp)?
+        records = CsvRecords {}
+        if !records.next(fd, stamp.len)? { fail .Io("CSV header disappeared during scan") }
+    }
+    let name = if source.alias.is_empty() { source.name.clone() } else { source.alias.clone() }
+    qualify(mut layout.schema, name, source.columns)?
+    (move fd, CsvScan { layout: move layout, records: move records, stamp })
+}
+
+// Flush wide inputs as well as full vectors. A single record can be larger
+// than the ordinary field limit, but must fit the materialization budget.
+priv fn visit_csv_vectors(fd: std.os.Fd, move scan: CsvScan, limit: u64, consume: (move Batch) -> bool fails E)
+    needs { std.sys.Fs } fails { Error, E } {
+    let batch = empty_like(scan.layout.schema)
+    let remaining = MAX_MATERIALIZED_BYTES
+    let rows: u64 = 0
+    let target = csv.Options.rfc4180().max_field_bytes
+    let cells = target / std.mem.size_of<Value>()
+    // Every complete record needs at least width - 1 delimiters and a
+    // newline, except the final one. Avoid reserving full vectors for tiny files.
+    let capacity = std.num.min(VECTOR_ROWS, std.num.min(scan.stamp.len / scan.layout.width + 1,
+        cells / std.num.max(1, scan.layout.indices.len())))
+    while rows < limit && scan.records.next(fd, scan.stamp.len)? {
+        if !scan.layout.accept(scan.records.fields, rows)? { continue }
+        if batch.rows == 0 {
+            let count = std.num.min(capacity, limit - rows)
+            for column in mut batch.columns { column.values = Vec.with_capacity(count) }
+        }
+        append_csv_row(scan.records.reader.buffer(), scan.records.fields, scan.layout.indices, mut batch, mut remaining)?
+        rows += 1
+        if batch.rows == VECTOR_ROWS || MAX_MATERIALIZED_BYTES - remaining >= target {
+            check_csv_file(fd, scan.stamp)?
+            if !consume(move batch)? { return }
+            batch = empty_like(scan.layout.schema)
+            remaining = MAX_MATERIALIZED_BYTES
+        }
+    }
+    check_csv_file(fd, scan.stamp)?
+    if batch.rows > 0 { let _ = consume(move batch)? }
+}
+
+priv fn csv_input_rows(plan: Projection) -> u64 {
+    if plan.limit == 0 { return 0 }
+    if plan.filter.is_some() { return std.u64.MAX }
+    plan.skip.saturating_add(plan.limit)
+}
+
+priv fn append_csv_page(mut out: Batch, move batch: Batch, mut remaining: u64) fails { Error } {
+    remaining = remaining.checked_sub(validate_batch(batch)?) ?? fail .Limit("CSV exceeds the materialization limit")
+    append_union(mut out, move batch)
+}
+
+priv fn scan_csv_file(path: str, mut nodes: Vec<Expr>, q: Query, source: Source, params: [Value], options: Options)
+    -> Scanned needs { std.sys.Fs } fails { Error } {
+    let (fd, file) = open_csv(path, nodes, q, source, params)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if q.sources.len() == 1 && allow_vectors(q, options) && needs_grouping(nodes, q) {
+        let candidate = prepare_reduction(nodes, q, params, file.layout.schema, options.group_rows == 0)?
+        if move candidate is .Some(reduction) {
+            let groups = group_scan(reduction.bound, reduction.plan, file.layout.schema, params)?
+            visit_csv_vectors(fd, move file, std.u64.MAX) { move batch =>
+                consume_groups(mut groups, reduction.bound, reduction.plan, reduction.query.filter, batch, params)?
+                true
+            }?
+            return .Projected(project_reduction(move reduction, move groups, params)?)
+        }
+    }
+    let remaining = MAX_MATERIALIZED_BYTES
+    if q.receiver.is_none() && q.outer_keys.is_empty() && (q.filter.is_some() || q.limit.is_some()) && stream_projection(nodes, q) {
+        let plan = bind_projection(mut nodes, q, file.layout.schema, params)?
+        // execute_branch still slices the result. Retain the qualifying
+        // prefix through OFFSET + LIMIT instead of skipping those rows twice.
+        if plan.limit != 0 { plan.limit = plan.limit.saturating_add(plan.skip) }
+        plan.skip = 0
+        let out = empty_like(plan.schema)
+        let rows = csv_input_rows(plan)
+        visit_csv_vectors(fd, move file, rows) { move batch =>
+            let result = project_vector(mut plan, nodes, move batch, params)?
+            if move result is .Some(page) { append_csv_page(mut out, move page, mut remaining)? }
+            plan.sent < plan.limit
+        }?
+        return .Projected(move out)
+    }
+    let out = empty_like(file.layout.schema)
+    visit_csv_vectors(fd, move file, std.u64.MAX) { move batch =>
+        append_csv_page(mut out, move batch, mut remaining)?
+        true
+    }?
+    .Input(move out)
 }

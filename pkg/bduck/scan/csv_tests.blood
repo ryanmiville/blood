@@ -74,3 +74,118 @@ test "CSV projects only requested fields and checks the original record width" {
     assert (try read_csv("a,b,c\n1,2\n", true, ["a"])).is_err()
     assert (try read_csv("a,b,B\n1,2,3\n", false, ["a"])).is_err()
 }
+
+test "CSV scans share inference and field decoding across quote and CRLF boundaries" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let start = "\u{feff}id,code,note\r\n1,001,\""
+        let padding = "a".repeat(std.sys.COPY_CHUNK - start.len() - 1)
+        let first = "$start$padding\"\"line\nend\"\r\n2,002,"
+        let more = "b".repeat(2 * std.sys.COPY_CHUNK - first.len() - 1)
+        let data = "$first$more\r\n3,abc,\"\"\n4,,"
+        std.sys.write_text("/rows.csv", data)?
+        let rows = db.query("FROM read_csv_auto('/rows.csv')")?
+        assert rows.rows == 4 && rows.columns[0].name == "id"
+        assert rows.columns[1].values[0] is .Text("001")
+        assert rows.columns[2].values[0] is .Text(s) && s == "$padding\"line\nend"
+        assert rows.columns[2].values[1] is .Text(s) && s == more
+        assert rows.columns[2].values[2] is .Text("")
+        assert rows.columns[2].values[3] is .Null
+        std.sys.write_text("/one.csv", "v\n1\n\n2\n\n")?
+        let counts = db.query("SELECT count(*), count(v), sum(v) FROM read_csv('/one.csv')")?
+        assert counts.columns[0].values[0] is .Int(4)
+        assert counts.columns[1].values[0] is .Int(2)
+        assert counts.columns[2].values[0].format() == "3"
+    }
+}
+
+test "CSV groups, filtered projections and batch delivery cross vector boundaries" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let data = "k,n,tag\n"
+        for i in 0..7000 { data.push("${i%2},$i,001\n") }
+        data.push("0,7000,last")
+        std.sys.write_text("/v.csv", data)?
+        let groups = db.query_params("""
+            SELECT t.g, count(*), sum(t.v), count(DISTINCT code) FROM read_csv(?) t(g,v,code)
+            WHERE v >= ? GROUP BY t.g ORDER BY t.g
+            """, [.Text("/v.csv"), .Int(2)])?
+        assert groups.rows == 2
+        assert groups.columns[1].values[0] is .Int(3500)
+        assert groups.columns[2].values[0].format() == "12253500"
+        assert groups.columns[3].values[0] is .Int(2)
+        assert groups.columns[3].values[1] is .Int(1)
+        let query = prepare("SELECT n+1 AS x,tag FROM read_csv_auto(?) WHERE k=0 LIMIT 2201 OFFSET 1050")?
+        let result = query.query(db, [.Text("/v.csv")])?
+        assert result.rows == 2201
+        assert result.columns[0].values[0] is .Int(2101)
+        assert result.columns[0].values[2200] is .Int(6501)
+        let seen: u64 = 0
+        let count = query.query_batches(db, [.Text("/v.csv")]) { batch =>
+            let page = Batch.from_arrow(batch)?
+            assert page.rows > 0 && page.rows <= VECTOR_ROWS
+            assert page.columns[0].name == "x"
+            for row in 0..page.rows {
+                assert page.columns[0].values[row] is .Int(n) && n == 2101 + seen.to_i64()*2
+                assert page.columns[1].values[row] is .Text("001")
+                seen += 1
+            }
+            true
+        }?
+        assert count == 2201 && seen == count
+        let empty = db.query("SELECT count(*), sum(n) FROM read_csv('/v.csv') WHERE k=9")?
+        assert empty.columns[0].values[0] is .Int(0)
+        assert empty.columns[1].values[0] is .Null
+    }
+}
+
+priv layer FirstCsvChunk: std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if at != 0 || len > std.sys.COPY_CHUNK { fail std.sys.io(.Invalid, "unexpected CSV read") }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+test "text CSV streaming stops reading on cancellation, LIMIT or a consumer error" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let sql = "SELECT code FROM read_csv('/large.csv', all_varchar=true)"
+        std.sys.write_text("/large.csv", "code\n${"001\n".repeat(25000)}broken,width")?
+        provide { FirstCsvChunk } {
+            assert db.query_batches(sql, []) { page => page.num_rows() != VECTOR_ROWS }? == VECTOR_ROWS
+            assert db.query_batches("$sql LIMIT 3", [], { _ => true })? == 3
+            assert db.query("$sql LIMIT 1")?.columns[0].values[0] is .Text("001")
+            let stopped = db.query_batches(sql, []) { _ => fail SinkFailure {} } catch {
+                SinkFailure => 0u64,
+                _ => ?,
+            }
+            assert stopped == 0
+        }
+        assert (try db.query_batches(sql, [], { _ => true })) is .Err(.Invalid)
+        assert (try db.query("SELECT count(*) FROM read_csv('/large.csv')")) is .Err(.Invalid)
+    }
+}
+
+test "CSV streaming binds empty inputs and detects file mutation while delivering pages" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        std.sys.write_text("/empty.csv", "x,y\n")?
+        let calls: u64 = 0
+        let n = db.query_batches("SELECT y FROM read_csv('/empty.csv',all_varchar=true)", []) { batch =>
+            calls += 1
+            assert batch.num_rows() == 0 && batch.schema().fields[0].name == "y"
+            true
+        }?
+        assert calls == 1 && n == 0
+        assert (try db.query_batches("SELECT z FROM read_csv('/empty.csv') LIMIT 0", [], { _ => true })) is .Err(.Bind)
+        std.sys.write_text("/changing.csv", "x\n${"1\n".repeat(6000)}")?
+        let fd = std.sys.Fs.open("/changing.csv", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let result = try db.query_batches("FROM read_csv('/changing.csv')", []) { _ =>
+            let _ = std.sys.Fs.write_at(fd, 12002, "2\n") catch { e => fail Error.Invalid("$e") }
+            true
+        }
+        assert result is .Err(.Io)
+    }
+}
