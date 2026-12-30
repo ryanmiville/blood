@@ -21,6 +21,62 @@ priv fn vector_invoices() -> Vec<u8> fails { parquet.Writer.Error } {
     bytes
 }
 
+test "Parquet vector ranges compare date days and exact decimal coefficients" {
+    let file = parquet.encode([
+        parquet.Field { name: "d", column_type: .Date, nullable: true },
+        parquet.Field { name: "rate", column_type: .Decimal32 { precision: 9, scale: 2 }, nullable: true },
+    ], [
+        parquet.Column { values: .Int32([-1,0,1,0,-2,2,0,0]), valid: .Some([true,true,true,false,true,true,true,true]) },
+        parquet.Column { values: .Int32([5,6,7,6,6,6,0,8]), valid: .Some([true,true,true,true,true,true,false,true]) },
+    ])?
+    let scan = plan_parquet(file, [], [])?
+    let params = [Value.Temporal(Temporal.from_raw(.Date, 1)?)]
+    for filter in [
+        "d >= DATE '1969-12-31' AND d <= ? AND rate BETWEEN 0.050 AND 0.07",
+        "d BETWEEN CAST('1969-12-31' AS DATE) AND ? AND rate >= 0.05 AND rate <= 0.070",
+    ] {
+        let p = Parser { tokens: tokenize("SELECT sum(rate*rate),count(*) FROM read_parquet('rates.parquet') WHERE $filter")? }
+        let id = parse_query(mut p)?
+        let result = vector_parquet(p.nodes, p.queries[id], params, scan) { rg, _ =>
+            parquet.read_row_group_slice(file, scan.meta, rg, scan.indices)?
+        }?
+        let .Some(out) = move result else { fail Error.Invalid("Expected vector date and decimal predicates") }
+        assert out.columns[0].values[0].format() == "0.0110"
+        assert out.columns[1].values[0] is .Int(3)
+    }
+    for filter in [
+        "d >= TIMESTAMP '1970-01-01 12:00:00'",
+        "d >= 0",
+        "rate BETWEEN 0.051 AND 0.07",
+        "rate BETWEEN 1 AND rate * rate",
+    ] {
+        let p = Parser { tokens: tokenize("SELECT count(*) FROM read_parquet('rates.parquet') WHERE $filter")? }
+        let id = parse_query(mut p)?
+        assert plan_parquet_vectors(p.nodes, p.queries[id], [], scan)?.is_none()
+    }
+}
+
+test "A null date cannot hide an error in a later Parquet predicate" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("COPY (SELECT NULL::DATE AS d, 100::INT AS x) TO '/d.parquet' (FORMAT PARQUET)")?
+        let sql = "SELECT count(*) FROM read_parquet('/d.parquet') WHERE d >= DATE '1960-01-01' AND x % 0 = 0"
+        assert (try db.query(sql)) is .Err(.Invalid)
+    }
+}
+
+test "Parquet date predicates validate discarded days" {
+    let file = parquet.encode([parquet.Field { name: "d", column_type: .Date }], [
+        parquet.Column { values: .Int32([std.i32.MIN,0]) },
+    ])?
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/x.parquet", file)?
+        let db = Database.memory()
+        let sql = "SELECT count(*) FROM read_parquet('/x.parquet') WHERE d >= DATE '1970-01-01'"
+        assert (try db.query(sql)) is .Err(.Invalid)
+    }
+}
+
 test "parallel Parquet decimal groups retain precision, nulls, cents and AVG rounding" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bduck-invoices")?

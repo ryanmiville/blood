@@ -239,29 +239,57 @@ priv fn align_vector_scale(mut program: IntProgram, scale: u8, target: u8) -> bo
     true
 }
 
+// Parquet DATE lanes and date bounds are both signed day counts. Keep
+// them out of arithmetic, projections and comparisons at other resolutions.
+priv fn predicate_program(
+    nodes: [Expr], id: u64, schema: Batch, params: [Value], projection: [parquet.Projection],
+) -> Option<IntProgram> fails { Error } {
+    let expr: view Expr = nodes[id]
+    if !projection.is_empty() {
+        if expr.kind == .Column && schema.columns[expr.args[0]].ty == .Temporal(.Date) {
+            return .Some(IntProgram { first: .Input(expr.args[0]), ty: .Temporal(.Date) })
+        }
+        if expr.kind is .Cast | .Literal | .Param {
+            let value: view Value = if expr.kind == .Param { params[parameter_index(expr, params)?] } else { expr.value }
+            if value is .Temporal(t) && t.unit() == .Date {
+                return .Some(IntProgram { first: .Scalar(t.raw()), ty: .Temporal(.Date) })
+            }
+        }
+    }
+    int_program(nodes, id, schema, params, projection)?
+}
+
 priv fn plan_predicates(
     nodes: [Expr], id: u64, schema: Batch, params: [Value], projection: [parquet.Projection], mut predicates: Vec<IntPredicate>,
 ) -> bool fails { Error } {
     let expr: view Expr = nodes[id]
     if expr.kind == .Unary && (expr.name == "is null" || expr.name == "is not null") {
-        let .Some(left) = int_program(nodes, expr.args[0], schema, params, projection)? else { return false }
+        let .Some(left) = predicate_program(nodes, expr.args[0], schema, params, projection)? else { return false }
         predicates.push(IntPredicate { left: move left, invert: expr.name == "is not null" })
         return true
     }
-    if expr.kind != .Binary { return false }
-    if expr.name == "and" {
+    if expr.kind == .Binary && expr.name == "and" {
         for child in expr.args {
             if !plan_predicates(nodes, child, schema, params, projection, mut predicates)? { return false }
         }
         return true
     }
-    let .Some((order, invert)) = comparison_test(expr.name) else { return false }
-    let .Some(left) = int_program(nodes, expr.args[0], schema, params, projection)? else { return false }
-    let .Some(right) = int_program(nodes, expr.args[1], schema, params, projection)? else { return false }
-    let a: u8 = if left.ty is .Decimal(scale) { scale } else { 0 }
-    let b: u8 = if right.ty is .Decimal(scale) { scale } else { 0 }
-    if a != b && !align_vector_scale(mut left, a, b) && !align_vector_scale(mut right, b, a) { return false }
-    predicates.push(IntPredicate { left: move left, comparison: .Some((move right, order)), invert })
+    let between = expr.kind == .Call && expr.name == "between" && expr.args.len() == 3
+    if !between && (expr.kind != .Binary || expr.args.len() != 2) { return false }
+    for i in 1..expr.args.len() {
+        let op: view str = if !between { expr.name } else if i == 1 { ">=" } else { "<=" }
+        let .Some((order, invert)) = comparison_test(op) else { return false }
+        let .Some(left) = predicate_program(nodes, expr.args[0], schema, params, projection)? else { return false }
+        let .Some(right) = predicate_program(nodes, expr.args[i], schema, params, projection)? else { return false }
+        // BETWEEN evaluates both bounds. Splitting it into two filters is
+        // safe only when neither can fail on rows removed by the first.
+        if between && (!left.ops.is_empty() || !right.ops.is_empty()) { return false }
+        if (left.ty is .Temporal) != (right.ty is .Temporal) { return false }
+        let a: u8 = if left.ty is .Decimal(scale) { scale } else { 0 }
+        let b: u8 = if right.ty is .Decimal(scale) { scale } else { 0 }
+        if a != b && !align_vector_scale(mut left, a, b) && !align_vector_scale(mut right, b, a) { return false }
+        predicates.push(IntPredicate { left: move left, comparison: .Some((move right, order)), invert })
+    }
     true
 }
 
@@ -406,6 +434,7 @@ priv fn plan_vectors(
     // Only Parquet supplies validated, signed fixed-point coefficients.
     for i in 0..schema.columns.len() {
         if !projection.is_empty() && projection[i] is .Utf8ByteLength { continue }
+        if !projection.is_empty() && schema.columns[i].ty == .Temporal(.Date) { continue }
         if !projection.is_empty() && schema.columns[i].ty is .Decimal && schema.columns[i].precision is .Some(p) && p <= 18 { continue }
         if !integer_cell(schema.columns[i].ty) { return .None }
     }
@@ -983,14 +1012,19 @@ priv fn plan_integer_reduction(nodes: [Expr], q: Query, params: [Value], input: 
     let candidate = plan_vectors(nodes, q, input, params) ?? .None
     let .Some(plan) = move candidate else { return .None }
     if !plan.grouped || (input.columns.is_empty() && !counts_only(plan)) { return .None }
-    // A NULL comparison still evaluates a later AND operand. Compacting
-    // NULLs early is safe only if the following comparisons cannot fail.
+    if !can_compact_nulls(plan) { return .None }
+    .Some(move plan)
+}
+
+// A NULL comparison still evaluates a later AND operand. Compacting
+// NULLs early is safe only if the following comparisons cannot fail.
+priv fn can_compact_nulls(plan: IntPlan) -> bool {
     for i in 1..plan.predicates.len() {
         let predicate: view IntPredicate = plan.predicates[i]
         if !predicate.left.ops.is_empty() ||
-            (predicate.comparison is .Some((right, _)) && !right.ops.is_empty()) { return .None }
+            (predicate.comparison is .Some((right, _)) && !right.ops.is_empty()) { return false }
     }
-    .Some(move plan)
+    true
 }
 
 priv fn vector_lanes(columns: u64) -> u64 {
@@ -1111,16 +1145,22 @@ priv fn plan_parquet_vectors(nodes: [Expr], q: Query, params: [Value], scan: Par
     -> Option<(IntPlan, Vec<parquet.Projection>)> fails { Error } {
     if !supports_vector_scan(nodes, q) || vector_lanes(scan.indices.len()) == 0 { return .None }
     let projection = parquet_columns(scan, true)
+    let nullable = false
     for column in projection {
         // A nested field can span several leaves, none of which supplies
         // one scalar lane per row. Unselected roots do not affect this plan.
-        if column is .Field { return .None }
-        if column is .Value(index) {
-            let leaf: view parquet.LeafColumn = scan.meta.leaves[index]
-            if !(leaf.phys_type is .Int32 | .Int64) || (leaf.phys_type == .Int64 && leaf.is_unsigned) { return .None }
+        let index = match column {
+            .Field(_) => return .None,
+            .Value(index) | .Utf8ByteLength(index) => index,
+        }
+        let leaf: view parquet.LeafColumn = scan.meta.leaves[index]
+        if leaf.repetition == .Optional { nullable = true }
+        if column is .Value && (!(leaf.phys_type is .Int32 | .Int64) || (leaf.phys_type == .Int64 && leaf.is_unsigned)) {
+            return .None
         }
     }
     let .Some(plan) = plan_vectors(nodes, q, scan.schema, params, projection)? else { return .None }
+    if nullable && !can_compact_nulls(plan) { return .None }
     // A scan without projected data may use footer counts only. Do not
     // evaluate constant expressions once per untrusted metadata row.
     if projection.is_empty() && !counts_only(plan) { return .None }
@@ -1201,6 +1241,12 @@ priv fn consume_parquet_partition(
                         }
                     },
                     _ => return false,
+                }
+            } else if ty == .Temporal(.Date) {
+                let .Int32(xs) = columns[i].values else { return false }
+                for j in 0..xs.len() {
+                    if columns[i].valid is .Some(mask) && !mask[j] { continue }
+                    let _ = Temporal.from_raw(.Date, xs[j].to_i64())?
                 }
             } else if ty is .TinyInt | .SmallInt {
                 let .Int32(xs) = columns[i].values else { return false }
