@@ -1,0 +1,71 @@
+namespace bduck
+
+test "Parquet COPY applies the requested codec to every group and nested leaf" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let query = "SELECT i, {'items':[i,NULL], 'label': 'abc'} AS s FROM range(2051) t(i)"
+        let expected = db.query(query)?
+        for (codec, option) in [
+            (parquet.CompressionCodec.Uncompressed, "FORMAT parquet, COMPRESSION Uncompressed"),
+            (.Snappy, "COMPRESSION 'SnApPy'"),
+            (.Gzip, "COMPRESSION gzip, FORMAT 'PARQUET'"),
+            (.Zstd, "CODEC 'zstd'"),
+        ] {
+            let path = "/$codec.parquet"
+            let copy = db.query("COPY ($query) TO '$path' (ROW_GROUP_SIZE 2048, $option)")?
+            assert copy.changed == 2051
+            let meta = parquet.read_metadata_slice(std.sys.Fs.read(path)?)?
+            assert meta.row_groups.len() == 2
+            assert meta.row_groups[0].num_rows == 2048 && meta.row_groups[1].num_rows == 3
+            for group in meta.row_groups {
+                assert group.columns.len() == 3
+                for chunk in group.columns {
+                    assert chunk.meta_data is .Some(info) && info.codec == codec
+                }
+            }
+            check_vector_batch(db.query("FROM '$path'")?, expected)?
+        }
+    }
+}
+
+test "Parquet COPY rounds row group sizes up to complete vectors with a partial tail" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        // DuckDB v2.0.1 rounds 2049 up to 4096, and zero to one vector.
+        let cases: Vec<(str, i64, Vec<i64>)> = [
+            ("", 122881i64, [122880,1]),
+            ("(ROW_GROUP_SIZE 0)", 4096, [2048,2048]),
+            ("(ROW_GROUP_SIZE '2049')", 4101, [4096,5]),
+            ("(ROW_GROUP_SIZE 2048.5)", 4102, [4096,6]),
+            ("(ROW_GROUP_SIZE 9223372036854775808)", 4103, [4103]),
+            ("(ROW_GROUP_SIZE 1)", 0, []),
+        ]
+        for (option, rows, expected) in cases {
+            let path = "/$rows.parquet"
+            let _ = db.query("COPY (SELECT i FROM range($rows) t(i)) TO '$path' $option")?
+            let meta = parquet.read_metadata_slice(std.sys.Fs.read(path)?)?
+            assert meta.num_rows == rows && meta.row_groups.len() == expected.len()
+            for i in 0..expected.len() {
+                assert meta.row_groups[i].num_rows == expected[i]
+                assert meta.row_groups[i].columns[0].meta_data is .Some(info) && info.codec == .Snappy
+            }
+        }
+    }
+}
+
+test "COPY rejects invalid Parquet options without creating a destination" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        for options in [
+            "COMPRESSION", "COMPRESSION NULL", "COMPRESSION brotli", "COMPRESSION 42",
+            "ROW_GROUP_SIZE", "ROW_GROUP_SIZE -1", "ROW_GROUP_SIZE 'abc'", "ROW_GROUP_SIZE true",
+            "ROW_GROUP_SIZE 18446744073709551615", "ROW_GROUP_SIZE 18446744073709551616",
+            "FORMAT parquet, FORMAT parquet", "COMPRESSION gzip, compression snappy",
+            "ROW_GROUP_SIZE 1, row_group_size 2", "FORMAT csv, COMPRESSION zstd",
+            "ROW_GROUP_SIZE 123, FORMAT json", "FORMAT parquet, ARRAY false", "FORMAT parquet, unknown 1",
+        ] {
+            assert (try db.query("COPY (SELECT 1 AS i) TO '/out.parquet' ($options)")).is_err()
+        }
+        assert std.sys.Fs.list("/")?.is_empty()
+    }
+}
