@@ -96,3 +96,48 @@ SELECT k, count(*), sum(id) FROM numbers WHERE id >= 1000 GROUP BY k ORDER BY k;
 ```
 
 Both builds returned identical output. The profiler counted 179 allocations in the updated build, down from 203. Buffer copies increased from seven to nine. The vector planner binds a private copy of the expressions so unsupported plans can fall back to the original query. The updated release executable was 2,871,874 bytes.
+
+## Streaming Parquet scans on 30 December 2026 UTC
+
+The [streaming revision](https://github.com/ryanmiville/blood/commit/32a11785a5123c23a3e95f258e3086ed6977a7e9) built a 3,468,386-byte CLI. The DuckDB 2.0.1 executable was 59,709,960 bytes. The two executables have different feature coverage. Both used one execution thread for the queries below on a Mac with 24 GiB of physical RAM. File generation ran separately in DuckDB.
+
+### Input larger than physical memory
+
+The uncompressed Parquet file measured 26,403,278,061 bytes. Both CLIs returned the same five values, including a count of 571,153,848. A second bduck invocation also matched. The table records individual `/usr/bin/time -l` measurements in execution order. The filesystem cache was left in place, other builds ran concurrently, and the processes had different startup costs.
+
+| CLI | Wall time | Peak RSS |
+| --- | ---: | ---: |
+| bduck | 16.21 s | 37.5 MiB |
+| DuckDB | 4.27 s | 85.4 MiB |
+| bduck | 13.69 s | 37.6 MiB |
+
+Generate with `SET threads=2` and `SET memory_limit='512MB'`. Then run the last statement in each CLI with DuckDB set to one thread and the same memory limit.
+
+```sql
+COPY (SELECT i AS a, i*17+3 AS b, -i-1 AS c, i*7+11 AS d
+      FROM range(825000000) t(i)) TO 'large.parquet'
+      (FORMAT PARQUET, COMPRESSION UNCOMPRESSED, ROW_GROUP_SIZE 131072, PARQUET_VERSION V1);
+SELECT count(*), sum(a), sum(b), min(c), max(d)
+FROM read_parquet('large.parquet') WHERE a % 13 < 9;
+```
+
+### Dictionary-encoded text
+
+The second file measured 38,752,833 bytes on disk. Its repeated strings expand to 26,624,000,000 bytes. The query can read validated byte lengths from the dictionary without copying each string. Both engines returned `6500000`, `26624000000`, `0` and `6499999` with the same output checksum. Each entry uses `blood profile --bin` with one warm-up and five measured invocations.
+
+| CLI | Median | Peak RSS | Allocations |
+| --- | ---: | ---: | ---: |
+| [Earlier bduck](https://github.com/ryanmiville/blood/commit/bc5ffebcaaa8a5e0e5a190e23eb40b3b092d1a07) | 2,632.19 ms | 38.3 MiB | 32.67 million |
+| Streaming revision | 93.75 ms | 17.6 MiB | 168,300 |
+| DuckDB | 124.99 ms | 43.1 MiB | Unmeasured |
+
+```sql
+COPY (SELECT i AS id, repeat(chr((65+i%13)::INT),4096) AS note
+      FROM range(6500000) t(i)) TO 'wide.parquet'
+      (FORMAT PARQUET, COMPRESSION SNAPPY, ROW_GROUP_SIZE 2048);
+SELECT count(*), sum(strlen(note)), min(id), max(id) FROM read_parquet('wide.parquet');
+```
+
+### SQL comparisons
+
+The streaming build passed all 132 TPC-H comparisons across the two file layouts and three scale factors above, the 22 forced-spill checks at scale 0.01, all 11 built-in cases and 1,000 seeded comparisons. The [43 ClickBench queries](https://github.com/ClickHouse/ClickBench/blob/37002d73d6697a3d5afd8eb4c341b93103ba1710/duckdb/queries.sql) ran through temporary views on small synthetic fixtures. On the fixture with distinct group counts, 42 outputs matched exactly. Query 18 selected a different subset of groups with `LIMIT` and no `ORDER BY`. Removing the limit and sorting the 48 groups yielded equal results. A fixture with tied ranks matched 39 of 43 outputs exactly. These checks do not measure full-scale ClickBench performance.
