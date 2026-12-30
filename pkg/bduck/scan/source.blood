@@ -333,10 +333,32 @@ priv fn scan_table(
     let catalog: view Database = catalog_database(db, source.catalog)?
     let table = lookup_table(catalog, name)?
     let scan = table_projection(nodes, q, source, name, params)?
+    let single = !scan.rowid && q.sources.len() == 1
+    let lookup = single && source.columns.is_empty() && q.receiver.is_none()
+    if lookup && table.primary is .Some(order) && q.filter is .Some(id) && table.data is .Loaded(batch) {
+        let key: view Column = batch.columns[order.slot]
+        if primary_probe(nodes, id, params, scan, key) is .Some(bound) {
+            let rows = primary_rows(order) { row => compare(key.values[row], bound)? }?
+            let (input, slots) = flat_projection(empty_like(batch), scan.names, scan.all)
+            input.rows = rows.len()
+            for i in 0..slots.len() {
+                for row in rows { input.columns[i].values.push(batch.columns[slots[i]].values[row].clone()) }
+            }
+            return .Input(move input)
+        }
+    }
     // Row identifiers need the original slots. Stored pruning would renumber them.
-    if !scan.rowid && q.sources.len() == 1 && table.data is .Stored { at, len, layout: stored } && stored is .Flat(layout) {
+    if single && table.data is .Stored { at, len, layout: stored } && stored is .Flat(layout) {
         let bytes = catalog.snapshot.view_of()[at..at + len]
         let (fields, input, slots) = stored_projection(layout, scan, source)?
+        if lookup && table.primary is .Some(order) && q.filter is .Some(id) &&
+            primary_probe(nodes, id, params, scan, fields.columns[order.slot]) is .Some(bound) {
+            let slot = slots.index_of(order.slot) ?? fail .Invalid("Missing primary key in projection")
+            let views = flat_views(bytes, layout, slots)?
+            let rows = primary_rows(order) { row => compare_primary(views[slot], input.columns[slot].ty, row, bound)? }?
+            read_flat(mut input, views, 0, rows.len(), .Some(rows.view_of()))?
+            return .Input(move input)
+        }
         let vectors = allow_vectors(q, db.options)
         if vectors && vector_stored(nodes, q, params, bytes, layout, input, slots)? is .Some(result) {
             return .Projected(move result)

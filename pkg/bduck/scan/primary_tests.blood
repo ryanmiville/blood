@@ -1,0 +1,116 @@
+namespace bduck
+
+test "primary equality selects physical positions in loaded and stored tables" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/keys")?
+        let _ = db.query("""
+            CREATE TABLE t(unused INT, id INTEGER PRIMARY KEY, label VARCHAR);
+            INSERT INTO t VALUES (1,7,'seven'), (2,-4,NULL), (3,0,'zero'), (4,5,'five')
+            """)?
+        for stored in [false, true] {
+            if stored { db = Database.open("/keys")? }
+            let .Some(order) = lookup_table(db, "t")?.primary else { fail Error.Invalid("missing key order") }
+            assert order.slot == 1 && order.rows == [1u32,2,3,0]
+            let sql = "SELECT label FROM t a WHERE ? = a.ID"
+            let hit = stored_scan(db, sql, [.Int(5)])?
+            assert hit is .Input(batch) && batch.rows == 1 && batch.columns.len() == 2 &&
+                batch.columns[0].values[0] is .Int(5) && batch.columns[1].values[0] is .Text("five")
+            for n in [-5i64,1,8,4294967296] {
+                assert stored_scan(db, sql, [.Int(n)])? is .Input(empty) && empty.rows == 0
+                assert db.query_params(sql, [.Int(n)])?.rows == 0
+            }
+            assert db.query_params(sql, [.Int(-4)])?.columns[0].values[0] is .Null
+            assert db.query_params(sql, [.Null])?.rows == 0
+            assert db.query("SELECT count(*) FROM t WHERE id=7")?.columns[0].values[0] is .Int(1)
+            assert db.query("SELECT label FROM t WHERE id=7")?.columns[0].values[0] is .Text("seven")
+            assert db.query("SELECT rowid FROM t WHERE id=5")?.columns[0].values[0] is .Int(3)
+            assert db.query("SELECT label FROM t a(id,k) WHERE id=1")?.columns[0].values[0] is .Text("seven")
+            assert (try db.query("SELECT missing FROM t WHERE id=99")) is .Err(.Bind)
+            assert (try db.query("SELECT label FROM t WHERE x.id=99")) is .Err(.Bind)
+        }
+    }
+}
+
+test "physical integer validation orders all signed bits and keeps nullable unique semantics" {
+    provide { std.sys.MemFs } {
+        let writer = Database.open("/keys")?
+        let _ = writer.query("""
+            CREATE TABLE t(k BIGINT PRIMARY KEY, v BIGINT UNIQUE);
+            INSERT INTO t SELECT ((i*13)%257)-128,i FROM range(257) r(i)
+            """)?
+        let _ = writer.query_params("INSERT INTO t VALUES (?,NULL),(?,NULL)", [.Int(std.i64.MAX),.Int(std.i64.MIN)])?
+        assert (try writer.query_params("INSERT INTO t VALUES (?,NULL)", [.Int(std.i64.MIN)])) is .Err(.UniqueViolation)
+        let db = Database.open("/keys")?
+        let .Some(order) = lookup_table(db, "t")?.primary else { fail Error.Invalid("missing key order") }
+        assert order.rows.len() == 259 && order.rows[0] == 258 && order.rows[258] == 257
+        for i in 0..257 {
+            assert (order.rows[i+1].to_u64()*13)%257 == i
+        }
+        for key in [std.i64.MIN, -128, 0, 128, std.i64.MAX] {
+            let out = db.query_params("SELECT k FROM t WHERE k = ?", [.Int(key)])?
+            assert out.rows == 1 && out.columns[0].values[0] is .Int(value) && value == key
+        }
+    }
+}
+
+test "primary equality uses byte order only for uncollated text and binary keys" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/keys")?
+        let _ = db.query("""
+            CREATE TABLE words(k VARCHAR PRIMARY KEY, n INT);
+            INSERT INTO words VALUES ('a',3),('A',1),('é',2),('',4);
+            CREATE TABLE folded(k VARCHAR COLLATE NOCASE PRIMARY KEY, n INT);
+            INSERT INTO folded SELECT * FROM words;
+            CREATE TABLE pairs(k VARCHAR, n INT, PRIMARY KEY(k,n));
+            INSERT INTO pairs VALUES ('a',1),('a',2);
+            CREATE TABLE bytes(k BLOB PRIMARY KEY, n INT)
+            """)?
+        let _ = db.query_params("INSERT INTO bytes VALUES (?,1),(?,2),(?,3)", [.Blob([255,0]),.Blob([]),.Blob([255])])?
+        for stored in [false, true] {
+            if stored { db = Database.open("/keys")? }
+            assert lookup_table(db, "folded")?.primary.is_none() && lookup_table(db, "pairs")?.primary.is_none()
+            assert db.query("FROM pairs WHERE k='a'")?.rows == 2
+            assert db.query("FROM folded WHERE k='a'")?.rows == 2
+            assert db.query("FROM words WHERE k='A' COLLATE NOCASE")?.rows == 2
+            assert db.query("FROM words WHERE k=(SELECT 'A' COLLATE NOCASE)")?.rows == 2
+            assert db.query("FROM words WHERE k='a' OR k='A'")?.rows == 2
+            assert db.query("SELECT n FROM words WHERE k='A'")?.columns[0].values[0] is .Int(1)
+            assert db.query("SELECT n FROM words WHERE 'é'=k")?.columns[0].values[0] is .Int(2)
+            assert db.query("SELECT n FROM words WHERE k=''")?.columns[0].values[0] is .Int(4)
+            assert db.query_params("SELECT n FROM bytes WHERE k=?", [.Blob([255,0])])?.columns[0].values[0] is .Int(1)
+            assert db.query_params("SELECT n FROM bytes WHERE k=?", [.Blob([])])?.columns[0].values[0] is .Int(2)
+            assert (try db.query("SELECT n FROM words WHERE k=99")) is .Err(.Invalid)
+        }
+    }
+}
+
+test "primary order follows replacements, rollback, merged commits, refresh and checkpoint" {
+    provide { std.sys.MemFs } {
+        let writer = Database.open("/keys")?
+        let _ = writer.query("CREATE TABLE t(k INT PRIMARY KEY, v INT); INSERT INTO t VALUES (8,1),(1,2),(3,3)")?
+        let reader = Database.open("/keys")?
+        let _ = writer.query("BEGIN; UPDATE t SET k=9 WHERE k=1; DELETE FROM t WHERE k=8")?
+        assert writer.query("SELECT v FROM t WHERE k=9")?.columns[0].values[0] is .Int(2)
+        assert writer.query("FROM t WHERE k=8")?.rows == 0
+        assert (try writer.query("INSERT INTO t VALUES (9,99)")) is .Err(.UniqueViolation)
+        assert writer.query("SELECT v FROM t WHERE k=9")?.columns[0].values[0] is .Int(2)
+        let _ = writer.query("ROLLBACK")?
+        assert writer.query("FROM t WHERE k=9")?.rows == 0
+        assert writer.query("SELECT v FROM t WHERE k=8")?.columns[0].values[0] is .Int(1)
+        let _ = writer.query("BEGIN; DELETE FROM t WHERE k=1; INSERT INTO t VALUES (0,4)")?
+        let _ = reader.query("CREATE TABLE other(i INT)")?
+        writer.commit()?
+        assert writer.query("SELECT v FROM t WHERE k=0")?.columns[0].values[0] is .Int(4)
+        assert reader.query("FROM t WHERE k=0")?.rows == 0
+        reader.refresh()?
+        assert reader.query("FROM t WHERE k=1")?.rows == 0
+        assert reader.query("SELECT v FROM t WHERE k=0")?.columns[0].values[0] is .Int(4)
+        let _ = writer.query("UPDATE t SET k=5 WHERE k=8")?
+        reader.refresh()?
+        assert reader.query("SELECT v FROM t WHERE k=5")?.columns[0].values[0] is .Int(1)
+        reader.checkpoint()?
+        let opened = Database.open("/keys")?
+        assert opened.query("FROM t WHERE k=8")?.rows == 0
+        assert opened.query("SELECT v FROM t WHERE k=5")?.columns[0].values[0] is .Int(1)
+    }
+}

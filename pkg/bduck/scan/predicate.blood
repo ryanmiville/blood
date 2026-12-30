@@ -1,5 +1,48 @@
 namespace bduck
 
+// The index uses physical key order. A direct equality on the same cell
+// type cannot coerce several stored keys to one SQL value. Keep the full
+// predicate for binding and evaluation, including on an empty result.
+priv fn primary_probe(nodes: [Expr], id: u64, params: [Value], scan: Scan, column: Column)
+    -> Option<view Value> from { nodes, params } {
+    let expr: view Expr = nodes[id]
+    if expr.kind != .Binary || expr.name != "=" { return .None }
+    let side: u64 = if nodes[expr.args[0]].kind == .Column { 0 } else { 1 }
+    let key: view Expr = nodes[expr.args[side]]
+    let other: view Expr = nodes[expr.args[1 - side]]
+    if key.kind != .Column || !key.args.is_empty() || !(other.kind is .Literal | .Param) ||
+        !std.text.eq_ignore_ascii_case(key.name, column.name) ||
+        (!key.qualifier.is_empty() && !std.text.eq_ignore_ascii_case(key.qualifier, scan.qualifier)) { return .None }
+    let bound: view Value = if other.kind == .Param {
+        params[parameter_index(other, params) ?? return .None]
+    } else { other.value }
+    if (bound is .Int && integer_cell(column.ty)) || (bound is .Text && column.ty == .Text) ||
+        (bound is .Blob && column.ty == .Blob) { return .Some(bound) }
+    .None
+}
+
+priv fn primary_rows(order: PrimaryOrder, probe: (u64) -> Ordering fails E) -> Vec<u64> fails E {
+    let i = order.rows.view_of().binary_search_by({ row => probe(row.to_u64())? }) catch {
+        NotFound => return [],
+        _ => ?,
+    }
+    [order.rows[i].to_u64()]
+}
+
+priv fn compare_primary(data: FlatView, ty: Type, row: u64, bound: Value) -> Ordering fails { Error } {
+    match data {
+        .Primitive(values, _) => return compare(arrow_integer(ty, values, row)?, bound)?,
+        .Binary(values) => {
+            if bound is .Text(text) { return std.bytes.cmp(values.bytes_at(row), text) }
+            if bound is .Blob(bytes) { return std.bytes.cmp(values.bytes_at(row), bytes) }
+        },
+        .Dictionary { data: keys, words } =>
+            if bound is .Text(text) { return words[keys.key_index(row)].cmp(text) },
+        _ => (),
+    }
+    fail .Invalid("Unexpected primary key representation")
+}
+
 // An unfiltered scan needs no row index. Once a predicate rejects a row,
 // retain the surviving physical offsets in source order for all columns.
 priv struct StoredSelection {

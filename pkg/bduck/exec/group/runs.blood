@@ -99,6 +99,18 @@ priv fn sort_group_run(order: [u64], prefix: Option<u64>, input: Batch, mode: Ke
     let ids: Vec<u32> = Vec.with_capacity(input.rows)
     for i in 0..input.rows { ids.push(i.to_u32()) }
     let .Some(slot) = prefix else {
+        // Single integer keys on open and replacement can use the stable
+        // scalar sort. Nullable UNIQUE keys still need NULLS LAST.
+        if mode == .Physical && order.len() == 1 && terms.is_empty() {
+            let keys = input.columns[order[0]].values.view_of()
+            if keys.all({ key => key is .Int }) {
+                ids.sort_by_key { row =>
+                    let .Int(n) = keys[row.to_u64()] else { fail Error.Invalid("Expected integer key") }
+                    n
+                }?
+                return ids
+            }
+        }
         ids.sort_by({ a, b => compare_group_rows(order, input, a.to_u64(), input, b.to_u64(), mode, terms)? })?
         return ids
     }

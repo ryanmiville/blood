@@ -15,6 +15,14 @@ priv struct Constraint {
     priv slots: Vec<u64>,
 }
 
+// Keep only the permutation produced by validation. Each materialized
+// key already costs a Value, bounding this additional u32 per table row.
+// Physical uniqueness does not imply SQL uniqueness under NOCASE.
+priv struct PrimaryOrder {
+    priv slot: u64,
+    priv rows: Vec<u32>,
+}
+
 priv fn set_column_flags(mut flags: ColumnFlags, kind: Constraint.Kind) {
     if kind == .NotNull || kind == .PrimaryKey { flags.not_null = true }
     if kind == .PrimaryKey { flags.primary = true }
@@ -23,8 +31,9 @@ priv fn set_column_flags(mut flags: ColumnFlags, kind: Constraint.Kind) {
 
 // Check the complete candidate before publishing it. This also checks
 // changes within a multi-row statement and permits swaps of two keys.
-priv fn check_constraints(batch: Batch, constraints: [Constraint]) fails { Error } {
+priv fn check_constraints(batch: Batch, constraints: [Constraint]) -> Option<PrimaryOrder> fails { Error } {
     let primary = false
+    let order: Option<PrimaryOrder> = .None
     let defaults: Set<u64> = Set.new()
     for rule in constraints {
         if rule.kind is .Check(sql) {
@@ -59,18 +68,27 @@ priv fn check_constraints(batch: Batch, constraints: [Constraint]) fails { Error
             }
         }
         if !(rule.kind is .PrimaryKey | .Unique) || batch.rows < 2 { continue }
-        visit_duplicate_keys(batch, rule.slots, .Physical) { _ =>
+        let rows = visit_duplicate_keys(batch, rule.slots, .Physical) { _ =>
             let names: Vec<str> = []
             for slot in rule.slots { names.push(batch.columns[slot].name.clone()) }
             let kind = if rule.kind == .Unique { "UNIQUE" } else { "PRIMARY KEY" }
             fail Error.UniqueViolation("Duplicate key violates $kind (${std.text.join(names, ", ")})")
         }?
+        if rule.kind == .PrimaryKey && rule.slots.len() == 1 {
+            let slot = rule.slots[0]
+            let ty = batch.columns[slot].ty
+            if integer_cell(ty) || ty is .Text | .Blob {
+                order = .Some(PrimaryOrder { slot, rows: move rows })
+            }
+        }
     }
+    order
 }
 
 // Stable SQL order keeps stored rows ahead of candidates and preserves
 // source order within a key. A nullable tuple requires every part present.
-priv fn visit_duplicate_keys(batch: Batch, slots: [u64], mode: KeyOrder, visit: ([u32]) -> () fails E) fails { Error, E } {
+priv fn visit_duplicate_keys(batch: Batch, slots: [u64], mode: KeyOrder, visit: ([u32]) -> () fails E)
+    -> Vec<u32> fails { Error, E } {
     let rows = sort_group_run(slots, .None, batch, mode)?
     let start: u64 = 0
     while start < rows.len() {
@@ -87,6 +105,7 @@ priv fn visit_duplicate_keys(batch: Batch, slots: [u64], mode: KeyOrder, visit: 
         }
         start = end
     }
+    rows
 }
 
 priv fn parse_table_columns(mut p: Parser, mut table: Batch) -> Vec<Constraint> fails { Error } {
