@@ -144,6 +144,30 @@ test "searched CASE has an implicit null and distinguishes cast modes" {
     assert p.nodes[root.args[2]].value is .Null
 }
 
+test "TRY_CAST remains a table and column name outside calls" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let result = db.query("""
+            CREATE TABLE try_cast(try_cast INTEGER);
+            INSERT INTO try_cast VALUES (3);
+            SELECT try_cast, try_cast.try_cast, try_cast.*,
+                   TRY_CAST(try_cast AS BIGINT), TRY_CAST(TRY_CAST(try_cast AS INTEGER) AS INTEGER)
+            FROM try_cast WHERE try_cast > 2 ORDER BY try_cast
+            """)?
+        assert result.rows == 1
+        assert result.columns.len() == 5
+        for col in result.columns { assert col.values[0] is .Int(3) }
+        assert result.columns[3].ty == .Int
+        assert result.columns[4].ty == .Integer
+        assert db.query("SELECT TRY_CAST('bad' AS INTEGER)")?.columns[0].values[0] is .Null
+        assert (try db.query("SELECT CAST('bad' AS INTEGER)")) is .Err(.Invalid)
+    }
+    let bare = parsed_expr("try_cast")?
+    assert bare.nodes[0].kind == .Column
+    assert (try parsed_expr("cast")) is .Err(.Syntax)
+    assert (try parsed_expr("try_cast(3 as)")) is .Err(.Syntax)
+}
+
 test "windows record partitions and null order per key" {
     let p = parsed_expr("sum(distinct cost) over (partition by shop, day order by price desc nulls first, id asc)")?
     let root = p.nodes[p.nodes.len() - 1]
