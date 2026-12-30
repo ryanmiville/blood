@@ -161,6 +161,15 @@ priv fn optimized_joins(db: Database, mut nodes: Vec<Expr>, mut q: Query, move i
             let sources: Set<u64> = Set.new()
             for ref in term.columns { let _ = sources.insert(slots[ref.slot].input) }
             if sources.len() > 1 {
+                // A multi-input OR can hide a join between just two of its
+                // sources. Schedule that equality as soon as both are ready.
+                // The complete disjunction below still checks every match.
+                for pair in required_equalities(nodes, id, schema)? {
+                    if slots[pair.key.left].input == slots[pair.key.right].input { continue }
+                    let edge = Join.Predicate { id: pair.id, equi: true }
+                    collect_references(nodes, pair.id, mut edge.columns)
+                    terms.push(move edge)
+                }
                 for i in sources.items_view() {
                     let .Some(filter) = input_filter(mut nodes, id, i, slots, schema) else { continue }
                     let local = Join.Predicate { id: filter, equi: false }

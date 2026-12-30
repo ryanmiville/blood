@@ -130,3 +130,75 @@ test "pushed equalities preserve NULLs and guarded type conversions" {
         assert result.columns[1].values[1] is .Null
     }
 }
+
+test "common WHERE keys connect three large inputs before applying a disjunction" {
+    provide { std.sys.MemFs } {
+        let a = optimizer_input("a", 5000)
+        let b = optimizer_input("b", 5000)
+        let c = optimizer_input("c", 5000)
+        b.columns[0].ty = .SmallInt
+        assert (try join_batches([], Source { join: .Cross }, a, b, [])) is .Err(.Limit)
+        let sql = """
+            (a.id=b.id AND a.id=c.id AND a.id<3 AND c.id>0)
+            OR (b.id=a.id AND c.id=a.id AND b.id>=4998)
+            OR (a.id=c.id AND b.id=a.id AND a.id>40 AND b.id<42)
+            """
+        let rows = filtered_joins(sql, [move a, move b, move c], [])?
+        let expected: Vec<i64> = [1,2,41,4998,4999]
+        assert rows.rows == expected.len()
+        for col in rows.columns {
+            for i in 0..rows.rows { assert col.values[i] is .Int(n) && n == expected[i] }
+        }
+    }
+}
+
+test "WHERE disjunctions preserve null-safe equality and ordinary equality independently" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let from = """
+            FROM (VALUES (1),(NULL)) a(x), (VALUES (1),(NULL),(NULL)) b(y), (VALUES (2),(3)) c(z)
+            """
+        let nullable = db.query("""
+            SELECT x,y,z $from
+            WHERE (x IS NOT DISTINCT FROM y AND z<3) OR (y IS NOT DISTINCT FROM x AND z>2 AND x>0)
+            ORDER BY x NULLS LAST,z
+            """)?
+        assert nullable.rows == 4
+        for i in 2..4 {
+            assert nullable.columns[0].values[i] is .Null && nullable.columns[1].values[i] is .Null
+            assert nullable.columns[2].values[i] is .Int(2)
+        }
+        let mixed = db.query("""
+            SELECT x,y,z $from
+            WHERE (x=y AND z<3) OR (y IS NOT DISTINCT FROM x AND z>2)
+            ORDER BY x NULLS LAST,z
+            """)?
+        assert mixed.rows == 4
+        assert mixed.columns[0].values[3] is .Null && mixed.columns[2].values[3] is .Int(3)
+        let ordinary = db.query("SELECT x,y,z $from WHERE (x=y AND z<3) OR (y=x AND z>2)")?
+        assert ordinary.rows == 2
+    }
+}
+
+test "one branch without a key or with another column preserves unequal pairs" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let from = "FROM (VALUES (1,2)) a(x,w), (VALUES (2),(3)) b(y), (VALUES (9)) c(z)"
+        let missing = db.query("SELECT y $from WHERE (x=y AND z>0) OR z<0 OR (w<y AND z>5)")?
+        assert missing.rows == 1 && missing.columns[0].values[0] is .Int(3)
+        let different = db.query("SELECT y $from WHERE (x=y AND z>0) OR (w=y AND z>5)")?
+        assert different.rows == 1 && different.columns[0].values[0] is .Int(2)
+        let nested = db.query("SELECT y $from WHERE ((x=y OR y=w) AND z>5) OR (x=y AND z<0)")?
+        assert nested.rows == 1 && nested.columns[0].values[0] is .Int(2)
+    }
+}
+
+test "common WHERE keys never force a guarded conversion on a separate input" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let from = "FROM (VALUES (1)) a(i), (VALUES ('invalid')) b(s), (VALUES (0)) c(flag)"
+        let guarded = db.query("SELECT * $from WHERE (flag>0 AND i=s) OR (flag<0 AND s=i)")?
+        assert guarded.rows == 0
+        assert (try db.query("SELECT * $from WHERE (flag>=0 AND i=s) OR (flag<0 AND s=i)")) is .Err(.Invalid)
+    }
+}

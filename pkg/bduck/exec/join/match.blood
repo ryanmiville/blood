@@ -28,48 +28,63 @@ priv fn equates_columns(nodes: [Expr], id: u64) -> bool {
         && nodes[expr.args[0]].kind is .Column && nodes[expr.args[1]].kind is .Column
 }
 
+// Keep one expression for rebinding by the join planner. The key uses
+// absolute schema slots so reversed comparisons identify the same pair.
+priv struct Join.Equality {
+    priv id: u64,
+    priv key: JoinKey,
+}
+
 /// Every true conjunction implies both children's keys. For a disjunction
 /// only the intersection is necessary, including under SQL's NULL semantics.
-priv fn required_keys(nodes: [Expr], id: u64, schema: Batch, width: u64) -> Vec<JoinKey> fails { Error } {
+priv fn required_equalities(nodes: [Expr], id: u64, schema: Batch, guarded: bool = false) -> Vec<Join.Equality> fails { Error } {
     let expr: view Expr = nodes[id]
     if equates_columns(nodes, id) {
         let i = resolve_column(schema, nodes[expr.args[0]])?
         let j = resolve_column(schema, nodes[expr.args[1]])?
-        if (i < width) == (j < width) { return [] }
-        return [JoinKey {
+        let a = schema.columns[i].ty
+        let b = schema.columns[j].ty
+        // A branch guard can suppress a failing cast. Only factor keys
+        // with matching types or the shared Value.Int representation.
+        if guarded && a != b && !(integer_cell(a) && integer_cell(b)) { return [] }
+        let key = JoinKey {
             left: std.num.min(i, j),
-            right: std.num.max(i, j) - width,
-            ty: comparison_type(schema.columns[i].ty, schema.columns[j].ty),
+            right: std.num.max(i, j),
+            ty: comparison_type(a, b),
             null_safe: expr.name == "is not distinct from",
-        }]
+        }
+        return [Join.Equality { id, key: move key }]
     }
     if expr.kind != .Binary || (expr.name != "and" && expr.name != "or") { return [] }
-    let a = required_keys(nodes, expr.args[0], schema, width)?
+    let branch = guarded || expr.name == "or"
+    let a = required_equalities(nodes, expr.args[0], schema, branch)?
     if expr.name == "or" && a.is_empty() { return [] }
-    let b = required_keys(nodes, expr.args[1], schema, width)?
+    let b = required_equalities(nodes, expr.args[1], schema, branch)?
     if expr.name == "or" {
-        a.retain { part => b.contains(part) }
+        a.retain { part => b.any({ other => other.key == part.key }) }
     } else {
-        for part in b {
-            if !a.contains(part) { a.push(part.clone()) }
+        for part in move b {
+            if !a.any({ other => other.key == part.key }) { a.push(move part) }
         }
     }
     a
 }
 
+priv fn required_keys(nodes: [Expr], id: u64, schema: Batch, width: u64) -> Vec<JoinKey> fails { Error } {
+    let keys: Vec<JoinKey> = []
+    for pair in move required_equalities(nodes, id, schema)? {
+        if pair.key.left >= width || pair.key.right < width { continue }
+        pair.key.right -= width
+        keys.push(move pair.key)
+    }
+    keys
+}
+
 priv fn split_condition(nodes: [Expr], id: u64, schema: Batch, width: u64, mut condition: Join.Condition) fails { Error } {
     let keys = required_keys(nodes, id, schema, width)?
     let direct = !keys.is_empty() && equates_columns(nodes, id)
-    for part in keys {
-        // Branch guards may prevent a fallible text conversion or decimal rescaling.
-        if !direct {
-            let a = schema.columns[part.left].ty
-            let b = schema.columns[width + part.right].ty
-            if a != b && (text_type(a) || text_type(b) || part.ty is .Decimal) { continue }
-            // A signed comparison can narrow UHUGEINT, even to SMALLINT.
-            if (a == .UHugeInt || b == .UHugeInt) && (signed_integer(part.ty) || part.ty == .HugeInt) { continue }
-        }
-        if !condition.keys.contains(part) { condition.keys.push(part.clone()) }
+    for part in move keys {
+        if !condition.keys.contains(part) { condition.keys.push(move part) }
     }
     if !direct { condition.residual.push(id) }
 }
