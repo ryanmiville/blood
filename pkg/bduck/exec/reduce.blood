@@ -134,6 +134,15 @@ priv fn charge_distinct(mut remaining: u64, bytes: u64) fails { Error } {
     remaining -= bytes
 }
 
+// Local scans and partition merges debit only new members of each set.
+priv fn remember_integer(mut seen: std.Set<i64>, value: i64, mut remaining: u64) fails { Error } {
+    if seen.insert(value) { charge_distinct(mut remaining, std.mem.size_of<i64>())? }
+}
+
+priv fn remember_text(mut seen: std.Set<str>, value: str, mut remaining: u64) fails { Error } {
+    if seen.insert_str_view(value) { charge_distinct(mut remaining, distinct_string_bytes(value))? }
+}
+
 // Charge new keys once, including both the encoded lookup key and the
 // projected values. Reserve space for the result alongside live states.
 priv fn group_state_bytes(scan: GroupedScan, keys: u64) -> u64 {
@@ -211,13 +220,9 @@ priv fn consume_groups(
                         let n = if value is .Int(i) { i }
                             else if value is .UInt(u) { u.to_i64() }
                             else { fail .Invalid("Unexpected DISTINCT column type") }
-                        if reduction.integers[group].insert(n) {
-                            charge_distinct(mut scan.remaining, std.mem.size_of<i64>())?
-                        }
+                        remember_integer(mut reduction.integers[group], n, mut scan.remaining)?
                     } else if reduction.storage is .DistinctText && value is .Text(s) {
-                        if reduction.strings[group].insert_str_view(s) {
-                            charge_distinct(mut scan.remaining, distinct_string_bytes(s))?
-                        }
+                        remember_text(mut reduction.strings[group], s, mut scan.remaining)?
                     } else { fail .Invalid("Unexpected DISTINCT column type") }
                 },
                 .Count | .Integer => {

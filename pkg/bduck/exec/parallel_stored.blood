@@ -6,14 +6,16 @@ namespace bduck
 priv fn check_parallel_reductions(scan: GroupedScan, plan: GroupPlan) fails { Error } {
     for state in scan.ordinary {
         match state.storage {
-            .Count | .Extremum => (),
+            .Count | .Extremum | .DistinctInt | .DistinctText => (),
             .Integer if bounded_integer_sum(plan.aggregates[state.output].source) => (),
             _ => fail .Unsupported("Aggregate does not support parallel native scans"),
         }
     }
 }
 
-priv fn merge_group_reduction(mut target: GroupReduction, part: GroupReduction, ids: [u64], agg: Aggregate) fails { Error } {
+priv fn merge_group_reduction(
+    mut target: GroupReduction, part: GroupReduction, ids: [u64], agg: Aggregate, mut remaining: u64,
+) fails { Error } {
     for i in 0..ids.len() {
         let id = ids[i]
         match part.storage {
@@ -26,6 +28,16 @@ priv fn merge_group_reduction(mut target: GroupReduction, part: GroupReduction, 
                 if value is .Null { continue }
                 if target.extrema[id] is .Null || replaces_extremum(agg.kind, value, target.extrema[id], agg.source)? {
                     target.extrema[id] = value.to_owned()
+                }
+            },
+            .DistinctInt => {
+                for value in part.integers[i].items_view() {
+                    remember_integer(mut target.integers[id], value, mut remaining)?
+                }
+            },
+            .DistinctText => {
+                for value in part.strings[i].items_view() {
+                    remember_text(mut target.strings[id], value, mut remaining)?
                 }
             },
             _ => fail .Unsupported("Cannot merge this aggregate"),
@@ -70,7 +82,7 @@ priv fn merge_grouped_scan(mut scan: GroupedScan, part: GroupedScan, plan: Group
     }
     for i in 0..part.ordinary.len() {
         let output = part.ordinary[i].output
-        merge_group_reduction(mut scan.ordinary[i], part.ordinary[i], ids, plan.aggregates[output])?
+        merge_group_reduction(mut scan.ordinary[i], part.ordinary[i], ids, plan.aggregates[output], mut scan.remaining)?
     }
 }
 
@@ -152,7 +164,7 @@ priv fn parallel_stored(db: Database, nodes: [Expr], q: Query, params: [Value], 
     }
     let selection = if stored is .Flat { stored_selection(nodes, q, params, fields, bytes, layout)? }
         else { StoredSelection {} }
-    let .Some(reduction) = prepare_reduction(nodes, q, params, input, false)? else {
+    let .Some(reduction) = prepare_reduction(nodes, q, params, input)? else {
         fail .Unsupported("Expected a native GROUP BY or aggregate")
     }
     let scan = group_scan(reduction.bound, reduction.plan, input, params)?

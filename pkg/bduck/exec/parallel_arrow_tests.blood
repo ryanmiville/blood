@@ -17,6 +17,8 @@ test "serial and parallel Arrow reductions preserve nullable integer widths, can
             """)?
         for (select, suffix) in [
             ("count(*),count(k),sum(x),min(x),max(x),sum(u),avg(v)", ""),
+            ("count(DISTINCT v),count(DISTINCT k),count(DISTINCT u)", ""),
+            ("k,count(DISTINCT v) FILTER (x>0),count(*)", "GROUP BY k"),
             ("k,sum(v),count(v),avg(v),min(u),max(u)", "GROUP BY k"),
             ("k,count(*),sum(v)", "WHERE v>0 GROUP BY k ORDER BY sum(x), k LIMIT 4 OFFSET 1"),
             ("sum(v),sum(v+1),min(k),count(*)", "WHERE k IS NULL"),
@@ -37,7 +39,7 @@ test "serial and parallel Arrow reductions preserve nullable integer widths, can
         let bad = "SELECT sum(x+1) FROM '$path'"
         assert (try db.query(bad)) is .Err(.Invalid)
         assert (try db.query_parallel(bad, [], 4)) is .Err(.Invalid)
-        for expr in ["k", "count(DISTINCT v)", "first(x)", "sum(x::DOUBLE)"] {
+        for expr in ["k", "count(DISTINCT v+1)", "first(x)", "sum(x::DOUBLE)"] {
             let query = "SELECT $expr FROM '$path'"
             let _ = db.query(query)?
             assert (try db.query_parallel(query, [], 3)) is .Err(.Unsupported)
@@ -157,6 +159,8 @@ test "parallel Arrow and Parquet reductions retain string keys and decimal total
             """)?
         for (select, suffix) in [
             ("city,bucket,sum(cost),avg(cost),min(cost),count(*)", "GROUP BY city,bucket"),
+            ("bucket,count(DISTINCT city),count(*)", "GROUP BY bucket HAVING count(DISTINCT city)>0"),
+            ("city,count(DISTINCT bucket),sum(cost)", "GROUP BY city ORDER BY city"),
             ("city,sum(cost),count(cost)", "GROUP BY city HAVING sum(cost)>0 ORDER BY avg(cost) LIMIT 2"),
             ("count(*),sum(cost),max(bucket)", "WHERE city IS NULL"),
         ] {
