@@ -16,7 +16,8 @@ provide { sql.duckdb.Memory } {
 
 ## Statements and transactions
 
-- Bind `NULL`, boolean, signed 64-bit integer, double, and UTF-8 text values through `sql"…"`, `?`, `?1` or `$1`. Blob and extension values fail with `sql.Error.Usage`. Reusable `sql.Stmt` handles bind fresh values on each call. The engine parses each execution and keeps no plan cache.
+- Bind `NULL`, boolean, signed 64-bit integer, `sql.duckdb.HugeInt`, double and UTF-8 text values through `sql"…"`, `?`, `?1` or `$1`. Blob and unrecognized extension values fail with `sql.Error.Usage`. Reusable `sql.Stmt` handles bind fresh values on each call. The engine parses each execution and keeps no plan cache.
+- For sums that can exceed 64 bits, use `.scalar<sql.duckdb.HugeInt>()` or a field of that type in a derived row. Its `value` field holds a signed [uint.I128](../../uint/README.md). Results that fit in `i64` also decode as `i64`. Wider values use a DuckDB-specific binary `sql.Val.Ext` cell and fail to decode as `i64`.
 - Decimal results use text to preserve the exact value and scale. Use `bduck.Batch` for access to typed decimal columns.
 - A batch runs in order under one connection lock. Earlier writes survive a later failure in autocommit mode. Use `sql.tx_write` and `batch.run_in(tx)` to roll them back together.
 - One transaction can be active at a time. Use `tx` methods or `sql.InTx(tx.id())` inside it. Unrelated autocommit calls fail with `Busy`. Retired transaction IDs fail with `Transaction`. Leaving the layer discards uncommitted changes.

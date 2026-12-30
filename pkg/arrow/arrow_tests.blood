@@ -1395,6 +1395,27 @@ test "PrimitiveView.to_owned, finish_as, and null-part constructors validate wid
     assert copied.byte(0) == 0x0f
 }
 
+test "fixed-size binary layouts check the supplied buffers and preserve slot boundaries" {
+    let schema = Schema.new([Field.new("key", .FixedSizeBinary { byte_width: 2 }, true)])
+    let layout = BatchLayout.from_parts(schema.clone(), [make_span(1, 1, 1, 6, 0, 0)], 3)?
+    let data: [u8; 7] = [5, 1, 2, 3, 4, 5, 6]
+    let values = layout.fixed_size_binary_view(data, 0)?
+    assert values.len() == 3
+    assert values.byte_width() == 2
+    assert values.nulls().is_valid(0)
+    assert !values.nulls().is_valid(1)
+    assert values.bytes_at(2) == data[5..7]
+    assert (try layout.fixed_size_binary_view(data, 1)) is .Err(.OutOfBounds)
+    assert (try layout.fixed_size_binary_view(data[0..6], 0)) is .Err(.InvalidBuffer)
+    let short = BatchLayout.from_parts(schema.clone(), [make_span(1, 1, 1, 5, 0, 0)], 3)?
+    assert (try short.fixed_size_binary_view(data, 0)) is .Err(.InvalidBuffer)
+    let bad_count = BatchLayout.from_parts(move schema, [make_span(1, 0, 1, 6, 0, 0)], 3)?
+    assert (try bad_count.fixed_size_binary_view(data, 0)) is .Err(.InvalidBuffer)
+    let other = Schema.new([Field.new("i", .Int16, true)])
+    let ints = BatchLayout.from_parts(move other, [make_span(1, 1, 1, 6, 0, 0)], 3)?
+    assert (try ints.fixed_size_binary_view(data, 0)) is .Err(.TypeMismatch)
+}
+
 test "BatchLayout.from_parts, RecordBatch constructors, and column views reject invalid inputs" {
     let req_sch = Schema.new([Field.new("a", .Int32, false)])
     let opt_sch = Schema.new([Field.new("a", .Int32, true)])

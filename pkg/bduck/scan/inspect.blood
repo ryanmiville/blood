@@ -17,7 +17,8 @@ priv fn inspect_arrow(bytes: [u8]) -> (arrow.BatchLayout, u64) fails { Error } {
     let remaining = check_batch_size(layout.num_rows(), layout.num_columns())?
     for i in 0..layout.num_columns() {
         match layout.schema().fields[i].data_type {
-            .Null | .Boolean | .Int64 | .Float64 | .Utf8 => (),
+            // arrow_columns verified the HUGEINT extension and slot width.
+            .Null | .Boolean | .Int64 | .Float64 | .Utf8 | .FixedSizeBinary => (),
             .Decimal128 { precision, scale } => {
                 let values = layout.primitive_view(bytes, i) catch { e => fail arrow_error(e) }
                 let bound = decimal_limit(precision, scale.to_u8())?
@@ -45,7 +46,7 @@ priv fn load_stored(bytes: [u8], layout: arrow.BatchLayout, names: [str], select
     for i in 0..layout.num_columns() {
         let field: view arrow.Field = layout.schema().fields[i]
         if !names.is_empty() && !selected.contains(std.text.ascii_lower_str(field.name)) { continue }
-        let (ty, precision) = arrow_type(field.data_type)?
+        let (ty, precision) = arrow_field_type(field)?
         let values: Vec<Value> = Vec.with_capacity(out.rows)
         match ty {
             .Null => for _ in 0..out.rows { values.push(.Null) },
@@ -63,6 +64,13 @@ priv fn load_stored(bytes: [u8], layout: arrow.BatchLayout, names: [str], select
                     if !text.is_valid(row) { values.push(.Null); continue }
                     let s = std.text.from_utf8_slice(text.bytes_at(row)) catch { e => fail .Invalid("Invalid stored UTF-8") }
                     values.push(.Text(move s))
+                }
+            },
+            .HugeInt => {
+                let data = layout.fixed_size_binary_view(bytes, i) catch { e => fail arrow_error(e) }
+                for pos in 0..out.rows {
+                    let row = if selection is .Some(rows) { rows[pos] } else { pos }
+                    values.push(if data.nulls().is_valid(row) { arrow_hugeint(data.bytes_at(row))? } else { Value.Null })
                 }
             },
             .Int | .Real | .Decimal => {

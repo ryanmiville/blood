@@ -43,6 +43,7 @@ COPY (SELECT * FROM orders ORDER BY id) TO 'orders.arrow' (FORMAT ARROW);
 * [Parquet](../parquet/README.md) supports selected flat columns, projection and row-group filtering using statistics. The engine reads the footer and requests the column chunks it needs. A count from metadata can succeed without inspecting data pages.
 * Use `db.query_params("CREATE TEMP VIEW sales AS SELECT * FROM read_parquet(?)", [.Text(path)])?` to name a local file for this session. Queries reopen it through the caller's filesystem. Keep the file stable during reads. If its identity or metadata changes, use `DROP VIEW sales` and create the view again. Create and drop views outside transactions. Checkpoints and exports of the database omit them.
 * `read_arrow` accepts Arrow IPC files and streams. Use `Database.register` for an Arrow record batch or `register_ipc` for bytes. Both replace the named table. `Batch.to_arrow` returns a record batch.
+* Arrow and native storage preserve `HUGEINT` in the `bduck.hugeint` extension, a 16-byte fixed-size binary field in little-endian two's complement. Readers without the extension see binary data. Parquet export follows DuckDB 2.0.1 and writes these integers as `DOUBLE`, which can lose precision. Use Arrow, a DuckDB checkpoint or an explicit cast to `VARCHAR` to preserve every digit.
 * `COPY TO` creates a new CSV, Parquet, Arrow or DuckDB file. It refuses to overwrite an existing path. A database rollback does not undo an exported file.
 * [Delta Lake](scan/delta.md) and [Iceberg](scan/iceberg.md) scans read supported local, unpartitioned Parquet snapshots. Keep directories stable during a scan.
 * [bduck.remote](remote/README.md) uses a caller-provided HTTP client for ranged reads from a trusted URL. It supports presigned URLs. SQL itself has no network provider.
@@ -81,7 +82,7 @@ COPY (SELECT id, amount FROM orders WHERE amount > 0)
 EXPORT DATABASE 'snapshot.duckdb' (FORMAT DUCKDB);
 ```
 
-`encode_duckdb(batch, table)` and `db.encode_duckdb()` produce the corresponding bytes in memory. Identical snapshots share a deterministic database ID. The writer supports BOOLEAN, BIGINT, DOUBLE, VARCHAR and fixed decimals with explicit precision through 18. Untyped NULL columns become nullable VARCHAR. Identifiers may be up to 4,096 bytes and text values up to 4,095 bytes. Each table is limited to 256 columns. The snapshot shares one 256 KiB metadata block and a 256 MiB file limit.
+`encode_duckdb(batch, table)` and `db.encode_duckdb()` produce the corresponding bytes in memory. Identical snapshots share a deterministic database ID. The writer supports BOOLEAN, BIGINT, HUGEINT, DOUBLE, VARCHAR and fixed decimals with explicit precision through 18. Untyped NULL columns become nullable VARCHAR. Identifiers may be up to 4,096 bytes and text values up to 4,095 bytes. Each table is limited to 256 columns. The snapshot shares one 256 KiB metadata block and a 256 MiB file limit.
 
 ## Execution limits
 
@@ -91,7 +92,9 @@ Later select items and `WHERE` can reference earlier select aliases. Input colum
 
 `EXPLAIN` shows the logical plan. Correlated aggregates require equality keys. Correlated queries with explicit grouping, ordering, limits, set operations or windows have restrictions. SQL coverage, type coercion and error behavior differ from upstream.
 
-SQL integers use signed 64-bit storage. Integer `avg` accumulates a signed 128-bit total across batches and workers before converting to double. Integer `sum` can still overflow at 64 bits. Fixed-point values have a 96-bit mantissa and scale up to 28. SQL declarations support precision up to 28. Imported wider decimal metadata and widened sum metadata do not increase arithmetic capacity. Overflow can therefore occur earlier than in upstream DuckDB.
+`BIGINT` and `INTEGER` both use signed 64-bit storage. `HUGEINT` and `INT128` use [uint.I128](../uint/README.md). Integer and boolean `sum`, `count_if`, `factorial(n)` and `n!` return `Value.HugeInt`. Factorials accept integers from 0 through 33. Integer `avg` accumulates a signed 128-bit total across batches and workers before converting to double. A sum of `HUGEINT` inputs can overflow. Window frames check the rows included in the frame, so an overflow on an excluded row can differ from DuckDB.
+
+Fixed-point values have a 96-bit mantissa and scale up to 28. SQL declarations support precision up to 28. Imported wider decimal metadata and widened sum metadata do not increase arithmetic capacity. Overflow can therefore occur earlier than in upstream DuckDB. Text casts to `HUGEINT` round before checking the final range. DuckDB can reject long scientific mantissas even when the result fits.
 
 Dates, times and timestamps use text. Clock extraction, truncation and differences use local time, without shifting the clock for a supplied offset. Arrow and Parquet imports reject timestamps with time zones or UTC adjustment. `regexp_replace` uses Blood's regex engine. Its syntax differs from DuckDB's in some cases. The translated pattern is limited to 4,096 bytes, with up to 64 captures and a 16 MiB output limit per replacement result.
 

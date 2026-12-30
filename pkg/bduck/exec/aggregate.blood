@@ -67,6 +67,7 @@ priv fn references_column(nodes: [Expr], id: u64) -> bool {
 priv struct Aggregate {
     priv kind: Reduction,
     priv ty: Type,
+    priv source: Type = .Null,
     priv precision: Option<u8> = .None,
     priv arg: Option<u64> = .None,
     priv by: Option<u64> = .None,
@@ -79,7 +80,6 @@ priv struct Aggregate {
 /// A single group or window frame. Finalization can be repeated between rows.
 priv struct Accumulator {
     priv count: i64 = 0,
-    priv matched: i64 = 0,
     priv value: Value = .Null,
     priv best: Value = .Null,
     priv total: f64 = 0.0,
@@ -121,18 +121,18 @@ priv fn plan_aggregate(nodes: [Expr], id: u64, input: Batch, params: [Value]) ->
         .StringAgg => .Text,
         .BoolAnd | .BoolOr | .CountIf => {
             if !(source is .Bool | .Null) { fail .Bind("Expected a boolean for '${expr.name}'") }
-            if kind == .CountIf { .Int } else { .Bool }
+            if kind == .CountIf { .HugeInt } else { .Bool }
         },
         .Min | .Max | .First | .Last | .AnyValue | .ArgMin | .ArgMax => source,
         .Sum => {
-            if source == .Bool { .Int } else { numeric_type(expr.name, source)? }
+            if source is .Bool | .Int | .HugeInt | .Null { .HugeInt } else { numeric_type(expr.name, source)? }
         },
         .Avg | .Variance | .VariancePop | .Stddev | .StddevPop | .Quantile => {
             let _ = numeric_type(expr.name, source)?
             if kind == .Quantile && source is .Decimal { source } else { .Real }
         },
     }
-    let agg = Aggregate { kind, ty, arg: .Some(arg), distinct: expr.distinct, filter }
+    let agg = Aggregate { kind, ty, source, arg: .Some(arg), distinct: expr.distinct, filter }
     if ty is .Decimal {
         // DuckDB widens the SUM schema to DECIMAL(38, scale). The local
         // 96-bit accumulator still reports overflow through arithmetic().
@@ -185,7 +185,6 @@ priv fn accumulate(
     state.count += 1
     match agg.kind {
         .Count => {},
-        .CountIf => if value is .Bool(true) { state.matched += 1 },
         .First | .AnyValue | .Last => {
             if state.count == 1 || agg.kind == .Last { state.value = move value }
         },
@@ -207,19 +206,22 @@ priv fn accumulate(
             if state.count > 1 { state.text.push(separator) }
             state.text.push(value.format())
         },
-        .Sum | .Avg => {
-            // Keep the exact scaled total through cancellation. AVG converts
-            // to DOUBLE only after the final non-null term.
-            if agg.kind == .Avg && value is .Int(n) {
-                // At most i64.MAX terms of signed 64-bit width fit in 128 bits.
-                state.integer_total.add_i64(n)
-            } else if agg.kind == .Avg && !(value is .Decimal) {
-                state.total += scalar_real(value)?
-            } else {
-                let term = if value is .Decimal { move value } else { cast(value, agg.ty)? }
+        .Sum | .Avg | .CountIf => match agg.source {
+            // Any batch of BIGINT terms fits in 128 bits. HUGEINT terms
+            // require an overflow check after each addition in source order.
+            .Int => state.integer_total.add_i64(scalar_integer(value)?),
+            .Bool => if truth(value)? { state.integer_total.add_i64(1) },
+            .HugeInt => {
+                let n = cast_huge_integer(value)?
+                state.integer_total = state.integer_total.checked_add(n) ?? fail .Invalid("HUGEINT addition overflow")
+            },
+            .Real => state.total += scalar_real(value)?,
+            .Decimal => {
+                let term = if value is .Decimal { move value } else { cast(value, agg.source)? }
                 if state.count == 1 { state.value = move term }
                 else { state.value = arithmetic("+", state.value, term)? }
-            }
+            },
+            .Text | .Null => fail .Invalid("Unexpected aggregate argument type"),
         },
         .Quantile => {
             if agg.ty is .Decimal(scale) { state.decimals.push(cast_decimal(value, scale)?) }
@@ -262,10 +264,15 @@ priv fn finish_aggregate(state: Accumulator, agg: Aggregate) -> Value fails { Er
     if state.count == 0 && agg.kind != .Count { return .Null }
     match agg.kind {
         .Count => .Int(state.count),
-        .CountIf => .Int(state.matched),
+        .Sum | .CountIf => {
+            if agg.ty == .HugeInt { .HugeInt(state.integer_total) }
+            else if agg.ty == .Real { .Real(state.total) }
+            else { state.value.clone() }
+        },
         .Avg => {
             let total = if state.value is .Decimal(sum) { sum.to_f64() }
-                else { state.total + state.integer_total.to_f64() }
+                else if agg.source == .Real { state.total }
+                else { state.integer_total.to_f64() }
             .Real(total / state.count.to_f64())
         },
         .StringAgg => if agg.separator is .Null { .Null } else { .Text(state.text.clone()) },
@@ -282,7 +289,7 @@ priv fn finish_aggregate(state: Accumulator, agg: Aggregate) -> Value fails { Er
             sorted.sort_by { a, b => a.cmp(b) }
             .Real(std.perf.stats.quantile_sorted(sorted, agg.quantile))
         },
-        .Sum | .Min | .Max | .First | .Last | .ArgMin | .ArgMax | .AnyValue | .BoolAnd | .BoolOr => state.value.clone(),
+        .Min | .Max | .First | .Last | .ArgMin | .ArgMax | .AnyValue | .BoolAnd | .BoolOr => state.value.clone(),
     }
 }
 

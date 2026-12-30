@@ -56,9 +56,8 @@ No capabilities required, no FFI (`caps: []`).
   `RunEndEncoded`, and `Utf8View` / `BinaryView` / `ListView` / `LargeListView` fail closed with
   `Error.UnsupportedType`; `Tensor` and `SparseTensor` IPC messages fail closed with
   `Error.InvalidHeader`.
-- **Zero-copy `BatchLayout`:** Applies to uncompressed flat columns; typed view accessors are
-  `primitive_view`, `bool_view`, and `binary_view` (there is no `fixed_size_binary_view` or
-  `null_view` — `FixedSizeBinary` and `Null` columns are exposed via `column_span`). Compressed or
+- **Zero-copy `BatchLayout`** supports uncompressed flat columns through `primitive_view`,
+  `bool_view`, `binary_view`, and `fixed_size_binary_view`. Use `column_span` for `Null`. Compressed or
   nested/dictionary batches use owned `next_batch` / `read_batch`.
   `binary_payload_bytes()` reports the byte count of non-null variable-width
   strings and binary values in the validated IPC batch. Layouts built with

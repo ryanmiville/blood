@@ -143,6 +143,7 @@ priv fn MetadataWriter.column(mut w: MetadataWriter, column: Column) fails { Err
     match column.ty {
         .Bool => w.property(100, 10),
         .Int => w.property(100, 14),
+        .HugeInt => w.property(100, 50),
         .Real => w.property(100, 23),
         .Text | .Null => w.property(100, 25),
         .Decimal(scale) => {
@@ -280,13 +281,22 @@ priv fn duckdb_text_segment(values: [Value]) -> (Vec<u8>, u64) fails { Error } {
 
 priv fn duckdb_fixed_segment(column: Column, values: [Value]) -> (Vec<u8>, u64) fails { Error } {
     let precision = column.precision ?? 18
-    let width: u64 = if column.ty is .Bool { 1 } else if precision <= 4 { 2 } else if precision <= 9 { 4 } else { 8 }
+    let width: u64 = match column.ty {
+        .Bool => 1,
+        .HugeInt => 16,
+        _ => if precision <= 4 { 2 } else if precision <= 9 { 4 } else { 8 },
+    }
     let count = std.num.min(values.len(), (DUCK_BLOCK - 8) / width)
     let data: Vec<u8> = []
     for value in values[0..count] {
+        let high: u64 = 0
         let word: u64 = match value {
             .Bool(b) => if b { 1 } else { 0 },
             .Int(n) => n.to_u64(),
+            .HugeInt(n) => {
+                high = n.hi.to_u64()
+                n.lo
+            },
             .Real(x) => x.to_bits(),
             .Decimal(d) => {
                 let (lo, _) = decimal_words(d)
@@ -299,6 +309,10 @@ priv fn duckdb_fixed_segment(column: Column, values: [Value]) -> (Vec<u8>, u64) 
             1 => data.push(word.to_u8()),
             2 => data.push_u16_le(word.to_u16()),
             4 => data.push_u32_le(word.to_u32()),
+            16 => {
+                data.push_u64_le(word)
+                data.push_u64_le(high)
+            },
             _ => data.push_u64_le(word),
         }
     }
@@ -370,7 +384,7 @@ priv fn CheckpointWriter.table(mut db: CheckpointWriter, batch: Batch) -> u64 fa
 
 /// Encodes a fresh, unencrypted DuckDB v2.0 checkpoint with one main-schema
 /// table and uncompressed data. Untyped NULL columns become nullable VARCHAR.
-/// Supports up to 256 columns, explicit DECIMAL precision through 18,
+/// Supports up to 256 columns, HUGEINT, explicit DECIMAL precision through 18,
 /// 4095-byte strings, 4096-byte names, one 256 KiB metadata block and
 /// 256 MiB of file data including headers. Identical checkpoints carry
 /// the same database ID. Only publish to a new path without WAL files.

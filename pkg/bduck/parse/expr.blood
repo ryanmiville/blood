@@ -203,7 +203,7 @@ priv fn parse_number(s: str) -> Value fails { Error } {
     }
     let x = std.num.parse_i64(s) catch {
         std.Malformed { .. } => fail .Syntax("invalid integer literal")
-        std.Overflow { .. } => fail .Invalid("integer literal is outside BIGINT range")
+        std.Overflow => return .HugeInt(parse_huge_integer(s)?)
     }
     .Int(x)
 }
@@ -280,10 +280,16 @@ priv fn parse_atom(mut p: Parser) -> u64 fails { Error } {
     }
     if word == "-" || word == "+" || word == "not" {
         p.at += 1
-        if word == "-" && p.at < p.tokens.len() && p.tokens[p.at].kind == .Number
-            && p.tokens[p.at].text == "9223372036854775808" {
-            p.at += 1
-            return append_expr(mut p, Expr { kind: .Literal, value: .Int(std.i64.MIN) })?
+        // Include the sign before choosing a width so both signed minima fit.
+        // A following cast or factorial binds to the unsigned token first.
+        if word == "-" && p.at < p.tokens.len() && p.tokens[p.at].kind == .Number {
+            let digits = p.tokens[p.at].text
+            if digits.len() >= 19 && !digits.contains(".") && !digits.contains("e") && !digits.contains("E")
+                && (p.at + 1 == p.tokens.len() || precedence(p.tokens[p.at + 1].text) < 10) {
+                let value = parse_number("-$digits")?
+                p.at += 1
+                return append_expr(mut p, Expr { kind: .Literal, value: move value })?
+            }
         }
         let arg = parse_precedence(mut p, if word == "not" { 3 } else { 10 })?
         return append_expr(mut p, Expr { kind: .Unary, name: move word, args: [arg] })?
@@ -357,7 +363,7 @@ priv fn precedence(op: str) -> u64 {
         "||" => 7
         "+" | "-" => 8
         "*" | "/" | "//" | "%" => 9
-        "::" => 11
+        "::" | "!" => 11
         _ => 0
     }
 }
@@ -415,6 +421,8 @@ priv fn parse_precedence(mut p: Parser, minimum: u64) -> u64 fails { Error } {
         p.at += 1
         if op == "::" {
             lhs = parse_cast_target(mut p, lhs, "")?
+        } else if op == "!" {
+            lhs = append_expr(mut p, Expr { kind: .Call, name: "factorial", args: [lhs] })?
         } else if op == "not" {
             let predicate = peek(p)
             if predicate != "between" && predicate != "in" && predicate != "like" && predicate != "ilike" {

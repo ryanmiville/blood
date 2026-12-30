@@ -452,6 +452,7 @@ priv fn scalar_width(kind: u64) -> u64 fails { Error } {
         12 | 29 => 2,
         13 | 22 | 30 => 4,
         14 | 23 => 8,
+        50 => 16,
         _ => fail .Unsupported("DuckDB physical type $kind"),
     }
 }
@@ -472,6 +473,18 @@ priv fn scalar_value(kind: u64, raw: u64) -> Value fails { Error } {
     }
 }
 
+// Flat values, RLE payloads and WAL vectors store the low word first.
+priv fn fixed_hugeint(mut r: Metadata) -> uint.I128 fails { Error } {
+    let lo = Metadata.fixed(mut r, 8)?
+    let hi = Metadata.fixed(mut r, 8)?.to_i64()
+    uint.I128 { hi, lo }
+}
+
+priv fn fixed_value(mut r: Metadata, kind: u64, width: u64) -> Value fails { Error } {
+    if kind == 50 { return .HugeInt(fixed_hugeint(mut r)?) }
+    scalar_value(kind, Metadata.fixed(mut r, width)?)?
+}
+
 priv struct SegmentStats {
     priv has_null: bool,
     priv has_value: bool,
@@ -482,6 +495,13 @@ priv fn Metadata.bound(mut r: Metadata, kind: u64) -> Value fails { Error } {
     let value: Value = .Null
     if r.property(100)? == 1 {
         r.field(101)?
+        // Metadata uses signed LEB128 for the high word, then unsigned for the low word.
+        if kind == 50 {
+            let hi = r.signed()?
+            let lo = r.number()?
+            r.end()?
+            return .HugeInt(uint.I128 { hi, lo })
+        }
         let raw = match kind {
             22 | 23 => r.fixed(scalar_width(kind)?)?,
             11 | 12 | 13 | 14 => r.signed()?.to_u64(),
@@ -615,7 +635,10 @@ priv fn Checkpoint.payload(mut db: Checkpoint, bytes: [u8], segment: Segment) ->
 
 // Packed arrays have little-endian bit order, padded to groups of 32.
 priv fn packed_field(data: [u8], width: u64, i: u64) -> u64 fails { Error } {
-    let bit = i * width
+    packed_bits(data, i * width, width)?
+}
+
+priv fn packed_bits(data: [u8], bit: u64, width: u64) -> u64 fails { Error } {
     if bit + width > data.len() * 8 { fail .Invalid("Truncated DuckDB packed values") }
     let value: u64 = 0
     let done: u64 = 0
@@ -627,6 +650,36 @@ priv fn packed_field(data: [u8], width: u64, i: u64) -> u64 fails { Error } {
         done += take
     }
     value
+}
+
+// Bit-packed HUGEINT values may cross a 64-bit boundary. Delta and
+// arithmetic-sequence reconstruction use the same modulo arithmetic
+// as the 64-bit decoder, carrying into the signed upper word.
+priv fn packed_hugeints(mut r: Metadata, mode: u8, count: u64, mut out: Vec<Value>) fails { Error } {
+    let base = fixed_hugeint(mut r)?
+    let second = if mode == 2 { uint.I128.ZERO } else { fixed_hugeint(mut r)? }
+    let previous = if mode == 4 { fixed_hugeint(mut r)? } else { uint.I128.ZERO }
+    let width = if mode >= 4 { second.lo } else { 0u64 }
+    let payload = r.data[r.at..r.data.len()]
+    if (mode >= 4 && second.hi != 0) || width > 128 || payload.len() < ((count + 31) / 32) * width * 4 {
+        fail .Invalid("Invalid DuckDB HUGEINT bitpacking width")
+    }
+    for i in 0..count {
+        let value = base
+        if mode == 3 {
+            base.add_assign(second)
+        } else if width > 0 {
+            let bit = i * width
+            let lo = packed_bits(payload, bit, std.num.min(width, 64))?
+            let hi: i64 = if width > 64 { packed_bits(payload, bit + 64, width - 64)?.to_i64() } else { 0 }
+            value.add_assign(uint.I128 { hi, lo })
+        }
+        if mode == 4 {
+            previous.add_assign(value)
+            value = previous
+        }
+        out.push(.HugeInt(value))
+    }
 }
 
 priv fn packed_values(data: [u8], kind: u64, count: u64, mut out: Vec<Value>) fails { Error } {
@@ -646,11 +699,15 @@ priv fn packed_values(data: [u8], kind: u64, count: u64, mut out: Vec<Value>) fa
             fail .Invalid("Invalid DuckDB bitpacking group")
         }
         let r = Metadata { data: data[offset..limit] }
+        let n = std.num.min(count - group * 2048, 2048)
+        if kind == 50 {
+            packed_hugeints(mut r, mode, n, mut out)?
+            continue
+        }
         let base = r.fixed(size)?
         let second: u64 = if mode == 2 { 0 } else { r.fixed(size)? }
         let width: u64 = if mode >= 4 { second } else { 0 }
         let previous: u64 = if mode == 4 { r.fixed(size)? } else { 0 }
-        let n = std.num.min(count - group * 2048, 2048)
         let payload = r.data[r.at..r.data.len()]
         if width > size * 8 || payload.len() < ((n + 31) / 32) * width * 4 {
             fail .Invalid("Invalid DuckDB bitpacking width")
@@ -675,7 +732,7 @@ priv fn numeric_values(data: [u8], kind: u64, segment: Segment, mut out: Vec<Val
     let r = Metadata { data }
     match segment.encoding {
         1 => {
-            for _ in 0..segment.count { out.push(scalar_value(kind, r.fixed(size)?)?) }
+            for _ in 0..segment.count { out.push(fixed_value(mut r, kind, size)?) }
         },
         3 => {
             let offset = r.fixed(8)?
@@ -685,7 +742,7 @@ priv fn numeric_values(data: [u8], kind: u64, segment: Segment, mut out: Vec<Val
             while left > 0 {
                 let count = runs.fixed(2)?
                 if count == 0 || count > left || r.at + size > offset { fail .Invalid("Invalid DuckDB RLE run") }
-                let value = scalar_value(kind, r.fixed(size)?)?
+                let value = fixed_value(mut r, kind, size)?
                 for _ in 0..count { out.push(value.clone()) }
                 left -= count
             }
@@ -835,6 +892,7 @@ priv fn scan_checkpoint(mut db: Checkpoint, bytes: [u8], table: StoredTable, sca
         let ty: Type = match column.kind {
             10 => .Bool,
             11 | 12 | 13 | 14 | 28 | 29 | 30 => .Int,
+            50 if column.precision.is_none() => .HugeInt,
             22 | 23 => .Real,
             15 | 16 | 17 | 18 | 19 | 20 | 25 | 35 => .Text,
             _ => fail .Unsupported("DuckDB column type ${column.sql_type}"),
@@ -887,7 +945,7 @@ priv fn scan_checkpoint(mut db: Checkpoint, bytes: [u8], table: StoredTable, sca
 }
 
 /// Reads a main-schema table from a closed DuckDB checkpoint (storage 64–69).
-/// Supports plain, constant, RLE and bit-packed numeric data, DECIMAL through
+/// Supports plain, constant, RLE and bit-packed data including HUGEINT, DECIMAL through
 /// precision 18, dates, times and timestamps without time zones as text,
 /// and plain, dictionary or FSST-compressed VARCHAR. The file and cumulative
 /// metadata reads are each limited to 256 MiB, expanded data to 512 MiB.

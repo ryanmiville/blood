@@ -1,5 +1,29 @@
 namespace bduck
 
+test "CSV preserves signed 128-bit fields and Parquet COPY follows DuckDB DOUBLE conversion" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE numbers(k BIGINT, x HUGEINT);
+            INSERT INTO numbers VALUES (1, 1), (2, 170141183460469231731687303715884105727),
+                (3, NULL), (4, '-170141183460469231731687303715884105728');
+            COPY numbers TO '/numbers.csv';
+            COPY numbers TO '/numbers.parquet'
+            """)?
+        let csv_rows = db.query("FROM '/numbers.csv' ORDER BY k")?
+        assert csv_rows.columns[1].ty == .HugeInt
+        assert csv_rows.columns[1].values[0] is .HugeInt(n) && n == uint.I128.ONE
+        assert csv_rows.columns[1].values[1] is .HugeInt(n) && n == uint.I128.MAX
+        assert csv_rows.columns[1].values[2] is .Null
+        assert csv_rows.columns[1].values[3] is .HugeInt(n) && n == uint.I128.MIN
+        let parquet_rows = db.query("FROM '/numbers.parquet' ORDER BY k")?
+        assert parquet_rows.columns[1].ty == .Real
+        assert parquet_rows.columns[1].values[1] is .Real(n) && n == uint.I128.MAX.to_f64()
+        assert parquet_rows.columns[1].values[2] is .Null
+        assert parquet_rows.columns[1].values[3] is .Real(n) && n == uint.I128.MIN.to_f64()
+    }
+}
+
 test "EXPORT DATABASE creates a new checkpoint of the visible tables including pending changes" {
     provide { std.sys.MemFs } {
         let db = Database.open("/orders.bduck")?

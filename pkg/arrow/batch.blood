@@ -22,7 +22,7 @@ pub struct ColumnSpan {
 
 /// Owned zero-copy layout descriptor for an uncompressed flat IPC RecordBatch.
 /// Holds byte spans and counts for the source IPC slice; pair with the source `[u8]`
-/// to obtain zero-copy `PrimitiveView` / `BinaryView` / `BoolView` columns with zero copies.
+/// to obtain borrowed primitive, binary, fixed-size binary and boolean columns.
 pub struct BatchLayout {
     priv schema: Schema
     priv columns: Vec<ColumnSpan>
@@ -201,18 +201,23 @@ priv fn layout_null_view(ipc_bytes: [u8], sp: ColumnSpan, num_rows: u64, nullabl
     NullView.from_parts(ipc_bytes[sp.null_start..null_end], 0u64, num_rows, sp.null_count)?
 }
 
+priv fn layout_fixed_values(ipc_bytes: [u8], sp: ColumnSpan, num_rows: u64, byte_width: u64) -> [u8] from { ipc_bytes } fails { Error } {
+    let need_bytes: u64 = checked_mul_u64(num_rows, byte_width)?
+    let b1_end: u64 = checked_add_u64(sp.buf1_start, sp.buf1_len)?
+    if b1_end > ipc_bytes.len() || sp.buf1_len < need_bytes {
+        fail Error.InvalidBuffer
+    }
+    ipc_bytes[sp.buf1_start..sp.buf1_start + need_bytes]
+}
+
 /// Zero-copy `PrimitiveView` directly borrowing `ipc_bytes`.
 pub fn BatchLayout.primitive_view(v: BatchLayout, ipc_bytes: [u8], idx: u64) -> PrimitiveView from { ipc_bytes } fails { Error } {
     if idx >= v.columns.len() || idx >= v.schema.fields.len() { fail Error.OutOfBounds }
     let .Some(bw) = v.schema.fields[idx].data_type.primitive_byte_width() else { fail Error.TypeMismatch }
     let sp: ColumnSpan = v.columns[idx]
-    let need_bytes: u64 = checked_mul_u64(v.num_rows, bw)?
-    let b1_end: u64 = checked_add_u64(sp.buf1_start, sp.buf1_len)?
-    if b1_end > ipc_bytes.len() || sp.buf1_len < need_bytes {
-        fail Error.InvalidBuffer
-    }
+    let values = layout_fixed_values(ipc_bytes, sp, v.num_rows, bw)?
     let nulls: NullView = layout_null_view(ipc_bytes, sp, v.num_rows, v.schema.fields[idx].nullable)?
-    PrimitiveView { byte_width: bw, values: ipc_bytes[sp.buf1_start..sp.buf1_start + need_bytes], nulls }
+    PrimitiveView { byte_width: bw, values, nulls }
 }
 
 /// Zero-copy `BoolView` directly borrowing `ipc_bytes`.
@@ -227,6 +232,17 @@ pub fn BatchLayout.bool_view(v: BatchLayout, ipc_bytes: [u8], idx: u64) -> BoolV
     }
     let nulls: NullView = layout_null_view(ipc_bytes, sp, v.num_rows, v.schema.fields[idx].nullable)?
     BoolView { values: ipc_bytes[sp.buf1_start..b1_end], nulls, bit_offset: 0u64 }
+}
+
+/// Validate the fixed-width data and validity spans against the supplied IPC bytes.
+pub fn BatchLayout.fixed_size_binary_view(v: BatchLayout, ipc_bytes: [u8], idx: u64) -> FixedSizeBinaryView from { ipc_bytes } fails { Error } {
+    if idx >= v.columns.len() { fail .OutOfBounds }
+    let field: view Field = v.schema.fields[idx]
+    let .FixedSizeBinary { byte_width } = field.data_type else { fail .TypeMismatch }
+    let sp = v.columns[idx]
+    let data = layout_fixed_values(ipc_bytes, sp, v.num_rows, byte_width.to_u64())?
+    let nulls = layout_null_view(ipc_bytes, sp, v.num_rows, field.nullable)?
+    FixedSizeBinaryView { byte_width: byte_width.to_u64(), data, nulls }
 }
 
 /// Zero-copy `BinaryView` directly borrowing `ipc_bytes`.

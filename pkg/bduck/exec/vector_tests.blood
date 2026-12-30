@@ -141,7 +141,8 @@ test "scalar and keyed vector reductions retain SQL empty group behavior" {
 }
 
 test "vector arithmetic checks overflow on selected lanes only" {
-    assert (try vector_result("SELECT sum(i) FROM range(9223372036854775804, 9223372036854775807) t(i)", [])) is .Err(.Invalid)
+    let wide = vector_result("SELECT sum(i) FROM range(9223372036854775804, 9223372036854775807) t(i)", [])?
+    assert wide is .Some(out) && out.columns[0].values[0] is .HugeInt(n) && n == uint.I128.mul_wide(9223372036854775805, 3)
     assert (try vector_result("SELECT count(i + 1) FROM generate_series(9223372036854775807, 9223372036854775807) t(i)", [])) is .Err(.Invalid)
     check_vector_result("SELECT count(*) FROM generate_series(1, 2) t(i) WHERE i = 1 AND i + 9223372036854775806 > 0", [])?
 }
@@ -189,11 +190,11 @@ test "Parquet vectors preserve groups across projected row groups and skip impos
     assert out.rows == 2
     assert out.columns[0].values[0] is .Int(4)
     assert out.columns[1].values[0] is .Int(2051)
-    assert out.columns[2].values[0] is .Int(20520)
+    assert out.columns[2].values[0] is .HugeInt(n) && n == uint.I128.from_i64(20520)
     assert out.columns[3].values[0] is .Int(10)
     assert out.columns[4].values[0] is .Int(20)
-    assert out.columns[5].values[0] is .Int(28724)
-    assert out.columns[5].values[1] is .Int(47)
+    assert out.columns[5].values[0] is .HugeInt(n) && n == uint.I128.from_i64(28724)
+    assert out.columns[5].values[1] is .HugeInt(n) && n == uint.I128.from_i64(47)
     let all = plan_parquet(file, ["k", "x"], [])?
     let fallback = vector_parquet(p.nodes, p.queries[id], [], all) { rg, _ =>
         parquet.read_row_group_slice(file, all.meta, rg, all.indices)?
@@ -246,26 +247,29 @@ test "parallel sequence reductions merge ordered partitions with empty and overl
         assert empty.columns[1].values[0] is .Null
         let global = query_parallel("SELECT count(*), sum(range) FROM range(100001)", [], 4)?
         assert global.columns[0].values[0] is .Int(100001)
-        assert global.columns[1].values[0] is .Int(5000050000)
+        assert global.columns[1].values[0] is .HugeInt(n) && n == uint.I128.from_i64(5000050000)
         let mixed = query_parallel("SELECT sum(i), avg(i) FROM range(-3000, 3001) t(i)", [], 4)?
-        assert mixed.columns[0].values[0] is .Int(0)
+        assert mixed.columns[0].values[0] is .HugeInt(n) && n == uint.I128.ZERO
         assert mixed.columns[1].values[0] is .Real(x) && x == 0.0
     }
 }
 
-test "integer averages retain low bits through cancellation and parallel merging" {
+test "integer sums and averages retain low bits through cancellation and parallel merging" {
     provide { std.sys.MemFs } {
         let db = Database.open("/orders")?
         let _ = db.query("CREATE TABLE t(x) AS VALUES (9223372036854775807), (1), (-9223372036854775807)")?
         let stored = Database.open("/orders")?
-        let sql = "SELECT avg(x) FROM t"
-        assert db.query(sql)?.columns[0].values[0] is .Real(x) && x == 1.0 / 3.0
-        assert stored.query(sql)?.columns[0].values[0] is .Real(x) && x == 1.0 / 3.0
+        let sql = "SELECT avg(x), sum(x) FROM t"
+        let expected = db.query(sql)?
+        assert expected.columns[0].values[0] is .Real(x) && x == 1.0 / 3.0
+        assert expected.columns[1].values[0] is .HugeInt(x) && x == uint.I128.ONE
+        check_vector_batch(stored.query(sql)?, expected)?
         let window = db.query("SELECT avg(x) OVER () FROM t")?
         assert window.columns[0].values[0] is .Real(x) && x == 1.0 / 3.0
         db.options = Options { group_rows: 1, scratch: "/" }
-        let spilled = db.query("SELECT avg(DISTINCT x) FROM t")?
+        let spilled = db.query("SELECT avg(DISTINCT x), sum(DISTINCT x) FROM t")?
         assert spilled.columns[0].values[0] is .Real(x) && x == 1.0 / 3.0
+        assert spilled.columns[1].values[0] is .HugeInt(x) && x == uint.I128.ONE
     }
     provide { std.tasks.PoolTasks } {
         let sql = "SELECT avg(i) FROM range(9007199254740992, 9007199254840993) t(i)"
@@ -273,6 +277,13 @@ test "integer averages retain low bits through cancellation and parallel merging
         let parallel = query_parallel(sql, [], 4)?
         assert serial.columns[0].values[0] is .Real(x) && x == 9007199254790992.0
         check_vector_batch(parallel, serial)?
+        let mixed = "SELECT sum(i * 1000000000000000 + 1) FROM range(-9000, 9001) t(i)"
+        let total = query_parallel(mixed, [], 4)?
+        assert total.columns[0].ty == .HugeInt
+        assert total.columns[0].values[0] is .HugeInt(n) && n == uint.I128.from_i64(18001)
+        check_vector_batch(total, query_parallel(mixed, [], 1)?)?
+        let grouped = "SELECT i % 5, sum(i * 1000000000000000) FROM range(-9000, 9001) t(i) GROUP BY 1"
+        check_vector_batch(query_parallel(grouped, [], 4)?, query_parallel(grouped, [], 1)?)?
     }
 }
 
@@ -281,7 +292,9 @@ test "parallel queries validate parameters and refuse unsupported plans and over
         assert (try query_parallel("SELECT count(*) FROM foo", [], 2)) is .Err(.Unsupported)
         assert (try query_parallel("SELECT count(*) FROM range(?)", [], 2)) is .Err(.Bind)
         assert (try query_parallel("SELECT i FROM range(42) t(i); SELECT 1", [], 2)) is .Err(.Syntax)
-        assert (try query_parallel("SELECT sum(1000000000000000) FROM range(10000)", [], 2)) is .Err(.Invalid)
+        let wide = query_parallel("SELECT sum(1000000000000000) FROM range(10000)", [], 2)?
+        assert wide.columns[0].values[0] is .HugeInt(n) && n == uint.I128.from_u64(10000000000000000000)
+        assert (try query_parallel("SELECT sum(i + 9223372036854775800) FROM range(10000) t(i)", [], 2)) is .Err(.Invalid)
         assert (try query_parallel("SELECT count(*) FROM range(10000)", [], 0)) is .Err(.Invalid)
     }
 }

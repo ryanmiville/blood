@@ -8,6 +8,7 @@ priv enum Scalar {
     Concat,
     Gcd,
     Lcm,
+    Factorial,
     RegexpReplace,
     Text(Type),
     Numeric(Type),
@@ -28,6 +29,7 @@ priv fn scalar_signature(name: str, count: u64) -> Scalar fails { Error } {
         "concat_ws" if count >= 2 => .Concat
         "gcd" | "greatest_common_divisor" if two => .Gcd
         "lcm" | "least_common_multiple" if two => .Lcm
+        "factorial" if one => .Factorial
         "regexp_replace" if three || count == 4 => .RegexpReplace
         "length" | "len" | "char_length" | "character_length" | "strlen" | "octet_length" |
         "ascii" | "unicode" if one => .Text(.Int)
@@ -77,11 +79,15 @@ priv fn scalar_type(name: str, args: [Type], places: i64 = 0) -> Type fails { Er
             }
             .Text
         }
+        .Factorial => {
+            if !(args[0] is .Int | .Null) { fail .Bind("factorial requires an integer") }
+            .HugeInt
+        }
         .Gcd | .Lcm => {
             for arg in args {
-                if !(arg is .Int | .Null) { fail .Bind("$name requires two integers") }
+                if !(arg is .Int | .HugeInt | .Null) { fail .Bind("$name requires two integers") }
             }
-            .Int
+            if args[0] is .HugeInt || args[1] is .HugeInt { .HugeInt } else { .Int }
         }
         .Text(ty) | .Calendar(ty) => ty
         .Numeric(ty) => {
@@ -91,6 +97,11 @@ priv fn scalar_type(name: str, args: [Type], places: i64 = 0) -> Type fails { Er
                 if name == "abs" { return args[0] }
                 if args.len() == 2 && !(args[1] is .Int | .Null) { fail .Bind("$name requires integer precision") }
                 return .Decimal(std.num.clamp(places, 0, scale.to_i64()).to_u8())
+            }
+            if args[0] is .HugeInt {
+                if args.len() == 2 && !(args[1] is .Int | .Null) { fail .Bind("$name requires integer precision") }
+                if name == "ceil" || name == "ceiling" || name == "floor" { return .Real }
+                return .HugeInt
             }
             if args[0] == Type.Int { .Int } else { .Real }
         }
@@ -110,6 +121,9 @@ priv fn round_places(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> O
 priv fn scalar_call_type(nodes: [Expr], expr: Expr, args: [Type], input: Batch, params: [Value]) -> Type fails { Error } {
     if expr.name == "regexp_replace" && args.len() == 4 && references_column(nodes, expr.args[3]) {
         fail .Bind("regexp_replace options must be constant")
+    }
+    if expr.name == "factorial" && args.len() == 1 && args[0] is .Text && nodes[expr.args[0]].kind == .Literal {
+        return scalar_type(expr.name, [.Int])?
     }
     // Only a single text literal can take its integer type from the other argument.
     if args.len() == 2 && (args[0] == .Text || args[1] == .Text) &&
@@ -167,8 +181,9 @@ priv fn scalar(name: str, args: [Value]) -> Value fails { Error } {
         .Extremum => extremum(name, args)?
         .Concat => concatenate(name, args)
         .RegexpReplace => regexp_replace(args)?
-        .Gcd | .Lcm | .Text(_) | .Numeric(_) | .Calendar(_) => {
+        .Factorial | .Gcd | .Lcm | .Text(_) | .Numeric(_) | .Calendar(_) => {
             for arg in args { if arg is .Null { return .Null } }
+            if signature is .Factorial { return factorial(args[0])? }
             if signature is .Gcd | .Lcm { return gcd_or_lcm(signature, args)? }
             if signature is .Text { return text_scalar(name, args)? }
             if signature is .Calendar { return calendar_scalar(name, args)? }
@@ -177,27 +192,40 @@ priv fn scalar(name: str, args: [Value]) -> Value fails { Error } {
     }
 }
 
+priv fn factorial(value: Value) -> Value fails { Error } {
+    if !(value is .Int | .Text) { fail .Bind("factorial requires an integer") }
+    let n = scalar_integer(value)?
+    if n < 0 { fail .Invalid("factorial of a negative number is undefined") }
+    if n > 33 { fail .Invalid("factorial exceeds HUGEINT range") }
+    let result = uint.I128.ONE
+    for i in 2..=n { result = result.checked_mul(uint.I128.from_i64(i)) ?? fail .Invalid("factorial overflow") }
+    .HugeInt(result)
+}
+
 priv fn gcd_or_lcm(signature: Scalar, args: [Value]) -> Value fails { Error } {
     // Some table function arguments are evaluated directly, before binding.
-    if !(args[0] is .Int | .Text) || !(args[1] is .Int | .Text) || (args[0] is .Text && args[1] is .Text) {
+    if !(args[0] is .Int | .HugeInt | .Text) || !(args[1] is .Int | .HugeInt | .Text) ||
+        (args[0] is .Text && args[1] is .Text) {
         fail .Bind("GCD and LCM require two integers")
     }
-    // Keep |BIGINT_MIN| representable until the final range check.
-    let a = scalar_integer(args[0])?.unsigned_abs()
-    let b = scalar_integer(args[1])?.unsigned_abs()
-    if signature is .Lcm && (a == 0 || b == 0) { return .Int(0) }
+    // Keep the magnitude of either signed minimum representable until the final range check.
+    let ty = if args[0] is .HugeInt || args[1] is .HugeInt { Type.HugeInt } else { Type.Int }
+    let a = cast_huge_integer(args[0])?.magnitude()
+    let b = cast_huge_integer(args[1])?.magnitude()
+    if signature is .Lcm && (a.is_zero() || b.is_zero()) { return cast(.Int(0), ty)? }
     let x = a
     let y = b
-    while y != 0 {
-        let remainder = x % y
+    while !y.is_zero() {
+        let remainder = x.rem(y) ?? fail .Invalid("zero divisor in GCD")
         x = y
         y = remainder
     }
     let magnitude = if signature is .Lcm {
-        (a / x).checked_mul(b) ?? fail .Invalid("LCM exceeds BIGINT range")
+        let quotient = a.div(x) ?? fail .Invalid("zero divisor in LCM")
+        quotient.checked_mul(b) ?? fail .Invalid("LCM exceeds HUGEINT range")
     } else { x }
-    if magnitude > std.i64.MAX.to_u64() { fail .Invalid("Result exceeds BIGINT range") }
-    .Int(magnitude.to_i64())
+    let result = uint.I128.from_magnitude(magnitude, false) ?? fail .Invalid("Result exceeds HUGEINT range")
+    cast(.HugeInt(result), ty)?
 }
 
 priv fn extremum(name: str, args: [Value]) -> Value fails { Error } {
@@ -361,20 +389,17 @@ priv fn slice_text(name: str, text: str, args: [Value]) -> str fails { Error } {
     text[offset..limit].clone()
 }
 
-priv fn round_integer(value: i64, places: i64, even: bool) -> i64 fails { Error } {
+priv fn round_integer(value: uint.I128, places: i64, even: bool) -> uint.I128 fails { Error } {
     if places >= 0 { return value }
-    if places < -19 { return 0 }
-    let magnitude = if value < 0 { (-(value + 1)).to_u64() + 1 } else { value.to_u64() }
-    let scale = 1u64
-    for _ in 0..(-places).to_u64() { scale *= 10 }
-    let whole = magnitude / scale
-    let remainder = magnitude % scale
-    let half = scale / 2
-    if remainder > half || (remainder == half && (!even || whole % 2 != 0)) { whole += 1 }
-    let rounded = whole * scale
-    if value < 0 && rounded == std.i64.MAX.to_u64() + 1 { return std.i64.MIN }
-    if rounded > std.i64.MAX.to_u64() { fail .Invalid("integer overflow in round") }
-    if value < 0 { -rounded.to_i64() } else { rounded.to_i64() }
+    if places < -38 { return uint.I128.ZERO }
+    let scale = uint.U128.from_u64(10).checked_pow((-places).to_u64()) ?? fail .Invalid("integer overflow in round")
+    let (whole, remainder) = value.magnitude().div_rem(scale) ?? fail .Invalid("zero divisor in round")
+    let half = scale.shr(1)
+    if remainder > half || (remainder == half && (!even || whole.low_u64() % 2 != 0)) {
+        whole = whole.wrapping_add(uint.U128.ONE)
+    }
+    let rounded = whole.checked_mul(scale) ?? fail .Invalid("integer overflow in round")
+    uint.I128.from_magnitude(rounded, value.hi < 0) ?? fail .Invalid("integer overflow in round")
 }
 
 priv fn round_real(value: f64, places: i64, even: bool) -> f64 {
@@ -416,7 +441,10 @@ priv fn numeric_scalar(name: str, args: [Value]) -> Value fails { Error } {
     if name == "pi" { return .Real(std.f64.PI) }
     if name == "round" || name == "round_even" || name == "roundbankers" {
         let places = if args.len() == 2 { scalar_integer(args[1])? } else { 0i64 }
-        if args[0] is .Int(n) { return .Int(round_integer(n, places, name != "round")?) }
+        if args[0] is .Int | .HugeInt {
+            let rounded = round_integer(cast_huge_integer(args[0])?, places, name != "round")?
+            return cast(.HugeInt(rounded), type_of(args[0]))?
+        }
         if args[0] is .Decimal(x) {
             let mode: decimal.Rounding = if name == "round" { .HalfAwayFromZero } else { .HalfEven }
             return .Decimal(round_decimal(x, places, mode)?)
@@ -435,6 +463,10 @@ priv fn numeric_scalar(name: str, args: [Value]) -> Value fails { Error } {
             "isinf" | "isnan" => return .Bool(false)
             _ => {}
         }
+    }
+    if args[0] is .HugeInt(n) {
+        if name == "abs" { return .HugeInt(n.checked_abs() ?? fail .Invalid("integer overflow in abs")) }
+        if name == "trunc" { return .HugeInt(n) }
     }
     if args[0] is .Int(n) {
         if name == "abs" {

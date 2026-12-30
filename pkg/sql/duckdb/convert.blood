@@ -10,6 +10,40 @@ priv fn map_error(e: bduck.Error) -> sql.Error {
     }
 }
 
+// DuckDB's HUGEINT logical type uses a signed, little-endian 16-byte
+// payload here. Never accept an untagged blob as a number.
+priv const HUGEINT: u32 = 16
+
+priv fn huge_value(n: uint.I128) -> sql.Val {
+    sql.ext(.Duckdb, HUGEINT, true, n.to_le_bytes().to_vec())
+}
+
+priv fn decode_huge(v: sql.Val) -> uint.I128 fails { sql.Error } {
+    if v is .Int(i) { return uint.I128.from_i64(i) }
+    let .Some((dialect, tag, binary, bytes)) = v.as_ext() else { fail .Decode }
+    if dialect != .Duckdb || tag != HUGEINT || !binary { fail .Decode }
+    uint.I128.from_le_slice_exact(bytes) ?? fail .Decode
+}
+
+/// Bind or decode the complete signed HUGEINT range through sql.Db.
+/// The decoder also accepts small integer cells, including BIGINT sums.
+@derive(Copy, Eq, Show)
+pub struct HugeInt {
+    pub value: uint.I128,
+}
+
+impl sql.ToVal for HugeInt {
+    fn to_val(n: HugeInt) -> sql.Val fails { sql.Error } { huge_value(n.value) }
+}
+
+impl sql.Param for HugeInt {
+    fn write_sql(n: HugeInt, mut b: sql.QueryBuilder) { b.push_val(huge_value(n.value)) }
+}
+
+impl sql.FromVal for HugeInt {
+    fn from_val(v: sql.Val) -> HugeInt fails { sql.Error } { HugeInt { value: decode_huge(v)? } }
+}
+
 priv fn bind(v: sql.Val) -> bduck.Value fails { sql.Error } {
     match v {
         .Null => .Null
@@ -17,7 +51,8 @@ priv fn bind(v: sql.Val) -> bduck.Value fails { sql.Error } {
         .Int(i) => .Int(i)
         .Real(f) => .Real(f)
         .Text(s) => .Text(s.clone())
-        .Bytes(_) | .Ext => fail .Usage
+        .Ext => .HugeInt(decode_huge(v) ?? fail .Usage)
+        .Bytes(_) => fail .Usage
     }
 }
 
@@ -27,6 +62,10 @@ priv fn into_val(move v: bduck.Value) -> sql.Val {
         .Bool(b) => .Bool(b)
         .Int(i) => .Int(i)
         .Real(f) => .Real(f)
+        .HugeInt(x) => {
+            let small: Option<i64> = try x.to_i64()
+            if small is .Some(n) { .Int(n) } else { huge_value(x) }
+        }
         .Decimal(x) => .Text(bduck.Value.Decimal(x).format())
         .Text(s) => .Text(move s)
     }

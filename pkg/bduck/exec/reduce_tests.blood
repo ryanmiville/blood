@@ -81,7 +81,7 @@ test "unbounded Parquet reductions decline before reads and later group errors p
     assert reads == 2
 }
 
-test "streamed aggregate overflow in the last Parquet group reports an error" {
+test "streamed BIGINT sums widen across nullable Parquet row groups" {
     let writer = parquet.Writer.new([parquet.Field { name: "x", column_type: .Int64, nullable: true }])?
     let data: Vec<u8> = []
     writer.write_row_group([parquet.Column { values: .Int64([std.i64.MAX, 0]), valid: .Some([true, false]) }], mut data)?
@@ -90,6 +90,8 @@ test "streamed aggregate overflow in the last Parquet group reports an error" {
     provide { std.sys.MemFs } {
         std.sys.Fs.write("/overflow.parquet", data)?
         let db = Database.memory()
-        assert (try db.query("SELECT sum(x) FROM '/overflow.parquet'")) is .Err(.Invalid)
+        let out = db.query("SELECT sum(x) FROM '/overflow.parquet'")?
+        assert out.columns[0].ty == .HugeInt
+        assert out.columns[0].values[0] is .HugeInt(n) && n == uint.I128.from_u64(9223372036854775808)
     }
 }

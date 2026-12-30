@@ -218,12 +218,29 @@ test "EXCLUDE TIES retains the physical current row among equal keys" {
         == ["1", "2", "1", "2", "1"]
 }
 
-test "excluding a row can leave an in-range sum even when the partition total overflows BIGINT" {
+test "running and excluded windows preserve sums above BIGINT" {
     let input = Batch { rows: 2, columns: [Column { name: "x", ty: .Int, values: [.Int(std.i64.MAX), .Int(1)] }] }
     assert window_result("sum(x) over (rows between unbounded preceding and unbounded following exclude current row)", input)?
         == ["1", "9223372036854775807"]
     assert (try window_result("sum(x) over (rows unbounded preceding exclude ties)", input)) is .Ok
-    assert (try window_result("sum(x) over (order by x rows unbounded preceding exclude ties)", input)) is .Err(.Invalid)
+    assert window_result("sum(x) over (order by x rows unbounded preceding exclude ties)", input)?
+        == ["9223372036854775808", "1"]
+    assert window_result("sum(x) over (rows unbounded preceding)", input)?
+        == ["9223372036854775807", "9223372036854775808"]
+    assert window_result("count_if(x > 1) over (rows unbounded preceding exclude current row)", input)?
+        == ["NULL", "1"]
+    assert window_result("avg(x) over (rows between unbounded preceding and unbounded following exclude current row)", input)?[0] == "1.0"
+}
+
+test "HUGEINT windows add the surviving frame in order" {
+    let input = Batch { rows: 3, columns: [Column {
+        name: "x", ty: .HugeInt, values: [.HugeInt(uint.I128.MAX), .HugeInt(uint.I128.MIN), .HugeInt(uint.I128.ONE)],
+    }] }
+    assert window_result("sum(x) over (rows unbounded preceding)", input)?
+        == ["170141183460469231731687303715884105727", "-1", "0"]
+    assert window_result("sum(x) over (rows unbounded preceding exclude current row)", input)?
+        == ["NULL", "170141183460469231731687303715884105727", "-1"]
+    assert (try window_result("sum(x) over (rows between unbounded preceding and unbounded following exclude current row)", input)) is .Err(.Invalid)
 }
 
 test "frame expressions participate in rendering and projection matching" {
@@ -315,7 +332,7 @@ test "grouped QUALIFY uses HAVING survivors and aggregates referenced only by th
                 """)?
             assert result.rows == 1
             assert result.columns[0].values[0] is .Int(1)
-            assert result.columns[1].values[0] is .Int(12)
+            assert result.columns[1].values[0] is .HugeInt(n) && n == uint.I128.from_i64(12)
             assert result.columns[2].values[0] is .Int(1)
             let grouped = db.query("""
                 SELECT x % 3 AS g, sum(x) AS s FROM range(9) t(x)
@@ -323,11 +340,11 @@ test "grouped QUALIFY uses HAVING survivors and aggregates referenced only by th
                 QUALIFY row_number() OVER (ORDER BY s DESC) <= 2 AND count(*) > 1 ORDER BY g
                 """)?
             assert grouped.rows == 2 && grouped.columns.len() == 2
-            assert grouped.columns[1].values[0] is .Int(9)
-            assert grouped.columns[1].values[1] is .Int(12)
+            assert grouped.columns[1].values[0] is .HugeInt(n) && n == uint.I128.from_i64(9)
+            assert grouped.columns[1].values[1] is .HugeInt(n) && n == uint.I128.from_i64(12)
         }
         let global = db.query("SELECT sum(x) AS s FROM range(6) t(x) QUALIFY row_number() OVER () = 1 AND count(*) > 1")?
-        assert global.rows == 1 && global.columns[0].values[0] is .Int(15)
+        assert global.rows == 1 && global.columns[0].values[0] is .HugeInt(n) && n == uint.I128.from_i64(15)
     }
 }
 

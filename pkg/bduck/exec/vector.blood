@@ -273,26 +273,20 @@ priv fn extend_totals(mut totals: Vec<uint.I128>, groups: u64) {
     while totals.len() < groups { totals.push(uint.I128.ZERO) }
 }
 
-priv fn reduce_vector(
+priv fn reduce_extrema(
     kind: Reduction, input: [i64], ids: [u64], groups: u64, mut states: Vec<i64>,
-) fails { Error } {
-    if kind == .Count { return }
-    let initial: i64 = if kind == .Min { std.i64.MAX } else if kind == .Max { std.i64.MIN } else { 0 }
+) {
+    let initial: i64 = if kind == .Min { std.i64.MAX } else { std.i64.MIN }
     if states.len() < groups {
         states.reserve(groups - states.len())
         while states.len() < groups { states.push(initial) }
     }
-    if kind == .Sum {
-        for i in 0..input.len() {
-            let id = ids[i]
-            states[id] = states[id].checked_add(input[i]) ?? fail .Invalid("Integer overflow in '+'")
-        }
-    } else if kind == .Min {
+    if kind == .Min {
         for i in 0..input.len() {
             let id = ids[i]
             states[id] = std.num.min(states[id], input[i])
         }
-    } else if kind == .Max {
+    } else {
         for i in 0..input.len() {
             let id = ids[i]
             states[id] = std.num.max(states[id], input[i])
@@ -317,11 +311,11 @@ priv fn consume_vector(mut plan: IntPlan, mut groups: IntGroups, mut batch: IntB
             // COUNT(*) uses the group counts, including on a zero-column scan.
             if agg.arg.is_none() { continue }
             let values = evaluate_vector(plan.outputs[i].program, batch.input, n, mut batch.left)?
-            if agg.kind == .Avg {
+            if agg.kind is .Sum | .Avg {
                 extend_totals(mut plan.outputs[i].totals, plan.result.rows)
                 for j in 0..n { plan.outputs[i].totals[batch.groups[j]].add_i64(values[j]) }
-            } else {
-                reduce_vector(agg.kind, values, batch.groups, plan.result.rows, mut plan.outputs[i].states)?
+            } else if agg.kind is .Min | .Max {
+                reduce_extrema(agg.kind, values, batch.groups, plan.result.rows, mut plan.outputs[i].states)
             }
         } else if !plan.grouped {
             let values = evaluate_vector(plan.outputs[i].program, batch.input, n, mut batch.left)?
@@ -338,7 +332,7 @@ priv fn finish_vectors(mut plan: IntPlan, groups: IntGroups) fails { Error } {
             for id in 0..groups.counts.len() {
                 let state = Accumulator { count: groups.counts[id] }
                 if state.count > 0 && agg.kind != .Count {
-                    if agg.kind == .Avg { state.integer_total = output.totals[id] }
+                    if agg.kind is .Sum | .Avg { state.integer_total = output.totals[id] }
                     else { state.value = .Int(output.states[id]) }
                 }
                 plan.result.columns[i].values.push(finish_aggregate(state, agg)?)
@@ -391,21 +385,10 @@ priv fn scan_partition(move plan: IntPlan, start: i64, step: i64, count: u64) ->
     IntPartition { plan: move plan, groups: move groups }
 }
 
-// AVG merges exact integer totals. A partition boundary can still hide
-// an intermediate overflow for a SUM that includes terms of both signs.
+// BIGINT inputs and the sequence length bound every partial and merged
+// SUM and AVG total to 128 bits, even when the sequence crosses zero.
 priv fn partition_count(plan: IntPlan, seq: Sequence, threads: u64) -> u64 needs { std.tasks.Tasks } {
     if threads < 2 || !plan.grouped || seq.count <= VECTOR_ROWS { return 1 }
-    let last = seq.start.wrapping_add(seq.step.wrapping_mul((seq.count - 1).to_i64()))
-    for output in plan.outputs {
-        if output.aggregate is .Some(agg) {
-            if agg.kind == .Sum {
-                if !output.program.ops.is_empty() { return 1 }
-                if output.program.first is .Input && std.num.min(seq.start, last) < 0 && std.num.max(seq.start, last) > 0 {
-                    return 1
-                }
-            }
-        }
-    }
     let width = std.tasks.Tasks.width()
     let vectors = (seq.count + VECTOR_ROWS - 1) / VECTOR_ROWS
     std.num.min(threads, std.num.min(width, vectors))
@@ -425,11 +408,11 @@ priv fn merge_partition(mut plan: IntPlan, mut groups: IntGroups, part: IntParti
     for i in 0..plan.outputs.len() {
         let .Some(agg) = plan.outputs[i].aggregate else { continue }
         if agg.kind == .Count { continue }
-        if agg.kind == .Avg {
+        if agg.kind is .Sum | .Avg {
             extend_totals(mut plan.outputs[i].totals, plan.result.rows)
             for j in 0..n { plan.outputs[i].totals[ids[j]].add_assign(part.plan.outputs[i].totals[j]) }
         } else {
-            reduce_vector(agg.kind, part.plan.outputs[i].states, ids, plan.result.rows, mut plan.outputs[i].states)?
+            reduce_extrema(agg.kind, part.plan.outputs[i].states, ids, plan.result.rows, mut plan.outputs[i].states)
         }
     }
 }
@@ -480,8 +463,8 @@ priv fn vector_query(nodes: [Expr], q: Query, params: [Value]) -> Option<Batch> 
 /// Execute one integer SELECT over range or generate_series, without a database.
 /// Supports projections, comparisons joined by AND, a single group key and
 /// COUNT, SUM, MIN, MAX or AVG. Other plans fail with Unsupported.
-/// At most `threads` workers reduce disjoint partitions. Projections and
-/// sums whose sign can vary run serially to preserve arithmetic semantics.
+/// At most `threads` workers reduce disjoint partitions. Integer totals
+/// remain exact across partitions. Projections run serially.
 pub fn query_parallel(sql: str, params: [Value], threads: u64) -> Batch needs { std.tasks.Tasks } fails { Error } {
     if threads == 0 { fail .Invalid("Expected at least one worker") }
     let p = Parser { tokens: tokenize(sql)? }

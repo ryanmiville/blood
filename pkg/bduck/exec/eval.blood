@@ -32,7 +32,7 @@ priv fn parameter_index(expr: Expr, params: [Value]) -> u64 fails { Error } {
 }
 
 priv fn numeric_type(op: str, ty: Type) -> Type fails { Error } {
-    if ty is .Int | .Real | .Decimal | .Null { return ty }
+    if ty is .Int | .HugeInt | .Real | .Decimal | .Null { return ty }
     fail .Bind("Operator '$op' requires numeric arguments")
 }
 
@@ -157,10 +157,13 @@ priv fn unary_value(op: str, value: Value) -> Value fails { Error } {
     }
     if value is .Null { return .Null }
     if op == "not" { return .Bool(!truth(value)?) }
-    if op == "+" && value is .Int | .Real | .Decimal { return value.clone() }
+    if op == "+" && value is .Int | .HugeInt | .Real | .Decimal { return value.clone() }
     if op == "-" {
         if value is .Real(x) { return .Real(-x) }
         if value is .Decimal(x) { return .Decimal(x.neg()) }
+        if value is .HugeInt(x) {
+            return .HugeInt(x.checked_neg() ?? fail .Invalid("HUGEINT overflow in negation"))
+        }
         if value is .Int(x) {
             let n = x.checked_neg() catch { std.Overflow => fail .Invalid("Integer overflow in negation") }
             return .Int(n)
@@ -188,9 +191,27 @@ priv fn integer_operation(op: str, a: i64, b: i64) -> Value fails { Error } {
     .Int(n)
 }
 
+priv fn huge_integer_operation(op: str, a: uint.I128, b: uint.I128) -> Value fails { Error } {
+    let n = try {
+        match op {
+            "+" => a.checked_add(b)?,
+            "-" => a.checked_sub(b)?,
+            "*" => a.checked_mul(b)?,
+            "//" => a.checked_div(b)?,
+            "%" => a.rem(b)?,
+            _ => fail .Unsupported("Unknown integer operator '$op'"),
+        }
+    } catch {
+        std.Overflow => fail .Invalid("HUGEINT overflow in '$op'"),
+        std.DivByZero => fail .Invalid("Division by zero in '$op'"),
+        _ => ?,
+    }
+    .HugeInt(n)
+}
+
 priv fn decimal_operand(value: Value) -> decimal.Decimal fails { Error } {
     if value is .Decimal(x) { return x }
-    if value is .Int(n) { return decimal.Decimal.from_i64(n) }
+    if value is .Int | .HugeInt { return cast_decimal(value, 0)? }
     fail .Bind("Expected an integer or DECIMAL")
 }
 
@@ -210,6 +231,9 @@ priv fn decimal_operation(op: str, x: decimal.Decimal, y: decimal.Decimal, scale
 
 priv fn arithmetic(op: str, a: Value, b: Value) -> Value fails { Error } {
     if op != "/" && a is .Int(x) && b is .Int(y) { return integer_operation(op, x, y)? }
+    if op != "/" && a is .Int | .HugeInt && b is .Int | .HugeInt {
+        return huge_integer_operation(op, cast_huge_integer(a)?, cast_huge_integer(b)?)?
+    }
     if a is .Decimal || b is .Decimal {
         if binary_type(op, type_of(a), type_of(b))? is .Decimal(scale) {
             return .Decimal(decimal_operation(op, decimal_operand(a)?, decimal_operand(b)?, scale)?)

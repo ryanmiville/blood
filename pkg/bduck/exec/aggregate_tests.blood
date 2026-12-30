@@ -26,8 +26,9 @@ test "hash grouping keeps null keys and scopes DISTINCT to each group" {
     assert out.columns[2].values[2] is .Int(n) && n == 0
     assert out.columns[3].values[0] is .Int(n) && n == 2
     assert out.columns[3].values[1] is .Int(n) && n == 2
-    assert out.columns[4].values[0] is .Int(n) && n == 7
-    assert out.columns[4].values[1] is .Int(n) && n == 6
+    assert out.columns[4].ty == .HugeInt
+    assert out.columns[4].values[0] is .HugeInt(n) && n == uint.I128.from_i64(7)
+    assert out.columns[4].values[1] is .HugeInt(n) && n == uint.I128.from_i64(6)
     assert out.columns[4].values[2] is .Null
     assert out.columns[5].values[0] is .Real(x) && x == 3.0
 }
@@ -41,7 +42,7 @@ test "HAVING resolves scalar expressions over aggregates and select aliases" {
     assert out.columns[0].name == "k"
     assert out.columns[0].values[0] is .Text(k) && k == "unknown"
     assert out.columns[1].name == "score"
-    assert out.columns[1].values[0] is .Int(n) && n == 10
+    assert out.columns[1].values[0] is .HugeInt(n) && n == uint.I128.from_i64(10)
 }
 
 test "composite grouping preserves field boundaries and matches nulls" {
@@ -68,7 +69,7 @@ test "grouped expressions can be used in scalars and windows" {
     assert out.columns[1].values[0] is .Int(n) && n == 4
     let ranked = grouped_query("SELECT g, sum(sum(x)) OVER (), rank() OVER (ORDER BY sum(x) DESC) GROUP BY 1", input)?
     assert ranked.rows == 3
-    assert ranked.columns[1].values[0] is .Int(n) && n == 15
+    assert ranked.columns[1].values[0] is .HugeInt(n) && n == uint.I128.from_i64(15)
     assert ranked.columns[2].values[0] is .Int(n) && n == 1
     assert ranked.columns[2].values[1] is .Int(n) && n == 2
 }
@@ -78,7 +79,7 @@ test "empty inputs produce a global group and no keyed groups" {
     let out = grouped_query("SELECT count(*), sum(x), first(x), string_agg(g), avg(x)", input)?
     assert out.rows == 1
     assert out.columns[0].values[0] is .Int(n) && n == 0
-    assert out.columns[1].ty == .Int
+    assert out.columns[1].ty == .HugeInt
     for i in 1..out.columns.len() { assert out.columns[i].values[0] is .Null }
     assert grouped_query("SELECT g, sum(x) GROUP BY g", input)?.rows == 0
     assert grouped_query("SELECT count(*) HAVING count(*) > 0", input)?.rows == 0
@@ -95,7 +96,7 @@ test "order sensitive aggregates retain nulls for first and last and skip nulls 
     assert out.columns[1].values[0] is .Null
     assert out.columns[2].values[0] is .Int(n) && n == 3
     assert out.columns[3].values[0] is .Null
-    assert out.columns[4].values[0] is .Int(n) && n == 0
+    assert out.columns[4].values[0] is .HugeInt(n) && n == uint.I128.ZERO
 }
 
 test "statistical and string reductions use the non-null observations" {
@@ -105,7 +106,7 @@ test "statistical and string reductions use the non-null observations" {
         """, aggregate_input())?
     assert out.columns[0].values[0] is .Text(s) && s == "a/b"
     assert out.columns[1].values[0] is .Text(s) && s == "a"
-    assert out.columns[2].values[0] is .Int(n) && n == 2
+    assert out.columns[2].values[0] is .HugeInt(n) && n == uint.I128.from_i64(2)
     assert out.columns[3].values[0] is .Bool(true)
     assert out.columns[4].values[0] is .Text(s) && s == "a"
     assert out.columns[5].values[0] is .Text(s) && s == "a"
@@ -125,9 +126,9 @@ test "parameterized aggregation binds keys and filters on aggregate aliases" {
             """, [.Text("!"), .Int(2), .Int(4)])?
         assert out.rows == 2
         assert out.columns[0].values[0] is .Text(s) && s == "c!"
-        assert out.columns[1].values[0] is .Int(n) && n == 10
+        assert out.columns[1].values[0] is .HugeInt(n) && n == uint.I128.from_i64(10)
         assert out.columns[0].values[1] is .Text(s) && s == "a!"
-        assert out.columns[1].values[1] is .Int(n) && n == 6
+        assert out.columns[1].values[1] is .HugeInt(n) && n == uint.I128.from_i64(6)
         assert out.columns[2].values[1] is .Int(n) && n == 1
     }
 }
@@ -144,10 +145,31 @@ test "invalid aggregate shapes and ungrouped columns fail before reading rows" {
     }
 }
 
-test "sum reports a checked integer overflow" {
-    let input = Batch { rows: 2, columns: [
-        Column { name: "x", ty: .Int, values: [.Int(std.i64.MAX), .Int(1)] }
+test "boolean sums and conditional counts distinguish false from empty input" {
+    let input = aggregate_input()
+    let sql = "SELECT sum(x > 2), count_if(x > 2), sum(false), countif(false), sum(NULL), count_if(NULL)"
+    let out = grouped_query(sql, input)?
+    let empty = grouped_query(sql, empty_like(input))?
+    for i in 0..out.columns.len() {
+        assert out.columns[i].ty == .HugeInt
+        assert empty.columns[i].ty == .HugeInt
+        assert empty.columns[i].values[0] is .Null
+        if i < 2 { assert out.columns[i].values[0] is .HugeInt(n) && n == uint.I128.from_i64(2) }
+        else if i < 4 { assert out.columns[i].values[0] is .HugeInt(n) && n == uint.I128.ZERO }
+        else { assert out.columns[i].values[0] is .Null }
+    }
+}
+
+test "HUGEINT sums and averages check overflow in source order after filtering" {
+    let input = Batch { rows: 3, columns: [
+        Column { name: "x", ty: .HugeInt, values: [.HugeInt(uint.I128.MAX), .HugeInt(uint.I128.ONE), .HugeInt(uint.I128.MIN)] }
     ] }
+    assert (try grouped_query("SELECT sum(x)", input)) is .Err(.Invalid)
+    assert (try grouped_query("SELECT avg(x)", input)) is .Err(.Invalid)
+    let out = grouped_query("SELECT sum(x) FILTER (x <> 1), avg(x) FILTER (x <> 1)", input)?
+    assert out.columns[0].values[0] is .HugeInt(n) && n == uint.I128.from_i64(-1)
+    assert out.columns[1].values[0] is .Real(n) && n == -0.5
+    input.columns[0].values = [.HugeInt(uint.I128.MIN), .HugeInt(uint.I128.from_i64(-1)), .HugeInt(uint.I128.MAX)]
     assert (try grouped_query("SELECT sum(x)", input)) is .Err(.Invalid)
 }
 

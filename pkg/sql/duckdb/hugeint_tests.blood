@@ -1,0 +1,39 @@
+namespace sql.duckdb
+
+@derive(Copy, sql.Row)
+priv struct LargeTotal {
+    priv total: HugeInt,
+    priv empty_sum: Option<HugeInt>,
+}
+
+test "HUGEINT parameters and typed rows preserve both signed endpoints" {
+    provide { Memory } {
+        let _ = sql.exec("CREATE TABLE t(v HUGEINT)", [])?
+        let largest = HugeInt { value: uint.I128.MAX }
+        let smallest = HugeInt { value: uint.I128.MIN }
+        let nothing: Option<HugeInt> = .None
+        let _ = sql"INSERT INTO t VALUES ($largest), ($smallest), ($nothing)".exec()?
+        assert sql"SELECT min(v) FROM t".scalar<HugeInt>()? == smallest
+        assert sql"SELECT max(v) FROM t".scalar<HugeInt>()? == largest
+        assert sql"SELECT sum(v) FROM t".scalar<i64>()? == -1
+        assert sql"SELECT sum(v) FROM t".scalar<HugeInt>()?.value == uint.I128.from_i64(-1)
+        assert (try sql"SELECT max(v) FROM t".scalar<i64>()) is .Err(.Decode)
+        let row = sql"SELECT sum(v) FILTER (v>0) AS total, sum(v) FILTER (false) AS empty_sum FROM t".query_one<LargeTotal>()?
+        assert row.total == largest && row.empty_sum.is_none()
+        let total = sql"SELECT sum(i) FROM (VALUES (9223372036854775807), (1)) t(i)".scalar<HugeInt>()?
+        assert total.value == uint.I128.from_u64(9223372036854775808u64)
+    }
+}
+
+test "HUGEINT bindings require a binary DuckDB tag and exactly 16 bytes" {
+    provide { Memory } {
+        for value in [
+            sql.ext(.Duckdb, HUGEINT, false, Vec.filled(16, 0u8)),
+            sql.ext(.Duckdb, HUGEINT, true, Vec.filled(15, 0u8)),
+            sql.ext(.Duckdb, HUGEINT, true, Vec.filled(17, 0u8)),
+            sql.ext(.Duckdb, 17, true, Vec.filled(16, 0u8)),
+        ] {
+            assert (try sql.scalar<HugeInt>("SELECT ?", [value.clone()])) is .Err(.Usage)
+        }
+    }
+}

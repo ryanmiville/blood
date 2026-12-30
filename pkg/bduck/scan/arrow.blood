@@ -50,7 +50,35 @@ priv fn arrow_error(error: arrow.Error) -> Error {
     .Invalid("Arrow $error")
 }
 
-priv fn arrow_type(ty: arrow.DataType) -> (Type, Option<u8>) fails { Error } {
+// Decimal128 permits at most 38 decimal digits. The signed 128-bit endpoints
+// need 39, so HUGEINT has its own extension over a 16-byte binary slot.
+priv const HUGEINT_EXTENSION: arrow.MetadataEntry = arrow.MetadataEntry {
+    key: "ARROW:extension:name", value: "bduck.hugeint",
+}
+
+priv fn arrow_field_type(field: arrow.Field) -> (Type, Option<u8>) fails { Error } {
+    let hugeint = field.metadata.contains(HUGEINT_EXTENSION)
+    if hugeint {
+        let named = false
+        let parameters = false
+        for entry in field.metadata {
+            if entry.key == HUGEINT_EXTENSION.key {
+                if named { fail .Invalid("Duplicate Arrow extension name for ${field.name}") }
+                named = true
+            } else if entry.key == "ARROW:extension:metadata" {
+                if parameters || !entry.value.is_empty() { fail .Invalid("Invalid Arrow HUGEINT metadata for ${field.name}") }
+                parameters = true
+            }
+        }
+    }
+    arrow_type(field.data_type, hugeint)?
+}
+
+priv fn arrow_type(ty: arrow.DataType, hugeint: bool) -> (Type, Option<u8>) fails { Error } {
+    if hugeint && !(ty is .Dictionary) {
+        if ty is .FixedSizeBinary { byte_width } && byte_width == 16 { return (.HugeInt, .None) }
+        fail .Invalid("Arrow HUGEINT requires FixedSizeBinary(16)")
+    }
     match ty {
         .Null => (.Null, .None),
         .Boolean => (.Bool, .None),
@@ -68,7 +96,7 @@ priv fn arrow_type(ty: arrow.DataType) -> (Type, Option<u8>) fails { Error } {
             if timezone.is_some() { fail .Unsupported("Arrow timestamp with a time zone") }
             (.Text, .None)
         },
-        .Dictionary { value_type, .. } => arrow_type(value_type.view())?,
+        .Dictionary { value_type, .. } => arrow_type(value_type.view(), hugeint)?,
         .Binary | .LargeBinary | .FixedSizeBinary | .Duration | .List | .LargeList | .FixedSizeList | .Struct =>
             fail .Unsupported("Arrow type $ty"),
     }
@@ -167,6 +195,12 @@ priv fn arrow_primitive(values: arrow.PrimitiveArray, row: u64, mut remaining: u
     }
 }
 
+// arrow_field_type validates the extension and width before decoding any slots.
+priv fn arrow_hugeint(bytes: [u8]) -> Value fails { Error } {
+    let n = uint.I128.from_le_slice_exact(bytes) catch { std.Malformed => fail .Invalid("Invalid Arrow HUGEINT width") }
+    .HugeInt(n)
+}
+
 priv fn arrow_value(array: arrow.Array, row: u64, mut remaining: u64) -> Value fails { Error } {
     if array.is_null(row) { return .Null }
     match array {
@@ -183,7 +217,8 @@ priv fn arrow_value(array: arrow.Array, row: u64, mut remaining: u64) -> Value f
             .Text(move s)
         },
         .Dictionary(values) => arrow_value(values.values(), values.key_index(row), mut remaining)?,
-        .FixedSizeBinary | .List | .FixedSizeList | .Struct => fail .Unsupported("nested or binary Arrow column"),
+        .FixedSizeBinary(values) => arrow_hugeint(values.bytes_at(row))?,
+        .List | .FixedSizeList | .Struct => fail .Unsupported("nested Arrow column"),
     }
 }
 
@@ -191,7 +226,7 @@ priv fn arrow_columns(schema: arrow.Schema, rows: u64) -> Batch fails { Error } 
     let columns: Vec<Column> = []
     for field in schema.fields {
         if field.name.is_empty() { fail .Invalid("empty column name") }
-        let (ty, precision) = arrow_type(field.data_type)?
+        let (ty, precision) = arrow_field_type(field)?
         columns.push(Column { name: field.name.clone(), ty, precision, values: Vec.with_capacity(rows) })
     }
     Batch { columns: move columns, rows }
@@ -279,6 +314,17 @@ priv fn arrow_array(column: Column) -> arrow.Array fails { Error } {
             }
             builder.finish()
         },
+        .HugeInt => {
+            let builder = arrow.FixedSizeBinaryBuilder.with_capacity(16, n) catch { e => fail arrow_error(e) }
+            for value in column.values {
+                if value is .HugeInt(v) {
+                    builder.append(v.to_le_bytes()) catch { e => fail arrow_error(e) }
+                } else {
+                    builder.append_null()
+                }
+            }
+            builder.finish()
+        },
         .Real => {
             let builder = arrow.PrimitiveBuilder.with_capacity<f64>(n)
             for value in column.values {
@@ -303,13 +349,17 @@ priv fn arrow_array(column: Column) -> arrow.Array fails { Error } {
 }
 
 /// Export columns in order, preserving nulls and row counts even for zero columns.
+/// HUGEINT uses the `bduck.hugeint` extension on FixedSizeBinary(16), with
+/// little-endian signed two's-complement values and no extension parameters.
 pub fn Batch.to_arrow(batch: Batch) -> arrow.RecordBatch fails { Error } {
     let _ = validate_batch(batch)?
     let fields: Vec<arrow.Field> = []
     let arrays: Vec<arrow.Array> = []
     for column in batch.columns {
         let array = arrow_array(column)?
-        fields.push(arrow.Field.new(column.name, array.data_type(), true))
+        let field = arrow.Field.new(column.name, array.data_type(), true)
+        if column.ty == .HugeInt { field.metadata.push(HUGEINT_EXTENSION.clone()) }
+        fields.push(move field)
         arrays.push(move array)
     }
     let schema = arrow.Schema.new(move fields)

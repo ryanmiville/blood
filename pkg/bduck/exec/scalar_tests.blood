@@ -1,5 +1,43 @@
 namespace bduck
 
+test "factorial and postfix ! return HUGEINT and bind before unary minus" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let result = db.query("SELECT factorial(0), 10!, factorial(33), -3! + 1, factorial(NULL), 3! != 6")?
+        let expected = ["1", "3628800", "8683317618811886495518194401280000000", "-5"]
+        for i in 0..expected.len() {
+            assert result.columns[i].ty == .HugeInt
+            assert result.columns[i].values[0].format() == expected[i]
+        }
+        assert result.columns[4].ty == .HugeInt
+        assert result.columns[4].values[0] is .Null
+        assert result.columns[5].values[0] is .Bool(false)
+        assert (try db.query("SELECT factorial(-1)")) is .Err(.Invalid)
+        assert (try db.query("SELECT 34!")) is .Err(.Invalid)
+        assert (try db.query("SELECT factorial(1.5) WHERE false")) is .Err(.Bind)
+        assert (try db.query("SELECT factorial(1::hugeint)")) is .Err(.Bind)
+    }
+}
+
+test "integer scalar functions preserve HUGEINT precision" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let result = db.query("""
+            SELECT abs(-9223372036854775809), trunc(9223372036854775809),
+                   round(123456789123456789123456789, -1), round_even(25::hugeint, -1),
+                   gcd(18446744073709551616, 6), lcm(9223372036854775808, 3)
+            """)?
+        let expected = ["9223372036854775809", "9223372036854775809", "123456789123456789123456790",
+                        "20", "2", "27670116110564327424"]
+        for i in 0..expected.len() {
+            assert result.columns[i].ty == .HugeInt
+            assert result.columns[i].values[0].format() == expected[i]
+        }
+        assert (try db.query("SELECT abs(-170141183460469231731687303715884105728)")) is .Err(.Invalid)
+        assert (try db.query("SELECT lcm(170141183460469231731687303715884105727, 2)")) is .Err(.Invalid)
+    }
+}
+
 test "GCD and LCM accept signed integers, zero and NULL under both names" {
     provide { std.sys.MemFs } {
         let db = Database.memory()

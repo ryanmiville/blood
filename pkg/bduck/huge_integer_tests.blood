@@ -1,0 +1,117 @@
+namespace bduck
+
+test "HUGEINT text conversion accepts signed endpoints and rounds before enforcing bounds" {
+    assert parse_type("hugeint")? == .HugeInt
+    assert parse_type("INT128")? == .HugeInt
+    let hi = "170141183460469231731687303715884105727"
+    let lo = "-170141183460469231731687303715884105728"
+    for text in [hi.clone(), "+${hi}.4999999999999999999999", "1.70141183460469231731687303715884105727e38",
+                 "0x7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffff", "0B${"1".repeat(127)}"] {
+        assert parse_huge_integer(text)? == uint.I128.MAX
+    }
+    for text in [lo.clone(), "${lo}.4", "-1.70141183460469231731687303715884105728e38", "-170141183460469231731687303715884105727.5"] {
+        assert parse_huge_integer(text)? == uint.I128.MIN
+    }
+    for text in ["${hi}.5", "${lo}.5", "170141183460469231731687303715884105728",
+                 "-170141183460469231731687303715884105729", "0x80000000000000000000000000000000",
+                 "1e39", "1e9999", "1e2.3", "0b-1", "0x+ff", "+", "1__0", "0x_ff"] {
+        assert (try cast(.Text(text.clone()), .HugeInt)) is .Err(.Invalid)
+    }
+    assert cast(.HugeInt(uint.I128.MIN), .Text)?.format() == lo
+    assert cast(.HugeInt(uint.I128.MAX), .Text)?.format() == hi
+    assert parse_huge_integer("1e38")?.to_f64() == 1e38
+    assert parse_huge_integer("1e-9999")? == uint.I128.ZERO
+    assert parse_huge_integer(" 18_446_744_073_709_551_615.5  ")? == uint.I128 { hi: 1, lo: 0 }
+}
+
+test "HUGEINT casts preserve typed NULLs and reject narrowing across either bound" {
+    let full = Value.HugeInt(uint.I128.from_u64(std.u64.MAX))
+    assert cast(.Null, .HugeInt)? is .Null
+    assert cast(.Bool(true), .HugeInt)?.format() == "1"
+    assert !truth(.HugeInt(uint.I128.ZERO))?
+    assert truth(.HugeInt(uint.I128.MIN))?
+    assert full.to_u64()? == std.u64.MAX
+    assert (try Value.HugeInt(uint.I128.MAX).to_u64()) is .Err(.Invalid)
+    assert (try Value.HugeInt(uint.I128.from_i64(-1)).to_u64()) is .Err(.Invalid)
+    assert (try cast(full, .Int)) is .Err(.Invalid)
+    assert cast(cast(.Int(std.i64.MIN), .HugeInt)?, .Int)? is .Int(i) && i == std.i64.MIN
+    assert cast(.Real(-2.5), .HugeInt)?.format() == "-2"
+    assert cast(.Real(uint.I128.MIN.to_f64()), .HugeInt)?.format() == std.text.show(uint.I128.MIN)
+    assert (try cast(.Real(uint.I128.MAX.to_f64()), .HugeInt)) is .Err(.Invalid)
+    assert (try cast(.Real(std.f64.NAN), .HugeInt)) is .Err(.Invalid)
+    assert cast(.Text("-2.5"), .HugeInt)?.format() == "-3"
+    let d = cast(.Text("-18446744073709551615.5000"), .Decimal(4))?
+    assert cast(d, .HugeInt)?.format() == "-18446744073709551616"
+    assert cast(full, .Decimal(4))?.format() == "18446744073709551615.0000"
+    assert (try cast(.HugeInt(uint.I128.MIN), .Decimal(0))) is .Err(.Invalid)
+    assert (try cast(.HugeInt(uint.I128.MAX), .Decimal(0))) is .Err(.Invalid)
+}
+
+test "HUGEINT key equality is independent of integer width and decimal scale" {
+    let n = Value.HugeInt(uint.I128.from_i64(std.i64.MIN))
+    assert key(n) == key(.Int(std.i64.MIN))
+    assert compare(n, .Int(std.i64.MIN))? == .Equal
+    assert compare(.HugeInt(uint.I128.MIN), .Int(std.i64.MIN))? == .Less
+    let wide = Value.HugeInt(uint.I128 { hi: 1, lo: 0 })
+    let next = Value.HugeInt(uint.I128 { hi: 1, lo: 1 })
+    assert key(wide) == key(.Real(18446744073709551616.0))
+    assert key(wide) == key(cast(wide, .Decimal(2))?)
+    assert key(wide) != key(next)
+    assert compare(wide, next)? == .Less
+    assert compare(next, .Text("18446744073709551617"))? == .Equal
+    assert compare(next, .Int(std.i64.MAX))? == .Greater
+    assert compare(next, cast(wide, .Decimal(2))?)? == .Greater
+}
+
+test "HUGEINT inference and arithmetic retain integer precision until floating division" {
+    for (expression, expected) in [
+        ("+1::HUGEINT", "1"),
+        ("9223372036854775807::HUGEINT + 1", "9223372036854775808"),
+        ("-1 - 9223372036854775808::HUGEINT", "-9223372036854775809"),
+        ("9223372036854775807 * 2::INT128", "18446744073709551614"),
+        ("(-18446744073709551617::HUGEINT) // 2", "-9223372036854775808"),
+        ("(-18446744073709551617::HUGEINT) % 2", "-1"),
+        ("'-170141183460469231731687303715884105728'::HUGEINT % -1", "0"),
+        ("CASE WHEN true THEN 2 ELSE 1::HUGEINT END", "2"),
+    ] {
+        let value = evaluate_expression(expression)?
+        assert value is .HugeInt
+        assert value.format() == expected
+    }
+    assert evaluate_expression("3::HUGEINT / 2")? is .Real(x) && x == 1.5
+    assert evaluate_expression("2::HUGEINT + 1.25")?.format() == "3.25"
+    assert evaluate_expression("TRY_CAST('170141183460469231731687303715884105728' AS HUGEINT)")? is .Null
+    for expression in [
+        "9223372036854775807 + 1",
+        "'170141183460469231731687303715884105727'::HUGEINT + 1",
+        "-('-170141183460469231731687303715884105728'::HUGEINT)",
+        "'-170141183460469231731687303715884105728'::HUGEINT // -1",
+        "18446744073709551616::HUGEINT * 18446744073709551616::HUGEINT",
+        "1::HUGEINT // 0", "1::HUGEINT % 0",
+    ] {
+        assert (try evaluate_expression(expression)) is .Err(.Invalid)
+    }
+}
+
+test "HUGEINT joins and groups compare mixed-width keys without floating-point collisions" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let joined = db.query("""
+            WITH a(i) AS (VALUES (9007199254740992),(9007199254740993),(-1)),
+                 b(j) AS (VALUES (9007199254740993::HUGEINT),(-1),(18446744073709551615))
+            SELECT j FROM a JOIN b ON a.i = b.j ORDER BY j
+            """)?
+        assert joined.rows == 2
+        assert joined.columns[0].ty == .HugeInt
+        assert joined.columns[0].values[0].format() == "-1"
+        assert joined.columns[0].values[1].format() == "9007199254740993"
+        let groups = db.query("""
+            SELECT x, count(*) FROM (VALUES (1::HUGEINT),(1),(18446744073709551616),(18446744073709551617)) t(x)
+            GROUP BY x ORDER BY x
+            """)?
+        assert groups.rows == 3
+        assert groups.columns[1].values[0] is .Int(2)
+        assert groups.columns[0].values[1].format() == "18446744073709551616"
+        assert groups.columns[0].values[2].format() == "18446744073709551617"
+    }
+}

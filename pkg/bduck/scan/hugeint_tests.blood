@@ -1,0 +1,94 @@
+namespace bduck
+
+test "HUGEINT survives Arrow registration, native reopen and checkpoint at both signed limits" {
+    let input = Batch {
+        rows: 3,
+        columns: [
+            Column { name: "x", ty: .HugeInt, values: [
+                .HugeInt(uint.I128.MIN), .HugeInt(uint.I128.ZERO), .HugeInt(uint.I128.MAX),
+            ] },
+            Column { name: "y", ty: .HugeInt, values: [
+                .HugeInt(uint.I128 { hi: -2, lo: 3 }), .Null, .HugeInt(uint.I128 { hi: 4, lo: 5 }),
+            ] },
+        ],
+    }
+    let record = input.to_arrow()?
+    let field = record.schema().fields[0]
+    assert field.data_type == arrow.DataType.FixedSizeBinary { byte_width: 16 }
+    assert field.metadata == [arrow.MetadataEntry { key: "ARROW:extension:name", value: "bduck.hugeint" }]
+    let .FixedSizeBinary(y) = record.column(1) else { assert false }
+    assert std.bytes.load_u64_le(y.bytes_at(0), 0) == 3
+    assert std.bytes.load_i64_le(y.bytes_at(0), 8) == -2
+    assert !y.is_valid(1)
+    let file = encode_arrow(input)?
+    let (layout, charge) = inspect_arrow(file)?
+    assert charge == validate_batch(input)?
+    let selected = load_stored(file, layout, ["Y"], .Some([2, 1]))?
+    assert selected.columns.len() == 1
+    assert selected.columns[0].values[0] is .HugeInt(v) && v == uint.I128 { hi: 4, lo: 5 }
+    assert selected.columns[0].values[1] is .Null
+    provide { std.sys.MemFs } {
+        let db = Database.open("/store")?
+        db.register("direct", record)?
+        db.register_ipc("ipc", file)?
+        let saved = Database.open("/store")?
+        saved.checkpoint()?
+        let compact = Database.open("/store")?
+        for table in [get_table(saved, "direct")?, get_table(compact, "ipc")?] {
+            assert table.rows == 3
+            assert table.columns[0].ty == .HugeInt
+            assert table.columns[0].values[0] is .HugeInt(x) && x == uint.I128.MIN
+            assert table.columns[0].values[1] is .HugeInt(x) && x == uint.I128.ZERO
+            assert table.columns[0].values[2] is .HugeInt(x) && x == uint.I128.MAX
+            assert table.columns[1].ty == .HugeInt
+            assert table.columns[1].values[0] is .HugeInt(x) && x == uint.I128 { hi: -2, lo: 3 }
+            assert table.columns[1].values[1] is .Null
+            assert table.columns[1].values[2] is .HugeInt(x) && x == uint.I128 { hi: 4, lo: 5 }
+        }
+    }
+}
+
+test "empty and all-null HUGEINT columns retain their Arrow type" {
+    let input = Batch { columns: [Column { name: "x", ty: .HugeInt }] }
+    let record = input.to_arrow()?
+    assert record.schema().fields[0].nullable
+    let empty = read_arrow(arrow.write_stream(record.schema(), [])?)?
+    assert empty.rows == 0
+    assert empty.columns[0].ty == .HugeInt
+    assert empty.columns[0].precision.is_none()
+    provide { std.sys.MemFs } {
+        let db = Database.open("/empty")?
+        db.register("empty", record)?
+        let stored = get_table(Database.open("/empty")?, "empty")?
+        assert stored.rows == 0
+        assert stored.columns[0].ty == .HugeInt
+    }
+    input.rows = 1
+    input.columns[0].values.push(.Null)
+    let restored = read_arrow(encode_arrow(input)?)?
+    assert restored.columns[0].ty == .HugeInt
+    assert restored.columns[0].values[0] is .Null
+}
+
+test "Arrow HUGEINT requires an unambiguous extension and matching physical type" {
+    let field = arrow.Field.new("x", .FixedSizeBinary { byte_width: 16 }, true)
+    let other = arrow.MetadataEntry { key: "ARROW:extension:name", value: "arrow.uuid" }
+    let params = arrow.MetadataEntry { key: "ARROW:extension:metadata", value: "big-endian" }
+    let tag = arrow.MetadataEntry { key: "ARROW:extension:name", value: "bduck.hugeint" }
+    let cases: Vec<Vec<arrow.MetadataEntry>> = [
+        [], [other.clone()], [tag.clone(), move other], [tag.clone(), tag.clone()], [tag.clone(), move params],
+    ]
+    for metadata in cases {
+        field.metadata = metadata.clone()
+        let record = arrow.RecordBatch.new_empty(arrow.Schema.new([field.clone()]))?
+        assert (try Batch.from_arrow(record)).is_err()
+        let file = arrow.write_file(record.schema(), [record.clone()])?
+        assert (try inspect_arrow(file)).is_err()
+    }
+    field.metadata = [move tag]
+    for ty in [arrow.DataType.Int64, arrow.DataType.FixedSizeBinary { byte_width: 8 }] {
+        field.data_type = ty.clone()
+        let record = arrow.RecordBatch.new_empty(arrow.Schema.new([field.clone()]))?
+        assert (try Batch.from_arrow(record)) is .Err(.Invalid)
+    }
+}

@@ -268,44 +268,37 @@ priv fn window_value(
 @derive(Copy)
 priv struct FrameTotals {
     priv count: i64 = 0,
-    priv sum: decimal.Decimal = decimal.Decimal.ZERO,
+    priv sum: uint.I128 = uint.I128.ZERO,
 }
 
-// Prefix differences give constant-time counts and exact integer sums for
-// each piece of an excluded frame. The wider total avoids intermediate BIGINT
-// overflow when an excluded row would have overflowed the full partition.
+// Prefix differences are exact for BIGINT and BOOLEAN inputs. A HUGEINT
+// prefix could overflow on excluded rows, so fold only the surviving pieces.
 priv fn window_totals(
     agg: Aggregate, rows: [WindowRow], nodes: [Expr], input: Batch, params: [Value],
 ) -> Vec<FrameTotals> fails { Error } {
-    if agg.distinct || !(agg.kind == .Count || (agg.kind == .Sum && agg.ty == .Int)) { return [] }
+    let bounded = agg.kind is .Sum | .Avg | .CountIf && agg.source is .Int | .Bool
+    if agg.distinct || !(agg.kind == .Count || bounded) { return [] }
     let totals: Vec<FrameTotals> = Vec.with_capacity(rows.len() + 1)
-    let total = FrameTotals {}
-    totals.push(total)
+    let state = Accumulator {}
+    totals.push(FrameTotals {})
     for row in rows {
-        let one = Accumulator {}
-        accumulate(mut one, agg, nodes, input, row.source, params)?
-        total.count += one.count
-        if one.value is .Int(term) {
-            total.sum = total.sum.checked_add(decimal.Decimal.from_i64(term)) ?? fail .Invalid("Integer sum overflow")
-        }
-        totals.push(total)
+        accumulate(mut state, agg, nodes, input, row.source, params)?
+        totals.push(FrameTotals { count: state.count, sum: state.integer_total })
     }
     totals
 }
 
 priv fn excluded_total(agg: Aggregate, parts: FrameParts, totals: [FrameTotals]) -> Value fails { Error } {
-    let total = FrameTotals {}
+    let state = Accumulator {}
     for part in [parts.before, parts.current, parts.after] {
         if part.start == part.end { continue }
-        total.count += totals[part.end].count - totals[part.start].count
-        if agg.kind == .Sum {
-            let delta = totals[part.end].sum.checked_sub(totals[part.start].sum) ?? fail .Invalid("Integer sum overflow")
-            total.sum = total.sum.checked_add(delta) ?? fail .Invalid("Integer sum overflow")
+        state.count += totals[part.end].count - totals[part.start].count
+        if agg.kind != .Count {
+            let delta = totals[part.end].sum.checked_sub(totals[part.start].sum) ?? fail .Invalid("HUGEINT subtraction overflow")
+            state.integer_total.add_assign(delta)
         }
     }
-    if agg.kind == .Count { return .Int(total.count) }
-    if total.count == 0 { return .Null }
-    .Int(total.sum.to_i64_trunc() ?? fail .Invalid("Integer sum overflow"))
+    finish_aggregate(state, agg)?
 }
 
 priv fn excluded_aggregate(
