@@ -82,6 +82,34 @@ test "admission accepts only the standalone SQL subset" {
     for sql in denied { assert !admitted(sql) }
 }
 
+test "comparison quantifiers admit SELECT subqueries and retain the local SQL restrictions" {
+    let accepted: Vec<str> = [
+        "SELECT 1 = ANY(SELECT 1)",
+        "SELECT NULL <> SOME (\n SELECT NULL)",
+        "SELECT i >= any (SELECT i FROM t WHERE i IS NOT NULL) FROM t ORDER BY i",
+        "SELECT i FROM t WHERE i < SOME(SELECT i FROM t AS u WHERE u.i > t.i)",
+        "SELECT 1 != ANY(SELECT i FROM (VALUES (1), (NULL)) AS t(i))",
+    ]
+    for sql in accepted { assert admitted(sql) }
+    let denied: Vec<str> = [
+        "SELECT ANY(SELECT 1)", "SELECT SOME(1)", "SELECT 1 = ANY(1)",
+        "SELECT 1 = SOME(VALUES (1))", "SELECT 1 = ANY(select_bad(1))", "SELECT 1 = ANY(selec🦆 1)",
+        "SELECT 1 = ANY(SELECT * FROM read_csv('file.csv'))",
+        "SELECT 1 = SOME(SELECT * FROM 'file.parquet')",
+        "SELECT 1 = ANY(SELECT * FROM t JOIN 'file.csv' ON true)",
+        "SELECT 1 = SOME(SELECT * FROM t, glob('*'))",
+        "SELECT 1 = ANY(SELECT 1; COPY t TO 'file')",
+        "SELECT 1 = SOME(SELECT 1 /* comment */)",
+        "SELECT 1 = ANY(SELECT 1 WHERE 2 = SOME(SELECT * FROM parquet_scan('file')))",
+        "SELECT 1 = ANY(SELECT 1 FROM t WHERE i > SOME(SELECT nextval('x')))",
+        "SELECT 1 = SOME(SELECT * FROM t, 'file.csv')",
+    ]
+    for sql in denied { assert !admitted(sql) }
+    let cases = records("query I\nSELECT 1 = ANY(SELECT 1)\n----\ntrue\n\nquery I\nSELECT 1 = SOME(SELECT * FROM read_csv('x'))\n----\ntrue")
+    assert cases[0].skip.is_none()
+    assert cases[1].skip.is_some()
+}
+
 test "local transactions and mutations replay in source order" {
     let input = "statement ok\nCREATE TABLE t(i INT)\n\nstatement ok\nINSERT INTO t SELECT 3\n\nstatement ok\nBEGIN TRANSACTION\n\nstatement ok\nUPDATE t SET i=i+1 WHERE i=3\n\nstatement ok\nDELETE FROM t WHERE i=4\n\nstatement ok\nROLLBACK\n\nquery I\nTRUNCATE TABLE t\n----\n1\n\nquery I\nSELECT count(*) FROM t\n----\n0"
     let cases = records(input)

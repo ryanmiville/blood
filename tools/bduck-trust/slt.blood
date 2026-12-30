@@ -142,6 +142,19 @@ priv fn allowed_word(word: str) -> bool {
     }
 }
 
+// ANY and SOME are comparison quantifiers only before a SELECT subquery.
+// The main scan still checks every token in the subquery.
+priv fn quantified_subquery(sql: str, start: u64, opening: u64) -> bool {
+    let before = start
+    while before > 0 && std.text.is_ascii_space(sql.byte(before - 1)) { before -= 1 }
+    if before == 0 || std.bytes.find_byte_opt("<>=", sql.byte(before - 1)).is_none() { return false }
+    let at = opening + 1
+    while at < sql.len() && std.text.is_ascii_space(sql.byte(at)) { at += 1 }
+    let end = at + 6
+    if end >= sql.len() || !sql[at..sql.len()].starts_with("select") { return false }
+    !std.text.is_ascii_alnum(sql.byte(end)) && sql.byte(end) != '_'
+}
+
 priv fn admitted(sql: str, names: [str] = []) -> bool {
     let lower = std.text.ascii_lower_str(sql.trim())
     if lower.contains("--") || lower.contains("/*") || lower.contains("\\") || lower.contains("\x00") { return false }
@@ -166,7 +179,8 @@ priv fn admitted(sql: str, names: [str] = []) -> bool {
             while next < lower.len() && std.text.is_ascii_space(lower.byte(next)) { next += 1 }
             let called = next < lower.len() && lower.byte(next) == '('
             let qualifier = next < lower.len() && lower.byte(next) == '.'
-            if !allowed_word(word) && !(aliases.contains(word) && !called) {
+            let quantified = called && (word == "any" || word == "some") && quantified_subquery(lower, start, next)
+            if !allowed_word(word) && !quantified && !(aliases.contains(word) && !called) {
                 if !declaring && !columns && !qualifier && !(alias && !called) { return false }
                 if called && !declaring { return false }
                 if !local_identifier(word) { return false }
