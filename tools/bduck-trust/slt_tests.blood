@@ -82,6 +82,35 @@ test "admission accepts only the standalone SQL subset" {
     for sql in denied { assert !admitted(sql) }
 }
 
+test "pure scalar functions and aggregate filters retain local SQL restrictions" {
+    let accepted: Vec<str> = [
+        "SELECT prefix('abc', 'a'), suffix('abc', 'c'), concat_ws(',', 'a', 'b')",
+        "SELECT trim(' a '), instr('abc', 'b'), length_grapheme('a')",
+        "SELECT roundBankers(45.55::DOUBLE, 1), log(2, 64), nextafter(1.0, 2.0)",
+        "SELECT extract(year FROM DATE '1993-08-14'), typeof(1::UBIGINT)",
+        "SELECT 'a%c' ILIKE 'a$%c' ESCAPE '$'",
+        "SELECT bool_and(i > 0), count(*) FILTER (WHERE i > 1) FROM range(3) t(i)",
+        "SELECT ntile(2) OVER (ORDER BY i), last_value(i) OVER (ORDER BY i ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM range(3) t(i)",
+        "SELECT first_value(i IGNORE NULLS) OVER (ORDER BY i ROWS 1 PRECEDING) FROM t",
+    ]
+    for sql in accepted { assert admitted(sql) }
+    let denied: Vec<str> = [
+        "SELECT prefix(read_csv('file.csv'), 'a')",
+        "SELECT count(*) FILTER (WHERE i IN (SELECT * FROM 'file.parquet')) FROM t",
+        "SELECT ntile(2) OVER (ORDER BY i) FROM read_parquet('file.parquet')",
+        "SELECT first_value(i) OVER (ORDER BY i) FROM t JOIN 'file.csv' ON true",
+        "SELECT last_value(i) OVER (ORDER BY glob('*')) FROM t",
+        "SELECT typeof(1); INSTALL httpfs",
+        "SELECT suffix('a', 'b') /* hidden */",
+        "SELECT log(2, 64) -- hidden",
+        "SELECT trim('unterminated)",
+        "SELECT bool_and(i) FROM t, 'file.csv'",
+    ]
+    for sql in denied { assert !admitted(sql) }
+    assert setup_names("CREATE TABLE t(i UBIGINT)", []).is_none()
+    assert setup_names("CREATE TABLE t AS SELECT * FROM read_csv('file.csv')", []).is_none()
+}
+
 test "comparison quantifiers admit SELECT subqueries and retain the local SQL restrictions" {
     let accepted: Vec<str> = [
         "SELECT 1 = ANY(SELECT 1)",
@@ -143,9 +172,10 @@ test "row and value sorting preserve duplicates and distinguish tuple order" {
     assert (try normalized(row, "1\n")).is_err()
 }
 
-test "only real columns round and NULL retains its representation" {
+test "only numeric real columns round and Boolean results retain their representation" {
     let record = Record { line: 1, types: "RIT" }
     assert normalized(record, "1.23456\t3\t3.000\nNULL\t1\tNULL\n")? == ["1.235\t3\t3.000", "NULL\t1\tNULL"]
+    assert normalized(record, "true\t3\t3.000\nfalse\t1\tNULL\n")? == ["true\t3\t3.000", "false\t1\tNULL"]
     assert (try normalized(record, "text\t3\t3.000\n")).is_err()
 }
 
