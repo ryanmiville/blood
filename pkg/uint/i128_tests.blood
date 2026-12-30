@@ -1,0 +1,206 @@
+namespace uint
+
+test "signed little-endian fields preserve both endpoints and require exactly 16 bytes" {
+    for x in [I128.MIN, I128.MAX, I128.from_i64(-1), I128.ONE, I128.ZERO] {
+        let bytes = x.to_le_bytes()
+        assert I128.from_le_slice_exact(bytes)? == x
+        assert std.bytes.load_u64_le(bytes, 0) == x.lo
+        assert std.bytes.load_i64_le(bytes, 8) == x.hi
+        assert (try I128.from_le_slice_exact(bytes[1..16])) is .Err
+    }
+    assert (try I128.from_le_slice_exact([0u8; 17])) is .Err
+}
+
+test "i128 arithmetic and formatting" {
+    assert(std.text.show(I128.ZERO) == "0")
+    let p42 = I128.ZERO
+    p42.add_i64(42)
+    assert(std.text.show(p42) == "42")
+    let m42 = I128.ZERO
+    m42.add_i64(-42)
+    assert(std.text.show(m42) == "-42")
+    let a = I128.ZERO
+    for _ in 0..1000 {
+        a.add_i64(std.i64.MAX)
+    }
+    assert(std.text.show(a) == "9223372036854775807000")
+    let b = I128.ZERO
+    for _ in 0..1000 {
+        b.add_i64(std.i64.MIN)
+    }
+    assert(std.text.show(b) == "-9223372036854775808000")
+    a.add_assign(b)
+    assert(std.text.show(a) == "-1000")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn i128_f64_bits(v: I128) -> u64 {
+    v.to_f64().to_bits()
+}
+
+test "i128 conversion preserves signed endpoints and carries rounding across 2^64" {
+    for n in [std.i64.MIN, -9007199254740993i64, -1i64, 0i64, 1i64, 9007199254740995i64, std.i64.MAX] {
+        let v = I128.ZERO
+        v.add_i64(n)
+        assert i128_f64_bits(v) == n.to_f64().to_bits()
+    }
+    let two64 = 0x43f0_0000_0000_0000u64
+    assert i128_f64_bits(I128 { hi: 0, lo: std.u64.MAX - 1024 }) == two64 - 1
+    assert i128_f64_bits(I128 { hi: 0, lo: std.u64.MAX - 1023 }) == two64
+    assert i128_f64_bits(I128 { hi: 1, lo: 2048 }) == two64
+    assert i128_f64_bits(I128 { hi: 1, lo: 2049 }) == two64 + 1
+    assert i128_f64_bits(I128 { hi: -1, lo: 0 }) == 0xc3f0_0000_0000_0000
+    let min = I128 { hi: std.i64.MIN, lo: 0 }
+    let max = I128 { hi: std.i64.MAX, lo: std.u64.MAX }
+    assert i128_f64_bits(min) == 0xc7e0_0000_0000_0000
+    assert i128_f64_bits(max) == 0x47e0_0000_0000_0000
+    assert std.text.show(min) == "-170141183460469231731687303715884105728"
+    assert std.text.show(max) == "170141183460469231731687303715884105727"
+}
+
+test "i128 conversion rounds both midpoint parities and their neighbors at every inexact exponent" {
+    for sign in [-1i64, 1i64] {
+        let power = I128.ZERO
+        power.add_i64(sign * 9007199254740992i64)
+        let half = I128.ZERO
+        half.add_i64(sign)
+        for exponent in 53u64..127u64 {
+            let bits = ((1023u64 + exponent) << 52) | (if sign < 0 { std.f64.SIGN } else { 0u64 })
+            let midpoint = power
+            midpoint.add_assign(half)
+            for parity in 0u64..2u64 {
+                let neighbor = midpoint
+                neighbor.add_i64(-sign)
+                assert i128_f64_bits(neighbor) == bits + parity
+                assert i128_f64_bits(midpoint) == bits + 2 * parity
+                neighbor.add_i64(2 * sign)
+                assert i128_f64_bits(neighbor) == bits + parity + 1
+                midpoint.add_assign(half)
+                midpoint.add_assign(half)
+            }
+            let step = half
+            half.add_assign(step)
+            let base = power
+            power.add_assign(base)
+        }
+    }
+}
+
+test "i128 conversion matches correctly rounded decimal parsing on signed random limbs" {
+    let rng = std.rand.seeded(0x318f_57a1_2819_c9f2u64)
+    for _ in 0..4096 {
+        let v = I128 { hi: rng.next().to_i64(), lo: rng.next() }
+        assert I128.parse_dec(std.text.show(v))? == v
+        let expected = std.num.parse_f64(std.text.show(v))?
+        assert i128_f64_bits(v) == expected.to_bits()
+    }
+}
+
+test "i128 parses signed magnitudes without losing bits or malformed byte positions" {
+    assert I128.parse_dec("-170141183460469231731687303715884105728")? == I128.MIN
+    assert I128.parse_dec("+170141183460469231731687303715884105727")? == I128.MAX
+    assert I128.parse_dec("-0000")? == I128.ZERO
+    assert I128.parse_radix("-80000000000000000000000000000000", 16)? == I128.MIN
+    assert I128.parse_radix("7fffffffffffffffffffffffffffffff", 16)? == I128.MAX
+    for text in ["-170141183460469231731687303715884105729", "170141183460469231731687303715884105728",
+                 "340282366920938463463374607431768211456"] {
+        assert try {
+            let _ = I128.parse_dec(text)?
+            false
+        } catch { std.Overflow => true, std.Malformed => false }
+    }
+    for text in ["", "+", "-1x", "+1234567890123456789012345678901234567890?"] {
+        let expected = if text.len() <= 1 { text.len() } else { text.len() - 1 }
+        assert try {
+            let _ = I128.parse_dec(text)?
+            false
+        } catch { std.Malformed { at } => at == expected, std.Overflow => false }
+    }
+}
+
+test "i128 narrows only when the high word extends the low word" {
+    for n in [std.i64.MIN, -1i64, 0i64, 1i64, std.i64.MAX] {
+        assert I128.from_i64(n).to_i64()? == n
+    }
+    let unsigned = I128.from_u64(std.u64.MAX)
+    assert unsigned.to_u64()? == std.u64.MAX
+    assert (try unsigned.to_i64()) is .Err
+    assert (try I128.from_i64(-1).to_u64()) is .Err
+    let below = I128.from_i64(std.i64.MIN).checked_sub(I128.ONE)?
+    assert (try below.to_i64()) is .Err
+    assert (try unsigned.checked_add(I128.ONE)?.to_u64()) is .Err
+}
+
+test "i128 ordering compares the high word as signed and the low word as unsigned" {
+    let values = [I128.MIN, I128.from_i64(std.i64.MIN), I128.from_i64(-1), I128.ZERO,
+                  I128.from_i64(std.i64.MAX), I128.from_u64(std.u64.MAX), I128.MAX]
+    let set = std.Set.new<I128>()
+    for i in 0..values.len() {
+        assert set.insert(values[i])
+        assert !set.insert(I128.parse_dec(std.text.show(values[i]))?)
+        assert values[i].cmp(values[i]) == .Equal
+        if i > 0 {
+            assert values[i - 1].cmp(values[i]) == .Less
+            assert values[i].cmp(values[i - 1]) == .Greater
+        }
+    }
+}
+
+test "i128 checked operations distinguish signed bounds and unsigned carry" {
+    let negative = I128.from_i64(-1)
+    let boundary = I128 { hi: 1, lo: 0 }
+    assert I128.from_u64(std.u64.MAX).checked_add(I128.ONE)? == boundary
+    assert boundary.checked_sub(I128.ONE)? == I128.from_u64(std.u64.MAX)
+    assert I128.MIN.checked_add(I128.MAX)? == negative
+    assert I128.MIN.checked_sub(I128.MIN)? == I128.ZERO
+    assert (try I128.MAX.checked_add(I128.ONE)) is .Err
+    assert (try I128.MIN.checked_add(negative)) is .Err
+    assert (try I128.MIN.checked_sub(I128.ONE)) is .Err
+    assert (try I128.MAX.checked_sub(negative)) is .Err
+    assert (try I128.MIN.checked_neg()) is .Err
+    assert (try I128.MIN.checked_abs()) is .Err
+    assert negative.checked_abs()? == I128.ONE
+    assert I128.from_i64(std.i64.MIN).checked_mul(boundary)? == I128.MIN
+    assert (try I128.MIN.checked_mul(negative)) is .Err
+    assert (try I128.MAX.checked_mul(boundary)) is .Err
+    assert I128.MIN.checked_mul(I128.ZERO)? == I128.ZERO
+    assert I128.MIN.checked_div(boundary)? == I128.from_i64(std.i64.MIN)
+    assert I128.MIN.rem(negative)? == I128.ZERO
+    assert I128.from_i64(-7).checked_div(I128.from_i64(3))? == I128.from_i64(-2)
+    assert I128.from_i64(-7).rem(I128.from_i64(3))? == negative
+    assert try {
+        let _ = I128.MIN.checked_div(negative)?
+        false
+    } catch { std.Overflow => true, std.DivByZero => false }
+    assert try {
+        let _ = I128.ONE.checked_div(I128.ZERO)?
+        false
+    } catch { std.DivByZero => true, std.Overflow => false }
+    assert (try I128.ONE.rem(I128.ZERO)) is .Err
+}
+
+test "i128 products retain the full unsigned count including the sign bit" {
+    for term in [std.i64.MIN, -1i64, 0i64, 1i64, std.i64.MAX] {
+        for count in [0u64, 1u64, 2u64, 0x8000_0000_0000_0000u64, std.u64.MAX] {
+            let product = I128.mul_wide(term, count)
+            assert product == I128.from_i64(term).checked_mul(I128.from_u64(count))?
+        }
+    }
+}
+
+test "i128 converts finite binary64 values up to the asymmetric endpoints" {
+    let limit = I128.MIN.to_f64()
+    assert I128.from_f64_trunc(limit)? == I128.MIN
+    assert I128.from_f64_trunc(18446744073709551616.0)? == I128 { hi: 1, lo: 0 }
+    assert I128.from_f64_trunc(-1.875)? == I128.from_i64(-1)
+    assert I128.from_f64_trunc(-0.75)? == I128.ZERO
+    assert I128.from_f64_trunc(1.875)? == I128.ONE
+    for x in [-limit, std.f64.from_bits(limit.to_bits() + 1), std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NAN] {
+        assert (try I128.from_f64_trunc(x)) is .Err
+    }
+    for exponent in 0u64..127u64 {
+        let x = std.f64.from_bits(((1023u64 + exponent) << 52) | 0x000f_ffff_ffff_ffffu64)
+        assert I128.from_f64_trunc(x)?.to_f64() == x.trunc()
+        assert I128.from_f64_trunc(-x)?.to_f64() == -x.trunc()
+    }
+}

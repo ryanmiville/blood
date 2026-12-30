@@ -1,0 +1,171 @@
+namespace uint
+
+/// Signed two's-complement integer with value `hi * 2^64 + lo`.
+@derive(Copy, Eq, Hash, Ord)
+pub struct I128 {
+    pub hi: i64,
+    pub lo: u64,
+}
+
+pub const I128.ZERO: I128 = I128 { hi: 0, lo: 0 }
+pub const I128.ONE: I128 = I128 { hi: 0, lo: 1 }
+pub const I128.MIN: I128 = I128 { hi: std.i64.MIN, lo: 0 }
+pub const I128.MAX: I128 = I128 { hi: std.i64.MAX, lo: std.u64.MAX }
+
+impl std.Show for I128 {
+    fn show(x: Self, mut s: str) {
+        if x.hi < 0 { s.push("-") }
+        std.Show.show(x.magnitude(), mut s)
+    }
+}
+
+pub fn I128.cmp(a: I128, b: I128) -> Ordering { std.Ord.cmp(a, b) }
+
+pub fn I128.from_i64(n: i64) -> I128 {
+    I128 { hi: if n < 0 { -1 } else { 0 }, lo: n.to_u64() }
+}
+
+pub fn I128.from_u64(n: u64) -> I128 { I128 { hi: 0, lo: n } }
+
+pub fn I128.to_i64(x: I128) -> i64 fails { std.Overflow } {
+    let n = x.lo.to_i64()
+    if x != I128.from_i64(n) { fail std.Overflow {} }
+    n
+}
+
+pub fn I128.to_u64(x: I128) -> u64 fails { std.Overflow } {
+    if x.hi != 0 { fail std.Overflow {} }
+    x.lo
+}
+
+priv fn signed_bits(bits: U128) -> I128 {
+    I128 { hi: bits.high_u64().to_i64(), lo: bits.low_u64() }
+}
+
+priv fn unsigned_bits(x: I128) -> U128 {
+    U128.from_halves(x.hi.to_u64(), x.lo)
+}
+
+/// Encode all 128 bits in little-endian two's complement.
+pub fn I128.to_le_bytes(x: I128) -> [u8; 16] {
+    unsigned_bits(x).to_le_bytes()
+}
+
+/// Decode a signed word. Reject a truncated or oversized field.
+pub fn I128.from_le_slice_exact(bytes: [u8]) -> I128 fails { std.Malformed } {
+    signed_bits(U128.from_le_slice_exact(bytes)?)
+}
+
+/// The magnitude of MIN is 2^127, which fits only in an unsigned word.
+pub fn I128.magnitude(x: I128) -> U128 {
+    let bits = unsigned_bits(x)
+    if x.hi < 0 { bits.wrapping_neg() } else { bits }
+}
+
+pub fn I128.from_magnitude(magnitude: U128, negative: bool) -> I128 fails { std.Overflow } {
+    let x = signed_bits(if negative { magnitude.wrapping_neg() } else { magnitude })
+    if (x.hi < 0) != negative && x != I128.ZERO { fail std.Overflow {} }
+    x
+}
+
+/// Optional leading sign, then digits in the requested radix without a prefix.
+pub fn I128.parse_radix(s: str, radix: u32) -> I128 fails { std.Malformed, std.Overflow } {
+    if radix < 2 || radix > 36 { fail std.Malformed { at: 0 } }
+    let negative = s.starts_with("-")
+    let start: u64 = if negative || s.starts_with("+") { 1 } else { 0 }
+    let bytes: [u8] = s
+    let magnitude = U128.parse_bytes_radix(bytes[start..bytes.len()], radix) catch {
+        std.Malformed { at } => fail std.Malformed { at: start + at }
+        std.Overflow => fail std.Overflow {}
+    }
+    I128.from_magnitude(magnitude, negative)?
+}
+
+pub fn I128.parse_dec(s: str) -> I128 fails { std.Malformed, std.Overflow } {
+    I128.parse_radix(s, 10)?
+}
+
+/// Truncates toward zero. Non-finite and out-of-range values fail.
+pub fn I128.from_f64_trunc(x: f64) -> I128 fails { std.Overflow } {
+    let limit = std.f64.from_bits((1023u64 + 127) << 52)
+    if !(x >= -limit && x < limit) { fail std.Overflow {} }
+    // Scaling by 2^64 is exact for every value with a nonzero high word.
+    let base = 18446744073709551616.0
+    let magnitude = x.abs()
+    let hi = (magnitude / base).trunc()
+    let lo = magnitude - hi * base
+    I128.from_magnitude(U128.from_halves(hi.to_u64(), lo.to_u64()), x < 0.0)?
+}
+
+/// Convert to binary64, rounding once to nearest with ties to even.
+pub fn I128.to_f64(a: I128) -> f64 {
+    let (hi, lo) = a.magnitude().split()
+    let value = if hi == 0 {
+        lo.to_f64()
+    } else {
+        // Keep the top 64 bits. The low 11 participate only in rounding
+        // to 53 bits, so their last bit can also record a nonzero tail.
+        let left = hi.leading_zeros()
+        let right = 64u64 - left
+        let top = if left == 0 { hi } else { (hi << left) | (lo >> right) }
+        if (lo << left) != 0 { top |= 1 }
+        // The u64 conversion rounds. Scaling by 2^right is exact.
+        top.to_f64() * std.f64.from_bits((1023u64 + right) << 52)
+    }
+    if a.hi < 0 { -value } else { value }
+}
+
+/// Accumulate modulo 2^128. Any sum of up to u64.MAX signed i64 terms fits exactly.
+@inline(always)
+pub fn I128.add_i64(mut a: I128, x: i64) {
+    a.add_assign(I128.from_i64(x))
+}
+
+/// Add modulo 2^128, for merging bounded partial sums.
+@inline(always)
+pub fn I128.add_assign(mut a: I128, b: I128) {
+    a = signed_bits(unsigned_bits(a).wrapping_add(unsigned_bits(b)))
+}
+
+pub fn I128.checked_add(a: I128, b: I128) -> I128 fails { std.Overflow } {
+    let sum = a
+    sum.add_assign(b)
+    if (a.hi < 0) == (b.hi < 0) && (a.hi < 0) != (sum.hi < 0) { fail std.Overflow {} }
+    sum
+}
+
+pub fn I128.checked_sub(a: I128, b: I128) -> I128 fails { std.Overflow } {
+    let difference = signed_bits(unsigned_bits(a).wrapping_sub(unsigned_bits(b)))
+    if (a.hi < 0) != (b.hi < 0) && (a.hi < 0) != (difference.hi < 0) { fail std.Overflow {} }
+    difference
+}
+
+pub fn I128.checked_neg(x: I128) -> I128 fails { std.Overflow } {
+    if x == I128.MIN { fail std.Overflow {} }
+    signed_bits(unsigned_bits(x).wrapping_neg())
+}
+
+pub fn I128.checked_abs(x: I128) -> I128 fails { std.Overflow } {
+    if x.hi < 0 { x.checked_neg()? } else { x }
+}
+
+/// Exact product of a signed term and an unsigned repetition count.
+pub fn I128.mul_wide(term: i64, count: u64) -> I128 {
+    let product = U128.from_wide(std.u64.mul_wide(term.unsigned_abs(), count))
+    signed_bits(if term < 0 { product.wrapping_neg() } else { product })
+}
+
+pub fn I128.checked_mul(a: I128, b: I128) -> I128 fails { std.Overflow } {
+    I128.from_magnitude(a.magnitude().checked_mul(b.magnitude())?, (a.hi < 0) != (b.hi < 0))?
+}
+
+/// Truncate toward zero. MIN divided by -1 overflows.
+pub fn I128.checked_div(a: I128, b: I128) -> I128 fails { std.DivByZero, std.Overflow } {
+    I128.from_magnitude(a.magnitude().div(b.magnitude())?, (a.hi < 0) != (b.hi < 0))?
+}
+
+/// The remainder has the dividend's sign. MIN modulo -1 is zero.
+pub fn I128.rem(a: I128, b: I128) -> I128 fails { std.DivByZero } {
+    let r = a.magnitude().rem(b.magnitude())?
+    signed_bits(if a.hi < 0 { r.wrapping_neg() } else { r })
+}

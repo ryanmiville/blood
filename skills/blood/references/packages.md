@@ -135,7 +135,7 @@ dependency's `extern service` in its `needs`.
 | `schedule` | retry/repeat schedules: backoff, jitter and 5-field cron | `Clock` |
 | `sketch` (early) | Bloom and cuckoo filters, HyperLogLog, Count-Min and KLL | pure |
 | `trie` (early) | radix tries and IP routing tables | pure |
-| `uint` (early) | 128, 256 and 512-bit unsigned integers | pure |
+| `uint` (early) | I128, U128, U256 and U512 integers | pure |
 
 ## Cryptography
 

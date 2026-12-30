@@ -89,7 +89,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `schedule`: retry/repeat schedules: backoff, jitter and 5-field cron
 - `sketch` (early): Bloom and cuckoo filters, HyperLogLog, Count-Min and KLL
 - `trie` (early): radix tries and IP routing tables
-- `uint` (early): 128, 256 and 512-bit unsigned integers
+- `uint` (early): I128, U128, U256 and U512 integers
 
 ## Cryptography
 

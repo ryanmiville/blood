@@ -238,94 +238,6 @@ priv fn build_minimal_parquet(
     f
 }
 
-priv fn fmt_i128(v: I128) -> str fails { std.Malformed } {
-    let b = std.bytes.Bytes.new()
-    v.push_decimal(mut b)
-    b.to_str()?
-}
-
-test "i128 arithmetic and formatting" {
-    assert(fmt_i128(I128.zero())? == "0")
-    let p42 = I128.zero(); p42.add_i64(42)
-    assert(fmt_i128(p42)? == "42")
-    let m42 = I128.zero(); m42.add_i64(-42)
-    assert(fmt_i128(m42)? == "-42")
-    let a = I128.zero()
-    for _ in 0..1000 {
-        a.add_i64(std.i64.MAX)
-    }
-    assert(fmt_i128(a)? == "9223372036854775807000")
-    let b = I128.zero()
-    for _ in 0..1000 {
-        b.add_i64(std.i64.MIN)
-    }
-    assert(fmt_i128(b)? == "-9223372036854775808000")
-    a.add_assign(b)
-    assert(fmt_i128(a)? == "-1000")
-}
-
-@budget(max_heap_allocs: 0)
-priv fn i128_f64_bits(v: I128) -> u64 {
-    v.to_f64().to_bits()
-}
-
-test "i128 conversion preserves signed endpoints and carries rounding across 2^64" {
-    for n in [std.i64.MIN, -9007199254740993i64, -1i64, 0i64, 1i64, 9007199254740995i64, std.i64.MAX] {
-        let v = I128.zero()
-        v.add_i64(n)
-        assert i128_f64_bits(v) == n.to_f64().to_bits()
-    }
-    let two64 = 0x43f0_0000_0000_0000u64
-    assert i128_f64_bits(I128 { hi: 0, lo: std.u64.MAX - 1024 }) == two64 - 1
-    assert i128_f64_bits(I128 { hi: 0, lo: std.u64.MAX - 1023 }) == two64
-    assert i128_f64_bits(I128 { hi: 1, lo: 2048 }) == two64
-    assert i128_f64_bits(I128 { hi: 1, lo: 2049 }) == two64 + 1
-    assert i128_f64_bits(I128 { hi: -1, lo: 0 }) == 0xc3f0_0000_0000_0000
-    let min = I128 { hi: std.i64.MIN, lo: 0 }
-    let max = I128 { hi: std.i64.MAX, lo: std.u64.MAX }
-    assert i128_f64_bits(min) == 0xc7e0_0000_0000_0000
-    assert i128_f64_bits(max) == 0x47e0_0000_0000_0000
-    assert fmt_i128(min)? == "-170141183460469231731687303715884105728"
-    assert fmt_i128(max)? == "170141183460469231731687303715884105727"
-}
-
-test "i128 conversion rounds both midpoint parities and their neighbors at every inexact exponent" {
-    for sign in [-1i64, 1i64] {
-        let power = I128.zero()
-        power.add_i64(sign * 9007199254740992i64)
-        let half = I128.zero()
-        half.add_i64(sign)
-        for exponent in 53u64..127u64 {
-            let bits = ((1023u64 + exponent) << 52) | (if sign < 0 { std.f64.SIGN } else { 0u64 })
-            let midpoint = power
-            midpoint.add_assign(half)
-            for parity in 0u64..2u64 {
-                let neighbor = midpoint
-                neighbor.add_i64(-sign)
-                assert i128_f64_bits(neighbor) == bits + parity
-                assert i128_f64_bits(midpoint) == bits + 2 * parity
-                neighbor.add_i64(2 * sign)
-                assert i128_f64_bits(neighbor) == bits + parity + 1
-                midpoint.add_assign(half)
-                midpoint.add_assign(half)
-            }
-            let step = half
-            half.add_assign(step)
-            let base = power
-            power.add_assign(base)
-        }
-    }
-}
-
-test "i128 conversion matches correctly rounded decimal parsing on signed random limbs" {
-    let rng = std.rand.seeded(0x318f_57a1_2819_c9f2u64)
-    for _ in 0..4096 {
-        let v = I128 { hi: rng.next().to_i64(), lo: rng.next() }
-        let expected = std.num.parse_f64(fmt_i128(v)?)?
-        assert i128_f64_bits(v) == expected.to_bits()
-    }
-}
-
 test "thrift zigzag varint and depth guard" {
     assert(zigzag_to_i64(0) == 0)
     assert(zigzag_to_i64(1) == -1)
@@ -471,7 +383,7 @@ test "compressed V2 pages can end after the definition levels when every row is 
             true, 2, 3, true, [], 0, 0, false, 0, 0)
         let meta = read_metadata_slice(file)?
         let sum = sum_column_slice(file, meta, 0)?
-        assert sum.count == 0 && sum.nulls == 3 && sum.sum == I128.zero()
+        assert sum.count == 0 && sum.nulls == 3 && sum.sum == uint.I128.ZERO
         let projected = read_row_group_slice(file, meta, 0, [0])?
         assert projected[0].valid == .Some([false, false, false])
         let stats = stats_column_slice(file, meta, 0)?
@@ -501,7 +413,7 @@ test "synthetic parquet codecs v2 delta nulls and pruning" {
     let meta = read_metadata_slice(f_raw)?
     assert(meta.num_rows == 4 && meta.leaves.len() == 1 && meta.leaves[0].name == "x")
     let sr = sum_column_slice(f_raw, meta, 0)?
-    assert(sr.count == 4 && sr.nulls == 0 && fmt_i128(sr.sum)? == "130")
+    assert(sr.count == 4 && sr.nulls == 0 && std.text.show(sr.sum) == "130")
 
     // Row-group statistics pruning: x > 500 must prune without touching pages.
     let preds: Vec<Predicate> = Vec.new()
@@ -514,14 +426,14 @@ test "synthetic parquet codecs v2 delta nulls and pruning" {
     let f_zstd = build_minimal_parquet("x", 2, 0, 6, 0, 4, zcomp, 32, false, 0, 0, false, empty, 0, 0, false, 0, 0)
     let mz = read_metadata_slice(f_zstd)?
     let sz = sum_column_slice(f_zstd, mz, 0)?
-    assert(sz.count == 4 && fmt_i128(sz.sum)? == "130")
+    assert(sz.count == 4 && std.text.show(sz.sum) == "130")
 
     // Same page compressed with GZIP
     let gcomp = std.compress.gzip.compress(body)
     let f_gzip = build_minimal_parquet("x", 2, 0, 2, 0, 4, gcomp, 32, false, 0, 0, false, empty, 0, 0, false, 0, 0)
     let mg = read_metadata_slice(f_gzip)?
     let sg = sum_column_slice(f_gzip, mg, 0)?
-    assert(sg.count == 4 && fmt_i128(sg.sum)? == "130")
+    assert(sg.count == 4 && std.text.show(sg.sum) == "130")
 
     // V2 OPTIONAL INT64 with nulls [10, NULL, 30, NULL] (def levels bit-packed: 0b0101 = 5)
     // Using DELTA_BINARY_PACKED for [10, 30]: block=128, mini=4, count=2, first=10 (zz=20), min_delta=20 (zz=40), bw=[0,0,0,0]
@@ -544,7 +456,7 @@ test "synthetic parquet codecs v2 delta nulls and pruning" {
     assert projected[0].values == .Int64([10, 0, 30, 0])
     assert projected[0].valid == .Some([true, false, true, false])
     let sv2 = sum_column_slice(f_v2, mv2, 0)?
-    assert(sv2.count == 2 && sv2.nulls == 2 && fmt_i128(sv2.sum)? == "40")
+    assert(sv2.count == 2 && sv2.nulls == 2 && std.text.show(sv2.sum) == "40")
 
     // V1 RLE_DICTIONARY with dictionary [100, 200] and codes [1, 0, 1, 1] -> sum 700
     let dict = std.bytes.Bytes.new()
@@ -556,7 +468,7 @@ test "synthetic parquet codecs v2 delta nulls and pruning" {
     let f_dict = build_minimal_parquet("x", 2, 0, 0, 8, 4, dpage, dpage.len().to_i32(), false, 0, 0, false, dict, 2, 16, false, 0, 0)
     let md = read_metadata_slice(f_dict)?
     let sd = sum_column_slice(f_dict, md, 0)?
-    assert(sd.count == 4 && fmt_i128(sd.sum)? == "700")
+    assert(sd.count == 4 && std.text.show(sd.sum) == "700")
 }
 
 priv fn try_meta(bytes: [u8]) -> Result<bool, Error> {
@@ -923,7 +835,7 @@ test "duplicate dictionary entries and signed zero" {
     let sums: Vec<u64> = Vec.new()
     sums.push(0)
     let r64 = filter_sum_slice(f64_p, m64, preds, sums)?
-    assert(r64.count == 3 && fmt_i128(r64.sums[0])? == "30")
+    assert(r64.count == 3 && std.text.show(r64.sums[0]) == "30")
 
     // DOUBLE dict [-0.0, 1.5, +0.0], codes [0, 1, 2, 0] -> both 0.0 and -0.0 match 3 rows.
     let df = std.bytes.Bytes.new()
@@ -1158,7 +1070,7 @@ test "query functions reject out-of-bounds indices without trapping" {
 
     // Valid in-bounds calls continue to succeed.
     let sr = sum_column_slice(f, meta, 0)?
-    assert(sr.count == 3 && sr.nulls == 0 && fmt_i128(sr.sum)? == "60")
+    assert(sr.count == 3 && sr.nulls == 0 && std.text.show(sr.sum) == "60")
     let st = stats_column_slice(f, meta, 0)?
     assert(st.count == 3 && st.nulls == 0 && st.has_int && st.min_int == 10 && st.max_int == 30)
     let p_hit: Vec<Predicate> = Vec.new()
@@ -1167,7 +1079,7 @@ test "query functions reject out-of-bounds indices without trapping" {
     let sc_ok: Vec<u64> = Vec.new()
     sc_ok.push(0)
     let fr = filter_sum_slice(f, meta, p_hit, sc_ok)?
-    assert(fr.count == 2 && fmt_i128(fr.sums[0])? == "50")
+    assert(fr.count == 2 && std.text.show(fr.sums[0]) == "50")
 
     let no_preds: Vec<Predicate> = Vec.new()
     let no_sums: Vec<u64> = Vec.new()
@@ -1884,12 +1796,12 @@ test "sum_rle_dict_all handles bw0, RLE runs, bw8, partial bit-packed tail, i32,
     let d64: [i64; 4] = [10i64, -3i64, -9223372036854775807i64 - 1i64, 100i64]
     let d32: [i32; 4] = [10i32, -3i32, 7i32, 100i32]
 
-    // bw=0 with i64.MIN repeated 5 times -> no overflow in I128.
+    // bw=0 with i64.MIN repeated 5 times -> no overflow in uint.I128.
     let p0: [u8; 1] = [0u8]
     let d64_min: [i64; 1] = [-9223372036854775807i64 - 1i64]
-    let a0 = I128.zero()
+    let a0 = uint.I128.ZERO
     sum_rle_dict_all(p0, 5u64, true, d64_min, d32, 1u64, mut a0)?
-    let ref0 = I128.zero()
+    let ref0 = uint.I128.ZERO
     for _ in 0..5u64 { ref0.add_i64(d64_min[0]) }
     assert a0 == ref0
 
@@ -1900,15 +1812,15 @@ test "sum_rle_dict_all handles bw0, RLE runs, bw8, partial bit-packed tail, i32,
     push_uvarint(mut mix, (2u64 << 1u64) | 1u64) // 2 groups = 16 bytes
     let bytes16: [u8; 16] = [0, 1, 0, 1, 3, 3, 0, 1, 1, 0, 3, 250, 250, 250, 250, 250]
     for b in bytes16 { mix.push_byte(b) }
-    let am = I128.zero()
+    let am = uint.I128.ZERO
     sum_rle_dict_all(mix.view_of(), 15u64, true, d64, d32, 4u64, mut am)?
-    let refm = I128.zero()
+    let refm = uint.I128.ZERO
     refm.add_i64(400i64)
     for k in 0..11u64 { refm.add_i64(d64[bytes16[k].to_u64()]) }
     assert am == refm
 
     // Same payload on INT32 dict (count = 15).
-    let am32 = I128.zero()
+    let am32 = uint.I128.ZERO
     sum_rle_dict_all(mix.view_of(), 15u64, false, d64, d32, 4u64, mut am32)?
     assert am32 == refm
 
@@ -1919,25 +1831,25 @@ test "sum_rle_dict_all handles bw0, RLE runs, bw8, partial bit-packed tail, i32,
     // nibbles: [0,1, 2,3, 0,1, 3,3,  0,0, 1,15, 15,15, 15,15]
     let b4: [u8; 8] = [0x10u8, 0x32u8, 0x10u8, 0x33u8, 0x00u8, 0xf1u8, 0xffu8, 0xffu8]
     for b in b4 { p4.push_byte(b) }
-    let a4 = I128.zero()
+    let a4 = uint.I128.ZERO
     sum_rle_dict_all(p4.view_of(), 11u64, false, d64, d32, 4u64, mut a4)?
     let want4: i64 = 10 - 3 + 7 + 100 + 10 - 3 + 100 + 100 + 10 + 10 - 3
-    let r4 = I128.zero(); r4.add_i64(want4)
+    let r4 = uint.I128.ZERO; r4.add_i64(want4)
     assert a4 == r4
 
     // Out-of-range code inside RLE run & bit-packed run fails InvalidDictionary.
     let bad_rle: [u8; 3] = [8u8, 2u8, 9u8]
-    let e1: Result<bool, Error> = try { let x = I128.zero(); sum_rle_dict_all(bad_rle, 1u64, true, d64, d32, 4u64, mut x)?; .Ok(true) } catch { e => .Err(e) }
+    let e1: Result<bool, Error> = try { let x = uint.I128.ZERO; sum_rle_dict_all(bad_rle, 1u64, true, d64, d32, 4u64, mut x)?; .Ok(true) } catch { e => .Err(e) }
     assert_err_eq(e1, .InvalidDictionary)
     let bad_bp: [u8; 10] = [8u8, 3u8, 0, 0, 9, 0, 0, 0, 0, 0]
-    let e2: Result<bool, Error> = try { let x = I128.zero(); sum_rle_dict_all(bad_bp, 3u64, false, d64, d32, 4u64, mut x)?; .Ok(true) } catch { e => .Err(e) }
+    let e2: Result<bool, Error> = try { let x = uint.I128.ZERO; sum_rle_dict_all(bad_bp, 3u64, false, d64, d32, 4u64, mut x)?; .Ok(true) } catch { e => .Err(e) }
     assert_err_eq(e2, .InvalidDictionary)
     // Out-of-range code 250 in padding IS caught if count reaches index 12 (15 -> 16).
-    let e3: Result<bool, Error> = try { let x = I128.zero(); sum_rle_dict_all(mix.view_of(), 16u64, true, d64, d32, 4u64, mut x)?; .Ok(true) } catch { e => .Err(e) }
+    let e3: Result<bool, Error> = try { let x = uint.I128.ZERO; sum_rle_dict_all(mix.view_of(), 16u64, true, d64, d32, 4u64, mut x)?; .Ok(true) } catch { e => .Err(e) }
     assert_err_eq(e3, .InvalidDictionary)
     // bit_width > 32 fails InvalidBitWidth.
     let bad_bw: [u8; 1] = [33u8]
-    let e4: Result<bool, Error> = try { let x = I128.zero(); sum_rle_dict_all(bad_bw, 1u64, true, d64, d32, 4u64, mut x)?; .Ok(true) } catch { e => .Err(e) }
+    let e4: Result<bool, Error> = try { let x = uint.I128.ZERO; sum_rle_dict_all(bad_bw, 1u64, true, d64, d32, 4u64, mut x)?; .Ok(true) } catch { e => .Err(e) }
     assert_err_eq(e4, .InvalidBitWidth { width: 33u64 })
 }
 
@@ -2027,16 +1939,16 @@ test "sum_selected_rle_dict_dense handles INT32 bw0, RLE, bw8 aligned64, bw4, ta
     // bw=0 with 3 of 8 selected.
     let sel0: [u64; 1] = [0b1010_0001u64]
     let empty_src: [u8; 0] = []
-    let a0 = I128.zero()
+    let a0 = uint.I128.ZERO
     let h0 = sum_selected_rle_dict_dense(empty_src, 0u64, 8u64, false, d64, d32, 4u64, 0u64, sel0, mut a0)?
-    let r0 = I128.zero(); r0.add_i64(30i64)
+    let r0 = uint.I128.ZERO; r0.add_i64(30i64)
     assert h0 && a0 == r0
 
     // Empty selection returns false and leaves accumulator unchanged.
     let sel_empty: [u64; 1] = [0u64]
-    let ae = I128.zero()
+    let ae = uint.I128.ZERO
     let he = sum_selected_rle_dict_dense(empty_src, 0u64, 8u64, false, d64, d32, 4u64, 0u64, sel_empty, mut ae)?
-    assert !he && ae == I128.zero()
+    assert !he && ae == uint.I128.ZERO
 
     // RLE run of 64 x code 2 (i32.MIN) with 5 selected + aligned64 bw=8 (64 rows) + tail (3 rows, 5 padding = 250).
     let src = std.bytes.Bytes.new()
@@ -2046,9 +1958,9 @@ test "sum_selected_rle_dict_dense handles INT32 bw0, RLE, bw8 aligned64, bw4, ta
     src.push_byte(0u8); src.push_byte(3u8); src.push_byte(1u8)
     for _ in 0..5u64 { src.push_byte(250u8) }
     let sel: [u64; 3] = [0b10101_00101u64, 0b0000_1101u64, 0b0000_0110u64]
-    let am = I128.zero()
+    let am = uint.I128.ZERO
     let hm = sum_selected_rle_dict_dense(src.view_of(), 8u64, 131u64, false, d64, d32, 4u64, 0u64, sel, mut am)?
-    let refm = I128.zero()
+    let refm = uint.I128.ZERO
     for _ in 0..5u64 { refm.add_i64(d32[2].to_i64()) }
     refm.add_i64(d32[0].to_i64() + d32[2].to_i64() + d32[3].to_i64() + d32[3].to_i64() + d32[1].to_i64())
     assert hm && am == refm
@@ -2056,7 +1968,7 @@ test "sum_selected_rle_dict_dense handles INT32 bw0, RLE, bw8 aligned64, bw4, ta
     // Out-of-range code in padding (index 131) is ignored when count=131, fails when count=132 and selected.
     let sel_pad: [u64; 3] = [0u64, 0u64, 0b1000u64]
     let e_pad: Result<bool, Error> = try {
-        let ax = I128.zero()
+        let ax = uint.I128.ZERO
         .Ok(sum_selected_rle_dict_dense(src.view_of(), 8u64, 132u64, false, d64, d32, 4u64, 0u64, sel_pad, mut ax)?)
     } catch { e => .Err(e) }
     assert_err_eq(e_pad, .InvalidDictionary)
@@ -2067,14 +1979,14 @@ test "sum_selected_rle_dict_dense handles INT32 bw0, RLE, bw8 aligned64, bw4, ta
     let b4: [u8; 4] = [0x30u8, 0x00u8, 0x10u8, 0x00u8]
     for b in b4 { s4.push_byte(b) }
     let sel4: [u64; 1] = [(1u64 << 1) | (1u64 << 5)]
-    let a4 = I128.zero()
+    let a4 = uint.I128.ZERO
     let h4 = sum_selected_rle_dict_dense(s4.view_of(), 4u64, 8u64, false, d64, d32, 4u64, 0u64, sel4, mut a4)?
-    let r4 = I128.zero(); r4.add_i64(975i64)
+    let r4 = uint.I128.ZERO; r4.add_i64(975i64)
     assert h4 && a4 == r4
 
     // Explicit dl parameter bounds-checks even if backing slice is longer.
     let e_dl: Result<bool, Error> = try {
-        let ax = I128.zero()
+        let ax = uint.I128.ZERO
         .Ok(sum_selected_rle_dict_dense(s4.view_of(), 4u64, 8u64, false, d64, d32, 2u64, 0u64, sel4, mut ax)?)
     } catch { e => .Err(e) }
     assert_err_eq(e_dl, .InvalidDictionary)
@@ -2251,8 +2163,8 @@ test "apply_pred_plain Double f64x4, exact i64 boundary, delta branchless, and s
     let i32_min: i32 = -2147483647i32 - 1i32
     let sc = QueryScratch.new()
     bitset_reset(mut sc.sel_bits, m, false)?
-    let want32 = I128.zero()
-    let want64 = I128.zero()
+    let want32 = uint.I128.ZERO
+    let want64 = uint.I128.ZERO
     for i in 0..m {
         let v32: i32 = if i == 0u64 || i == 196u64 { i32_min } else { i.to_i32() - 100i32 }
         let v64: i64 = if i == 1u64 { i64_max } else if i == 2u64 { i64_min } else { i.to_i64() * 17i64 - 500i64 }
@@ -2276,7 +2188,7 @@ test "apply_pred_plain Double f64x4, exact i64 boundary, delta branchless, and s
     ch32.push_byte(0x15u8); push_uvarint(mut ch32, 6u64)
     ch32.push_byte(0x15u8); push_uvarint(mut ch32, 6u64)
     ch32.push_byte(0u8); ch32.push_byte(0u8); ch32.push_bytes(b32.view_of())
-    let a32 = I128.zero(); let any32: bool = false
+    let a32 = uint.I128.ZERO; let any32: bool = false
     sum_selected_chunk(ch32.view_of(), .Uncompressed, .Int32, false, m, mut sc, mut a32, mut any32)?
     assert any32 && a32 == want32
 
@@ -2290,7 +2202,7 @@ test "apply_pred_plain Double f64x4, exact i64 boundary, delta branchless, and s
     ch64.push_byte(0x15u8); push_uvarint(mut ch64, 6u64)
     ch64.push_byte(0x15u8); push_uvarint(mut ch64, 6u64)
     ch64.push_byte(0u8); ch64.push_byte(0u8); ch64.push_bytes(b64.view_of())
-    let a64 = I128.zero(); let any64: bool = false
+    let a64 = uint.I128.ZERO; let any64: bool = false
     sum_selected_chunk(ch64.view_of(), .Uncompressed, .Int64, false, m, mut sc, mut a64, mut any64)?
     assert any64 && a64 == want64
 }
@@ -2323,9 +2235,9 @@ test "filter_and_rle_eq_dense bw3/5/6/7 unified packed path and bw4/16 dict help
     let d64: [i64; 0] = []
     for i in 0..500u64 { d32.push((i.to_i32() - 250i32) * 3i32) }
     let sel16: [u64; 1] = [0x0102_0408_1020_4080u64]
-    let a16 = I128.zero()
+    let a16 = uint.I128.ZERO
     let hit = sum_selected_rle_dict_dense(s16.view_of(), 16u64, 64u64, false, d64, d32.view_of(), 500u64, 0u64, sel16, mut a16)?
-    let w16 = I128.zero()
+    let w16 = uint.I128.ZERO
     for i in 0..64u64 { if ((sel16[0] >> i) & 1u64) != 0u64 { w16.add_i64(d32[(i * 19u64) % 500u64].to_i64()) } }
     assert hit && a16 == w16
     let p16 = std.bytes.Bytes.new()
@@ -2334,9 +2246,9 @@ test "filter_and_rle_eq_dense bw3/5/6/7 unified packed path and bw4/16 dict help
     bitset_reset(mut seen, 500u64, false)?
     mark_rle_dict_seen(p16.view_of(), 64u64, 500u64, mut seen.view_of_mut())?
     assert bitset_test(seen.view_of(), (19u64 * 10u64) % 500u64)
-    let all16 = I128.zero()
+    let all16 = uint.I128.ZERO
     sum_rle_dict_all(p16.view_of(), 64u64, false, d64, d32.view_of(), 500u64, mut all16)?
-    let wall = I128.zero()
+    let wall = uint.I128.ZERO
     for i in 0..64u64 { wall.add_i64(d32[(i * 19u64) % 500u64].to_i64()) }
     assert all16 == wall
 }
@@ -2425,21 +2337,21 @@ test "simd sum_plain_i32, swizzle dict bitset, unaligned def_rle, mark_seen, sum
             b.push_u32_le(v.to_u32())
             want += v.to_i64()
         }
-        let got = I128.zero()
+        let got = uint.I128.ZERO
         sum_plain_i32(b.view_of(), n, mut got)?
-        let wi = I128.zero(); wi.add_i64(want)
+        let wi = uint.I128.ZERO; wi.add_i64(want)
         assert(got == wi)
     }
     let short4: [u8; 3] = [1u8, 2u8, 3u8]
-    let dacc = I128.zero()
+    let dacc = uint.I128.ZERO
     assert_err_eq(try { sum_plain_i32(short4, 1u64, mut dacc)?; .Ok(true) } catch { e => .Err(e) }, .Truncated)
 
     // 2. sum_plain_i64 with i64.MIN/MAX and odd tail.
     let b64 = std.bytes.Bytes.new()
     let v64: [i64; 5] = [std.i64.MIN, std.i64.MAX, -1i64, 42i64, std.i64.MIN]
-    let w64 = I128.zero()
+    let w64 = uint.I128.ZERO
     for i in 0..5u64 { b64.push_u64_le(v64[i].to_u64()); w64.add_i64(v64[i]) }
-    let g64 = I128.zero()
+    let g64 = uint.I128.ZERO
     sum_plain_i64(b64.view_of(), 5u64, mut g64)?
     assert(g64 == w64)
 
@@ -2555,9 +2467,9 @@ test "simd sum_plain_i32, swizzle dict bitset, unaligned def_rle, mark_seen, sum
     let d64: Vec<i64> = []
     let d32_e: [i32; 0] = []
     for i in 0..1500u64 { d64.push(i.to_i64() - 700i64) }
-    let s12 = I128.zero()
+    let s12 = uint.I128.ZERO
     sum_rle_dict_all(p12.view_of(), 64u64, true, d64.view_of(), d32_e, 1500u64, mut s12)?
-    let w12 = I128.zero(); w12.add_i64(534i64 + 63i64 * (-658i64))
+    let w12 = uint.I128.ZERO; w12.add_i64(534i64 + 63i64 * (-658i64))
     assert(s12 == w12)
     assert_err_eq(try { sum_rle_dict_all(pm.view_of(), 128u64, true, d64.view_of(), d32_e, 5u64, mut s12)?; .Ok(true) } catch { e => .Err(e) }, .InvalidDictionary)
 

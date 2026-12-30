@@ -26,21 +26,6 @@ priv fn extract_one_code(src: [u8], gp: u64, bw: u64, k: u64) -> u64 {
 
 @inline
 @overflow(wrap)
-priv fn i128_add_mul_u64(mut a: I128, x: i64, count: u64) {
-    let neg: bool = x < 0
-    let mag: u64 = if neg { 0u64 - x.to_u64() } else { x.to_u64() }
-    let prod = std.u64.mul_wide(mag, count)
-    if neg {
-        let nlo: u64 = 0 - prod.lo
-        let nhi: u64 = if prod.lo == 0 { 0 - prod.hi } else { prod.hi ^ std.u64.MAX }
-        a.add_assign(I128 { hi: nhi.to_i64(), lo: nlo })
-    } else {
-        a.add_assign(I128 { hi: prod.hi.to_i64(), lo: prod.lo })
-    }
-}
-
-@inline
-@overflow(wrap)
 priv fn bitset_count_range(sel: [u64], start: u64, count: u64) -> u64 {
     let total: u64 = 0
     let off: u64 = 0
@@ -95,7 +80,7 @@ priv fn sum_selected_bp64(
     bw: u64,
     width: DictSumWidth,
     mut pos: u64,
-    mut acc: I128,
+    mut acc: uint.I128,
     mut sink: DictSumSink,
 ) -> bool fails { Error } {
     let hit = false
@@ -131,7 +116,7 @@ priv fn sum_selected_rle_dict_dense(
     dl: u64,
     row_base: u64,
     sel: [u64],
-    mut acc: I128,
+    mut acc: uint.I128,
 ) -> bool fails { Error } {
     check_rle_header(bit_width, count)?
     if count == 0 {
@@ -143,7 +128,7 @@ priv fn sum_selected_rle_dict_dense(
         let nset: u64 = bitset_count_range(sel, row_base, count)
         if nset > 0 {
             let dv: i64 = if is_i64 { dict_i64[0] } else { dict_i32[0].to_i64() }
-            i128_add_mul_u64(mut acc, dv, nset)
+            acc.add_assign(uint.I128.mul_wide(dv, nset))
             any_val = true
         }
         return any_val
@@ -160,7 +145,7 @@ priv fn sum_selected_rle_dict_dense(
                 if nset > 0 {
                     let v: u64 = val.to_u64()
                     let dv: i64 = if is_i64 { dict_i64[v] } else { dict_i32[v].to_i64() }
-                    i128_add_mul_u64(mut acc, dv, nset)
+                    acc.add_assign(uint.I128.mul_wide(dv, nset))
                     any_val = true
                 }
                 done += take
@@ -240,7 +225,7 @@ priv fn check_dict_oob_simd(ss: [u8], bw: u64, dict_len: u64) fails { Error } {
 
 /// Sum all `count` dictionary-encoded `INT64` or `INT32` values directly from a Parquet
 /// `RLE_DICTIONARY` / `PLAIN_DICTIONARY` payload (with leading 1-byte `bit_width`) without
-/// materializing `codes` into `sc.codes`. RLE runs accumulate in O(1) via `i128_add_mul_u64`.
+/// materializing `codes` into `sc.codes`. RLE runs accumulate in O(1) via `uint.I128.mul_wide`.
 @overflow(wrap)
 priv fn sum_rle_dict_all(
     payload: [u8],
@@ -249,14 +234,14 @@ priv fn sum_rle_dict_all(
     dict_i64: [i64],
     dict_i32: [i32],
     dict_len: u64,
-    mut acc: I128,
+    mut acc: uint.I128,
 ) fails { Error } {
     if count == 0 { return }
     let bit_width = read_rle_dict_width(payload, count)?
     if bit_width == 0 {
         if dict_len == 0 { fail .InvalidDictionary }
         let v: i64 = if is_i64 { dict_i64[0] } else { dict_i32[0].to_i64() }
-        i128_add_mul_u64(mut acc, v, count)
+        acc.add_assign(uint.I128.mul_wide(v, count))
         return
     }
     let src: [u8] = payload[1..payload.len()]
@@ -270,7 +255,7 @@ priv fn sum_rle_dict_all(
             .Run { take, val } => {
                 let v: u64 = val.to_u64()
                 let dv: i64 = if is_i64 { dict_i64[v] } else { dict_i32[v].to_i64() }
-                i128_add_mul_u64(mut acc, dv, take)
+                acc.add_assign(uint.I128.mul_wide(dv, take))
                 done += take
                 continue
             }
@@ -285,7 +270,7 @@ priv fn sum_rle_dict_all(
             if !safe_all { check_dict_oob_simd(ss, 8, dict_len)? }
             let j: u64 = 0u64
             if is_i64 {
-                let a0 = I128.zero(); let a1 = I128.zero()
+                let a0 = uint.I128.ZERO; let a1 = uint.I128.ZERO
                 while ss.len() - j >= 4u64 {
                     a0.add_i64(dict_i64[ss[j].to_u64()]); a1.add_i64(dict_i64[ss[j + 1].to_u64()])
                     a0.add_i64(dict_i64[ss[j + 2].to_u64()]); a1.add_i64(dict_i64[ss[j + 3].to_u64()])
@@ -330,7 +315,7 @@ priv fn sum_rle_dict_all(
             let ss: [u8] = src[pos..pos + nbytes]
             if !safe_all { check_dict_oob_simd(ss, 16, dict_len)? }
             let j: u64 = 0u64
-            let a0 = I128.zero()
+            let a0 = uint.I128.ZERO
             while ss.len() - j >= 8u64 {
                 let c0: u64 = std.bytes.load_u16_le(ss, j).to_u64(); let c1: u64 = std.bytes.load_u16_le(ss, j + 2).to_u64()
                 let c2: u64 = std.bytes.load_u16_le(ss, j + 4).to_u64(); let c3: u64 = std.bytes.load_u16_le(ss, j + 6).to_u64()

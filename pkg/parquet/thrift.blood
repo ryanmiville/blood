@@ -1,4 +1,4 @@
-/// Shared error types, exact 128-bit signed integer accumulator, and
+/// Shared error types and
 /// Apache Thrift TCompactProtocol decoder for Parquet metadata and page headers.
 namespace parquet
 
@@ -60,98 +60,6 @@ pub enum Error {
     ColumnNotFound { name: str },
     InvalidQuery { msg: str },
     SizeLimit,
-}
-
-/// Exact two's-complement signed 128-bit integer accumulator (`hi * 2^64 + lo`).
-@derive(Copy, Eq, Show)
-pub struct I128 {
-    pub hi: i64,
-    pub lo: u64,
-}
-
-pub fn I128.zero() -> I128 {
-    I128 { hi: 0, lo: 0 }
-}
-
-@inline(always)
-pub fn I128.add_i64(mut a: I128, x: i64) {
-    a.add_assign(I128 { hi: if x < 0 { -1 } else { 0 }, lo: x.to_u64() })
-}
-
-@inline(always)
-@overflow(wrap)
-pub fn I128.add_assign(mut a: I128, other: I128) {
-    let new_lo: u64 = a.lo + other.lo
-    let carry: i64 = if new_lo < a.lo { 1 } else { 0 }
-    a.lo = new_lo
-    a.hi = a.hi + other.hi + carry
-}
-
-// Unsigned limbs also represent the magnitude of the minimum signed value.
-priv fn I128.magnitude(a: I128) -> (u64, u64) {
-    if a.hi >= 0 { return (a.hi.to_u64(), a.lo) }
-    let lo = 0u64.wrapping_sub(a.lo)
-    let hi = (a.hi.to_u64() ^ std.u64.MAX).wrapping_add(if lo == 0 { 1 } else { 0 })
-    (hi, lo)
-}
-
-/// Convert to binary64, rounding once to nearest with ties to even.
-pub fn I128.to_f64(a: I128) -> f64 {
-    let (hi, lo) = a.magnitude()
-    let value = if hi == 0 {
-        lo.to_f64()
-    } else {
-        // Keep the top 64 bits. The low 11 participate only in rounding
-        // to 53 bits, so their last bit can also record a nonzero tail.
-        let left = hi.leading_zeros()
-        let right = 64u64 - left
-        let top = if left == 0 { hi } else { (hi << left) | (lo >> right) }
-        if (lo << left) != 0 { top |= 1 }
-        // The u64 conversion rounds. Scaling by 2^right is exact.
-        top.to_f64() * std.f64.from_bits((1023u64 + right) << 52)
-    }
-    if a.hi < 0 { -value } else { value }
-}
-
-/// Divide unsigned 128-bit `(hi, lo)` by `10`, returning `(new_hi, new_lo, rem)`.
-@overflow(wrap)
-priv fn u128_div10(hi: u64, lo: u64) -> (u64, u64, u64) {
-    let q_hi: u64 = hi / 10
-    let r_hi: u64 = hi % 10
-    // Combine remainder (0..9) with high and low 32-bit halves of `lo`.
-    let mid: u64 = (r_hi << 32) | (lo >> 32)
-    let q_mid: u64 = mid / 10
-    let r_mid: u64 = mid % 10
-    let bot: u64 = (r_mid << 32) | (lo & 0xffffffff)
-    let q_bot: u64 = bot / 10
-    let rem: u64 = bot % 10
-    (q_hi, (q_mid << 32) | q_bot, rem)
-}
-
-/// Append the canonical base-10 decimal representation of `a` to `out`.
-@overflow(wrap)
-pub fn I128.push_decimal(a: I128, mut out: std.bytes.Bytes) {
-    if a.hi == 0 && a.lo == 0 {
-        out.push_byte('0')
-        return
-    }
-    if a.hi < 0 { out.push_byte('-') }
-    let (u_hi, u_lo) = a.magnitude()
-    let digits: [u8; 40] = [0u8; 40]
-    let p: u64 = 40
-    while u_hi != 0 {
-        let (nh, nl, rem) = u128_div10(u_hi, u_lo)
-        p -= 1
-        digits[p] = (48u64 + rem).to_u8()
-        u_hi = nh
-        u_lo = nl
-    }
-    while u_lo != 0 {
-        p -= 1
-        digits[p] = (48u64 + (u_lo % 10)).to_u8()
-        u_lo /= 10
-    }
-    out.push_bytes(digits[p..40])
 }
 
 /// 64-bit population count.

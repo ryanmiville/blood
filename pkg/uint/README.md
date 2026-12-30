@@ -1,14 +1,27 @@
 # uint
 
-Pure-Blood, allocation-free fixed-width unsigned integers: `U128`, `U256`, and `U512`.
-`caps: []`, zero dependencies beyond `std`, zero FFI, zero `unsafe`, with zero heap allocations
-verified across all widths via `@budget(max_heap_allocs: 0)` wrappers in `uint_tests.blood`.
+Pure-Blood fixed-width integers include signed `I128` and unsigned `U128`, `U256`, and `U512`.
+The package uses only `std`, needs no capabilities and uses no FFI. The unsigned arithmetic tests
+in `uint_tests.blood` verify allocation budgets with `@budget(max_heap_allocs: 0)`.
 
 Blood provides native unsigned scalars up to `u64` (plus the 2-word `std.u64.Wide` product/dividend
 pair). `pkg/uint` builds the wider fixed-width unsigned integers cleanly on top of `std`'s
 carrying/borrowing and wide-multiply intrinsics without duplicating any builtin scalar.
 
-## Layout & Types
+## Signed integers
+
+`I128` stores a signed high word and an unsigned low word in two's complement.
+`I128.parse_dec` and `I128.parse_radix` accept an optional sign. Interpolation
+formats the full decimal value, including `I128.MIN`. The checked arithmetic
+methods and narrowing conversions to `i64` and `u64` fail with `std.Overflow`.
+`I128.from_f64_trunc` truncates toward zero and rejects non-finite inputs.
+`to_f64` rounds once to nearest with ties to even.
+
+Use `checked_add` for general sums. For bounded sums of signed 64-bit terms,
+`add_i64` and `add_assign` accumulate modulo 2^128. The exact sum of up to
+`u64.MAX` such terms fits in `I128`.
+
+## Unsigned layout and types
 
 | Type | File | Limbs (`u64`, LE order) | Size (bytes) | Traits |
 | --- | --- | --- | --- | --- |
@@ -19,7 +32,7 @@ carrying/borrowing and wide-multiply intrinsics without duplicating any builtin 
 Every type is `@repr(C)` with little-endian limb ordering (`limbs[0]` holds bits `0..64`).
 `std.Ord` compares most-significant limb first, matching numeric order.
 
-## Conventions
+## Unsigned conventions
 
 - **Constants:** `BITS`, `BYTES`, `LIMBS`, `ZERO`, `ONE`, `MIN`, `MAX` on each companion.
 - **Explicit overflow modes:**
