@@ -254,15 +254,21 @@ priv fn read_parquet_top(
         let rows = file.meta.row_groups[rg].num_rows.to_u64()
         // Never traverse a heap larger than the group to find its winners.
         let sparse = scalar && !payload.is_empty() && keep < rows
-        let budget = parquet.ProjectionBudget { block_rows: if sparse { VECTOR_ROWS } else { 0 } }
-        let requested: [parquet.Projection] = if sparse { keys.view_of() } else { all }
-        let positions: [u64] = if sparse { slots.view_of() } else { [] }
-        let columns = read_group(rg, requested, .None, if sparse { text } else { .None }, mut budget)?
+        // A keys-only scan can reject strings at decode time too. Charge
+        // their original lengths even when rejected values become NULL.
+        let projected = sparse || (scalar && payload.is_empty() && text.is_some())
+        let budget = parquet.ProjectionBudget { block_rows: if projected { VECTOR_ROWS } else { 0 } }
+        let requested: [parquet.Projection] = if projected { keys.view_of() } else { all }
+        let positions: [u64] = if projected { slots.view_of() } else { [] }
+        let columns = read_group(rg, requested, .None, if projected { text } else { .None }, mut budget)?
         let start = top.seen
         visit_group_vectors(file, rows, mut columns, positions) { input =>
             keep_top_rows(mut top, plan, input, q.filter)?
         }?
-        if !sparse { continue }
+        if !sparse {
+            if projected { check_top_bytes(budget, rows, file.indices.len())? }
+            continue
+        }
         let winners: Vec<(u64, u64)> = []
         for entry in top.heap {
             if entry.row >= start { winners.push((entry.row - start, entry.slot)) }
@@ -279,15 +285,19 @@ priv fn read_parquet_top(
             let _ = checked_integer(low, ty)?
             let _ = checked_integer(high, ty)?
         }
-        for block in 0..budget.byte_totals.len() {
-            let n = std.num.min(rows - block * VECTOR_ROWS, VECTOR_ROWS)
-            if budget.byte_totals[block] > check_batch_size(n, file.indices.len())? {
-                fail Error.Limit("Parquet exceeds the materialization limit")
-            }
-        }
+        check_top_bytes(budget, rows, file.indices.len())?
         save_top_payload(mut top, winners, outputs, mut values)?
     }
     finish_top_rows(move top)
+}
+
+priv fn check_top_bytes(budget: parquet.ProjectionBudget, rows: u64, width: u64) fails { Error } {
+    for block in 0..budget.byte_totals.len() {
+        let n = std.num.min(rows - block * VECTOR_ROWS, VECTOR_ROWS)
+        if budget.byte_totals[block] > check_batch_size(n, width)? {
+            fail Error.Limit("Parquet exceeds the materialization limit")
+        }
+    }
 }
 
 priv fn local_parquet_top(

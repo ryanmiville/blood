@@ -582,6 +582,22 @@ Each engine ran six times in fresh processes, reversing the order of the three e
 | Blood after | 15.11 | 21.14 |
 | DuckDB | 189.62 | 40.95 |
 
+### Ordered Parquet scans with a text filter
+
+With four threads over 99,997,497 rows, full Q24 took 11.85 s in the
+[baseline](https://github.com/ryanmiville/blood/commit/766327934) and 0.91 s
+in DuckDB 2.0.1. Restricting the projection to `URL, EventTime, WatchID`
+exposed a separate cost. Blood copied rejected strings when every requested
+column was a filter or sort key. A single profile before and after applying
+the filter during decoding reported 95.33 million and 2.12 million allocations.
+The reader still checks UTF-8 and charges the original bytes for each block.
+
+Four alternating pairs on that narrower projection reduced median elapsed
+time from 4.08 to 2.685 s and median peak RSS from 474.7 to 396.2 MiB.
+All eight outputs matched DuckDB byte for byte. DuckDB took 0.45 s in
+one reference run. Full Q24 already used the filter during decoding and
+still reads and validates the remaining columns even in groups with no winners.
+
 ### Native CLI builds
 
 Three builds of [the same revision](https://github.com/ryanmiville/blood/commit/2c483f6e5) ran the 43 ClickBench queries on the first million rows of `typed0.parquet` with four threads and the explicit tie-breakers above. Each of six rounds used a different permutation of the three builds for each query. All 774 results matched the saved DuckDB output byte for byte. Time includes the macOS time wrapper, process startup and output. The table sums per-query medians. Q33 had the highest median peak RSS for each build.

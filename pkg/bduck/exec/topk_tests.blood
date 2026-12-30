@@ -75,9 +75,11 @@ test "ordered Parquet filters retain matching text and stable positions without 
                 "s LIKE '%é%' OR s IS NULL", "s NOT LIKE 'x%'", "s LIKE 'missing'",
             ] {
                 let tail = "WHERE $predicate ORDER BY id LIMIT 3"
-                let actual = db.query("SELECT * FROM '/labels.parquet' $tail")?
-                let expected = db.query("SELECT * FROM labels $tail")?
-                check_vector_batch(actual, expected)?
+                for columns in ["*", "s, id", "id"] {
+                    let actual = db.query("SELECT $columns FROM '/labels.parquet' $tail")?
+                    let expected = db.query("SELECT $columns FROM labels $tail")?
+                    check_vector_batch(actual, expected)?
+                }
             }
         }
     }
@@ -184,6 +186,25 @@ test "ordered limit charges text for payload and repeated keys and credits evict
     assert top.saved.columns[0].values[0] is .Text(s) && s == "aaa"
     let small = TopRows { saved: empty_like(input), keep: 1, remaining: bytes - 1 }
     assert (try keep_top_rows(mut small, plan, input, .None)) is .Err(.Limit)
+}
+
+test "ordered scan requests text filtering without a separate payload read" {
+    let bytes = topk_file()?
+    let file = plan_parquet(bytes, [], [])?
+    let all = parquet_columns(file)
+    let sql = "SELECT * FROM '/scores.parquet' WHERE label LIKE '%st' ORDER BY score, id LIMIT 2"
+    let p = Parser { tokens: tokenize(sql)? }
+    let id = parse_query(mut p)?
+    let reads: u64 = 0
+    let result = topk_parquet(p.nodes, p.queries[id], [], file, all, Options {}) { rg, requested, selected, filter, budget =>
+        reads += 1
+        assert filter is .Some(matcher) && matcher.slot == 2
+        assert requested.len() == 3 && selected.is_none() && budget.block_rows == VECTOR_ROWS
+        parquet.read_selected_with(bytes.len(), file.meta, rg, requested, selected, mut budget) { at, len =>
+            bytes.slice(at, at + len)
+        }?
+    }?
+    assert reads == 2 && result is .Some(batch) && batch.rows == 2
 }
 
 test "ordered scan fetches only winning payload rows and validates groups with no winners" {
