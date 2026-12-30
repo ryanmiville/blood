@@ -64,10 +64,10 @@ dependency's `extern service` in its `needs`.
 
 | Package | Purpose | Authority |
 |---|---|---|
-| `bduck` (early) | columnar SQL with a subset of DuckDB syntax for CSV, Parquet and Arrow | `Fs`, `Scheduler` |
-| `bduck.cabi` (early, workspace-only) | in-memory `bduck` sessions for C and WebAssembly | `Fs`, `Scheduler`, `ffi` |
-| `bduck.compat` (early, workspace-only) | native DuckDB C API subset for in-memory `bduck` | `Fs`, `Scheduler`, `ffi` |
-| `bduck.remote` (early) | reads selected Parquet row groups and columns over HTTP(S) | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
+| `bduck` (early) | embedded DuckDB SQL subset for CSV, Parquet and Arrow | `Fs`, `Scheduler` |
+| `bduck.cabi` (early, workspace-only) | in-memory `bduck` for WebAssembly and C | `Fs`, `Scheduler`, `ffi` |
+| `bduck.compat` (early, workspace-only) | DuckDB C API subset for `bduck` | `Fs`, `Scheduler`, `ffi` |
+| `bduck.remote` (early) | Parquet row groups and columns over HTTP(S) | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
 | `bsqlite` | reads and writes SQLite 3 files, also from C and WebAssembly | `Clock`, `Fs`, `Stdio` |
 | `bsqlite.cabi` (workspace-only) | reads and writes SQLite 3 files, also from C and WebAssembly | `Clock`, `Fs`, `Stdio`, `ffi` |
 | `kv` | an embedded key-value store | `Fs` |
