@@ -131,6 +131,13 @@ Otherwise the next document replaces the current one. SQL NULL clears the
 current document. A later argument can supply a new one. A final JSON
 `'null'` returns a JSON document, while a final SQL NULL returns SQL NULL.
 
+`json_group_array(value)` collects values in input order.
+`json_group_object(key, value)` retains repeated keys and rejects SQL NULL keys.
+Both return SQL NULL for an empty input and write null values as JSON `null`.
+VARCHAR values become JSON strings. Cast a document to JSON to embed it.
+Both support `OVER` with frame ordering. Aggregate argument ordering,
+`DISTINCT` and `FILTER` are unsupported, including in window calls.
+
 Use `read_json(path)` or `read_json_auto(path)` for local files.
 A single array supplies one record per element. `read_ndjson(path)` expects
 one document per line. The reader infers a shared schema, fills missing

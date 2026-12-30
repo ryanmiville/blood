@@ -3,7 +3,7 @@ namespace bduck
 @derive(Copy, Eq)
 priv enum Reduction {
     Count, CountIf, Sum, Avg, Min, Max, First, Last, AnyValue, ArgMin, ArgMax,
-    BoolAnd, BoolOr, BitAnd, BitOr, BitXor, StringAgg, List, Product, Variance, VariancePop,
+    BoolAnd, BoolOr, BitAnd, BitOr, BitXor, StringAgg, JsonArray, JsonObject, List, Product, Variance, VariancePop,
     Stddev, StddevPop, Sem, Skewness, Kurtosis, KurtosisPop, Quantile, Pair(PairStatistic),
 }
 
@@ -31,6 +31,8 @@ priv fn reduction(name: str) -> Option<Reduction> {
         "kurtosis" => .Some(.Kurtosis),
         "kurtosis_pop" => .Some(.KurtosisPop),
         "string_agg" | "group_concat" | "listagg" => .Some(.StringAgg),
+        "json_group_array" => .Some(.JsonArray),
+        "json_group_object" => .Some(.JsonObject),
         "list" | "array_agg" => .Some(.List),
         "var_samp" | "variance" => .Some(.Variance),
         "var_pop" => .Some(.VariancePop),
@@ -176,7 +178,7 @@ priv fn order_independent(kind: Reduction, source: Type) -> bool {
         .Count | .CountIf | .BoolAnd | .BoolOr | .BitAnd | .BitOr | .BitXor | .Quantile => true,
         .Sum => !(source is .Float | .Real | .UHugeInt),
         .Avg => source is .Temporal,
-        .First | .Last | .AnyValue | .ArgMin | .ArgMax | .StringAgg | .List |
+        .First | .Last | .AnyValue | .ArgMin | .ArgMax | .StringAgg | .JsonArray | .JsonObject | .List |
         .Variance | .VariancePop | .Stddev | .StddevPop | .Pair | .Product |
         .Sem | .Skewness | .Kurtosis | .KurtosisPop => false,
     }
@@ -207,11 +209,14 @@ priv fn plan_aggregate(nodes: [Expr], id: u64, input: Batch, params: [Value]) ->
         if kind != .Count || expr.distinct || n > 1 { fail .Bind("Expected an argument for '${expr.name}'") }
         return Aggregate { kind, ty: .Int, filter }
     }
-    let pair = kind is .ArgMin | .ArgMax | .Pair || expr.name == "quantile_cont"
+    if kind is .JsonArray | .JsonObject && (expr.distinct || expr.filtered || !expr.argument_order.is_empty()) {
+        fail .Bind("JSON grouping does not accept DISTINCT, FILTER or argument ordering")
+    }
+    let pair = kind is .ArgMin | .ArgMax | .Pair | .JsonObject || expr.name == "quantile_cont"
     if expr.name == "count_star" || !(n == 1 && !pair || n == 2 && (pair || kind == .StringAgg)) {
         fail .Bind("Invalid number of arguments for '${expr.name}'")
     }
-    let arg = expr.args[0]
+    let arg = if kind == .JsonObject { expr.args[1] } else { expr.args[0] }
     let (source, source_precision) = infer_info(nodes, arg, input, params)?
     if double_arguments(kind) { bind_double_argument(expr.name, source, nodes[arg])? }
     let ty: Type = match kind {
@@ -224,6 +229,7 @@ priv fn plan_aggregate(nodes: [Expr], id: u64, input: Batch, params: [Value]) ->
             else { fail .Bind("Expected an integer for '${expr.name}'") }
         },
         .StringAgg => .Text,
+        .JsonArray | .JsonObject => .Json,
         .List => .List(ListType.new(source, source_precision)?),
         .BoolAnd | .BoolOr | .CountIf => {
             if !(source is .Bool | .Null) { fail .Bind("Expected a boolean for '${expr.name}'") }
@@ -250,7 +256,10 @@ priv fn plan_aggregate(nodes: [Expr], id: u64, input: Batch, params: [Value]) ->
     if agg.ty is .Decimal {
         agg.precision = if kind == .Sum { .Some(decimal.Decimal128.MAX_PRECISION) } else { source_precision }
     }
-    if n == 2 {
+    if kind == .JsonObject {
+        agg.by = .Some(expr.args[0])
+        agg.by_type = infer(nodes, expr.args[0], input, params)?
+    } else if n == 2 {
         let second = expr.args[1]
         let other = infer(nodes, second, input, params)?
         if kind is .Pair { bind_double_argument(expr.name, other, nodes[second])? }
@@ -313,8 +322,11 @@ priv fn accumulate(
         value = cast(value, agg.ty)?
     }
     if !aggregate_accepts(agg.filter, nodes, input, row, params)? { return }
-    if value is .Null && !(agg.kind is .First | .Last | .List) { return }
-    if agg.by.is_some() && by is .Null { return }
+    if value is .Null && !(agg.kind is .First | .Last | .List | .JsonArray | .JsonObject) { return }
+    if agg.by.is_some() && by is .Null {
+        if agg.kind == .JsonObject { fail .Invalid("json_group_object key cannot be NULL") }
+        return
+    }
     if agg.distinct {
         let encoded = key(value, agg.source)
         if agg.by.is_some() { encoded.push(key(by, agg.by_type)) }
@@ -360,6 +372,7 @@ priv fn accumulate(
             if state.count == 1 { state.total = x } else { state.total *= x }
         },
         .Skewness | .Kurtosis | .KurtosisPop => add_higher_moments(mut state, scalar_real(value)?),
+        .JsonArray | .JsonObject => append_json_group(mut state, agg, value, by, limit)?,
         .StringAgg => {
             let .Text(separator) = agg.separator else { return }
             let text = value.format(agg.source_precision, agg.source)
@@ -415,6 +428,12 @@ priv fn accumulate(
 priv fn accumulate_group(
     mut state: Accumulator, agg: Aggregate, nodes: [Expr], input: Batch, row: u64, params: [Value], mut remaining: u64,
 ) fails { Error } {
+    if agg.kind is .JsonArray | .JsonObject {
+        let before = if state.count == 0 { 0 } else { state.text.len() + 2 }
+        accumulate(mut state, agg, nodes, input, row, params, remaining + before)?
+        remaining = remaining + before - (state.text.len() + 2)
+        return
+    }
     if agg.kind != .List { return accumulate(mut state, agg, nodes, input, row, params)? }
     let available = remaining + payload_bytes(state.value)
     let seen = state.seen.len()
@@ -498,6 +517,8 @@ priv fn finish_aggregate(state: Accumulator, agg: Aggregate) -> Value fails { Er
             .Real(total / state.count.to_f64())
         },
         .StringAgg => if agg.separator is .Null { .Null } else { .Text(state.text.clone()) },
+        .JsonArray => .Text("[${state.text}]"),
+        .JsonObject => .Text("{${state.text}}"),
         .Variance | .VariancePop | .Stddev | .StddevPop => {
             let denominator = if agg.kind is .Variance | .Stddev { state.count - 1 } else { state.count }
             if denominator == 0 { return .Null }

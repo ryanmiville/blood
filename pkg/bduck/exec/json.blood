@@ -1,5 +1,23 @@
 namespace bduck
 
+// Retain only the encoded members so windows can finish multiple frames
+// without consuming the accumulator. Reserve both delimiters from row one.
+priv fn append_json_group(mut state: Accumulator, agg: Aggregate, value: Value, key: Value, limit: u64) fails { Error } {
+    let child = render_json_numbers(to_json_value(value, agg.source, agg.source_precision, 1)?)
+    let name = if agg.kind == .JsonObject { key.format(.None, agg.by_type) } else { "" }
+    let prefix = if agg.kind == .JsonObject { std.json.str_encoded_len(name) + 1 } else { 0 }
+    let used = state.text.len() + prefix + (if state.count > 1 { 3 } else { 2 })
+    if used > limit || json_encoded_size(child) > limit - used {
+        fail .Limit("JSON aggregate exceeds the materialization limit")
+    }
+    if state.count > 1 { state.text.push(",") }
+    if agg.kind == .JsonObject {
+        state.text.push(std.json.Value.Str { value: move name }.encode())
+        state.text.push(":")
+    }
+    state.text.push(child.encode())
+}
+
 @derive(Copy, Eq)
 priv enum JsonCall {
     Parse, Valid, Extract, String, Scalar, Exists, Kind, Keys, Length, Encode, Object, Array, MergePatch,

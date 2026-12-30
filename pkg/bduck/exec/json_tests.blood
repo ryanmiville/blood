@@ -144,3 +144,85 @@ test "JSON constructors preserve typed JSON children and quote ordinary strings"
         assert (try db.query("SELECT json('bad')")) is .Err(.Invalid)
     }
 }
+
+test "JSON aggregates encode numeric keys and return SQL NULL on empty input" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let rows = db.query("SELECT json_group_array(i),json_group_object(i,i) FROM range(3)t(i)")?
+        assert rows.rows == 1
+        for col in rows.columns { assert col.ty == .Json }
+        assert rows.columns[0].values[0] is .Text("[0,1,2]")
+        assert rows.columns[1].values[0] is .Text("{\"0\":0,\"1\":1,\"2\":2}")
+        let empty = db.query("SELECT json_group_array(i),json_group_object(i,i) FROM range(0)t(i)")?
+        assert empty.rows == 1
+        for col in empty.columns {
+            assert col.ty == .Json
+            assert col.values[0] is .Null
+        }
+    }
+}
+
+test "grouped JSON aggregates preserve duplicate keys, escaped keys and typed values" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let rows = db.query("""
+            SELECT json_group_array(v), json_group_object(k,v),
+                   json_group_array(v::JSON), json_group_object(k,v::JSON)
+            FROM (VALUES (1,chr(34)||chr(92),'[1]'),(1,'a','true'),(1,'a',NULL),(2,'b','null')) t(g,k,v)
+            GROUP BY g ORDER BY g
+            """)?
+        assert rows.rows == 2
+        for col in rows.columns { assert col.ty == .Json }
+        assert rows.columns[0].values[0] is .Text("[\"[1]\",\"true\",null]")
+        assert rows.columns[1].values[0] is .Text("{\"\\\"\\\\\":\"[1]\",\"a\":\"true\",\"a\":null}")
+        assert rows.columns[2].values[0] is .Text("[[1],true,null]")
+        assert rows.columns[3].values[0] is .Text("{\"\\\"\\\\\":[1],\"a\":true,\"a\":null}")
+        assert rows.columns[0].values[1] is .Text("[\"null\"]")
+        assert rows.columns[1].values[1] is .Text("{\"b\":\"null\"}")
+        assert rows.columns[2].values[1] is .Text("[null]")
+        assert rows.columns[3].values[1] is .Text("{\"b\":null}")
+    }
+}
+
+test "JSON window frames finish independently and keep rows in frame order" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let rows = db.query("""
+            SELECT json_group_array(i) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW),
+                   json_group_object(i,i) OVER (ORDER BY i)
+            FROM range(5)t(i) ORDER BY i
+            """)?
+        assert rows.rows == 5
+        assert rows.columns[0].values[0] is .Text("[0]")
+        assert rows.columns[0].values[4] is .Text("[3,4]")
+        assert rows.columns[1].values[1] is .Text("{\"0\":0,\"1\":1}")
+        assert rows.columns[1].values[2] is .Text("{\"0\":0,\"1\":1,\"2\":2}")
+    }
+}
+
+test "JSON groups share a byte budget including separators and both delimiters" {
+    let nodes = [Expr { kind: .Literal, value: .Int(7) }]
+    let agg = Aggregate { kind: .JsonArray, source: .Int, ty: .Json, arg: .Some(0) }
+    let a = Accumulator {}
+    let b = Accumulator {}
+    let remaining: u64 = 8
+    let input = Batch { rows: 1 }
+    accumulate_group(mut a, agg, nodes, input, 0, [], mut remaining)?
+    accumulate_group(mut b, agg, nodes, input, 0, [], mut remaining)?
+    accumulate_group(mut a, agg, nodes, input, 0, [], mut remaining)?
+    assert remaining == 0
+    assert finish_aggregate(a, agg)? is .Text("[7,7]")
+    assert finish_aggregate(b, agg)? is .Text("[7]")
+    assert (try accumulate_group(mut b, agg, nodes, input, 0, [], mut remaining)) is .Err(.Limit)
+}
+
+test "JSON aggregates reject NULL keys and aggregate modifiers" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        assert (try db.query("SELECT json_group_object(k,1) FROM (VALUES (1),(NULL)) t(k)")) is .Err(.Invalid)
+        for expr in ["json_group_array(i) FILTER (WHERE i>0)", "json_group_object(DISTINCT i,i)",
+                     "json_group_array(i ORDER BY i)"] {
+            assert (try db.query("SELECT $expr FROM range(3)t(i)")) is .Err(.Bind)
+        }
+    }
+}

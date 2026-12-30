@@ -1,0 +1,65 @@
+namespace bduck
+
+priv fn json_encoded_size(value: std.json.Value) -> u64 {
+    let scratch: Vec<u8> = []
+    let size: u64 = 0
+    std.Json.to_json(value, mut scratch, mut size)
+    size
+}
+
+// Merge and group output renders finite JSON reals in plain notation for decimal
+// exponents -6 through 20. Preserve integers beyond the machine widths.
+priv fn render_json_number(move text: str) -> str {
+    if text == "-0" { return "0" }
+    if !json_floating_number(text) { return move text }
+    let x = std.num.parse_f64(text) ?? return move text
+    if !x.is_finite() { return move text }
+    let shortest = ""
+    std.text.push_f64_shortest(mut shortest, x)
+    let at = shortest.find("e") ?? return move shortest
+    let exponent = std.num.parse_i64(shortest[at + 1..shortest.len()]) ?? return move shortest
+    if exponent < -6 || exponent > 20 { return move shortest }
+    let first: u64 = if shortest.starts_with("-") { 1 } else { 0 }
+    let out = ""
+    if first == 1 { out.push_byte('-') }
+    if exponent < 0 {
+        out.push("0.")
+        for _ in 1..exponent.unsigned_abs() { out.push_byte('0') }
+    }
+    // Shortest scientific notation has one leading digit followed by
+    // an optional decimal point and the remaining significant digits.
+    out.push(shortest[first..first + 1])
+    if at > first + 1 { out.push(shortest[first + 2..at]) }
+    if exponent >= 0 {
+        let digits = out.len() - first
+        for _ in digits..exponent.to_u64() + 1 { out.push_byte('0') }
+        out.push(".0")
+    }
+    move out
+}
+
+priv fn render_json_numbers(move value: std.json.Value) -> std.json.Value {
+    match move value {
+        .Null => .Null,
+        .Bool { value: b } => .Bool { value: b },
+        .Str { value: s } => .Str { value: move s },
+        .Number { value: n } => .Number { value: std.json.Number { text: render_json_number(move n.text) } },
+        .List { items } => {
+            render_json_children(mut items)
+            .List { items: move items }
+        },
+        .Object { keys, values } => {
+            render_json_children(mut values)
+            .Object { keys: move keys, values: move values }
+        },
+    }
+}
+
+priv fn render_json_children(mut values: buf<std.json.Value>) {
+    let n = values.len()
+    let children = values.slice_mut(0, n)
+    for child in mut children {
+        let old = std.mem.replace(mut child, std.json.Value.Null)
+        child = render_json_numbers(move old)
+    }
+}
