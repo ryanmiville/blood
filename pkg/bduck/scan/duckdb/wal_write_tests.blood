@@ -1,0 +1,150 @@
+namespace bduck
+
+test "the DuckDB WAL encoder reproduces an upstream transaction byte for byte" {
+    // DuckDB CLI v2.0.1 on a fresh copy of the first checkpoint in wal_samples.
+    // PRAGMA disable_checkpoint_on_shutdown;
+    // INSERT INTO t VALUES (42, '🩸'), (-1, NULL), (0,'');
+    let sample = wal_samples()?
+    let database = sample[0..536576]
+    let data = ""
+    data.push("ZABiZQACZgAQXbYBjwFsHDPoAdUB4QHHARyHAbgB+AFELGcAAf//EwAAAAAAAABj5XGO0ak4JmQAGWcAZAACBG1haW4BdP////9l")
+    data.push("AAAAAAAAAKoi08GTX6eCZAAaZQBkAANlAAJkAA7//2QAGf//ZgACZAAAZgAYKgAAAAAAAAD//////////wAAAAAAAAAA//9kAAFl")
+    data.push("AAj9/////////2sABGwADAQAAAAAAAAAAAAAAG0ABPCfqbj///////8FAAAAAAAAAOf+fXIv7T1eZABk//8=")
+    let expected = std.enc.base64_decode_vec(data, .Standard)?
+    let batch = Batch { rows: 3, columns: [
+        Column { name: "I", ty: .Int, values: [.Int(42), .Int(-1), .Int(0)] },
+        Column { name: "s", ty: .Text, values: [.Text("🩸"), .Null, .Text("")] },
+    ] }
+    let wal = encode_duckdb_wal(database, [("T", move batch)])?
+    assert std.bytes.eq(wal, expected)
+    assert read_duckdb_snapshot(database, wal, "t")?.rows == 4
+}
+
+test "a WAL spans tables and chunk boundaries with just one commit" {
+    let sample = multi_wal_sample()?
+    let database = sample[0..208896]
+    let parent = Batch { rows: 2049, columns: [
+        Column { name: "k", ty: .Integer }, Column { name: "s", ty: .Text },
+    ] }
+    for i in 0..parent.rows {
+        parent.columns[0].values.push(.Int(i.to_i64()))
+        parent.columns[1].values.push(if i == 2048 { .Text("🩸".repeat(2048)) }
+            else if i % 64 == 0 { .Null } else { .Text("") })
+    }
+    let child = Batch { rows: 1, columns: [
+        Column { name: "k", ty: .Integer, values: [.Int(2048)] },
+        Column { name: "n", ty: .Int, values: [.Int(123)] },
+    ] }
+    let wal = encode_duckdb_wal(database, [("p", move parent), ("C", move child)])?
+    let r = Metadata { data: wal }
+    read_wal_header(mut r, database, checkpoint(database)?)?
+    for op in [25u64, 26u64, 26u64, 25u64, 26u64, 100u64] {
+        let frame = read_wal_frame(mut r)?
+        assert Metadata.property(mut frame, 100)? == op
+    }
+    assert r.at == wal.len()
+    assert (try Database.from_duckdb_snapshot(database, wal[0..wal.len() - 21])) is .Err(.Invalid)
+    let db = Database.from_duckdb_snapshot(database, wal)?
+    provide { std.sys.MemFs } {
+        let rows = db.query("SELECT rowid, k, s FROM p")?
+        assert rows.rows == 2052
+        assert rows.columns[0].values[2051] is .Int(2051)
+        assert rows.columns[1].values[2051] is .Int(2048)
+        assert rows.columns[2].values[3] is .Null
+        assert rows.columns[2].values[66] is .Text(s) && s.is_empty()
+        assert rows.columns[2].values[67] is .Null
+        assert rows.columns[2].values[2051] is .Text(s) && s.len() == 8192
+        assert db.query("SELECT n FROM c WHERE k=2048")?.columns[0].values[0] is .Int(123)
+        assert db.query("SELECT * FROM untouched")?.columns[0].values[0] is .Int(77)
+    }
+    assert read_duckdb(database, "p")?.rows == 3
+}
+
+test "exported WAL vectors retain integer widths, decimal coefficients and typed nulls" {
+    let batch = Batch { rows: 2, columns: [
+        Column { name: "a", ty: .TinyInt, values: [.Int(-128), .Null] },
+        Column { name: "b", ty: .UInteger, values: [.Int(4294967295), .Null] },
+        Column { name: "c", ty: .HugeInt, values: [.HugeInt(uint.I128.MIN), .Null] },
+        Column { name: "d", ty: .UHugeInt, values: [.UHugeInt(uint.U128.MAX), .Null] },
+        Column { name: "e", ty: .Float, values: [.Real(1.25), .Null] },
+        Column { name: "f", ty: .Real, values: [.Real(-0.125), .Null] },
+        Column { name: "g", ty: .Bool, values: [.Bool(true), .Null] },
+        Column { name: "h", ty: .Text, values: [.Null, .Null] },
+    ] }
+    for width in [4u8, 9u8, 18u8, 38u8] {
+        let value = decimal.Decimal128.parse_exact("-${"9".repeat(width.to_u64() - 2)}.99")?
+        batch.columns.push(Column {
+            name: "amount$width", ty: .Decimal(2), precision: .Some(width), values: [.Decimal(value), .Null],
+        })
+    }
+    for unit in [TemporalUnit.Date, TemporalUnit.Time, TemporalUnit.TimeNs, TemporalUnit.TimestampS,
+        TemporalUnit.TimestampMs, TemporalUnit.Timestamp, TemporalUnit.TimestampNs] {
+        batch.columns.push(Column {
+            name: temporal_name(unit), ty: .Temporal(unit), values: [.Temporal(Temporal.from_raw(unit, 123)?), .Null],
+        })
+    }
+    let database = encode_duckdb(empty_like(batch), "Facts")?
+    let inserts: Vec<(str, Batch)> = [("facts", move batch)]
+    let wal = encode_duckdb_wal(database, inserts)?
+    let result = read_duckdb_snapshot(database, wal, "FACTS")?
+    assert result.rows == 2
+    for i in 0..result.columns.len() {
+        let expected: view Column = inserts[0].1.columns[i]
+        let actual: view Column = result.columns[i]
+        assert actual.ty == expected.ty && actual.precision == expected.precision
+        assert actual.values[0].format() == expected.values[0].format()
+        assert actual.values[1] is .Null
+    }
+}
+
+test "WAL encoding rejects unsupported, ambiguous and malformed insert sets" {
+    let batch = Batch { rows: 1, columns: [
+        Column { name: "i", ty: .TinyInt, values: [.Int(1)] },
+        Column { name: "d", ty: .Decimal(2), precision: .Some(9), values: [.Null] },
+    ] }
+    let database = encode_duckdb(batch, "t")?
+    assert (try encode_duckdb_wal(database, [])) is .Err(.Invalid)
+    assert (try encode_duckdb_wal(database, [("t", empty_like(batch))])) is .Err(.Invalid)
+    assert (try encode_duckdb_wal(database, [("other", batch.clone())])) is .Err(.Bind)
+    assert (try encode_duckdb_wal(database, [("t", batch.clone()), ("T", batch.clone())])) is .Err(.Bind)
+    assert (try encode_duckdb_wal(native_checkpoint()?, [("readings", batch.clone())])) is .Err(.Unsupported)
+    let old = older_checkpoints()?
+    assert (try encode_duckdb_wal(old[0..208896], [("visits", batch.clone())])) is .Err(.Unsupported)
+    let inserts: Vec<(str, Batch)> = [("t", move batch)]
+    inserts[0].1.columns.swap(0, 1)
+    assert (try encode_duckdb_wal(database, inserts)) is .Err(.Bind)
+    inserts[0].1.columns.swap(0, 1)
+    inserts[0].1.columns[1].precision = .Some(10)
+    assert (try encode_duckdb_wal(database, inserts)) is .Err(.Bind)
+    inserts[0].1.columns[1].precision = .Some(9)
+    inserts[0].1.columns[0].ty = .SmallInt
+    assert (try encode_duckdb_wal(database, inserts)) is .Err(.Bind)
+    inserts[0].1.columns[0].ty = .TinyInt
+    inserts[0].1.columns[0].values[0] = .Int(128)
+    assert (try encode_duckdb_wal(database, inserts)) is .Err(.Invalid)
+    inserts[0].1.columns[0].values.clear()
+    assert (try encode_duckdb_wal(database, inserts)) is .Err(.Invalid)
+}
+
+test "a new WAL is bound to its checkpoint identity and iteration" {
+    let sample = wal_samples()?
+    let database = sample[0..536576].to_vec()
+    let batch = read_duckdb(database, "t")?
+    let wal = encode_duckdb_wal(database, [("t", move batch)])?
+    database[124] ^= 1
+    seal_duckdb_block(mut database, 0, 4096)
+    assert (try read_duckdb_snapshot(database, wal, "t")) is .Err(.Invalid("WAL database ID mismatch"))
+    database[124] ^= 1
+    seal_duckdb_block(mut database, 0, 4096)
+    database.put_u64_le(4104, 2)
+    seal_duckdb_block(mut database, 4096, 4096)
+    assert (try read_duckdb_snapshot(database, wal, "t")) is .Err(.Invalid("WAL checkpoint iteration mismatch"))
+}
+
+test "WAL size and record limits include the final commit frame" {
+    check_wal_records(65536)?
+    assert (try check_wal_records(65537)) is .Err(.Limit)
+    check_wal_size(67108864 - 21, 21)?
+    assert (try check_wal_size(67108864 - 20, 21)) is .Err(.Limit)
+    assert (try check_wal_size(1, std.u64.MAX)) is .Err(.Limit)
+}

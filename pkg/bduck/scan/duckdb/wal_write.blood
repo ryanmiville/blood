@@ -1,0 +1,169 @@
+namespace bduck
+
+// Version 2 stores its first record unframed. The database identifier is a
+// list of serialized integers, not a 16-byte blob.
+priv fn MetadataWriter.wal_header(mut w: MetadataWriter, bytes: [u8], iteration: u64) {
+    MetadataWriter.property(mut w, 100, 98)
+    MetadataWriter.property(mut w, 101, 2)
+    MetadataWriter.property(mut w, 102, 16)
+    for b in bytes[124..140] { binfmt.push_uleb128(mut w.bytes, b.to_u64()) }
+    MetadataWriter.property(mut w, 103, iteration)
+    MetadataWriter.end(mut w)
+}
+
+priv fn MetadataWriter.begin_frame(mut w: MetadataWriter, op: u64) -> u64 {
+    let offset = w.bytes.len()
+    w.bytes.push_u64_le(0)
+    w.bytes.push_u64_le(0)
+    MetadataWriter.property(mut w, 100, op)
+    offset
+}
+
+priv fn MetadataWriter.end_frame(mut w: MetadataWriter, offset: u64) fails { Error } {
+    MetadataWriter.end(mut w)
+    check_wal_size(w.bytes.len())?
+    let end = w.bytes.len()
+    let checksum = duckdb_payload_checksum(w.bytes[offset + 16..end])
+    w.bytes.put_u64_le(offset, end - offset - 16)
+    w.bytes.put_u64_le(offset + 8, checksum)
+}
+
+priv fn MetadataWriter.use_table(mut w: MetadataWriter, table: StoredTable) fails { Error } {
+    let frame = MetadataWriter.begin_frame(mut w, 25)
+    MetadataWriter.field(mut w, 103)
+    MetadataWriter.property(mut w, 100, 2)
+    check_wal_size(w.bytes.len(), table.schema.len() + table.name.len())?
+    MetadataWriter.text(mut w, table.schema)
+    MetadataWriter.text(mut w, table.name)
+    MetadataWriter.end(mut w)
+    MetadataWriter.end_frame(mut w, frame)?
+}
+
+// A validity bit distinguishes empty text from NULL. Both have length zero.
+priv fn MetadataWriter.wal_text(mut w: MetadataWriter, values: [Value]) fails { Error } {
+    let size: u64 = 0
+    for value in values {
+        if value is .Text(s) { size += s.len() }
+    }
+    check_wal_size(w.bytes.len(), size + values.len() * 4)?
+    MetadataWriter.property(mut w, 107, size)
+    MetadataWriter.property(mut w, 108, values.len() * 4)
+    for value in values {
+        let len = if value is .Text(s) { s.len().to_u32() } else { 0u32 }
+        w.bytes.push_u32_le(len)
+    }
+    MetadataWriter.property(mut w, 109, size)
+    for value in values {
+        if value is .Text(s) { w.bytes.push_str(s) }
+    }
+}
+
+priv fn MetadataWriter.wal_vector(mut w: MetadataWriter, column: Column, values: [Value]) fails { Error } {
+    let nullable = for value in values {
+        if value is .Null { break true }
+    } else { false }
+    MetadataWriter.property(mut w, 100, if nullable { 1 } else { 0 })
+    if nullable {
+        let valid = duckdb_validity(values, 64)
+        MetadataWriter.property(mut w, 101, valid.len())
+        w.bytes.push_bytes(valid)
+    }
+    if column.ty == .Text {
+        MetadataWriter.wal_text(mut w, values)?
+    } else {
+        let (data, rows) = duckdb_fixed_segment(column, values)?
+        if rows != values.len() { fail .Limit("DuckDB WAL vector exceeds a fixed segment") }
+        MetadataWriter.property(mut w, 102, data.len())
+        check_wal_size(w.bytes.len(), data.len())?
+        w.bytes.push_bytes(data)
+    }
+    MetadataWriter.end(mut w)
+}
+
+priv fn MetadataWriter.insert_chunk(mut w: MetadataWriter, batch: Batch, start: u64, rows: u64) fails { Error } {
+    let frame = MetadataWriter.begin_frame(mut w, 26)
+    MetadataWriter.field(mut w, 101)
+    MetadataWriter.property(mut w, 100, rows)
+    MetadataWriter.property(mut w, 101, batch.columns.len())
+    for column in batch.columns { MetadataWriter.logical_type(mut w, column)? }
+    MetadataWriter.property(mut w, 102, batch.columns.len())
+    for column in batch.columns { MetadataWriter.wal_vector(mut w, column, column.values[start..start + rows])? }
+    MetadataWriter.end(mut w)
+    MetadataWriter.end_frame(mut w, frame)?
+}
+
+// Validate the same checkpoint pages and charge the same materialized cells
+// as a complete replay. Only one original table needs to be held at a time.
+priv fn validate_wal_inserts(
+    mut file: Checkpoint, bytes: [u8], catalog: Map<str, StoredTable>, inserts: [(str, Batch)],
+) -> Vec<u64> fails { Error } {
+    if inserts.is_empty() { fail .Invalid("An insert WAL requires at least one table") }
+    let targets: Vec<u64> = []
+    let sources: Vec<Option<u64>> = Vec.filled(catalog.len(), .None)
+    let remaining = MAX_MATERIALIZED_BYTES
+    let records: u64 = 1
+    for (name, batch) in inserts {
+        let key = std.text.ascii_lower_str(name)
+        let slot = catalog.index_of_str_opt(key) ?? fail .Bind("No DuckDB table 'main.$name'")
+        if sources[slot].is_some() { fail .Bind("Duplicate WAL target '$name'") }
+        let table: view StoredTable = catalog.values_view()[slot]
+        if table.constrained || table.indexed { fail .Unsupported("Cannot write a WAL for constrained or indexed table '$name'") }
+        if batch.rows == 0 { fail .Invalid("Empty WAL insert for '$name'") }
+        if batch.columns.len() != table.columns.len() { fail .Bind("WAL column count mismatch for '$name'") }
+        charge_wal(mut remaining, check_table(batch)?)?
+        records += 1 + (batch.rows + MAX_WAL_ROWS - 1) / MAX_WAL_ROWS
+        check_wal_records(records)?
+        sources[slot] = .Some(targets.len())
+        targets.push(slot)
+    }
+    for slot in 0..catalog.len() {
+        let table: view StoredTable = catalog.values_view()[slot]
+        let base = scan_checkpoint_with_limit(mut file, bytes, table, Scan { all: true }, mut remaining)?
+        let _ = check_table(base)?
+        let .Some(source) = sources[slot] else { continue }
+        let batch: view Batch = inserts[source].1
+        for i in 0..batch.columns.len() {
+            let col: view Column = batch.columns[i]
+            let expected: view Column = base.columns[i]
+            if col.name.contains("\0") || !std.text.eq_ignore_ascii_case(col.name, expected.name) ||
+                col.precision != expected.precision || col.ty != expected.ty {
+                fail .Bind("Expected ${expected.name} ${table.columns[i].sql_type} at column ${i + 1} of '${table.name}'")
+            }
+        }
+    }
+    targets
+}
+
+/// Encodes one atomic insert transaction for a closed, unencrypted DuckDB
+/// storage 69 checkpoint. Borrows the checkpoint and batches. Returns a
+/// complete version 2 WAL in memory and never opens or changes a file.
+///
+/// Supply one nonempty batch per distinct, unconstrained, unindexed table
+/// in main. Names ignore ASCII case. Columns must match in order,
+/// name, type and decimal precision. Null cells keep the column's type.
+/// The entire checkpoint must be readable by [[Database.from_duckdb_snapshot]].
+/// Its size, frame count and materialization limits apply to the pair.
+///
+/// Keep the checkpoint immutable and pair it only with the returned bytes.
+/// Never append to an existing WAL or attach this log to an open database.
+/// For file-based recovery stage a new private copy with no other sidecars.
+pub fn encode_duckdb_wal(database: [u8], inserts: [(str, Batch)]) -> Vec<u8> fails { Error } {
+    let file = wal_checkpoint(database)?
+    let catalog = main_tables(mut file, database)?
+    let targets = validate_wal_inserts(mut file, database, catalog, inserts)?
+    let w = MetadataWriter {}
+    MetadataWriter.wal_header(mut w, database, file.iteration)
+    for i in 0..targets.len() {
+        MetadataWriter.use_table(mut w, catalog.values_view()[targets[i]])?
+        let batch: view Batch = inserts[i].1
+        let at: u64 = 0
+        while at < batch.rows {
+            let rows = std.num.min(MAX_WAL_ROWS, batch.rows - at)
+            MetadataWriter.insert_chunk(mut w, batch, at, rows)?
+            at += rows
+        }
+    }
+    let flush = MetadataWriter.begin_frame(mut w, 100)
+    MetadataWriter.end_frame(mut w, flush)?
+    move w.bytes
+}

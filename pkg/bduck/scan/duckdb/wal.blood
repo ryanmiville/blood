@@ -1,5 +1,23 @@
 namespace bduck
 
+priv const MAX_WAL_BYTES: u64 = 64 * 1024 * 1024
+priv const MAX_WAL_RECORDS: u64 = 65536
+priv const MAX_WAL_ROWS: u64 = 2048
+
+priv fn check_wal_size(used: u64, added: u64 = 0) fails { Error } {
+    if used > MAX_WAL_BYTES || added > MAX_WAL_BYTES - used { fail .Limit("DuckDB WAL exceeds 64 MiB") }
+}
+
+priv fn check_wal_records(records: u64) fails { Error } {
+    if records > MAX_WAL_RECORDS { fail .Limit("DuckDB WAL exceeds 65536 entries") }
+}
+
+priv fn wal_checkpoint(bytes: [u8]) -> Checkpoint fails { Error } {
+    let file = checkpoint(bytes)?
+    if file.version != 69 { fail .Unsupported("DuckDB WAL requires storage version 69") }
+    file
+}
+
 // DuckDB v2.0.1 src/storage/{write_ahead_log,wal_replay}.cpp. The WAL
 // version record has no checksum. It binds the log to a checkpoint using
 // its database identifier and iteration. Each later record is framed.
@@ -72,7 +90,7 @@ priv fn read_wal_vector(mut r: Metadata, kind: u64, rows: u64, mut out: Vec<Valu
 priv fn wal_rows(mut r: Metadata, field: u16, columns: u64) -> u64 fails { Error } {
     Metadata.field(mut r, field)?
     let rows = Metadata.property(mut r, 100)?
-    if rows < 1 || rows > 2048 || Metadata.property(mut r, 101)? != columns {
+    if rows < 1 || rows > MAX_WAL_ROWS || Metadata.property(mut r, 101)? != columns {
         fail .Invalid("Invalid WAL chunk dimensions")
     }
     rows
@@ -316,7 +334,7 @@ priv fn replay_wal(
     let dirty: Vec<u64> = []
     while r.at < wal.len() {
         records += 1
-        if records > 65536 { fail .Limit("DuckDB WAL exceeds 65536 entries") }
+        check_wal_records(records)?
         let entry = read_wal_frame(mut r)?
         let op = Metadata.property(mut entry, 100)?
         match op {
@@ -358,9 +376,8 @@ priv fn recover_snapshot(
     bytes: [u8], wal: [u8], requested: Option<str>, limit: u64 = MAX_MATERIALIZED_BYTES,
 ) -> Database fails { Error } {
     if wal.is_empty() { fail .Invalid("Expected a DuckDB WAL") }
-    if wal.len() > 64 * 1024 * 1024 { fail .Limit("DuckDB WAL exceeds 64 MiB") }
-    let file = checkpoint(bytes)?
-    if file.version != 69 { fail .Unsupported("WAL import requires DuckDB storage version 69") }
+    check_wal_size(wal.len())?
+    let file = wal_checkpoint(bytes)?
     let catalog = main_tables(mut file, bytes)?
     if requested is .Some(name) && !catalog.contains(name) { fail .Bind("No DuckDB table 'main.$name'") }
     let tables = Vec.filled(catalog.len(), WalTable {})

@@ -25,16 +25,16 @@ priv struct MetadataWriter {
     priv bytes: Vec<u8> = [],
 }
 
-priv fn MetadataWriter.field(mut w: MetadataWriter, field: u16) { w.bytes.push_u16_le(field) }
+pub fn MetadataWriter.field(mut w: MetadataWriter, field: u16) { w.bytes.push_u16_le(field) }
 
-priv fn MetadataWriter.end(mut w: MetadataWriter) { w.field(65535) }
+pub fn MetadataWriter.end(mut w: MetadataWriter) { w.field(65535) }
 
-priv fn MetadataWriter.property(mut w: MetadataWriter, field: u16, value: u64) {
+pub fn MetadataWriter.property(mut w: MetadataWriter, field: u16, value: u64) {
     w.field(field)
     binfmt.push_uleb128(mut w.bytes, value)
 }
 
-priv fn MetadataWriter.text(mut w: MetadataWriter, value: str) {
+pub fn MetadataWriter.text(mut w: MetadataWriter, value: str) {
     binfmt.push_uleb128(mut w.bytes, value.len())
     w.bytes.push_str(value)
 }
@@ -145,6 +145,13 @@ priv fn MetadataWriter.column(mut w: MetadataWriter, column: Column) fails { Err
     w.field(100)
     w.text(column.name)
     w.field(101)
+    w.logical_type(column)?
+    w.property(103, 0)
+    w.property(104, 0)
+    w.end()
+}
+
+pub fn MetadataWriter.logical_type(mut w: MetadataWriter, column: Column) fails { Error } {
     match column.ty {
         .Bool => w.property(100, 10),
         .TinyInt => w.property(100, 11),
@@ -182,9 +189,6 @@ priv fn MetadataWriter.column(mut w: MetadataWriter, column: Column) fails { Err
             w.end()
         },
     }
-    w.end()
-    w.property(103, 0)
-    w.property(104, 0)
     w.end()
 }
 
@@ -354,11 +358,20 @@ priv fn duckdb_fixed_segment(column: Column, values: [Value]) -> (Vec<u8>, u64) 
     (move data, count)
 }
 
+// Checkpoints pad each mask to a vector boundary. WAL masks end on a word.
+priv fn duckdb_validity(values: [Value], alignment: u64) -> Vec<u8> {
+    let size = (values.len() + alignment - 1) / alignment * (alignment / 8)
+    let valid: Vec<u8> = Vec.filled(size, 255)
+    for i in 0..values.len() {
+        if values[i] is .Null { valid[i / 8] ^= 1u8 << (i % 8).to_u8() }
+    }
+    valid
+}
+
 priv fn MetadataWriter.column_data(mut w: MetadataWriter, mut db: CheckpointWriter, column: Column, values: [Value]) fails { Error } {
     let segments = MetadataWriter {}
     let at: u64 = 0
     let count: u64 = 0
-    let valid: Vec<u8> = Vec.filled(((values.len() + 2047) / 2048) * 256, 255)
     while at < values.len() {
         let remaining = values[at..values.len()]
         let (data, n) = if column.ty is .Text | .Null {
@@ -370,9 +383,7 @@ priv fn MetadataWriter.column_data(mut w: MetadataWriter, mut db: CheckpointWrit
         at += n
         count += 1
     }
-    for i in 0..values.len() {
-        if values[i] is .Null { valid[i / 8] ^= 1u8 << (i % 8).to_u8() }
-    }
+    let valid = duckdb_validity(values, 2048)
     w.property(100, count)
     w.bytes.push_bytes(segments.bytes)
     w.field(101)
