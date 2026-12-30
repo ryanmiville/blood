@@ -666,6 +666,26 @@ Among matching nonempty results, Blood was faster on 60/72 at 0.01 and 14/84 at 
 
 The [spill merge build](https://github.com/ryanmiville/blood/commit/7574528c1) reproduced the three Q39 differences at scale 0.1. Recording the quantities passed to `stddev_samp` showed opposite input orders in each affected group. For item 65 in January, Blood saw `[47, 963, 158, 149]` and DuckDB saw `[149, 158, 963, 47]`. Ordering the aggregate by `inv_date_sk` made the engines agree byte for byte in both ascending and descending tests. Descending order also reproduced DuckDB’s original five rows. These diagnostic variants leave the original unordered Q39 mismatch open.
 
+### Grouped JSON reports
+
+The [first grouping build](https://github.com/ryanmiville/blood/commit/87832d3b0)
+spent 12 of 66 profile samples in type inference. Binding still checks each
+expression. JSON constructors can encode integer, boolean and null cells
+without inferring their declared types again for every row.
+
+```sql
+SELECT i%17 AS k,
+       json_group_array(CASE WHEN i%9=1 THEN NULL ELSE i END) AS ids,
+       json_group_object((i%101)::VARCHAR,json_object('s',i,'paid',i%2=0)) AS orders
+FROM range(262144) t(i) GROUP BY k ORDER BY k;
+```
+
+After two warmup pairs the revised CLI won all 12 alternating pairs.
+Median elapsed time including startup and output fell from 167.57 to 157.42 ms.
+Both builds used 38.1 MiB median peak RSS and measured 5,890,342 bytes.
+All 24 measured outputs matched the 9,539,015-byte single-thread DuckDB
+reference. DuckDB 2.0.1 took 0.05 s at 128 MiB in that single reference run.
+
 ### Embedded Blood and Arrow IPC
 
 * The [JSON merge build](https://github.com/ryanmiville/blood/commit/c11b5ce88) matched DuckDB 2.0.1 on all 1,728 ordered triples of 12 input documents and a separate numeric array. A typed Blood app updated a JSON document twice beside a DuckDB checkpoint. DuckDB replayed the 690-byte WAL and returned `{"paid":true}`, JSON `null` and SQL `NULL` in id order, unchanged after checkpoint and read-only reopen. The full-LTO CLI was 5,627,349 bytes. The full-LTO and size-optimized WebAssembly builds were 3,922,815 and 2,922,314 bytes. Both returned byte-identical Arrow IPC to reference queries for JSON extraction, merging, scalar key conversion, quantified comparisons and ordered correlated aggregation.
