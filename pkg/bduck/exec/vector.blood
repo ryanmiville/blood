@@ -901,8 +901,8 @@ pub fn query_parallel(sql: str, params: [Value], threads: u64) -> Batch needs { 
 }
 
 /// Run one SELECT over a sequence, a flat native table in a journal snapshot,
-/// a local Parquet file, a temporary Parquet view, or an integer aggregate
-/// over read_duckdb. Checkpoint workers share the locked input and process
+/// local Parquet or Arrow IPC files, a temporary Parquet view, or an integer
+/// aggregate over read_duckdb. Checkpoint workers share the locked input and process
 /// contiguous ranges of row groups, applying deletes before WHERE.
 /// Native tables support
 /// multiple group keys, counts, sums and averages of up to 64-bit integers,
@@ -912,6 +912,8 @@ pub fn query_parallel(sql: str, params: [Value], threads: u64) -> Batch needs { 
 /// DECIMAL accumulator range, the scan retries in source order.
 /// Integer lanes also carry INT32 and INT64 Parquet DECIMAL coefficients
 /// and their products through 18 digits of declared precision.
+/// A single flat Parquet file also supports mixed grouping keys and exact
+/// DECIMAL reductions through 38 digits via the shared file reducer.
 /// Reductions split contiguous ranges of vectors or Parquet row groups
 /// across at most `threads` workers. Groups merge in scan order.
 /// Sequence and Parquet projections run serially to preserve LIMIT.
@@ -981,16 +983,21 @@ priv fn parallel_parquet(db: Database, nodes: [Expr], q: Query, params: [Value],
         return parallel_parquet_files(nodes, q, params, files, threads)?
     }
     let path: view str = files.paths[0]
-    let part = with_parquet_file<IntPartition>(path, files.expected) { fd =>
+    with_parquet_file<Batch>(path, files.expected) { fd =>
         let (file, size) = local_parquet(fd, path, source, files.binary_as_string) { _ => parquet_scan_projection(nodes, q, source, params)? }?
-        let .Some((plan, columns)) = plan_parquet_vectors(nodes, q, params, file)? else {
-            fail .Unsupported("Expected an integer or fixed-point projection or reduction over Parquet")
-        }
         let groups = matching_parquet_groups(file)?
-        let input = VectorSource.Parquet { file, fd, size, columns, groups }
-        scan_partitions(move plan, input, groups.len(), threads)?
+        if plan_parquet_vectors(nodes, q, params, file)? is .Some((plan, columns)) {
+            let input = VectorSource.Parquet { file, fd, size, columns, groups }
+            finish_partition(scan_partitions(move plan, input, groups.len(), threads)?)?
+        } else {
+            if file.indices.is_empty() { fail Error.Unsupported("Expected a projected column for parallel Parquet aggregation") }
+            for index in file.indices {
+                if !(file.meta.fields[index].kind is .Scalar) { fail Error.Unsupported("Expected flat Parquet columns") }
+            }
+            let input = FileSource.Parquet { file, size, path, selected: groups, alignment: .Direct }
+            parallel_file_reduction(nodes, q, params, threads, fd, file.schema, move input)?
+        }
     }?
-    finish_partition(move part)?
 }
 
 // A multi-column star changes the positions of later SELECT items. The

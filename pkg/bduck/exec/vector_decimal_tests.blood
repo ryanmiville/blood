@@ -125,7 +125,7 @@ test "parallel Parquet decimal groups retain precision, nulls, cents and AVG rou
         assert (try db.query_parallel("SELECT sum(amount*rate) FROM invoices", [], 3)) is .Err(.Invalid)
         // Aligning a wider literal must never round the threshold to cents.
         let finer = "SELECT count(*) FROM invoices WHERE amount < 0.151"
-        assert (try db.query_parallel(finer, [], 3)) is .Err(.Unsupported)
+        assert db.query_parallel(finer, [], 3)?.columns[0].values[0] is .Int(4)
         assert db.query(finer)?.columns[0].values[0] is .Int(4)
     }
 }
@@ -144,7 +144,7 @@ test "Parquet decimal payloads are verified before a filter or LIMIT discards th
     }
 }
 
-test "decimal vector sums widen past BIGINT and exclude wide physical encodings" {
+test "parallel Parquet sums widen past BIGINT and fall back for wide physical encodings" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         let file = parquet.encode([
             parquet.Field { name: "amount", column_type: .Decimal64 { precision: 18, scale: 2 } },
@@ -159,7 +159,7 @@ test "decimal vector sums widen past BIGINT and exclude wide physical encodings"
         assert total.columns[0].values[0].format() == "199999999999999999.80"
         assert (try db.query_parallel("SELECT sum(amount*amount) FROM '/wide.parquet'", [], 4)) is .Err(.Invalid)
         let sql = "SELECT sum(wide) FROM '/wide.parquet'"
-        assert (try db.query_parallel(sql, [], 4)) is .Err(.Unsupported)
+        assert db.query_parallel(sql, [], 4)?.columns[0].values[0].format() == "0.00"
         assert db.query(sql)?.columns[0].values[0].format() == "0.00"
     }
 }

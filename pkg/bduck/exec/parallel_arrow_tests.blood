@@ -103,7 +103,7 @@ test "parallel Arrow workers share the footer and dictionaries and check file id
     }
 }
 
-test "Arrow decimal reductions retry unsafe partition prefixes and preserve serial overflow" {
+test "Arrow and Parquet decimal reductions retry large partition prefixes and preserve serial overflow" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bduck-arrow-decimal")?
         defer dir.close_quiet()
@@ -119,35 +119,41 @@ test "Arrow decimal reductions retry unsafe partition prefixes and preserve seri
             let data = arrow.write_file(record.schema(), [record.slice(0, 1)?, record.slice(1, 2)?])?
             let path = "${dir.path()}/params.arrow"
             std.sys.Fs.write(path, data.into_vec())?
-            let sql = "SELECT sum(amount) FROM '$path'"
-            if overflow {
-                assert (try db.query(sql)) is .Err(.Invalid("DECIMAL accumulator overflow"))
-            } else {
-                assert db.query(sql)?.columns[0].values[0] is .Decimal(d) && d.exact_eq(x)
-            }
-            for workers in [1u64, 2, 4] {
+            let parquet_path = "${dir.path()}/params-$overflow.parquet"
+            let _ = db.query("COPY (SELECT amount FROM '$path') TO '$parquet_path' (ROW_GROUP_SIZE 1)")?
+            for file in [path.clone(), parquet_path.clone()] {
+                let sql = "SELECT sum(amount) FROM '$file'"
                 if overflow {
-                    assert (try db.query_parallel(sql, [], workers)) is .Err(.Invalid("DECIMAL accumulator overflow"))
+                    assert (try db.query(sql)) is .Err(.Invalid("DECIMAL accumulator overflow"))
                 } else {
-                    assert db.query_parallel(sql, [], workers)?.columns[0].values[0] is .Decimal(d) && d.exact_eq(x)
+                    assert db.query(sql)?.columns[0].values[0] is .Decimal(d) && d.exact_eq(x)
+                }
+                for workers in [1u64, 2, 4] {
+                    if overflow {
+                        assert (try db.query_parallel(sql, [], workers)) is .Err(.Invalid("DECIMAL accumulator overflow"))
+                    } else {
+                        assert db.query_parallel(sql, [], workers)?.columns[0].values[0] is .Decimal(d) && d.exact_eq(x)
+                    }
                 }
             }
         }
     }
 }
 
-test "parallel Arrow mixed reductions retain string keys and decimal totals" {
+test "parallel Arrow and Parquet reductions retain string keys and decimal totals" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bduck-arrow-keys")?
         defer dir.close_quiet()
         let path = "${dir.path()}/sales.arrow"
+        let parquet_path = "${dir.path()}/sales.parquet"
         let db = Database.memory()
         let _ = db.query("""
             CREATE TABLE sales AS SELECT
                 CASE WHEN i%17=0 THEN NULL WHEN i%2=0 THEN '東京' ELSE 'a' END AS city,
                 (i%7)::INTEGER AS bucket, CASE WHEN i%11=0 THEN NULL ELSE i::DECIMAL(15,2) END AS cost
             FROM range(12693) t(i);
-            COPY sales TO '$path'
+            COPY sales TO '$path';
+            COPY sales TO '$parquet_path' (ROW_GROUP_SIZE 2048)
             """)?
         for (select, suffix) in [
             ("city,bucket,sum(cost),avg(cost),min(cost),count(*)", "GROUP BY city,bucket"),
@@ -155,9 +161,11 @@ test "parallel Arrow mixed reductions retain string keys and decimal totals" {
             ("count(*),sum(cost),max(bucket)", "WHERE city IS NULL"),
         ] {
             let expected = db.query("SELECT $select FROM sales $suffix")?
-            let sql = "SELECT $select FROM '$path' $suffix"
-            check_vector_batch(db.query(sql)?, expected)?
-            for workers in [1u64, 2, 4] { check_vector_batch(db.query_parallel(sql, [], workers)?, expected)? }
+            for file in [path.clone(), parquet_path.clone()] {
+                let sql = "SELECT $select FROM '$file' $suffix"
+                check_vector_batch(db.query(sql)?, expected)?
+                for workers in [1u64, 2, 4] { check_vector_batch(db.query_parallel(sql, [], workers)?, expected)? }
+            }
         }
     }
 }

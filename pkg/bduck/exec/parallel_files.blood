@@ -4,11 +4,16 @@ namespace bduck
 // A uniform integer projection can go directly into writable lanes.
 priv enum FileReduction { Integers(IntPartition), Aligned(GroupedScan) }
 
+@derive(Copy)
+priv enum FileAlignment {
+    Direct,
+    BySlot { layout: view ParquetLayout, slots: [ParquetSlot] },
+}
+
 priv enum FileSource {
     Arrow(view ArrowScan),
     Parquet {
-        file: view ParquetPlan, size: u64, path: view str, layout: view ParquetLayout,
-        slots: [ParquetSlot], selected: [u64], direct: bool,
+        file: view ParquetPlan, size: u64, path: view str, selected: [u64], alignment: FileAlignment,
     },
 }
 
@@ -26,10 +31,13 @@ priv fn visit_aligned_groups(work: FileWork, start: u64, count: u64, workers: u6
             visit(page)?
             true
         }?,
-        .Parquet { file, size, path, layout, slots, selected, .. } => {
+        .Parquet { file, size, path, selected, alignment } => {
             let rows = ParquetRange {}
             let _ = visit_parquet_vectors(file, work.fd, size, path, .None, mut rows, { move input =>
-                visit(align_parquet_batch(move input, layout, slots)?)?
+                match alignment {
+                    .Direct => visit(input)?,
+                    .BySlot { layout, slots } => visit(align_parquet_batch(move input, layout, slots)?)?,
+                }
                 true
             }, .Some(selected[start..start + count]))?
         },
@@ -42,7 +50,7 @@ priv fn reduce_file_range(
     match move state {
         .Integers(part) => {
             if budget is .Some(bytes) { part.groups.remaining = bytes }
-            if work.source is .Parquet { file, size, selected, direct: true, .. } {
+            if work.source is .Parquet { file, size, selected, alignment: .Direct, .. } {
                 let columns = parquet_columns(file)
                 let groups = selected[start..start + count]
                 let ok = consume_parquet_partition(mut part.plan, mut part.groups, file, columns, groups) { rg, requested =>
@@ -162,15 +170,24 @@ priv fn parallel_arrow_file(nodes: [Expr], q: Query, params: [Value], threads: u
         fail .Unsupported("Parallel Arrow scans require a random-access IPC file")
     }
     defer std.sys.Fs.close_quiet(move fd)
-    let .Some(reduction) = prepare_reduction(nodes, q, params, file.schema, false)? else {
-        fail .Unsupported("Expected grouped or global Arrow aggregates")
-    }
-    let scan = group_scan(reduction.bound, reduction.plan, file.schema, params)?
-    check_parallel_reductions(scan, reduction.plan)?
-    let initial = initial_file_reduction(nodes, q, params, file.schema, reduction, move scan)
-    let work = FileWork { source: .Arrow(file), fd, reduction, params }
-    let result = reduce_file_groups(work, initial, initial.clone(), threads)?
+    let result = parallel_file_reduction(nodes, q, params, threads, fd, file.schema, .Arrow(file))?
     check_arrow_file(fd, file.stamp)?
+    move result
+}
+
+// A single file already has the bound schema. Reduce its row groups or
+// record batches directly and merge the partials in source order.
+priv fn parallel_file_reduction(
+    nodes: [Expr], q: Query, params: [Value], threads: u64, fd: std.os.Fd, schema: Batch, move source: FileSource,
+) -> Batch needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let .Some(reduction) = prepare_reduction(nodes, q, params, schema, false)? else {
+        fail .Unsupported("Expected grouped or global file aggregates")
+    }
+    let scan = group_scan(reduction.bound, reduction.plan, schema, params)?
+    check_parallel_reductions(scan, reduction.plan)?
+    let initial = initial_file_reduction(nodes, q, params, schema, reduction, move scan)
+    let work = FileWork { source: move source, fd, reduction, params }
+    let result = reduce_file_groups(work, initial, initial.clone(), threads)?
     finish_file_reduction(move result, move reduction, params)?
 }
 
@@ -201,7 +218,8 @@ priv fn parallel_parquet_files(nodes: [Expr], q: Query, params: [Value], files: 
             }
             total = total.checked_add(rows) ?? fail Error.Limit("COUNT exceeds BIGINT")
         }
-        let source = FileSource.Parquet { file, size, path, layout, slots, selected, direct }
+        let alignment: FileAlignment = if direct { .Direct } else { .BySlot { layout, slots } }
+        let source = FileSource.Parquet { file, size, path, selected, alignment }
         let work = FileWork { source: move source, fd, reduction, params }
         let current = std.mem.take(mut combined) ?? fail Error.Invalid("Missing Parquet group state")
         combined = .Some(reduce_file_groups(work, initial, move current, threads)?)

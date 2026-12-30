@@ -77,11 +77,16 @@ test "parallel Parquet reductions merge disjoint pruned partitions in scan order
 test "parallel Parquet rejects unsupported plans and only decodes matching row groups" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         let bytes = view_fixture()?
+        std.sys.Fs.write("/good.parquet", bytes)?
+        let db = Database.memory()
+        for suffix in ["HAVING sum(k)>0", "WHERE k=1 OR k=2"] {
+            let sql = "SELECT sum(k) FROM '/good.parquet' $suffix"
+            check_vector_batch(db.query_parallel(sql, [], 3)?, db.query(sql)?)?
+        }
         let meta = parquet.read_metadata_slice(bytes)?
         let .Some(chunk) = meta.row_groups[1].columns[0].meta_data else { assert false }
         bytes[chunk.data_page_offset.to_u64()] = 0
         std.sys.Fs.write("/test.parquet", bytes)?
-        let db = Database.memory()
         let query = "SELECT sum(k) FROM '/test.parquet'"
         let result = db.query_parallel("$query WHERE k < 3", [], 3)?
         assert result.columns[0].values[0] is .HugeInt(x) && x == uint.I128.from_i64(3)
@@ -92,8 +97,8 @@ test "parallel Parquet rejects unsupported plans and only decodes matching row g
         assert (try db.query_parallel("$query; SELECT 2", [], 3)) is .Err(.Syntax)
         for sql in [
             "CREATE TABLE t(k INTEGER)", "SELECT count(*) FROM t", "SELECT count(*) FROM (SELECT 1)",
-            "SELECT count(DISTINCT k) FROM '/test.parquet'", "SELECT sum(k) FROM '/test.parquet' HAVING sum(k) > 0",
-            "SELECT count(*) FROM '/test.parquet', range(2)", "SELECT sum(k) FROM '/test.parquet' WHERE k = 1 OR k = 2",
+            "SELECT count(DISTINCT k) FROM '/test.parquet'", "SELECT count(*) FROM '/test.parquet', range(2)",
+            "SELECT first(k) FROM '/test.parquet'", "SELECT sum(k::DOUBLE) FROM '/test.parquet'",
         ] {
             assert (try db.query_parallel(sql, [], 3)) is .Err(.Unsupported)
         }
