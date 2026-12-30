@@ -1,0 +1,76 @@
+namespace bduck
+
+test "integer widths follow literal context, typed parameters and expression order" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let batch = db.query_params("""
+            SELECT 1, -2147483648, 2147483647, 2147483648, ?, ?::INT2, ?::INT4, ?::INT1,
+                   1::TINYINT + 127, 127 + 1::SMALLINT, 1::TINYINT + 128, 1::TINYINT + +1,
+                   1::SMALLINT + 1::TINYINT, 1::TINYINT + '1', 1::INTEGER + 1::BIGINT
+            WHERE false
+            """, [.Int(1), .Int(1), .Int(1), .Int(1)])?
+        let types: Vec<Type> = [
+            .Integer, .Int, .Integer, .Int, .Int, .SmallInt, .Integer, .TinyInt,
+            .TinyInt, .SmallInt, .Integer, .Integer, .SmallInt, .TinyInt, .Int,
+        ]
+        assert batch.rows == 0 && batch.columns.len() == types.len()
+        for i in 0..types.len() { assert batch.columns[i].ty == types[i] }
+        let hints = parameter_types("SELECT ?::INT1, ?::SHORT, ?::INTEGER, ?::INT8, ?")?
+        assert hints == [.Some(.TinyInt), .Some(.SmallInt), .Some(.Integer), .Some(.Int), .None]
+        assert db.query("SELECT 1::tinyint + 128")?.columns[0].values[0] is .Int(129)
+        assert db.query("SELECT 1::tinyint + (-128)")?.columns[0].values[0] is .Int(-127)
+    }
+}
+
+test "overflow cannot be hidden by another expression, but unselected branches are lazy" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        for sql in [
+            "SELECT (127::TINYINT + 1)::BIGINT", "SELECT (32767::SMALLINT + 1) - 1",
+            "SELECT (2147483647 + 1) * 0", "SELECT 50000*50000", "SELECT -128::TINYINT",
+            "SELECT -n FROM (VALUES ((-128)::TINYINT)) t(n)", "SELECT 1::TINYINT = '128'",
+            "SELECT '32768' = 2::SMALLINT", "SELECT 1::TINYINT + '128'",
+            "SELECT 1::TINYINT BETWEEN '0' AND '128'", "SELECT 1::TINYINT IN ('128', 2)",
+            "SELECT CASE 1::TINYINT WHEN '128' THEN 1 ELSE 2 END",
+            "SELECT '128' IN (SELECT 1::TINYINT)",
+        ] { assert (try db.query(sql)) is .Err(.Invalid) }
+        let safe = db.query("""
+            SELECT CASE WHEN false THEN 127::TINYINT + 1 ELSE 12 END,
+                   IF(true, 1, 32767::SMALLINT + 1), coalesce(17, 2147483647 + 1),
+                   TRY_CAST(128 AS TINYINT), 1::TINYINT IN ('128', 200),
+                   1::TINYINT BETWEEN '128' AND 128
+            """)?
+        assert safe.columns[0].ty == .TinyInt && safe.columns[0].values[0] is .Int(12)
+        assert safe.columns[1].ty == .SmallInt && safe.columns[1].values[0] is .Int(1)
+        assert safe.columns[2].ty == .Integer && safe.columns[2].values[0] is .Int(17)
+        assert safe.columns[3].ty == .TinyInt && safe.columns[3].values[0] is .Null
+        assert safe.columns[4].values[0] is .Bool(false) && safe.columns[5].values[0] is .Bool(false)
+    }
+}
+
+test "typed results combine integer literals, branch types and decimal set widths" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let result = db.query("""
+            SELECT coalesce(1, 2::tinyint), coalesce(1,2,3::tinyint), coalesce(1::tinyint,'42'),
+                   greatest(10::smallint, 1::tinyint), least('8', 9::tinyint),
+                   CASE WHEN true THEN 1::tinyint WHEN false THEN 2 ELSE 3 END,
+                   CASE WHEN true THEN 1 WHEN false THEN 2::tinyint ELSE 3 END
+            """)?
+        let types: Vec<Type> = [.TinyInt, .Integer, .TinyInt, .SmallInt, .TinyInt, .TinyInt, .Integer]
+        for i in 0..types.len() { assert result.columns[i].ty == types[i] }
+        assert result.columns[4].values[0] is .Int(8)
+        assert db.query("VALUES (1), (2::tinyint)")?.columns[0].ty == .Integer
+        assert db.query("VALUES (2::tinyint), (1)")?.columns[0].ty == .TinyInt
+        assert db.query("SELECT 1::int2 UNION ALL SELECT 2::int")?.columns[0].ty == .Integer
+        let decimal = db.query("""
+            SELECT 1::decimal(3,1), 1::decimal(3,1), 1::decimal(3,1), 1::decimal(3,1)
+            UNION ALL SELECT 1::tinyint, 1::smallint, 1::integer, 1::bigint
+            """)?
+        let widths: Vec<u8> = [4, 6, 11, 20]
+        for i in 0..widths.len() { assert decimal.columns[i].precision == .Some(widths[i]) }
+        assert (try db.query("SELECT 1::BIGINT + DATE '2024-01-01'")) is .Err(.Bind)
+        assert (try db.query("SELECT 1::TINYINT IN (SELECT '128')")) is .Err(.Bind)
+        assert (try db.query("SELECT IF(true, 1::TINYINT, '128'::VARCHAR)")) is .Err(.Bind)
+    }
+}

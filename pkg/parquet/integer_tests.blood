@@ -1,6 +1,64 @@
 /// Integer encoding tests and fixtures from PyArrow 25.0.1 (store_schema=False) and DuckDB 2.0.1.
 namespace parquet
 
+priv fn integer_schema(
+    physical: PhysicalType, converted: Option<i32>, logical: Option<(u8, bool)>,
+) -> SchemaElement fails { Error } {
+    let bytes: Vec<u8> = []
+    let last: i16 = 0
+    thrift_write_i32_field(mut bytes, 1, mut last, physical_type_code(physical))
+    thrift_write_str_field(mut bytes, 4, mut last, "n")
+    if converted is .Some(code) { thrift_write_i32_field(mut bytes, 6, mut last, code) }
+    if logical is .Some((bits, signed)) { encode_int_logical_type(mut bytes, mut last, bits, signed) }
+    bytes.push_byte(CT_STOP)
+    let cursor = ThriftCursor.new(0, bytes.len())
+    decode_schema_element(bytes, mut cursor, 1)?
+}
+
+test "legacy and logical integer annotations agree on width and sign" {
+    for physical in [PhysicalType.Int32, .Int64] {
+        let bare = integer_schema(physical, .None, .None)?
+        assert bare.integer_width.is_none() && !bare.is_unsigned
+    }
+    for (width, code) in [(8u8, 15i32), (16, 16), (32, 17), (64, 18)] {
+        let physical: PhysicalType = if width == 64 { .Int64 } else { .Int32 }
+        for signed in [true, false] {
+            let legacy = if signed { code } else { code - 4 }
+            for field in [
+                integer_schema(physical, .Some(legacy), .None)?,
+                integer_schema(physical, .None, .Some((width, signed)))?,
+                integer_schema(physical, .Some(legacy), .Some((width, signed)))?,
+            ] {
+                assert field.integer_width == .Some(width)
+                assert field.is_unsigned == !signed
+            }
+        }
+    }
+}
+
+test "integer annotations require both fields and reject width, sign and physical conflicts" {
+    for width in [0u8, 7, 24, 63, 255] {
+        assert (try integer_schema(.Int32, .None, .Some((width, true)))) is .Err(.InvalidThrift)
+    }
+    assert (try integer_schema(.Int32, .Some(15), .Some((16, true)))) is .Err(.InvalidThrift)
+    assert (try integer_schema(.Int32, .Some(15), .Some((8, false)))) is .Err(.InvalidThrift)
+    assert (try integer_schema(.Int32, .Some(0), .Some((8, true)))) is .Err(.InvalidThrift)
+    assert (try integer_schema(.Int32, .Some(18), .None)) is .Err(.InvalidThrift)
+    assert (try integer_schema(.Int64, .Some(13), .None)) is .Err(.InvalidThrift)
+    assert (try integer_schema(.Int64, .None, .Some((16, true)))) is .Err(.InvalidThrift)
+    assert (try integer_schema(.Int32, .None, .Some((64, false)))) is .Err(.InvalidThrift)
+    assert (try integer_schema(.Float, .None, .Some((32, true)))) is .Err(.InvalidThrift)
+    for missing in [1u8, 2] {
+        let bytes: Vec<u8> = []
+        let last: i16 = 0
+        if missing != 1 { thrift_write_byte_field(mut bytes, 1, mut last, 32) }
+        if missing != 2 { thrift_write_bool_field(mut bytes, 2, mut last, true) }
+        bytes.push_byte(CT_STOP)
+        let cursor = ThriftCursor.new(0, bytes.len())
+        assert (try decode_int_type(bytes, mut cursor, 1)) is .Err(.InvalidThrift)
+    }
+}
+
 test "PyArrow empty int64 column with and without a dictionary" {
     // pq.write_table(pa.table({"a": pa.array([], pa.int64())}), ..., use_dictionary=True/False)
     let files: [str; 2] = [

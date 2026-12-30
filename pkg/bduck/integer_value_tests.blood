@@ -1,0 +1,97 @@
+namespace bduck
+
+test "integer aliases distinguish SQL byte widths from bit widths" {
+    for name in ["tinyint", "INT1"] { assert parse_type(name)? == .TinyInt }
+    for name in ["smallint", "int2", "int16", "short"] { assert parse_type(name)? == .SmallInt }
+    for name in ["int", "integer", "int4", "int32", "signed", "integral"] { assert parse_type(name)? == .Integer }
+    for name in ["bigint", "int8", "int64", "long", "oid"] { assert parse_type(name)? == .Int }
+    assert integer_name(.TinyInt) == "TINYINT"
+    assert integer_name(.SmallInt) == "SMALLINT"
+    assert integer_name(.Integer) == "INTEGER"
+    assert integer_name(.Int) == "BIGINT"
+    assert integer_name(.HugeInt) == "HUGEINT"
+    assert !signed_integer(.HugeInt)
+    assert !signed_integer(.Bool)
+    assert !signed_integer(.Decimal(0))
+    assert !integer_fits(0, .HugeInt)
+    assert (try checked_integer(0, .Real)) is .Err(.Invalid)
+    assert type_of(.Int(1)) == .Int
+}
+
+test "integer result and comparison types widen independently of operand order" {
+    let types: Vec<Type> = [.TinyInt, .SmallInt, .Integer, .Int]
+    for i in 0..types.len() {
+        let ty = types[i]
+        assert signed_integer(ty)
+        assert common_type(ty, .Null) == ty
+        assert common_type(.Bool, ty) == ty
+        assert common_type(.Decimal(2), ty) == .Decimal(2)
+        assert common_type(ty, .HugeInt) == .HugeInt
+        assert common_type(.Real, ty) == .Real
+        assert common_type(ty, .Text) == .Text
+        assert comparison_type(ty, .Text) == ty
+        assert comparison_type(.Text, ty) == ty
+        for j in 0..types.len() {
+            let wider = types[std.num.max(i, j)]
+            assert common_type(ty, types[j]) == wider
+            assert comparison_type(ty, types[j]) == wider
+        }
+    }
+    assert compare(.Int(std.i64.MIN), .Int(std.i64.MAX))? == .Less
+    assert compare(.Int(9007199254740993), .Int(9007199254740992))? == .Greater
+}
+
+test "signed integer narrowing checks both limits on integer and HUGEINT cells" {
+    let ranges: Vec<(Type, i64, i64)> = [
+        (.TinyInt, -128, 127),
+        (.SmallInt, -32768, 32767),
+        (.Integer, -2147483648, 2147483647),
+        (.Int, std.i64.MIN, std.i64.MAX),
+    ]
+    for (ty, lo, hi) in ranges {
+        assert cast(.Null, ty)? is .Null
+        assert cast(.Bool(true), ty)? is .Int(1)
+        for n in [lo, hi] {
+            assert integer_fits(n, ty)
+            assert checked_integer(n, ty)? == n
+            assert cast(.Int(n), ty)? is .Int(x) && x == n
+            assert cast(.HugeInt(uint.I128.from_i64(n)), ty)? is .Int(y) && y == n
+            assert cast(.Text("$n"), ty)? is .Int(z) && z == n
+        }
+        let below = uint.I128.from_i64(lo).checked_sub(uint.I128.ONE)?
+        let above = uint.I128.from_i64(hi).checked_add(uint.I128.ONE)?
+        assert (try cast(.HugeInt(below), ty)) is .Err(.Invalid)
+        assert (try cast(.HugeInt(above), ty)) is .Err(.Invalid)
+        if ty == .Int { continue }
+        for n in [lo - 1, hi + 1] {
+            assert !integer_fits(n, ty)
+            assert (try checked_integer(n, ty)) is .Err(.Invalid)
+            assert (try cast(.Int(n), ty)) is .Err(.Invalid)
+        }
+    }
+}
+
+test "integer narrowing rounds before the range check and preserves input tie rules" {
+    let ranges: Vec<(Type, i64, i64)> = [
+        (.TinyInt, -128, 127),
+        (.SmallInt, -32768, 32767),
+        (.Integer, -2147483648, 2147483647),
+    ]
+    for (ty, lo, hi) in ranges {
+        assert cast(.Text("${lo}.49"), ty)? is .Int(x) && x == lo
+        assert cast(.Text("${hi}.49"), ty)? is .Int(y) && y == hi
+        assert cast(.Real(lo.to_f64() - 0.5), ty)? is .Int(z) && z == lo
+        assert (try cast(.Real(hi.to_f64() + 0.5), ty)) is .Err(.Invalid)
+        assert (try cast(.Real(std.f64.NAN), ty)) is .Err(.Invalid)
+        for n in [lo, hi] {
+            let text = Value.Text("${n}.5")
+            let d = cast(text, .Decimal(1))?
+            assert (try cast(text, ty)) is .Err(.Invalid)
+            assert (try cast(d, ty)) is .Err(.Invalid)
+        }
+    }
+    assert cast(.Text("0x7fff"), .SmallInt)? is .Int(32767)
+    assert (try cast(.Text("0x8000"), .SmallInt)) is .Err(.Invalid)
+    assert cast(.Text("0b1111111"), .TinyInt)? is .Int(127)
+    assert (try cast(.Text("0b10000000"), .TinyInt)) is .Err(.Invalid)
+}

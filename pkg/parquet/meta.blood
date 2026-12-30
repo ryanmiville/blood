@@ -253,6 +253,9 @@ pub struct SchemaElement {
     pub precision: Option<i32>,
     pub field_id: Option<i32>,
     pub is_unsigned: bool,
+    /// Bit width from a legacy or logical INTEGER annotation. Unannotated
+    /// INT32 and INT64 columns retain only their physical type.
+    pub integer_width: Option<u8> = .None,
     pub is_utf8: bool = false,
     pub is_non_lex_bytes: bool,
 }
@@ -451,22 +454,30 @@ priv fn decode_key_value(data: [u8], mut cur: ThriftCursor, depth: u64) -> KeyVa
     }
 }
 
-/// Decode `LogicalType.INTEGER` (`IntType`), returning `true` if unsigned (or missing `isSigned`).
-priv fn decode_int_type_is_unsigned(data: [u8], mut cur: ThriftCursor, depth: u64) -> bool fails { Error } {
-    if depth > MAX_THRIFT_DEPTH {
-        fail .DepthLimit
-    }
-    let is_signed: bool = false
-    let has_is_signed: bool = false
+@derive(Copy, Eq)
+priv struct IntegerAnnotation {
+    priv width: u8,
+    priv signed: bool,
+}
+
+priv fn decode_int_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> IntegerAnnotation fails { Error } {
+    if depth > MAX_THRIFT_DEPTH { fail .DepthLimit }
+    let width: Option<u8> = .None
+    let signed: Option<bool> = .None
     let last_id: i16 = 0
     loop {
         let fh = thrift_read_field_header(data, mut cur, mut last_id)?
         if fh.wire_type == CT_STOP {
-            return !has_is_signed || !is_signed
+            let bits = width ?? fail .InvalidThrift
+            if bits != 8 && bits != 16 && bits != 32 && bits != 64 { fail .InvalidThrift }
+            return IntegerAnnotation { width: bits, signed: signed ?? fail .InvalidThrift }
         }
-        if fh.field_id == 2 && (fh.wire_type == CT_BOOL_TRUE || fh.wire_type == CT_BOOL_FALSE) {
-            is_signed = fh.wire_type == CT_BOOL_TRUE
-            has_is_signed = true
+        if fh.field_id == 1 {
+            if width.is_some() || fh.wire_type != CT_BYTE { fail .InvalidThrift }
+            width = .Some(thrift_read_u8(data, mut cur)?)
+        } else if fh.field_id == 2 {
+            if signed.is_some() || (fh.wire_type != CT_BOOL_TRUE && fh.wire_type != CT_BOOL_FALSE) { fail .InvalidThrift }
+            signed = .Some(fh.wire_type == CT_BOOL_TRUE)
         } else {
             thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
         }
@@ -539,7 +550,7 @@ priv fn decode_temporal(data: [u8], mut cur: ThriftCursor, depth: u64, timestamp
 
 @derive(Copy)
 priv struct LogicalAnnotation {
-    priv unsigned: bool = false,
+    priv integer: Option<IntegerAnnotation> = .None,
     priv non_lex: bool = false,
     priv utf8: bool = false,
     priv decimal: Option<(i32, i32)> = .None,
@@ -555,7 +566,7 @@ priv fn decode_logical_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> Lo
     let fh = thrift_read_field_header(data, mut cur, mut last_id)?
     if fh.wire_type != CT_STRUCT { fail .InvalidThrift }
     match fh.field_id {
-        10 => annotation.unsigned = decode_int_type_is_unsigned(data, mut cur, depth + 1)?,
+        10 => annotation.integer = .Some(decode_int_type(data, mut cur, depth + 1)?),
         5 => {
             annotation.non_lex = true
             annotation.decimal = .Some(decode_decimal_type(data, mut cur, depth + 1)?)
@@ -570,6 +581,31 @@ priv fn decode_logical_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> Lo
     }
     if thrift_read_field_header(data, mut cur, mut last_id)?.wire_type != CT_STOP { fail .InvalidThrift }
     annotation
+}
+
+priv fn integer_annotation(
+    converted: Option<i32>, logical: Option<LogicalAnnotation>, physical: Option<PhysicalType>,
+) -> Option<IntegerAnnotation> fails { Error } {
+    // ConvertedType UINT_8..UINT_64 are 11..14 and INT_8..INT_64 are 15..18.
+    let code = converted ?? -1
+    let width: Option<u8> = match code {
+        11 | 15 => .Some(8),
+        12 | 16 => .Some(16),
+        13 | 17 => .Some(32),
+        14 | 18 => .Some(64),
+        _ => .None,
+    }
+    let integer: Option<IntegerAnnotation> = .None
+    if width is .Some(bits) { integer = .Some(IntegerAnnotation { width: bits, signed: code >= 15 }) }
+    if logical is .Some(annotation) {
+        if converted.is_some() && integer != annotation.integer { fail .InvalidThrift }
+        integer = annotation.integer
+    }
+    if integer is .Some(t) {
+        let expected: PhysicalType = if t.width == 64 { .Int64 } else { .Int32 }
+        if physical != .Some(expected) { fail .InvalidThrift }
+    }
+    integer
 }
 
 priv fn temporal_annotation(
@@ -641,7 +677,6 @@ priv fn decode_schema_element(data: [u8], mut cur: ThriftCursor, depth: u64) -> 
     let scale: Option<i32> = .None
     let precision: Option<i32> = .None
     let field_id: Option<i32> = .None
-    let is_unsigned: bool = false
     let is_non_lex_bytes: bool = false
     let is_utf8 = false
     let last_id: i16 = 0
@@ -651,6 +686,8 @@ priv fn decode_schema_element(data: [u8], mut cur: ThriftCursor, depth: u64) -> 
             if !has_name {
                 fail .InvalidThrift
             }
+            let integer = integer_annotation(converted_type, logical, phys_type)?
+            let is_unsigned = integer is .Some(i) && !i.signed
             let temporal = temporal_annotation(converted_type, logical, phys_type)?
             let logical_decimal: Option<(i32, i32)> = if logical is .Some(annotation) { annotation.decimal } else { .None }
             let is_decimal = converted_type == .Some(5) || logical_decimal.is_some()
@@ -691,7 +728,8 @@ priv fn decode_schema_element(data: [u8], mut cur: ThriftCursor, depth: u64) -> 
                 scale: scale,
                 precision: precision,
                 field_id: field_id,
-                is_unsigned: is_unsigned,
+                is_unsigned,
+                integer_width: if integer is .Some(i) { .Some(i.width) } else { .None },
                 is_utf8: is_utf8,
                 is_non_lex_bytes: is_non_lex_bytes,
             }
@@ -708,13 +746,10 @@ priv fn decode_schema_element(data: [u8], mut cur: ThriftCursor, depth: u64) -> 
         } else if fh.field_id == 5 && fh.wire_type == CT_I32 {
             num_children = .Some(thrift_read_i32(data, mut cur)?)
         } else if fh.field_id == 6 && fh.wire_type == CT_I32 {
+            if converted_type.is_some() { fail .InvalidThrift }
             let ct: i32 = thrift_read_i32(data, mut cur)?
             converted_type = .Some(ct)
             if ct == 0 || ct == 19 { is_utf8 = true }
-            // ConvertedType: UINT_8=11, UINT_16=12, UINT_32=13, UINT_64=14; DECIMAL=5, INTERVAL=21.
-            if ct >= 11 && ct <= 14 {
-                is_unsigned = true
-            }
             if ct == 5 || ct == 21 {
                 is_non_lex_bytes = true
             }
@@ -728,7 +763,6 @@ priv fn decode_schema_element(data: [u8], mut cur: ThriftCursor, depth: u64) -> 
             if logical.is_some() { fail .InvalidThrift }
             let annotation = decode_logical_type(data, mut cur, depth + 1)?
             if annotation.utf8 { is_utf8 = true }
-            if annotation.unsigned { is_unsigned = true }
             if annotation.non_lex { is_non_lex_bytes = true }
             logical = .Some(annotation)
         } else {

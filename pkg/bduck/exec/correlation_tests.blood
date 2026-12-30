@@ -159,6 +159,25 @@ test "correlation distinguishes null-safe comparisons and coerces mixed key type
     }
 }
 
+test "correlated scalar and existence probes accept wider keys without narrowing out-of-range values" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            WITH t(k,v) AS (VALUES (7::TINYINT,1::SMALLINT),(NULL::TINYINT,2::SMALLINT))
+            SELECT (SELECT v FROM t WHERE k IS NOT DISTINCT FROM a.i),
+                   EXISTS (SELECT * FROM t WHERE k=a.i)
+            FROM (VALUES (7::BIGINT),(263::BIGINT),(NULL::BIGINT)) a(i) ORDER BY i NULLS LAST
+            """)?
+        assert b.columns[0].ty == .SmallInt
+        assert b.columns[0].values[0] is .Int(1)
+        assert b.columns[0].values[1] is .Null
+        assert b.columns[0].values[2] is .Int(2)
+        assert b.columns[1].values[0] is .Bool(true)
+        assert b.columns[1].values[1] is .Bool(false)
+        assert b.columns[1].values[2] is .Bool(false)
+    }
+}
+
 @budget(max_heap_allocs: 0)
 priv fn test_probe(nodes: [Expr], input: Batch, row: u64) -> Value fails { Error } {
     eval(nodes, 2, input, row, [])?

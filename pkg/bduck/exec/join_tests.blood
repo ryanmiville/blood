@@ -39,6 +39,34 @@ test "a smaller left build preserves duplicate keys and logical column order" {
     }
 }
 
+test "mixed signed widths share integer hash keys and preserve wider unmatched values" {
+    provide { std.sys.MemFs } {
+        let a = join_input("a", [.Int(-128), .Null], [.Int(4), .Int(5)])
+        a.columns[0].ty = .TinyInt
+        a.columns[1].ty = .SmallInt
+        let b = join_input("b", [.Int(-128), .Int(400), .Null], [.Int(4), .Int(4), .Int(5)])
+        b.columns[0].ty = .SmallInt
+        b.columns[1].ty = .Integer
+        let widths: Vec<Type> = [.TinyInt, .SmallInt, .Integer, .Int]
+        for ty in widths {
+            let keys = [JoinKey { left: 0, right: 0, ty }]
+            assert join_key(keys, a, .Left, 0)? is .Some(.Integer(-128))
+        }
+        let pairs = join_on(.Inner, a, b, "a.id IS NOT DISTINCT FROM b.id AND a.score=b.score")?
+        assert pairs.rows == 2
+        assert pairs.columns[0].ty == .TinyInt
+        assert pairs.columns[2].ty == .SmallInt
+        let full = join_batches([], Source { join: .Full, using: ["id"] }, a, b, [])?
+        assert full.rows == 4
+        assert full.columns[0].ty == .SmallInt
+        assert full.columns[0].values[2] is .Int(400)
+        let text = Batch { rows: 1, columns: [
+            Column { qualifier: "c", name: "id", ty: .Text, values: [.Text("128")] },
+        ] }
+        assert (try join_on(.Inner, a, text, "a.id = c.id")) is .Err(.Invalid)
+    }
+}
+
 test "bound join keys and residual parameters use the combined schema" {
     provide { std.sys.MemFs } {
         let a = join_input("a", [.Int(1)], [.Int(2)])

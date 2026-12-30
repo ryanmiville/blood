@@ -1,0 +1,27 @@
+namespace sql.duckdb
+
+@derive(Copy, Eq, sql.Row)
+priv struct Counters {
+    priv small: i8,
+    priv medium: i16,
+    priv large: i32,
+    priv total: i64,
+}
+
+test "signed widths decode into Blood row fields and rejected writes leave earlier rows intact" {
+    provide { Memory } {
+        let _ = sql.exec("CREATE TABLE stats(small TINYINT, medium SMALLINT, large INTEGER, total BIGINT)", [])?
+        let _ = sql.exec("INSERT INTO stats VALUES (?, ?, ?, ?)", [
+            sql.int(-128), sql.int(32767), sql.int(-2147483648), sql.int(2147483648),
+        ])?
+        let stmt = sql.frag("SELECT total, medium, small, large FROM stats WHERE small = ?").prepare()?
+        let expected = Counters { small: -128, medium: 32767, large: std.i32.MIN, total: 2147483648 }
+        assert stmt.query_one<Counters>([sql.int(-128)])? == expected
+        assert (try sql.exec("UPDATE stats SET small = ? WHERE medium = ?", [sql.int(128), sql.int(32767)])) is .Err(.Decode)
+        assert (try sql.exec("UPDATE stats SET medium = medium + 1", [])) is .Err(.Decode)
+        assert stmt.query_one<Counters>([sql.int(-128)])? == expected
+        assert sql.scalar<i32>("SELECT ?::INTEGER", [sql.int(2147483647)])? == std.i32.MAX
+        assert (try sql.scalar<i32>("SELECT ?::INTEGER", [sql.int(2147483648)])) is .Err(.Decode)
+        assert sql.scalar<Option<i8>>("SELECT TRY_CAST(? AS TINYINT)", [sql.int(-129)])? is .None
+    }
+}

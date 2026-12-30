@@ -13,10 +13,16 @@ priv struct ParquetPlan {
     priv preds: Vec<parquet.Predicate>,
 }
 
-priv fn parquet_type(leaf: parquet.LeafColumn) -> Type fails { Error } {
+priv fn parquet_type(leaf: parquet.LeafColumn, schema: parquet.SchemaElement) -> Type fails { Error } {
     if leaf.is_non_lex_bytes { fail .Unsupported("Parquet logical type of column '${leaf.name}'") }
     match leaf.phys_type {
         .Boolean => .Bool
+        .Int32 if !leaf.is_unsigned => match schema.integer_width {
+            .Some(8) => .TinyInt,
+            .Some(16) => .SmallInt,
+            .Some(32) | .None => .Integer,
+            .Some(_) => fail .Invalid("Invalid INT32 width for '${leaf.name}'"),
+        }
         .Int32 | .Int64 => .Int
         .Float | .Double => .Real
         .ByteArray if leaf.is_utf8 => .Text
@@ -40,7 +46,7 @@ priv fn parquet_column(leaf: parquet.LeafColumn, schema: parquet.SchemaElement) 
         }
         return Column { name: leaf.name.clone(), ty: .Temporal(unit) }
     }
-    if !schema.is_decimal { return Column { name: leaf.name.clone(), ty: parquet_type(leaf)? } }
+    if !schema.is_decimal { return Column { name: leaf.name.clone(), ty: parquet_type(leaf, schema)? } }
     let precision = schema.precision ?? fail .Invalid("Missing Parquet decimal precision")
     let scale = schema.scale ?? fail .Invalid("Missing Parquet decimal scale")
     if precision > 38 || scale > decimal.Decimal.MAX_SCALE.to_i32() {
@@ -51,7 +57,7 @@ priv fn parquet_column(leaf: parquet.LeafColumn, schema: parquet.SchemaElement) 
 
 // Apply statistics only when the executor compares values in their original type.
 priv fn parquet_predicate(filter: ScanFilter, leaf: parquet.LeafColumn, ty: Type) -> Option<parquet.Predicate> {
-    if ty != type_of(filter.value) { return .None }
+    if ty != type_of(filter.value) && !(signed_integer(ty) && filter.value is .Int) { return .None }
     let op: parquet.CmpOp = match filter.op {
         "=" | "==" => .Eq
         "!=" | "<>" => .Ne
@@ -147,7 +153,10 @@ priv fn append_parquet(
     }
     match col.values {
         .Boolean(xs) => append_values(mut out, xs, col.valid, rows) { v => Value.Bool(v) }
-        .Int32(xs) => append_values(mut out, xs, col.valid, rows) { v => Value.Int(v.to_i64()) }
+        .Int32(xs) => {
+            let ty = out.ty
+            append_values(mut out, xs, col.valid, rows) { v => Value.Int(checked_integer(v.to_i64(), ty)?) }?
+        }
         .Int64(xs) => append_values(mut out, xs, col.valid, rows) { v => Value.Int(v) }
         .Uint32(xs) => append_values(mut out, xs, col.valid, rows) { v => Value.Int(v.to_i64()) }
         .Uint64(xs) => append_values(mut out, xs, col.valid, rows) { v =>

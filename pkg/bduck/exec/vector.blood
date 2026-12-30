@@ -2,8 +2,8 @@ namespace bduck
 
 priv const VECTOR_ROWS: u64 = 2048
 
-// Plan non-null BIGINT columns and broadcast operands once, then dispatch
-// each operation once per vector.
+// Use i64 lanes for signed integers. Each step retains its SQL result
+// type so a later operation cannot hide an intermediate overflow.
 @derive(Copy)
 priv enum IntOperand { Input(u64), Scalar(i64) }
 
@@ -12,7 +12,8 @@ priv enum IntOp { Negate, Add(IntOperand), Subtract(IntOperand), Multiply(IntOpe
 
 priv struct IntProgram {
     priv first: IntOperand = .Input(0),
-    priv ops: Vec<IntOp> = [],
+    priv ty: Type = .Int,
+    priv ops: Vec<(IntOp, Type)> = [],
 }
 
 priv fn int_operand(nodes: [Expr], id: u64, params: [Value], projection: [parquet.Projection]) -> Option<IntOperand> fails { Error } {
@@ -25,36 +26,40 @@ priv fn int_operand(nodes: [Expr], id: u64, params: [Value], projection: [parque
     if !projection.is_empty() && byte_length_slot(nodes, id) is .Some(slot) && projection[slot] is .Utf8ByteLength {
         return .Some(.Input(slot))
     }
-    if expr.kind == .Literal && expr.value is .Int(n) { return .Some(.Scalar(n)) }
+    if integer_literal(nodes, id) is .Some(n) { return .Some(.Scalar(n)) }
     if expr.kind == .Param && params[parameter_index(expr, params)?] is .Int(n) { return .Some(.Scalar(n)) }
-    if expr.kind == .Unary && expr.name == "-" && nodes[expr.args[0]].kind == .Literal
-        && nodes[expr.args[0]].value is .Int(n) && n != std.i64.MIN {
-        return .Some(.Scalar(-n))
-    }
     .None
 }
 
-priv fn int_program(nodes: [Expr], id: u64, params: [Value], projection: [parquet.Projection]) -> Option<IntProgram> fails { Error } {
+priv fn int_program(
+    nodes: [Expr], id: u64, schema: Batch, params: [Value], projection: [parquet.Projection],
+) -> Option<IntProgram> fails { Error } {
     let expr: view Expr = nodes[id]
-    if int_operand(nodes, id, params, projection)? is .Some(first) { return .Some(IntProgram { first }) }
+    if int_operand(nodes, id, params, projection)? is .Some(first) {
+        return .Some(IntProgram { first, ty: infer(nodes, id, schema, params)? })
+    }
     if !(expr.kind is .Binary | .Unary) { return .None }
-    let .Some(program) = int_program(nodes, expr.args[0], params, projection)? else { return .None }
+    let .Some(program) = int_program(nodes, expr.args[0], schema, params, projection)? else { return .None }
     if expr.kind == .Unary {
-        if expr.name == "-" { program.ops.push(.Negate) }
+        if expr.name == "-" { program.ops.push((.Negate, program.ty)) }
         else if expr.name != "+" { return .None }
         return .Some(move program)
     }
     let .Some(rhs) = int_operand(nodes, expr.args[1], params, projection)? else { return .None }
-    match expr.name {
-        "+" => program.ops.push(.Add(rhs)),
-        "-" => program.ops.push(.Subtract(rhs)),
-        "*" => program.ops.push(.Multiply(rhs)),
+    let op: IntOp = match expr.name {
+        "+" => .Add(rhs),
+        "-" => .Subtract(rhs),
+        "*" => .Multiply(rhs),
         "%" => {
             let .Scalar(n) = rhs else { return .None }
-            program.ops.push(.Remainder(n))
+            .Remainder(n)
         },
         _ => return .None,
     }
+    let right = infer(nodes, expr.args[1], schema, params)?
+    program.ty = binary_result_type(expr.name, program.ty, right,
+        integer_literal(nodes, expr.args[0]), integer_literal(nodes, expr.args[1]))?
+    program.ops.push((op, program.ty))
     .Some(move program)
 }
 
@@ -67,7 +72,7 @@ priv fn evaluate_vector(
 ) -> [i64] from { input, scratch } fails { Error } {
     if program.first is .Input(slot) && program.ops.is_empty() { return input[slot].view_of()[0..n] }
     for i in 0..n { scratch[i] = program.first.at(input, i) }
-    for op in program.ops {
+    for (op, ty) in program.ops {
         match op {
             .Negate => {
                 for i in 0..n {
@@ -98,6 +103,9 @@ priv fn evaluate_vector(
                 }
             },
         }
+        if ty != .Int {
+            for i in 0..n { let _ = checked_integer(scratch[i], ty)? }
+        }
     }
     scratch.view_of()[0..n]
 }
@@ -120,19 +128,19 @@ priv fn comparison_test(op: str) -> Option<(Ordering, bool)> {
 }
 
 priv fn plan_predicates(
-    nodes: [Expr], id: u64, params: [Value], projection: [parquet.Projection], mut predicates: Vec<IntPredicate>,
+    nodes: [Expr], id: u64, schema: Batch, params: [Value], projection: [parquet.Projection], mut predicates: Vec<IntPredicate>,
 ) -> bool fails { Error } {
     let expr: view Expr = nodes[id]
     if expr.kind != .Binary { return false }
     if expr.name == "and" {
         for child in expr.args {
-            if !plan_predicates(nodes, child, params, projection, mut predicates)? { return false }
+            if !plan_predicates(nodes, child, schema, params, projection, mut predicates)? { return false }
         }
         return true
     }
     let .Some((order, invert)) = comparison_test(expr.name) else { return false }
-    let .Some(left) = int_program(nodes, expr.args[0], params, projection)? else { return false }
-    let .Some(right) = int_program(nodes, expr.args[1], params, projection)? else { return false }
+    let .Some(left) = int_program(nodes, expr.args[0], schema, params, projection)? else { return false }
+    let .Some(right) = int_program(nodes, expr.args[1], schema, params, projection)? else { return false }
     predicates.push(IntPredicate { left: move left, right: move right, order, invert })
     true
 }
@@ -173,7 +181,8 @@ priv fn shifted_input(program: IntProgram) -> Option<(u64, i64)> {
     let .Input(slot) = program.first else { return .None }
     if program.ops.is_empty() { return .Some((slot, 0)) }
     if program.ops.len() != 1 { return .None }
-    match program.ops[0] {
+    let (op, _) = program.ops[0]
+    match op {
         .Add(.Scalar(n)) => .Some((slot, n)),
         .Subtract(.Scalar(n)) if n != std.i64.MIN => .Some((slot, -n)),
         _ => .None,
@@ -206,10 +215,11 @@ priv fn VectorSum.reduce(mut sum: VectorSum, values: [i64]) {
 
 // A shift is monotone. Check the extreme that could overflow on the
 // surviving lanes, and defer to the original operation for its error.
-priv fn VectorSum.shifted(sum: VectorSum, delta: i64, n: u64) -> Option<uint.I128> {
+priv fn VectorSum.shifted(sum: VectorSum, delta: i64, n: u64, ty: Type) -> Option<uint.I128> {
     if sum.uses < 2 { return .None }
     let bound = if delta < 0 { sum.low } else { sum.high }
-    if (try bound.checked_add(delta)) is .Err { return .None }
+    let .Ok(shifted) = try bound.checked_add(delta) else { return .None }
+    if !integer_fits(shifted, ty) { return .None }
     let total = sum.total
     total.add_assign(uint.I128.mul_wide(delta, n))
     .Some(total)
@@ -242,7 +252,7 @@ priv fn plan_vectors(
     // Physical integers can also encode DECIMAL or temporal columns.
     for i in 0..schema.columns.len() {
         if !projection.is_empty() && projection[i] is .Utf8ByteLength { continue }
-        if schema.columns[i].ty != .Int { return .None }
+        if !signed_integer(schema.columns[i].ty) { return .None }
     }
     let plan = IntPlan { grouped: needs_grouping(nodes, q) }
     // The caller still applies OFFSET and LIMIT. Only an unordered projection
@@ -256,7 +266,7 @@ priv fn plan_vectors(
     expand_aliases(mut bound, q, schema)?
     if q.filter is .Some(id) {
         bind_expr(mut bound, id, schema)?
-        if !plan_predicates(bound, id, params, projection, mut plan.predicates)? { return .None }
+        if !plan_predicates(bound, id, schema, params, projection, mut plan.predicates)? { return .None }
     }
     let items = expand_stars(mut bound, q.items, schema)?
     for item in items {
@@ -265,7 +275,7 @@ priv fn plan_vectors(
     let keys = group_keys(mut bound, q, schema)?
     if keys.len() > 1 { return .None }
     if !keys.is_empty() {
-        plan.key = int_program(bound, keys[0], params, projection)?
+        plan.key = int_program(bound, keys[0], schema, params, projection)?
         if plan.key.is_none() { return .None }
     }
     for item in items {
@@ -274,13 +284,14 @@ priv fn plan_vectors(
         let output = IntOutput {}
         let ty: Type = .Int
         if !plan.grouped {
-            let .Some(program) = int_program(bound, id, params, projection)? else { return .None }
+            let .Some(program) = int_program(bound, id, schema, params, projection)? else { return .None }
+            ty = program.ty
             output.program = move program
         } else if expr.kind == .Call && expr.window.is_none() && !expr.distinct && !expr.filtered && is_aggregate(expr.name) {
             let agg = plan_aggregate(bound, id, schema, params)?
             if !(agg.kind is .Count | .Sum | .Avg | .Min | .Max) { return .None }
             if agg.arg is .Some(arg) {
-                let .Some(program) = int_program(bound, arg, params, projection)? else { return .None }
+                let .Some(program) = int_program(bound, arg, schema, params, projection)? else { return .None }
                 if keys.is_empty() && items.len() > 1 && (agg.kind is .Sum | .Avg)
                     && shifted_input(program) is .Some((slot, delta)) {
                     if plan.sums.is_empty() { plan.sums = Vec.filled(schema.columns.len(), VectorSum {}) }
@@ -293,7 +304,7 @@ priv fn plan_vectors(
             output.aggregate = .Some(move agg)
         } else if keys.is_empty() || !same_expr(bound, id, keys[0]) {
             return .None
-        }
+        } else { ty = infer(bound, id, schema, params)? }
         plan.outputs.push(move output)
         plan.result.columns.push(Column { name: item.alias.clone(), ty })
     }
@@ -369,7 +380,8 @@ priv fn consume_vector(mut plan: IntPlan, mut groups: IntGroups, mut batch: IntB
         if plan.outputs[i].aggregate is .Some(agg) {
             // COUNT(*) uses the group counts, including on a zero-column scan.
             if agg.arg.is_none() { continue }
-            if plan.outputs[i].shift is .Some((slot, delta)) && plan.sums[slot].shifted(delta, n) is .Some(total) {
+            if plan.outputs[i].shift is .Some((slot, delta))
+                && plan.sums[slot].shifted(delta, n, plan.outputs[i].program.ty) is .Some(total) {
                 extend_totals(mut plan.outputs[i].totals, 1)
                 plan.outputs[i].totals[0].add_assign(total)
                 continue
@@ -594,7 +606,7 @@ priv fn vector_stored(
     for i in 0..fields.columns.len() {
         let column: view Column = fields.columns[i]
         if !scan.all && !selected.contains(std.text.ascii_lower_str(column.name)) { continue }
-        if !(layout.schema().fields[i].data_type is .Int64) { return .None }
+        if !(layout.schema().fields[i].data_type is .Int8 | .Int16 | .Int32 | .Int64) { return .None }
         let data = layout.primitive_view(bytes, i) catch { e => fail arrow_error(e) }
         if data.null_count() != 0 { return .None }
         columns.push(data)
@@ -612,7 +624,13 @@ priv fn vector_stored(
     while at < layout.num_rows() && !plan.full() {
         let n = std.num.min(lanes, layout.num_rows() - at)
         for i in 0..columns.len() {
-            for row in 0..n { batch.input[i][row] = columns[i].i64_at(at + row) }
+            match schema.columns[i].ty {
+                .TinyInt => { for row in 0..n { batch.input[i][row] = columns[i].i8_at(at + row).to_i64() } },
+                .SmallInt => { for row in 0..n { batch.input[i][row] = columns[i].i16_at(at + row).to_i64() } },
+                .Integer => { for row in 0..n { batch.input[i][row] = columns[i].i32_at(at + row).to_i64() } },
+                .Int => { for row in 0..n { batch.input[i][row] = columns[i].i64_at(at + row) } },
+                _ => return .None,
+            }
         }
         run_vector(mut plan, mut groups, mut batch, n)?
         at += n
@@ -647,8 +665,14 @@ priv fn vector_parquet(
         let keep = parquet.row_group_can_match(scan.meta, rg, scan.preds) catch { e => fail .Invalid("Parquet: $e") }
         if !keep { continue }
         let columns = read_group(rg, projection)?
-        for column in columns {
-            if column.valid is .Some(mask) && mask.contains(false) { return .None }
+        for i in 0..columns.len() {
+            if columns[i].valid is .Some(mask) && mask.contains(false) { return .None }
+            // An INT32 payload can violate a narrower annotation. Check
+            // every decoded value before a filter or LIMIT discards it.
+            let ty = scan.schema.columns[i].ty
+            if (ty is .TinyInt | .SmallInt) && columns[i].values is .Int32(xs) {
+                for x in xs { let _ = checked_integer(x.to_i64(), ty)? }
+            }
         }
         let rows = scan.meta.row_groups[rg].num_rows.to_u64()
         let at: u64 = 0

@@ -161,6 +161,37 @@ test "Iceberg honors whole-file removals, refuses row deletes and rejects schema
     }
 }
 
+test "Iceberg int preserves INTEGER on empty snapshots and requires signed INT32 with the right field ID" {
+    provide { std.sys.MemFs } {
+        iceberg_fixture()?
+        let metadata = "/ice/metadata/v1.metadata.json"
+        let original = std.sys.Fs.read_text(metadata)?
+        std.sys.write_text(metadata, original.replace("\"type\":\"long\"", "\"type\":\"int\""))?
+        let empty = read_iceberg(metadata)?
+        assert empty.rows == 0 && empty.columns[0].ty == .Integer
+        let file = parquet.encode([
+            parquet.Field { name: "id", column_type: .Int32, field_id: .Some(1) },
+        ], [parquet.Column { values: .Int32([std.i32.MIN, std.i32.MAX]) }])?
+        std.sys.Fs.write("/ice/data/ids.parquet", file)?
+        let out = Batch { columns: [Column { name: "id", ty: .Integer }] }
+        append_local_parquet(mut out, "/ice", "data/ids.parquet", [1], .None, [.Int32])?
+        assert out.rows == 2 && out.columns[0].ty == .Integer
+        assert out.columns[0].values[0] is .Int(n) && n == std.i32.MIN.to_i64()
+        assert (try append_local_parquet(mut out, "/ice", "data/ids.parquet", [2], .None, [.Int32])) is .Err(.Invalid)
+        let wrong = parquet.encode([
+            parquet.Field { name: "id", column_type: .Int16, field_id: .Some(1) },
+        ], [parquet.Column { values: .Int32([1]) }])?
+        std.sys.Fs.write("/ice/data/ids.parquet", wrong)?
+        assert (try append_local_parquet(mut out, "/ice", "data/ids.parquet", [1], .None, [.Int32])) is .Err(.Invalid)
+        let unsigned = parquet.encode([
+            parquet.Field { name: "id", column_type: .Uint32, field_id: .Some(1) },
+        ], [parquet.Column { values: .Uint32([1]) }])?
+        std.sys.Fs.write("/ice/data/ids.parquet", unsigned)?
+        assert (try append_local_parquet(mut out, "/ice", "data/ids.parquet", [1], .None, [.Int32])) is .Err(.Invalid)
+        assert out.rows == 2
+    }
+}
+
 test "Iceberg rejects duplicate JSON keys, partitioning and discrepancies with the manifest schema" {
     provide { std.sys.MemFs } {
         iceberg_fixture()?

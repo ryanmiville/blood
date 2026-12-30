@@ -80,7 +80,9 @@ priv fn delta_schema(text: str, mut snapshot: DeltaSnapshot) fails { Error } {
         let kind = delta_string(field, "type")?
         let (ty, physical): (Type, parquet.PhysicalType) = match kind {
             "boolean" => (.Bool, .Boolean)
-            "byte" | "short" | "integer" => (.Int, .Int32)
+            "byte" => (.TinyInt, .Int32)
+            "short" => (.SmallInt, .Int32)
+            "integer" => (.Integer, .Int32)
             "long" => (.Int, .Int64)
             "float" => (.Real, .Float)
             "double" => (.Real, .Double)
@@ -151,15 +153,22 @@ priv fn append_local_parquet(
         let expected: view Column = out.columns[i]
         let actual: view Column = plan.schema.columns[i]
         let leaf: view parquet.LeafColumn = plan.meta.leaves[i]
+        let field: view parquet.SchemaElement = plan.meta.schema[i + 1]
+        // Plain INT32 can carry a Delta byte or short. Explicit INTEGER
+        // annotations must agree with the declared width. Applying the
+        // narrower type here makes the decoder check every non-null value.
+        let narrow = expected.ty is .TinyInt | .SmallInt && actual.ty == .Integer
+            && leaf.phys_type == .Int32 && field.integer_width.is_none() && field.converted_type.is_none()
         // DECIMAL may use any of the four physical representations validated by Parquet.
-        if expected.name != actual.name || expected.ty != actual.ty || expected.precision != actual.precision
+        if expected.name != actual.name || (!narrow && expected.ty != actual.ty) || expected.precision != actual.precision
             || leaf.is_unsigned || (!physical.is_empty() && !(expected.ty is .Decimal) && leaf.phys_type != physical[i]) {
             fail .Invalid("Parquet column mismatch for '${expected.name}' in '$path'")
         }
         if !ids.is_empty() {
-            let id = plan.meta.schema[i + 1].field_id ?? fail .Invalid("Missing Parquet field ID in '$path'")
+            let id = field.field_id ?? fail .Invalid("Missing Parquet field ID in '$path'")
             if id < 0 || id.to_u64() != ids[i] { fail .Invalid("Parquet field ID mismatch for '$path'") }
         }
+        if narrow { plan.schema.columns[i].ty = expected.ty }
     }
     let expected_rows = plan.meta.num_rows.to_u64()
     let batch = load_parquet(data, move plan)?

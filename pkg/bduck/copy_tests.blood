@@ -1,5 +1,35 @@
 namespace bduck
 
+test "Parquet COPY retains signed SQL integer widths, extrema and nulls" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE widths(a TINYINT, b SMALLINT, c INTEGER, d BIGINT);
+            INSERT INTO widths VALUES (-128, -32768, -2147483648, '-9223372036854775808'),
+                (127, 32767, 2147483647, 9223372036854775807), (NULL, NULL, NULL, NULL);
+            COPY widths TO '/widths.parquet'
+            """)?
+        let file = std.sys.Fs.read("/widths.parquet")?
+        let meta = parquet.read_metadata_slice(file)?
+        let restored = db.query("FROM '/widths.parquet'")?
+        let types = [Type.TinyInt, .SmallInt, .Integer, .Int]
+        let widths = [8u8, 16, 32, 64]
+        let maxima = [127i64, 32767, 2147483647, std.i64.MAX]
+        for i in 0..types.len() {
+            assert meta.schema[i + 1].integer_width == .Some(widths[i])
+            assert !meta.leaves[i].is_unsigned
+            assert restored.columns[i].ty == types[i]
+            assert restored.columns[i].values[0] is .Int(n) && n == -maxima[i] - 1
+            assert restored.columns[i].values[1] is .Int(n) && n == maxima[i]
+            assert restored.columns[i].values[2] is .Null
+        }
+        let _ = db.query_params("COPY (SELECT 42 AS x, ? AS y) TO '/bound.parquet'", [.Int(42)])?
+        let bound = db.query("FROM '/bound.parquet'")?
+        assert bound.columns[0].ty == .Integer
+        assert bound.columns[1].ty == .Int
+    }
+}
+
 test "CSV preserves signed 128-bit fields and Parquet COPY follows DuckDB DOUBLE conversion" {
     provide { std.sys.MemFs } {
         let db = Database.memory()

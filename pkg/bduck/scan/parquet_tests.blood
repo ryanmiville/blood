@@ -1,5 +1,39 @@
 namespace bduck
 
+test "Parquet preserves signed widths and rejects narrow values outside their annotation" {
+    for (kind, ty, boundary) in [(parquet.ColumnType.Int8, Type.TinyInt, 128i32), (.Int16, .SmallInt, 32768)] {
+        let bytes = parquet.encode([parquet.Field { name: "n", column_type: kind }],
+            [parquet.Column { values: .Int32([0]) }],
+            parquet.Writer.Options { codec: .Uncompressed, dictionary: false, statistics: false })?
+        let plan = plan_parquet(bytes, [], [ScanFilter { name: "n", op: ">", value: .Int(-1) }])?
+        assert plan.schema.columns[0].ty == ty
+        assert plan.preds.len() == 1
+        let .Some(cm) = plan.meta.row_groups[0].columns[0].meta_data else { fail Error.Invalid("Missing chunk") }
+        // The only physical value is the final four bytes of the plain page.
+        let at = cm.data_page_offset.to_u64() + cm.total_compressed_size.to_u64() - 4
+        for n in [-boundary - 1, boundary] {
+            std.bytes.store_u32_le(mut bytes.items, at, n.to_u32())
+            let invalid = plan_parquet(bytes, [], [])?
+            assert (try load_parquet(bytes, move invalid)) is .Err(.Invalid)
+        }
+    }
+}
+
+test "unannotated integer columns adopt their signed physical width" {
+    let bytes = parquet.encode([
+        parquet.Field { name: "i", column_type: .Int32 },
+        parquet.Field { name: "b", column_type: .Int64 },
+    ], [parquet.Column { values: .Int32([1]) }, parquet.Column { values: .Int64([2]) }])?
+    let meta = parquet.read_metadata_slice(bytes)?
+    for field in mut meta.schema {
+        field.converted_type = .None
+        field.integer_width = .None
+    }
+    let plan = parquet_projection(move meta, [], [])?
+    assert plan.schema.columns[0].ty == .Integer
+    assert plan.schema.columns[1].ty == .Int
+}
+
 test "binary_as_string decodes unannotated Parquet with the same semantics in views and streams" {
     let bytes = parquet.encode([
         parquet.Field { name: "id", column_type: .Int64 },
@@ -206,6 +240,7 @@ test "Parquet materializes all selected types when no columns are specified" {
     assert batch.rows == 1
     assert batch.columns[0].values[0] is .Bool(b) && b
     assert batch.columns[1].values[0] is .Real(n) && n == 0.25
+    assert batch.columns[2].ty == .Int
     assert batch.columns[2].values[0] is .Int(n) && n == 4_000_000_000i64
 }
 

@@ -13,6 +13,34 @@ priv fn type_of(v: Value) -> Type {
     }
 }
 
+// These types share the Value.Int representation. Their width belongs to
+// the column or bound expression and must be checked before storing a cell.
+priv fn signed_integer(ty: Type) -> bool {
+    ty is .TinyInt | .SmallInt | .Integer | .Int
+}
+
+priv fn integer_name(ty: Type) -> str requires signed_integer(ty) || ty == .HugeInt {
+    if ty == .TinyInt { return "TINYINT" }
+    if ty == .SmallInt { return "SMALLINT" }
+    if ty == .Integer { return "INTEGER" }
+    if ty == .Int { return "BIGINT" }
+    "HUGEINT"
+}
+
+priv fn integer_fits(n: i64, ty: Type) -> bool {
+    if ty == .Int { return true }
+    if ty == .Integer { return n >= std.i32.MIN.to_i64() && n <= std.i32.MAX.to_i64() }
+    if ty == .SmallInt { return n >= std.i16.MIN.to_i64() && n <= std.i16.MAX.to_i64() }
+    if ty == .TinyInt { return n >= std.i8.MIN.to_i64() && n <= std.i8.MAX.to_i64() }
+    false
+}
+
+priv fn checked_integer(n: i64, ty: Type) -> i64 fails { Error } {
+    if integer_fits(n, ty) { return n }
+    if !signed_integer(ty) { fail .Invalid("Expected an integer type") }
+    fail .Invalid("${integer_name(ty)} out of range")
+}
+
 priv fn temporal_name(unit: TemporalUnit) -> str {
     match unit {
         .Date => "DATE"
@@ -28,8 +56,10 @@ priv fn temporal_name(unit: TemporalUnit) -> str {
 priv fn parse_type(name: str) -> Type fails { Error } {
     match std.text.ascii_lower_str(name) {
         "bool" | "boolean" | "logical" => .Bool
-        "int" | "integer" | "int4" | "int32" | "signed" | "integral" => .Int
-        "bigint" | "int8" | "int64" | "long" => .Int
+        "tinyint" | "int1" => .TinyInt
+        "smallint" | "int2" | "int16" | "short" => .SmallInt
+        "int" | "integer" | "int4" | "int32" | "signed" | "integral" => .Integer
+        "bigint" | "int8" | "int64" | "long" | "oid" => .Int
         "hugeint" | "int128" => .HugeInt
         "decimal" | "dec" | "numeric" => .Decimal(3)
         "double" | "double precision" | "float8" | "float" | "real" | "float4" => .Real
@@ -63,6 +93,9 @@ priv fn common_type(a: Type, b: Type) -> Type {
     if b is .Decimal { return b }
     if a is .HugeInt || b is .HugeInt { return .HugeInt }
     if a is .Int || b is .Int { return .Int }
+    if a is .Integer || b is .Integer { return .Integer }
+    if a is .SmallInt || b is .SmallInt { return .SmallInt }
+    if a is .TinyInt || b is .TinyInt { return .TinyInt }
     if a is .Bool || b is .Bool { return .Bool }
     .Null
 }
@@ -252,9 +285,11 @@ pub fn cast(v: Value, ty: Type) -> Value fails { Error } {
     }
     if ty is .Decimal(scale) { return .Decimal(cast_decimal(v, scale)?) }
     if ty is .HugeInt { return .HugeInt(cast_huge_integer(v)?) }
-    if ty is .Int {
-        if v is .Int(n) { return .Int(n) }
-        return .Int(cast_huge_integer(v)?.to_i64() ?? fail .Invalid("BIGINT out of range"))
+    if signed_integer(ty) {
+        let rounded = if v is .Int(n) { n } else {
+            cast_huge_integer(v)?.to_i64() ?? fail .Invalid("${integer_name(ty)} out of range")
+        }
+        return .Int(checked_integer(rounded, ty)?)
     }
     match v {
         .Null => .Null

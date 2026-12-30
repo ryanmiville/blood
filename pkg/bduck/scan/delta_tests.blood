@@ -1,7 +1,6 @@
 namespace bduck
 
-priv fn delta_header() -> str {
-    let schema = r#"{"type":"struct","fields":[{"name":"id","type":"long","nullable":false,"metadata":{}},{"name":"city","type":"string","nullable":true,"metadata":{}}]}"#
+priv fn delta_header(schema: str = r#"{"type":"struct","fields":[{"name":"id","type":"long","nullable":false,"metadata":{}},{"name":"city","type":"string","nullable":true,"metadata":{}}]}"#) -> str {
     let encoded = std.json.encode(schema)
     let log = r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}"#
     log.push("\n")
@@ -118,9 +117,93 @@ test "Delta checks file sizes and physical schemas before returning a snapshot" 
         assert (try read_delta("/t")) is .Err(.Invalid)
         let corrected = first.replace("long", "integer")
         std.sys.write_text(log, corrected)?
-        assert read_delta("/t")?.rows == 1
+        let result = read_delta("/t")?
+        assert result.rows == 1 && result.columns[0].ty == .Integer
+        assert result.columns[0].values[0] is .Int(n) && n == 42
+        for narrower in ["byte", "short"] {
+            std.sys.write_text(log, first.replace("long", narrower))?
+            assert (try read_delta("/t")) is .Err(.Invalid)
+        }
         let wrong_size = corrected.replace("${file.len()}", "${file.len() + 1}")
         std.sys.write_text(log, wrong_size)?
         assert (try read_delta("/t")) is .Err(.Invalid)
+    }
+}
+
+test "Delta preserves declared integer widths before and after an annotated file is added" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/t/_delta_log")?
+        let log = "/t/_delta_log/00000000000000000000.json"
+        let schema = r#"{"type":"struct","fields":[{"name":"b","type":"byte","nullable":true,"metadata":{}},{"name":"s","type":"short","nullable":true,"metadata":{}},{"name":"i","type":"integer","nullable":true,"metadata":{}},{"name":"l","type":"long","nullable":true,"metadata":{}}]}"#
+        let first = delta_header(schema)
+        std.sys.write_text(log, first)?
+        let empty = read_delta("/t")?
+        let types: Vec<Type> = [.TinyInt, .SmallInt, .Integer, .Int]
+        for i in 0..types.len() { assert empty.columns[i].ty == types[i] }
+        let data = parquet.encode([
+            parquet.Field { name: "b", column_type: .Int8 },
+            parquet.Field { name: "s", column_type: .Int16 },
+            parquet.Field { name: "i", column_type: .Int32 },
+            parquet.Field { name: "l", column_type: .Int64 },
+        ], [
+            parquet.Column { values: .Int32([-128, 127]) },
+            parquet.Column { values: .Int32([-32768, 32767]) },
+            parquet.Column { values: .Int32([std.i32.MIN, std.i32.MAX]) },
+            parquet.Column { values: .Int64([std.i64.MIN, std.i64.MAX]) },
+        ])?
+        first.push(delta_add("part.parquet", data.len()))
+        std.sys.Fs.write("/t/part.parquet", data)?
+        std.sys.write_text(log, first)?
+        let batch = read_delta("/t")?
+        let minima: Vec<i64> = [-128, -32768, std.i32.MIN.to_i64(), std.i64.MIN]
+        for i in 0..types.len() {
+            assert batch.columns[i].ty == types[i]
+            assert batch.columns[i].values[0] is .Int(n) && n == minima[i]
+        }
+        std.sys.write_text(log, first.replace("byte", "short"))?
+        assert (try read_delta("/t")) is .Err(.Invalid)
+    }
+}
+
+// The writer emits INT_32 and INTEGER(32, true). Strip just those compact
+// Thrift fields from the footer to exercise a plain, unannotated INT32.
+priv fn plain_delta_int(values: [i32]) -> Vec<u8> fails { parquet.Writer.Error, Error } {
+    let file = parquet.encode([
+        parquet.Field { name: "id", column_type: .Int32 },
+    ], [parquet.Column { values: .Int32(values.to_vec()) }])?
+    let end = file.len() - 8
+    let size = std.bytes.load_u32_le(file, end).to_u64()
+    let annotation: [u8; 9] = [0x25, 0x22, 0x4c, 0xac, 0x13, 0x20, 0x11, 0, 0]
+    let at = std.bytes.find(file, end - size, end, annotation)
+    if at == end { fail .Invalid("Missing INT32 annotation in fixture") }
+    let out = file.slice(0, at)
+    out.push_bytes(file[at + annotation.len()..end])
+    out.push_u32_le((size - annotation.len()).to_u32())
+    out.push_bytes(b"PAR1")
+    out
+}
+
+test "Delta checks plain INT32 values against byte and short bounds" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/t/_delta_log")?
+        let log = "/t/_delta_log/00000000000000000000.json"
+        let schema = r#"{"type":"struct","fields":[{"name":"id","type":"byte","nullable":false,"metadata":{}}]}"#
+        let cases: Vec<(str, Type, i32, i32)> = [("byte", .TinyInt, -128, 127), ("short", .SmallInt, -32768, 32767)]
+        for (kind, ty, lo, hi) in cases {
+            for n in [lo, hi, lo - 1, hi + 1] {
+                let file = plain_delta_int([n])?
+                let first = delta_header(schema.replace("byte", kind))
+                first.push(delta_add("part.parquet", file.len()))
+                std.sys.write_text(log, first)?
+                std.sys.Fs.write("/t/part.parquet", file)?
+                if n < lo || n > hi {
+                    assert (try read_delta("/t")) is .Err(.Invalid)
+                } else {
+                    let result = read_delta("/t")?
+                    assert result.columns[0].ty == ty
+                    assert result.columns[0].values[0] is .Int(v) && v == n.to_i64()
+                }
+            }
+        }
     }
 }

@@ -157,6 +157,64 @@ test "Arrow preserves scalar types, nulls, and empty text" {
     assert batch.columns[4].values[1] is .Null
 }
 
+test "signed Arrow integers retain widths and endpoints in records, files and streams" {
+    let cases: Vec<(Type, arrow.DataType, i64, i64)> = [
+        (.TinyInt, .Int8, -128, 127),
+        (.SmallInt, .Int16, -32768, 32767),
+        (.Integer, .Int32, -2147483648, 2147483647),
+        (.Int, .Int64, std.i64.MIN, std.i64.MAX),
+    ]
+    for (ty, physical, low, high) in cases {
+        let column = Column { name: "x", ty, values: [.Int(low), .Null, .Int(high)] }
+        let input = Batch { rows: 3, columns: [move column] }
+        let record = input.to_arrow()?
+        assert record.schema().fields[0].data_type == physical
+        let stream = arrow.write_stream(record.schema(), [record.clone()])?
+        let file = encode_arrow(input)?
+        for result in [Batch.from_arrow(record)?, read_arrow(file, ["X"])?, read_arrow(stream)?] {
+            assert result.columns[0].ty == ty
+            assert result.columns[0].values[0] is .Int(n) && n == low
+            assert result.columns[0].values[1] is .Null
+            assert result.columns[0].values[2] is .Int(n) && n == high
+        }
+        let empty = read_arrow(arrow.write_stream(record.schema(), [])?)?
+        assert empty.rows == 0 && empty.columns[0].ty == ty
+        if ty == .Int { continue }
+        for outside in [low - 1, high + 1] {
+            input.columns[0].values[2] = .Int(outside)
+            assert (try validate_batch(input)) is .Err(.Invalid)
+            assert (try input.to_arrow()) is .Err(.Invalid)
+            assert (try encode_arrow(input, .Native)) is .Err(.Invalid)
+        }
+    }
+}
+
+test "unsigned Arrow integers widen to BIGINT without sign extension" {
+    let words = arrow.PrimitiveBuilder.new<u16>()
+    words.append(std.u16.MAX)
+    let dwords = arrow.PrimitiveBuilder.new<u32>()
+    dwords.append(std.u32.MAX)
+    let wide = arrow.PrimitiveBuilder.new<u64>()
+    wide.append(std.i64.MAX.to_u64())
+    let schema = arrow.Schema.new([
+        arrow.Field.new("a", .UInt8, false),
+        arrow.Field.new("b", .UInt16, false),
+        arrow.Field.new("c", .UInt32, false),
+        arrow.Field.new("d", .UInt64, false),
+    ])
+    let record = arrow.RecordBatch.new(move schema, [
+        arrow.Array.from_u8s([255]), words.finish(), dwords.finish(), wide.finish(),
+    ])?
+    let result = Batch.from_arrow(record)?
+    for column in result.columns { assert column.ty == .Int }
+    assert result.columns[0].values[0] is .Int(255)
+    assert result.columns[1].values[0] is .Int(65535)
+    assert result.columns[2].values[0] is .Int(4294967295)
+    assert result.columns[3].values[0] is .Int(n) && n == std.i64.MAX
+    let exported = result.to_arrow()?
+    for field in exported.schema().fields { assert field.data_type == .Int64 }
+}
+
 test "Arrow streams and files concatenate batches in order and retain schemas without records" {
     let schema = arrow.Schema.new([arrow.Field.new("id", .Int32, false)])
     let first = arrow.RecordBatch.new(schema.clone(), [arrow.Array.from_i32s([1, 2])])?
@@ -167,18 +225,35 @@ test "Arrow streams and files concatenate batches in order and retain schemas wi
     for data in [move stream, move file] {
         let batch = read_arrow(data)?
         assert batch.rows == 3
-        assert batch.columns[0].ty == .Int
+        assert batch.columns[0].ty == .Integer
         for i in 0..3 { assert batch.columns[0].values[i] is .Int(v) && v == i.to_i64() + 1 }
     }
     let empty = read_arrow(arrow.write_stream(schema, [])?)?
     assert empty.rows == 0
     assert empty.columns[0].name == "id"
-    assert empty.columns[0].ty == .Int
+    assert empty.columns[0].ty == .Integer
     let no_columns = Batch { rows: 3 }
     assert Batch.from_arrow(no_columns.to_arrow()?)?.rows == 3
     let unsupported = arrow.Schema.new([arrow.Field.new("bytes", .Binary, true)])
     let binary = arrow.write_file(unsupported, [])?
     assert (try read_arrow(binary)) is .Err(.Unsupported(_))
+}
+
+test "Arrow dictionary integers use the value width independently of the index width" {
+    let keys = arrow.PrimitiveBuilder.new<i8>()
+    keys.append(1)
+    keys.append(0)
+    let .Primitive(indices) = keys.finish() else { assert false }
+    let entries = arrow.PrimitiveBuilder.new<i16>()
+    entries.append_null()
+    entries.append(-32768)
+    let dict = arrow.DictionaryArray.from_parts(.Int8, false, move indices, entries.finish())?
+    let array = arrow.Array.Dictionary(move dict)
+    let schema = arrow.Schema.new([arrow.Field.new("x", array.data_type(), true)])
+    let batch = Batch.from_arrow(arrow.RecordBatch.new(move schema, [move array])?)?
+    assert batch.columns[0].ty == .SmallInt
+    assert batch.columns[0].values[0] is .Int(-32768)
+    assert batch.columns[0].values[1] is .Null
 }
 
 test "Arrow imports dictionary strings and widens numeric values" {

@@ -178,3 +178,28 @@ test "ordered scans validate fallible conversions even on unselected payload row
         assert (try db.query("SELECT * FROM '/invalid.parquet' ORDER BY k LIMIT 1")) is .Err(.Invalid)
     }
 }
+
+test "sparse Parquet projection rejects narrow integer overflow on a losing row" {
+    for ty in [parquet.ColumnType.Int8, parquet.ColumnType.Int16] {
+        let data = parquet.encode([
+            parquet.Field { name: "k", column_type: .Int64 },
+            parquet.Field { name: "payload", column_type: ty },
+            parquet.Field { name: "s", column_type: .String },
+        ], [
+            parquet.Column { values: .Int64([1, 2, 3]) },
+            parquet.Column { values: .Int32([11, 22, 33]) },
+            parquet.Column { values: .String(["one", "two", "three"]) },
+        ], parquet.Writer.Options { dictionary: false, codec: .Uncompressed, statistics: false })?
+        let pos = std.bytes.rfind(data, [11, 0, 0, 0, 22, 0, 0, 0, 33, 0, 0, 0]) ?? fail Error.Invalid("Missing payload")
+        data[pos + 9] = 128
+        let file = plan_parquet(data, [], [])?
+        let p = Parser { tokens: tokenize("SELECT * FROM '/narrow.parquet' ORDER BY k LIMIT 1")? }
+        let id = parse_query(mut p)?
+        let result = try topk_parquet(p.nodes, p.queries[id], [], file, parquet_columns(file), Options {}) { rg, requested, rows, budget =>
+            parquet.read_selected_with(data.len(), file.meta, rg, requested, rows, mut budget) { at, len =>
+                data.slice(at, at + len)
+            } catch { e => fail Error.Invalid("$e") }
+        }
+        assert result is .Err(.Invalid)
+    }
+}

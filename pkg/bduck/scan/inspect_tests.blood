@@ -196,6 +196,45 @@ test "Native inspection excludes bytes stored under null text slots" {
     assert bytes == 2 * std.mem.size_of<Value>() + 2
 }
 
+test "native journal preserves signed widths through row selection, projection and checkpoint" {
+    let input = Batch { rows: 3, columns: [
+        Column { name: "tiny", ty: .TinyInt, values: [.Int(-128), .Null, .Int(127)] },
+        Column { name: "small", ty: .SmallInt, values: [.Int(-32768), .Null, .Int(32767)] },
+        Column { name: "regular", ty: .Integer, values: [.Int(-2147483648), .Null, .Int(2147483647)] },
+        Column { name: "big", ty: .Int, values: [.Int(std.i64.MIN), .Null, .Int(std.i64.MAX)] },
+    ] }
+    let file = encode_arrow(input, .Native)?
+    let (layout, bytes) = inspect_arrow(file)?
+    assert bytes == validate_batch(input)?
+    let physical = [arrow.DataType.Int8, .Int16, .Int32, .Int64]
+    for i in 0..physical.len() {
+        assert layout.schema().fields[i].data_type == physical[i]
+        assert layout.primitive_view(file, i)?.byte_width() == 1u64 << i
+    }
+    let selected = load_stored(file, layout, ["REGULAR", "small"], .Some([2, 0, 1]))?
+    assert selected.rows == 3 && selected.columns.len() == 2
+    assert selected.columns[0].ty == .SmallInt
+    assert selected.columns[0].values[0] is .Int(32767)
+    assert selected.columns[1].ty == .Integer
+    assert selected.columns[1].values[1] is .Int(-2147483648)
+    assert selected.columns[1].values[2] is .Null
+    provide { std.sys.MemFs } {
+        let db = Database.open("/widths")?
+        db.register_ipc("t", file)?
+        let saved = Database.open("/widths")?
+        saved.checkpoint()?
+        let reopened = Database.open("/widths")?
+        for restored in [get_table(saved, "t")?, get_table(reopened, "t")?] {
+            for i in 0..input.columns.len() {
+                assert restored.columns[i].ty == input.columns[i].ty
+                for row in 0..input.rows {
+                    assert restored.columns[i].values[row].format() == input.columns[i].values[row].format()
+                }
+            }
+        }
+    }
+}
+
 test "Native inspection rejects extra records, compressed bodies and unsupported encodings" {
     let schema = arrow.Schema.new([arrow.Field.new("id", .Int64, false)])
     let record = arrow.RecordBatch.new(schema.clone(), [arrow.Array.from_i64s([1, 2])])?
@@ -203,9 +242,9 @@ test "Native inspection rejects extra records, compressed bodies and unsupported
     assert (try inspect_arrow(data)).is_err()
     let compressed = arrow.write_file_with(schema, [move record], arrow.IpcWriteOptions { compression: .Zstd })?
     assert (try inspect_arrow(compressed)).is_err()
-    let narrow = arrow.Schema.new([arrow.Field.new("id", .Int32, false)])
-    let other = arrow.RecordBatch.new(narrow.clone(), [arrow.Array.from_i32s([1])])?
-    let other_file = arrow.write_file(narrow, [move other])?
+    let unsigned = arrow.Schema.new([arrow.Field.new("id", .UInt8, false)])
+    let other = arrow.RecordBatch.new(unsigned.clone(), [arrow.Array.from_u8s([1])])?
+    let other_file = arrow.write_file(unsigned, [move other])?
     assert (try inspect_arrow(other_file)).is_err()
 }
 

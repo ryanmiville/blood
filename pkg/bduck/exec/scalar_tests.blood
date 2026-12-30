@@ -16,6 +16,8 @@ test "factorial and postfix ! return HUGEINT and bind before unary minus" {
         assert (try db.query("SELECT 34!")) is .Err(.Invalid)
         assert (try db.query("SELECT factorial(1.5) WHERE false")) is .Err(.Bind)
         assert (try db.query("SELECT factorial(1::hugeint)")) is .Err(.Bind)
+        assert db.query_params("SELECT factorial(?)", [.Int(5)])?.columns[0].values[0].format() == "120"
+        assert (try db.query_params("SELECT factorial(?)", [.Int(std.i64.MAX)])) is .Err(.Invalid)
     }
 }
 
@@ -146,6 +148,83 @@ test "rounding preserves integers and handles ties and overflow" {
     assert (try scalar("round", [.Int(std.i64.MAX), .Int(-19)])).is_err()
     assert (try scalar("sqrt", [.Int(-1)])).is_err()
     assert (try scalar_type("sqrt", [.Text])).is_err()
+}
+
+test "signed scalar functions preserve width except for floating operations and sign" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        for name in ["tinyint", "smallint", "integer", "bigint"] {
+            let ty = parse_type(name)?
+            let result = db.query("""
+                SELECT abs(x), trunc(x), round(x), round(x,-1), round_even(x,-1), roundbankers(x,-1),
+                       ceil(x), ceiling(x), floor(x), sign(x), signbit(x), gcd(x,x), lcm(x,x)
+                FROM (VALUES (-25::$name), (NULL::$name)) t(x)
+                """)?
+            for i in 0..6 { assert result.columns[i].ty == ty }
+            for i in 6..9 {
+                assert result.columns[i].ty == .Real
+                assert result.columns[i].values[0] is .Real(v) && v == -25.0
+            }
+            assert result.columns[0].values[0] is .Int(25)
+            assert result.columns[1].values[0] is .Int(x) && x == -25
+            assert result.columns[3].values[0] is .Int(n) && n == -30
+            assert result.columns[4].values[0] is .Int(m) && m == -20
+            assert result.columns[5].values[0] is .Int(k) && k == -20
+            assert result.columns[9].ty == .TinyInt
+            assert result.columns[9].values[0] is .Int(s) && s == -1
+            assert result.columns[10].values[0] is .Bool(true)
+            assert result.columns[11].ty == .Int
+            assert result.columns[12].ty == .Int
+            for col in result.columns { assert col.values[1] is .Null }
+        }
+    }
+}
+
+test "narrow scalar overflow is checked before an enclosing expression widens it" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        for sql in [
+            "SELECT abs((-128)::tinyint)",
+            "SELECT abs((-32768)::smallint)::bigint",
+            "SELECT abs((-2147483648)::integer) + 1::bigint",
+            "SELECT round(127::tinyint,-1)::bigint",
+            "SELECT round_even((-128)::tinyint,-1)",
+            "SELECT round(32767::smallint,-1)",
+            "SELECT round(2147483647::integer,-1)",
+            "SELECT roundbankers(x,-1) FROM (VALUES (127::tinyint)) t(x)",
+        ] {
+            assert (try db.query(sql)) is .Err(.Invalid)
+        }
+        let result = db.query("SELECT round(127::tinyint,-2), round((-128)::tinyint,-3), trunc((-128)::tinyint)")?
+        assert result.columns[0].values[0] is .Int(100)
+        assert result.columns[1].values[0] is .Int(0)
+        assert result.columns[2].values[0] is .Int(n) && n == -128
+        assert db.query("SELECT abs((-128)::tinyint) WHERE false")?.rows == 0
+    }
+}
+
+test "scalar result widths follow the bound expression on empty inputs" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let result = db.query("""
+            SELECT sign(1::double), sign(1.25), sign(1::hugeint), sign(NULL),
+                   length('abc'), strlen('abc'), instr('abc','b'), ascii('x'), unicode('x'),
+                   abs(NULL::tinyint), round(NULL::smallint, 1::tinyint), trunc(NULL::integer),
+                   factorial(3::tinyint), gcd(2::smallint, 3::integer), mod(5::tinyint, 3),
+                   mod(5::tinyint, 300), mod(5::tinyint, 3::smallint), mod(5::tinyint,'3')
+            WHERE false
+            """)?
+        let expected: Vec<Type> = [
+            .TinyInt, .TinyInt, .TinyInt, .TinyInt, .Int, .Int, .Int, .Integer, .Integer,
+            .TinyInt, .SmallInt, .Integer, .HugeInt, .Int, .TinyInt, .Integer, .SmallInt, .TinyInt,
+        ]
+        assert result.rows == 0 && result.columns.len() == expected.len()
+        for i in 0..expected.len() { assert result.columns[i].ty == expected[i] }
+        assert (try db.query("SELECT factorial(3::bigint) WHERE false")) is .Err(.Bind)
+        assert (try db.query("SELECT round(1::tinyint, 1.5) WHERE false")) is .Err(.Bind)
+        assert (try db.query("SELECT round(1::tinyint, 1::bigint) WHERE false")) is .Err(.Bind)
+        assert (try db.query("SELECT mod(1::tinyint, '1000')")) is .Err(.Invalid)
+    }
 }
 
 test "decimal scalars retain exact digits, scale and precision across negative ties" {

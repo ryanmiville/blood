@@ -31,7 +31,9 @@ priv fn validate_batch(batch: Batch) -> u64 fails { Error } {
         }
         if column.values.len() != batch.rows { fail .Invalid("wrong row count for ${column.name}") }
         for value in column.values {
-            if !(value is .Null) && type_of(value) != column.ty {
+            if value is .Int(n) {
+                let _ = checked_integer(n, column.ty)?
+            } else if !(value is .Null) && type_of(value) != column.ty {
                 fail .Invalid("wrong value type for ${column.name}")
             }
             if value is .Decimal(d) { check_decimal_magnitude(d, bound)? }
@@ -100,7 +102,10 @@ priv fn arrow_type(ty: arrow.DataType, hugeint: bool) -> (Type, Option<u8>) fail
     match ty {
         .Null => (.Null, .None),
         .Boolean => (.Bool, .None),
-        .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32 | .UInt64 => (.Int, .None),
+        .Int8 => (.TinyInt, .None),
+        .Int16 => (.SmallInt, .None),
+        .Int32 => (.Integer, .None),
+        .Int64 | .UInt8 | .UInt16 | .UInt32 | .UInt64 => (.Int, .None),
         .Float32 | .Float64 => (.Real, .None),
         .Decimal128 { scale, precision } => {
             if scale < 0 || scale > decimal.Decimal.MAX_SCALE.to_i8() {
@@ -278,7 +283,8 @@ priv fn append_arrow(mut out: Batch, batch: arrow.RecordBatch, mut remaining: u6
     }
 }
 
-/// Import scalar Arrow columns, widening integers and floats and decoding dictionaries.
+/// Import scalar Arrow columns, preserving signed integer widths and decoding dictionaries.
+/// Unsigned integers that fit in BIGINT widen to BIGINT. Float32 widens to DOUBLE.
 /// Date64 must hold whole days. Time32 widens to microseconds, while Time64
 /// and timestamps without a time zone retain their resolution.
 /// Standard Arrow dates and timestamps that collide with SQL infinity fail.
@@ -373,6 +379,16 @@ priv fn temporal_array(values: [Value], unit: TemporalUnit, encoding: ArrowEncod
     ticks.finish_as(move ty) catch { e => fail arrow_error(e) }
 }
 
+// validate_batch checks every signed value against its declared width
+// before either the interchange or native writer narrows the shared i64 cells.
+priv fn integer_array<T: arrow.Primitive + std.Storable>(values: [Value], narrow: (i64) -> T) -> arrow.Array {
+    let builder = arrow.PrimitiveBuilder.with_capacity<T>(values.len())
+    for value in values {
+        if value is .Int(v) { builder.append(narrow(v)) } else { builder.append_null() }
+    }
+    builder.finish()
+}
+
 priv fn arrow_array(column: Column, encoding: ArrowEncoding) -> arrow.Array fails { Error } {
     let n = column.values.len()
     match column.ty {
@@ -384,13 +400,10 @@ priv fn arrow_array(column: Column, encoding: ArrowEncoding) -> arrow.Array fail
             }
             builder.finish()
         },
-        .Int => {
-            let builder = arrow.PrimitiveBuilder.with_capacity<i64>(n)
-            for value in column.values {
-                if value is .Int(v) { builder.append(v) } else { builder.append_null() }
-            }
-            builder.finish()
-        },
+        .TinyInt => integer_array<i8>(column.values) { v => v.to_i8() },
+        .SmallInt => integer_array<i16>(column.values) { v => v.to_i16() },
+        .Integer => integer_array<i32>(column.values) { v => v.to_i32() },
+        .Int => integer_array<i64>(column.values) { v => v },
         .HugeInt => {
             let builder = arrow.FixedSizeBinaryBuilder.with_capacity(16, n) catch { e => fail arrow_error(e) }
             for value in column.values {

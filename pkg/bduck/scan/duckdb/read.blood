@@ -508,6 +508,9 @@ priv fn Metadata.bound(mut r: Metadata, kind: u64) -> Value fails { Error } {
             _ => r.number()?,
         }
         value = scalar_value(kind, raw)?
+        // Constant segments take their value from the serialized bound.
+        // Never truncate an out-of-range LEB128 value to the physical width.
+        if value is .Int(n) && n.to_u64() != raw { fail .Invalid("Invalid DuckDB integer bound") }
     }
     r.end()?
     value
@@ -871,7 +874,11 @@ priv fn scan_checkpoint(mut db: Checkpoint, bytes: [u8], table: StoredTable, sca
         indices.push(slot)
         let ty: Type = match column.kind {
             10 => .Bool,
-            11 | 12 | 13 | 14 | 28 | 29 | 30 => .Int,
+            11 => .TinyInt,
+            12 => .SmallInt,
+            13 => .Integer,
+            // Unsigned values up to UINT32 require a wider signed cell.
+            14 | 28 | 29 | 30 => .Int,
             50 if column.precision.is_none() => .HugeInt,
             22 | 23 => .Real,
             15 => .Temporal(.Date),
@@ -928,7 +935,8 @@ priv fn scan_checkpoint(mut db: Checkpoint, bytes: [u8], table: StoredTable, sca
 }
 
 /// Reads a main-schema table from a closed DuckDB checkpoint (storage 64–69).
-/// Supports plain, constant, RLE and bit-packed data including HUGEINT, DECIMAL through
+/// Preserves signed TINYINT through HUGEINT for plain, constant, RLE and
+/// bit-packed data. Unsigned values up to UINT32 become BIGINT. Supports DECIMAL through
 /// precision 18, dates, times and timestamps without time zones,
 /// and plain, dictionary or FSST-compressed VARCHAR. The file and cumulative
 /// metadata reads are each limited to 256 MiB, expanded data to 512 MiB.

@@ -33,8 +33,8 @@ priv fn scalar_signature(name: str, count: u64) -> Scalar fails { Error } {
         "mod" if two => .Mod
         "factorial" if one => .Factorial
         "regexp_replace" if three || count == 4 => .RegexpReplace
-        "length" | "len" | "char_length" | "character_length" | "strlen" | "octet_length" |
-        "ascii" | "unicode" if one => .Text(.Int)
+        "length" | "len" | "char_length" | "character_length" | "strlen" | "octet_length" if one => .Text(.Int)
+        "ascii" | "unicode" if one => .Text(.Integer)
         "position" | "strpos" | "instr" if two => .Text(.Int)
         "starts_with" | "prefix" | "ends_with" | "suffix" | "contains" if two => .Text(.Bool)
         "lower" | "upper" | "reverse" | "chr" if one => .Text(.Text)
@@ -46,7 +46,7 @@ priv fn scalar_signature(name: str, count: u64) -> Scalar fails { Error } {
         "abs" | "ceil" | "ceiling" | "floor" | "trunc" if one => .Numeric(.Null)
         "round" if one || two => .Numeric(.Null)
         "round_even" | "roundbankers" if two => .Numeric(.Null)
-        "sign" if one => .Numeric(.Int)
+        "sign" if one => .Numeric(.TinyInt)
         "signbit" | "isfinite" | "isinf" | "isnan" if one => .Numeric(.Bool)
         "sqrt" | "cbrt" | "exp" | "ln" | "log" | "log10" | "log2" | "sin" | "cos" | "tan" |
         "asin" | "acos" | "atan" | "degrees" | "radians" if one => .Numeric(.Real)
@@ -69,7 +69,7 @@ priv fn scalar_signature(name: str, count: u64) -> Scalar fails { Error } {
 priv fn check_calendar_arguments(name: str, args: [Type]) fails { Error } {
     if name == "make_date" {
         for arg in args {
-            if !(arg is .Int | .Null) { fail .Bind("MAKE_DATE requires integer components") }
+            if !signed_integer(arg) && arg != .Null { fail .Bind("MAKE_DATE requires integer components") }
         }
         return
     }
@@ -107,13 +107,13 @@ priv fn scalar_type(name: str, args: [Type], places: i64 = 0) -> Type fails { Er
             .Text
         }
         .Factorial => {
-            if !(args[0] is .Int | .Null) { fail .Bind("factorial requires an integer") }
+            if !(args[0] is .TinyInt | .SmallInt | .Integer | .Null) { fail .Bind("factorial requires an INTEGER") }
             .HugeInt
         }
         .Mod => binary_type("%", args[0], args[1])?
         .Gcd | .Lcm => {
             for arg in args {
-                if !(arg is .Int | .HugeInt | .Null) { fail .Bind("$name requires two integers") }
+                if !signed_integer(arg) && !(arg is .HugeInt | .Null) { fail .Bind("$name requires two integers") }
             }
             if args[0] is .HugeInt || args[1] is .HugeInt { .HugeInt } else { .Int }
         }
@@ -127,17 +127,16 @@ priv fn scalar_type(name: str, args: [Type], places: i64 = 0) -> Type fails { Er
                 && (name == "isfinite" || name == "isinf") { return .Bool }
             for arg in args { let _ = numeric_type(name, arg)? }
             if ty != Type.Null { return ty }
+            if args.len() == 2 && !signed_integer(args[1]) && args[1] != .Null {
+                fail .Bind("$name requires integer precision")
+            }
             if args[0] is .Decimal(scale) {
                 if name == "abs" { return args[0] }
-                if args.len() == 2 && !(args[1] is .Int | .Null) { fail .Bind("$name requires integer precision") }
                 return .Decimal(std.num.clamp(places, 0, scale.to_i64()).to_u8())
             }
-            if args[0] is .HugeInt {
-                if args.len() == 2 && !(args[1] is .Int | .Null) { fail .Bind("$name requires integer precision") }
-                if name == "ceil" || name == "ceiling" || name == "floor" { return .Real }
-                return .HugeInt
-            }
-            if args[0] == Type.Int { .Int } else { .Real }
+            if name == "ceil" || name == "ceiling" || name == "floor" { return .Real }
+            if args[0] == .Null { return .Int }
+            args[0]
         }
     }
 }
@@ -147,17 +146,18 @@ priv fn round_places(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> O
     if references_column(nodes, id) { fail .Bind("DECIMAL rounding requires constant precision") }
     let value = eval(nodes, id, input, 0, params)?
     if value is .Null { return .None }
-    let n = scalar_integer(value)?
-    if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() { fail .Invalid("round precision out of range") }
-    .Some(n)
+    .Some(checked_integer(scalar_integer(value)?, .Integer)?)
 }
 
 priv fn scalar_call_type(nodes: [Expr], expr: Expr, args: [Type], input: Batch, params: [Value]) -> Type fails { Error } {
     if expr.name == "regexp_replace" && args.len() == 4 && references_column(nodes, expr.args[3]) {
         fail .Bind("regexp_replace options must be constant")
     }
-    if expr.name == "factorial" && args.len() == 1 && args[0] is .Text && nodes[expr.args[0]].kind == .Literal {
-        return scalar_type(expr.name, [.Int])?
+    if expr.name == "factorial" && args.len() == 1 {
+        let kind = nodes[expr.args[0]].kind
+        if (args[0] is .Text && kind == .Literal) || (args[0] is .Int && kind == .Param) {
+            return scalar_type(expr.name, [.Integer])?
+        }
     }
     if expr.name == "mod" && args.len() == 2 {
         for i in 0..2 {
@@ -165,6 +165,8 @@ priv fn scalar_call_type(nodes: [Expr], expr: Expr, args: [Type], input: Batch, 
                 return mod_literal_type(args[1 - i])?
             }
         }
+        return binary_result_type("%", args[0], args[1], integer_literal(nodes, expr.args[0]),
+            integer_literal(nodes, expr.args[1]))?
     }
     // Only a single text literal can take its integer type from the other argument.
     if args.len() == 2 && (args[0] == .Text || args[1] == .Text) &&
@@ -176,13 +178,18 @@ priv fn scalar_call_type(nodes: [Expr], expr: Expr, args: [Type], input: Batch, 
             return scalar_type(expr.name, [args[0], .Int])?
         }
     }
-    if args.len() == 2 && args[0] is .Decimal &&
-        (expr.name == "round" || expr.name == "round_even" || expr.name == "roundbankers") {
-        let .Some(n) = round_places(nodes, expr.args[1], input, params)? else {
-            if args[1] is .Null { return .Null }
-            fail .Bind("DECIMAL rounding precision cannot be NULL")
+    if args.len() == 2 && (expr.name == "round" || expr.name == "round_even" || expr.name == "roundbankers") {
+        let kind = nodes[expr.args[1]].kind
+        if args[1] is .Int && kind is .Column | .Cast { fail .Bind("${expr.name} requires INTEGER precision") }
+        let precision = if args[1] is .Text && kind == .Literal { Type.Integer } else { args[1] }
+        if args[0] is .Decimal {
+            let .Some(n) = round_places(nodes, expr.args[1], input, params)? else {
+                if args[1] is .Null { return .Null }
+                fail .Bind("DECIMAL rounding precision cannot be NULL")
+            }
+            return scalar_type(expr.name, [args[0], precision], n)?
         }
-        return scalar_type(expr.name, args, n)?
+        return scalar_type(expr.name, [args[0], precision])?
     }
     if args.len() == 2 && (expr.name == "date_part" || expr.name == "datepart") {
         check_calendar_arguments(expr.name, args)?
@@ -255,7 +262,7 @@ priv fn mod_literal_type(other: Type) -> Type fails { Error } {
 
 priv fn factorial(value: Value) -> Value fails { Error } {
     if !(value is .Int | .Text) { fail .Bind("factorial requires an integer") }
-    let n = scalar_integer(value)?
+    let n = checked_integer(scalar_integer(value)?, .Integer)?
     if n < 0 { fail .Invalid("factorial of a negative number is undefined") }
     if n > 33 { fail .Invalid("factorial exceeds HUGEINT range") }
     let result = uint.I128.ONE
@@ -538,7 +545,7 @@ priv fn numeric_scalar(name: str, args: [Value]) -> Value fails { Error } {
             if n == std.i64.MIN { fail .Invalid("integer overflow in abs") }
             return .Int(n.abs())
         }
-        if name == "ceil" || name == "ceiling" || name == "floor" || name == "trunc" { return .Int(n) }
+        if name == "trunc" { return .Int(n) }
     }
     let x = scalar_real(args[0])?
     match name {

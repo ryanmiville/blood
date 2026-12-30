@@ -99,6 +99,13 @@ priv enum Join.Side { Left, Right }
 @derive(Eq, Hash)
 priv enum JoinValue { Integer(i64), Encoded(str) }
 
+// All signed widths through BIGINT have the same key encoding. A probe
+// outside the column's range is a miss and needs no narrowing conversion.
+priv fn same_key_type(value: Value, ty: Type) -> bool {
+    if value is .Int { return signed_integer(ty) }
+    type_of(value) == ty
+}
+
 /// Without equality keys the single empty key visits every pair in a nested loop.
 priv fn join_key(keys: [JoinKey], input: Batch, side: Join.Side, row: u64) -> Option<JoinValue> fails { Error } {
     let encoded = ""
@@ -106,12 +113,12 @@ priv fn join_key(keys: [JoinKey], input: Batch, side: Join.Side, row: u64) -> Op
         let index = if side is .Left { part.left } else { part.right }
         let value: view Value = input.columns[index].values[row]
         if value is .Null && !part.null_safe { return .None }
-        if keys.len() == 1 && part.ty == .Int && !(value is .Null) {
+        if keys.len() == 1 && signed_integer(part.ty) && !(value is .Null) {
             if value is .Int(n) { return .Some(.Integer(n)) }
-            let .Int(n) = cast(value, .Int)? else { fail .Invalid("Expected integer join key") }
+            let .Int(n) = cast(value, part.ty)? else { fail .Invalid("Expected integer join key") }
             return .Some(.Integer(n))
         }
-        if type_of(value) == part.ty || value is .Null {
+        if same_key_type(value, part.ty) || value is .Null {
             encoded.push(key(value))
         } else {
             encoded.push(key(cast(value, part.ty)?))

@@ -126,9 +126,15 @@ priv fn set_column_type(a: Column, b: Column) -> (Type, Option<u8>) {
     }
     if a.ty == .HugeInt || b.ty == .HugeInt { return (ty, .Some(38)) }
     let precision = if a.ty is .Decimal { a.precision } else { b.precision }
-    if (a.ty == .Int || b.ty == .Int) && precision is .Some(p) {
-        // Allow every BIGINT value at the declared scale.
-        return (ty, .Some(std.num.min(38, std.num.max(p, 19 + scale))))
+    let other = if a.ty is .Decimal { b.ty } else { a.ty }
+    if signed_integer(other) && precision is .Some(p) {
+        let digits: u8 = match other {
+            .TinyInt => 3,
+            .SmallInt => 5,
+            .Integer => 10,
+            _ => 19,
+        }
+        return (ty, .Some(std.num.min(38, std.num.max(p, digits + scale))))
     }
     (ty, precision)
 }
@@ -197,7 +203,7 @@ priv fn values_batch(nodes: [Expr], rows: [Vec<u64>], params: [Value]) -> Batch 
     let out = Batch { rows: rows.len() }
     for c in 0..rows[0].len() {
         let types = ResultTypes {}
-        for row in rows { include_result(mut types, nodes[row[c]], infer(nodes, row[c], unit, params)?)? }
+        for row in rows { include_result(mut types, nodes, row[c], infer(nodes, row[c], unit, params)?)? }
         let ty = types.ty
         let values: Vec<Value> = Vec.with_capacity(rows.len())
         for row in rows { values.push(cast(eval(nodes, row[c], unit, 0, params)?, ty)?) }

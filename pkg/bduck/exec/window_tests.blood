@@ -17,7 +17,8 @@ priv fn window_result(sql: str, input: Batch, params: [Value] = []) -> Vec<str> 
     let result: Vec<str> = []
     for row in 0..batch.rows {
         let value = eval(p.nodes, id, batch, row, params)?
-        assert value is .Null || type_of(value) == ty
+        if value is .Int(n) { assert integer_fits(n, ty) }
+        else { assert value is .Null || type_of(value) == ty }
         result.push(value.format())
     }
     result
@@ -398,4 +399,37 @@ test "QUALIFY rejects missing windows, bad aliases and invalid clause ordering" 
         let .Text(text) = plan.columns[1].values[0] else { fail Error.Invalid("expected a logical plan") }
         assert text.contains("WINDOW\n  QUALIFY (row_number() OVER () = 1)\n  PROJECTION x\n  ORDER BY x")
     }
+}
+
+test "signed window widths survive navigation, filtered exclusions and DISTINCT" {
+    for ty in [Type.TinyInt, Type.SmallInt, Type.Integer, Type.Int] {
+        let input = Batch { rows: 4, columns: [
+            Column { name: "x", ty, values: [.Int(127), .Int(127), .Null, .Int(1)] },
+        ] }
+        let p = Parser { tokens: tokenize("""
+            SELECT min(x) OVER (), max(x) OVER (), first_value(x) OVER (), lag(x, 1, 0::bigint) OVER (),
+                   sum(x) FILTER (x > 1) OVER (ROWS UNBOUNDED PRECEDING EXCLUDE CURRENT ROW),
+                   avg(x) OVER (ROWS UNBOUNDED PRECEDING EXCLUDE CURRENT ROW),
+                   sum(DISTINCT x) OVER (), count(DISTINCT x) OVER ()
+            """)? }
+        let id = parse_query(mut p)?
+        windows(mut p.nodes, p.queries[id].items, mut input, [])?
+        for i in 1..5 { assert input.columns[i].ty == ty }
+        assert input.columns[4].values[0] is .Int(0)
+        assert input.columns[5].ty == .HugeInt
+        assert input.columns[5].values[0] is .Null
+        assert input.columns[5].values[3] is .HugeInt(n) && n == uint.I128.from_i64(254)
+        assert input.columns[6].ty == .Real
+        assert input.columns[6].values[3] is .Real(n) && n == 127.0
+        assert input.columns[7].values[0] is .HugeInt(n) && n == uint.I128.from_i64(128)
+        assert input.columns[8].ty == .Int
+        assert input.columns[8].values[0] is .Int(2)
+    }
+}
+
+test "narrow window defaults and RANGE endpoints check the bound integer width" {
+    let input = Batch { rows: 1, columns: [Column { name: "x", ty: .TinyInt, values: [.Int(127)] }] }
+    assert (try window_result("lag(x, 1, 128) over ()", input)) is .Err(.Invalid)
+    assert (try window_result("sum(x) over (order by x range between current row and 1 following)", input)) is .Err(.Invalid)
+    assert window_result("sum(x) over (order by x range between current row and 1::smallint following)", input)? == ["127"]
 }

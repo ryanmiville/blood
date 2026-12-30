@@ -70,7 +70,7 @@ priv fn window_type(expr: Expr, nodes: [Expr], input: Batch, params: [Value]) ->
     if n >= 2 { let _ = infer(nodes, expr.args[1], input, params)? }
     if n == 3 {
         let fallback = infer(nodes, expr.args[2], input, params)?
-        if ty is .Temporal { return ty }
+        if signed_integer(ty) || ty is .HugeInt | .Temporal { return ty }
         return common_type(ty, fallback)
     }
     ty
@@ -138,7 +138,16 @@ priv fn range_point(
     let current: view Value = rows[position].keys[0]
     if current is .Null { return edge }
     let op = if (bound is .Preceding) != spec.order[0].desc { "-" } else { "+" }
-    let target: Vec<Value> = [arithmetic(op, current, offset)?]
+    let endpoint = arithmetic(op, current, offset)?
+    if endpoint is .Int(n) {
+        // Integer cells share i64 storage. RANGE arithmetic observes the
+        // same logical width and literal coercions as an explicit + or -.
+        let left = infer(nodes, spec.order[0].id, input, params)?
+        let right = infer(nodes, id, input, params)?
+        let ty = binary_result_type(op, left, right, .None, integer_literal(nodes, id))?
+        let _ = checked_integer(n, ty)?
+    }
+    let target: Vec<Value> = [move endpoint]
     let lo: u64 = 0
     let hi = rows.len()
     while lo < hi {
@@ -275,12 +284,12 @@ priv struct FrameTotals {
     priv sum: uint.I128 = uint.I128.ZERO,
 }
 
-// Prefix differences are exact for BIGINT and BOOLEAN inputs. A HUGEINT
+// Prefix differences are exact through BIGINT and for BOOLEAN. A HUGEINT
 // prefix could overflow on excluded rows, so fold only the surviving pieces.
 priv fn window_totals(
     agg: Aggregate, rows: [WindowRow], nodes: [Expr], input: Batch, params: [Value],
 ) -> Vec<FrameTotals> fails { Error } {
-    let bounded = agg.kind is .Sum | .Avg | .CountIf && agg.source is .Int | .Bool
+    let bounded = agg.kind is .Sum | .Avg | .CountIf && (signed_integer(agg.source) || agg.source == .Bool)
     if agg.distinct || !(agg.kind == .Count || bounded) { return [] }
     let totals: Vec<FrameTotals> = Vec.with_capacity(rows.len() + 1)
     let state = Accumulator {}

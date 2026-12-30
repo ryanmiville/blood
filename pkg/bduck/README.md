@@ -82,7 +82,7 @@ COPY (SELECT id, amount FROM orders WHERE amount > 0)
 EXPORT DATABASE 'snapshot.duckdb' (FORMAT DUCKDB);
 ```
 
-`encode_duckdb(batch, table)` and `db.encode_duckdb()` produce the corresponding bytes in memory. Identical snapshots share a deterministic database ID. The writer supports BOOLEAN, BIGINT, HUGEINT, DOUBLE, VARCHAR, the seven unzoned temporal types below and fixed decimals with explicit precision through 18. Untyped NULL columns become nullable VARCHAR. Identifiers may be up to 4,096 bytes and text values up to 4,095 bytes. Each table is limited to 256 columns. The snapshot shares one 256 KiB metadata block and a 256 MiB file limit.
+`encode_duckdb(batch, table)` and `db.encode_duckdb()` produce the corresponding bytes in memory. Identical snapshots share a deterministic database ID. The writer supports BOOLEAN, TINYINT, SMALLINT, INTEGER, BIGINT, HUGEINT, DOUBLE, VARCHAR, the seven unzoned temporal types below and fixed decimals with explicit precision through 18. Untyped NULL columns become nullable VARCHAR. Identifiers may be up to 4,096 bytes and text values up to 4,095 bytes. Each table is limited to 256 columns. The snapshot shares one 256 KiB metadata block and a 256 MiB file limit.
 
 ## Execution limits
 
@@ -92,7 +92,18 @@ Later select items and `WHERE` can reference earlier select aliases. Input colum
 
 `EXPLAIN` shows the logical plan. Correlated scalar aggregates can compare inner columns to outer expressions. Equality keys narrow the search. Without them, each outer row scans the filtered inner input. Correlated queries with explicit grouping, ordering, limits, set operations or windows have restrictions. SQL coverage, type coercion and error behavior differ from upstream.
 
-`BIGINT` and `INTEGER` both use signed 64-bit storage. `HUGEINT` and `INT128` use [uint.I128](../uint/README.md). Integer and boolean `sum`, `count_if`, `factorial(n)` and `n!` return `Value.HugeInt`. Factorials accept integers from 0 through 33. Integer `avg` accumulates a signed 128-bit total across batches and workers before converting to double. A sum of `HUGEINT` inputs can overflow. Window frames check the rows included in the frame, so an overflow on an excluded row can differ from DuckDB.
+Signed integers through 64 bits use a checked `Value.Int(i64)` cell. Read `column.ty` to distinguish their declared widths. Arrow, Parquet and DuckDB checkpoints preserve those widths. A previously stored 64-bit column remains `BIGINT` when reopened.
+
+| SQL type | Blood column type | Bits |
+| --- | --- | --- |
+| `TINYINT`, `INT1` | `Type.TinyInt` | 8 |
+| `SMALLINT`, `INT2` | `Type.SmallInt` | 16 |
+| `INTEGER`, `INT`, `INT4` | `Type.Integer` | 32 |
+| `BIGINT`, `INT8` | `Type.Int` | 64 |
+
+A bound `Value.Int` has type `BIGINT`. Bind with `?::INTEGER` for a checked 32-bit operand. Ordinary integer literals start at `INTEGER` and can adopt a narrower operand's type when they fit. Widen the operand before arithmetic to change the overflow boundary. For example, `127::TINYINT + 1` overflows, while `127::SMALLINT + 1` returns 128. A later cast cannot recover an overflow.
+
+`HUGEINT` and `INT128` use [uint.I128](../uint/README.md). Integer and boolean `sum`, `count_if`, `factorial(n)` and `n!` return `Value.HugeInt`. Factorials accept integers from 0 through 33. Integer `avg` accumulates a signed 128-bit total across batches and workers before converting to double. A sum of `HUGEINT` inputs can overflow. Window frames check the rows included in the frame, so an overflow on an excluded row can differ from DuckDB.
 
 Fixed-point values have a 96-bit mantissa and scale up to 28. SQL declarations support precision up to 28. Imported wider decimal metadata and widened sum metadata do not increase arithmetic capacity. Overflow can therefore occur earlier than in upstream DuckDB. Text casts to `HUGEINT` round before checking the final range. DuckDB can reject long scientific mantissas even when the result fits.
 
@@ -107,7 +118,7 @@ provide { std.sys.Fs.Empty } {
 }
 ```
 
-Native storage uses the `bduck.temporal` Arrow extension to preserve infinite dates and timestamps and the clock endpoint `24:00:00`. Standard Arrow interchange rejects those special values and ambiguous sentinel counts. DuckDB checkpoints preserve each unit. Parquet reads normalize second and millisecond timestamps to microseconds and reject overflow. Millisecond exports keep their unit, and second exports use microseconds. The text parser accepts a wider range of seconds and milliseconds than DuckDB 2.0.1. Day offsets use signed 32-bit bounds even though bduck currently stores `INTEGER` and `BIGINT` in the same type.
+Native storage uses the `bduck.temporal` Arrow extension to preserve infinite dates and timestamps and the clock endpoint `24:00:00`. Standard Arrow interchange rejects those special values and ambiguous sentinel counts. DuckDB checkpoints preserve each unit. Parquet reads normalize second and millisecond timestamps to microseconds and reject overflow. Millisecond exports keep their unit, and second exports use microseconds. The text parser accepts a wider range of seconds and milliseconds than DuckDB 2.0.1. Date arithmetic accepts `TINYINT`, `SMALLINT` and `INTEGER` day offsets. Cast bound integer parameters to `INTEGER`.
 
 `regexp_replace` uses Blood's regex engine. Its syntax differs from DuckDB's in some cases. The translated pattern is limited to 4,096 bytes, with up to 64 captures and a 16 MiB output limit per replacement result.
 
@@ -127,7 +138,7 @@ For a single local Parquet source, setting `group_rows` and `scratch` lets an el
 
 For eligible integer scans and reductions, `strlen` and `octet_length` can read UTF-8 byte lengths directly. The decoder validates the referenced text and preserves nulls. A query that also needs the original text receives strings for that column. `length` counts Unicode scalar values.
 
-For a single local Parquet source with direct column projections and sort keys, `ORDER BY … LIMIT n OFFSET m` can retain just the best `n + m` rows while scanning. Earlier rows win ties. Computed sort keys, windows and `SELECT DISTINCT` can require the general executor.
+For a single local Parquet source with direct column projections and sort keys, `ORDER BY … LIMIT n OFFSET m` can retain just the best `n + m` rows while scanning. Earlier rows win ties. The reader can delay copying wide payloads until it knows which rows survived each group. It still validates the projected pages and charges the full group against the projection budget. Computed sort keys, windows and `SELECT DISTINCT` can require the general executor.
 
 Outside the grouped Parquet path, spill operators keep their input and output batches resident. A single group's strings or quantile samples can still grow with the group. These settings do not impose a process memory limit.
 
