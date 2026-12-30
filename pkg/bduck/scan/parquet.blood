@@ -296,17 +296,18 @@ priv fn parquet_scan_plan(
     let first = nodes.len()
     let expanded = ExpandedSelect {}
     let (file, size) = local_parquet(fd, path, source, binary_as_string) { meta =>
-        if q.sources.len() != 1 || !modified_stars(nodes, q.items) { scan_plan(nodes, q, source, params)? }
+        if q.sources.len() != 1 || !modified_stars(nodes, q) { scan_plan(nodes, q, source, params)? }
         else {
             let schema = Batch {}
             for leaf in meta.leaves { schema.columns.push(Column { name: leaf.name.clone(), ty: .Null }) }
             let qualifier = if source.alias.is_empty() { source.name.clone() } else { source.alias.clone() }
             qualify(mut schema, qualifier, source.columns)?
             let query = q.clone()
-            query.items = expand_stars(mut nodes, q.items, schema)?
-            expanded.hidden = add_sort_keys(nodes, mut query)?
+            expanded.hidden = expand_select_list(mut nodes, mut query, schema, params)?
             let scan = scan_projection(nodes, query, params)?
             expanded.items = move query.items
+            expanded.filter = query.filter
+            expanded.order = move query.order
             scan
         }
     }?
@@ -314,6 +315,7 @@ priv fn parquet_scan_plan(
         let slots = Vec.filled(file.meta.leaves.len(), std.u64.MAX)
         for i in 0..file.indices.len() { slots[file.indices[i]] = i }
         for i in first..nodes.len() {
+            if nodes[i].kind != .Column { continue }
             let original = nodes[i].args[0]
             if slots[original] == std.u64.MAX { fail .Invalid("Missing projected Parquet column") }
             nodes[i].args[0] = slots[original]

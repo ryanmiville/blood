@@ -1,0 +1,117 @@
+namespace bduck
+
+test "wildcard aliases repeat across columns and bind inside a CTE" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let rows = db.query("""
+            WITH ids AS (SELECT * AS idx FROM generate_series(1,4)),
+                 data AS (SELECT *, CASE WHEN idx!=3 THEN idx*1.0 ELSE NULL END AS value FROM ids)
+            SELECT idx, value FROM data ORDER BY idx
+            """)?
+        assert rows.rows == 4 && rows.columns[0].name == "idx"
+        assert rows.columns[0].values[2] is .Int(3) && rows.columns[1].values[2] is .Null
+        let aliases = db.query("SELECT t.* AS idx, idx+1 AS next FROM (VALUES (1,2,3)) t(a,b,c)")?
+        for i in 0..3 { assert aliases.columns[i].name == "idx" }
+        assert aliases.columns[3].values[0] is .Int(4)
+        let prefix = db.query("SELECT idx: * FROM generate_series(1,2)")?
+        assert prefix.columns[0].name == "idx" && prefix.rows == 2
+        assert (try db.query("SELECT idx: * AS x FROM range(2)")) is .Err(.Syntax)
+        let literal = db.query(r"SELECT * EXCLUDE b AS 'q_\0' FROM (VALUES (1,2)) t(a,b)")?
+        assert literal.columns[0].name == r"q_\0"
+        let relation = db.query("SELECT idx, idx_1 FROM (SELECT * AS idx FROM (VALUES (1,2)) t(a,b))")?
+        assert relation.columns[1].values[0] is .Int(2)
+    }
+}
+
+test "COLUMNS regex captures expand arithmetic, aliases, aggregates and windows in source order" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let source = "(VALUES (1,2,4),(4,7,1),(3,1,3),(3,2,2)) t(x_a,x_b,y)"
+        let fields = db.query("SELECT COLUMNS('(?i)^X_(.)') AS 'name_\\1', name_a+1 AS plus FROM $source ORDER BY name_b,name_a")?
+        assert fields.columns[0].name == "name_a" && fields.columns[1].name == "name_b"
+        assert fields.columns[2].values[0] is .Int(4)
+        let prefix = db.query("SELECT \"v_\\1\": sum(COLUMNS('^x_(.)')) FROM $source")?
+        assert prefix.columns[0].name == "v_a" && prefix.columns[1].name == "v_b"
+        let twice = db.query("SELECT COLUMNS('x')+COLUMNS('x') AS 'double_\\0' FROM $source ORDER BY ALL")?
+        assert twice.columns[1].name == "double_x_b" && twice.columns[1].values[3] is .Int(14)
+        let totals = db.query("SELECT sum(COLUMNS(t.* EXCLUDE y)) AS 'sum_\\0' FROM $source")?
+        assert totals.columns[0].name == "sum_x_a" && totals.columns[0].values[0].format() == "11"
+        assert totals.columns[1].name == "sum_x_b" && totals.columns[1].values[0].format() == "12"
+        let window = db.query("SELECT max(COLUMNS('^x')) OVER (ORDER BY y) FROM $source ORDER BY y")?
+        assert window.columns[0].name == "x_a" && window.columns[1].values[0] is .Int(7)
+        let ordered = db.query("SELECT -COLUMNS('x') FROM $source ORDER BY x_a,x_b")?
+        assert ordered.columns[0].values[0] is .Int(-4)
+        let agg = db.query("SELECT max(COLUMNS('x')) FROM $source ORDER BY x_a")?
+        assert agg.columns[0].values[0] is .Int(4)
+        let filtered = db.query("SELECT y FROM $source WHERE COLUMNS('x')>1 AND COLUMNS('y')>1")?
+        assert filtered.rows == 1 && filtered.columns[0].values[0] is .Int(2)
+        let sorted = db.query("SELECT y FROM $source ORDER BY COLUMNS('x') DESC")?
+        assert sorted.columns.len() == 1 && sorted.columns[0].values[1] is .Int(2)
+        let prepared = db.query_params("SELECT COLUMNS(?) FROM $source ORDER BY ALL", [.Text("^x_")])?
+        assert prepared.columns.len() == 2 && prepared.columns[0].values[0] is .Int(1)
+        let joined = db.query("SELECT COLUMNS('^i') FROM (VALUES(1)) a(i) JOIN (VALUES(1)) b(i) USING(i)")?
+        assert joined.columns.len() == 1
+    }
+}
+
+test "COLUMNS rejects invalid selectors and aliases before scanning rows" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        for expr in [
+            "COLUMNS('absent')", "COLUMNS('[')", "COLUMNS(x)", "COLUMNS(1)", "COLUMNS(NULL)",
+            "COLUMNS('x') + COLUMNS('y')", "COLUMNS(COLUMNS(*))", "COLUMNS(*) AS 'a_\\1'",
+            "COLUMNS('x') AS 'bad_\\x'", "COLUMNS('y') AS 'unfinished_\\'",
+        ] {
+            assert (try db.query("SELECT $expr FROM (VALUES (1,2)) t(x,y) WHERE false")) is .Err(.Bind)
+        }
+        let missing = db.query(r"SELECT COLUMNS('x') AS 'prefix_\1' FROM (VALUES (1)) t(x)")?
+        assert missing.columns[0].name == "prefix_"
+    }
+}
+
+test "Parquet COLUMNS selectors prune unselected fields before conversion and rebase transformed slots" {
+    let bytes = parquet.encode([
+        parquet.Field { name: "x_a", column_type: .Int64 },
+        parquet.Field { name: "raw", column_type: .Binary },
+        parquet.Field { name: "x_b", column_type: .Int64 },
+        parquet.Field { name: "y", column_type: .Int64 },
+    ], [
+        parquet.Column { values: .Int64([1,4]) },
+        parquet.Column { values: .Binary([[255u8],[255u8]]) },
+        parquet.Column { values: .Int64([2,7]) },
+        parquet.Column { values: .Int64([3,1]) },
+    ])?
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        std.sys.Fs.write("/cols.parquet", bytes)?
+        let raw = db.query("SELECT COLUMNS('raw') FROM '/cols.parquet'")?
+        assert raw.columns[0].values[0] is .Blob(data) && data == [255]
+        // Force a UTF-8 error only if the projection actually reads raw.
+        let file = "read_parquet('/cols.parquet', binary_as_string=true)"
+        let scaled = db.query("SELECT COLUMNS('^x')*2 AS 'twice_\\0' FROM $file ORDER BY y")?
+        assert scaled.columns[1].name == "twice_x_b" && scaled.columns[1].values[0] is .Int(14)
+        let filtered = db.query("SELECT y FROM $file WHERE COLUMNS('^x')>1 ORDER BY COLUMNS('^x')")?
+        assert filtered.rows == 1 && filtered.columns[0].values[0] is .Int(1)
+        let counts = db.query("SELECT count(COLUMNS(* EXCLUDE raw)) FROM $file")?
+        assert counts.columns.len() == 3 && counts.columns[2].values[0] is .Int(2)
+        assert (try db.query("SELECT COLUMNS('raw') FROM $file")) is .Err(.Invalid)
+        assert db.query_batches("SELECT COLUMNS('^x')+1 FROM $file WHERE COLUMNS('^x')>1", []) { batch =>
+            let out = Batch.from_arrow(batch)?
+            assert out.columns.len() == 2 && out.columns[1].values[0] is .Int(8)
+            true
+        }? == 1
+    }
+}
+
+test "COLUMNS binding rejects an empty selector and binds returning parameters" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE t(k INTEGER, payload INTEGER)")?
+        assert (try db.query("SELECT 1, COLUMNS(* EXCLUDE(k,payload)) FROM t")) is .Err(.Bind)
+        assert (try db.query("SELECT * FROM t WHERE COLUMNS(* EXCLUDE(k,payload))>0")) is .Err(.Bind)
+        let result = db.query_params("INSERT INTO t VALUES(1,42) RETURNING COLUMNS(?)", [.Text("^pay")])?
+        assert result.columns.len() == 1 && result.columns[0].values[0] is .Int(42)
+        let edited = db.query_params("UPDATE t SET payload=? RETURNING COLUMNS(?)", [.Int(43), .Text("^pay")])?
+        assert edited.columns.len() == 1 && edited.columns[0].values[0] is .Int(43)
+    }
+}

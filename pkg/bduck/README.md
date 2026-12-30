@@ -34,6 +34,8 @@ provide { std.sys.Fs.Empty } {
 
 Use `EXCLUDE`, `REPLACE` and `RENAME` in that order to edit a projection. For example, `SELECT * EXCLUDE (notes) REPLACE (price * 2 AS price) RENAME (sku AS id) FROM read_parquet(?)` keeps the original column order. On a single local Parquet source, both ordinary and streaming queries can skip excluded columns. Columns referenced by filters, sort keys or replacement expressions still need to be read.
 
+Use `COLUMNS(*)` or a regular expression to apply one expression to several columns. For example, `SELECT max(COLUMNS('^cost_(.*)')) AS "peak_\1" FROM costs` produces one maximum per matching column. A numbered capture supplies part of each output name, and `\0` supplies the entire original name. In `WHERE`, every matching column must pass the predicate. In `ORDER BY`, matches become successive sort keys in source order. The selector must match at least one column. Lambda selectors are unsupported.
+
 ```sql
 CREATE TABLE orders AS
     SELECT id, amount::DECIMAL(15,2) AS amount

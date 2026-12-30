@@ -135,8 +135,16 @@ priv fn parse_sources(mut p: Parser) -> Vec<Source> fails { Error } {
 priv fn parse_items(mut p: Parser) -> Vec<Item> fails { Error } {
     let items: Vec<Item> = []
     loop {
+        let prefix = if peek(p, 1) == ":" && p.tokens[p.at].kind is .Word | .Quoted {
+            let name = identifier(mut p)?
+            p.at += 1
+            name
+        } else { "" }
         let id = parse_expr(mut p)?
-        let alias = parse_alias(mut p)?
+        let alias = if !prefix.is_empty() { prefix } else if peek(p) == "as" && peek(p, 1) == "<string>" {
+            p.at += 2
+            p.tokens[p.at - 1].text.clone()
+        } else { parse_alias(mut p)? }
         items.push(Item { id, alias: move alias })
         if !eat(mut p, ",") { break }
         // A trailing comma ends a nonempty projection. Clause-like function
@@ -168,7 +176,7 @@ priv fn preserve_labels(nodes: [Expr], mut q: Query) {
     for i in 0..q.items.len() {
         if !q.items[i].alias.is_empty() { seen_alias = true; continue }
         let id = q.items[i].id
-        if seen_alias && nodes[id].kind != .Star && uses_alias(nodes, id, q.items[0..i]) {
+        if seen_alias && nodes[id].kind != .Star && column_selector(nodes, id).is_none() && uses_alias(nodes, id, q.items[0..i]) {
             q.items[i].alias = expr_name(nodes, id)
             q.items[i].implicit = true
         }

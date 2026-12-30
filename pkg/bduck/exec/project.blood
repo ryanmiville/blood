@@ -45,14 +45,29 @@ priv fn has_window(nodes: [Expr], id: u64) -> bool {
     false
 }
 
-priv fn modified_stars(nodes: [Expr], items: [Item]) -> bool {
-    for item in items { if !nodes[item.id].edits.is_empty() { return true } }
+priv fn modified_stars(nodes: [Expr], q: Query) -> bool {
+    for item in q.items {
+        if nodes[item.id].kind == .Star && (!nodes[item.id].edits.is_empty() || !item.alias.is_empty()) { return true }
+        if column_selector(nodes, item.id).is_some() { return true }
+    }
+    if q.filter is .Some(id) && column_selector(nodes, id).is_some() { return true }
+    for term in q.order { if column_selector(nodes, term.id).is_some() { return true } }
     false
 }
 
-priv fn expand_stars(mut nodes: Vec<Expr>, items: [Item], input: Batch) -> Vec<Item> fails { Error } {
+priv fn expand_stars(mut nodes: Vec<Expr>, items: [Item], input: Batch, params: [Value] = []) -> Vec<Item> fails { Error } {
+    let budget = ColumnBudget {}
+    expand_projection(mut nodes, items, input, params, mut budget)?
+}
+
+priv fn expand_projection(mut nodes: Vec<Expr>, items: [Item], input: Batch, params: [Value],
+    mut budget: ColumnBudget) -> Vec<Item> fails { Error } {
     let out: Vec<Item> = []
     for item in items {
+        if column_selector(nodes, item.id) is .Some(selector) {
+            expand_columns(mut nodes, item, selector, input, params, mut out, mut budget)?
+            continue
+        }
         if nodes[item.id].kind != .Star {
             let expr: view Expr = nodes[item.id]
             let name = if !item.alias.is_empty() {
@@ -66,15 +81,22 @@ priv fn expand_stars(mut nodes: Vec<Expr>, items: [Item], input: Batch) -> Vec<I
             out.push(Item { id: item.id, alias: move name, implicit: item.implicit || item.alias.is_empty(), hidden: item.hidden })
             continue
         }
-        if !item.alias.is_empty() { fail .Bind("Cannot alias a star expression") }
         let star = nodes[item.id].clone()
-        expand_star(mut nodes, star, input, mut out)?
+        let before = out.len()
+        expand_star(mut nodes, star, input, mut out, Map.new())?
+        if !item.alias.is_empty() {
+            for i in before..out.len() {
+                charge_columns(mut budget, item.alias.len())?
+                out[i].alias = item.alias.clone()
+                out[i].implicit = false
+            }
+        }
     }
     if !items.is_empty() && out.is_empty() { fail .Bind("SELECT list is empty after resolving * expressions") }
     out
 }
 
-priv fn expand_star(mut nodes: Vec<Expr>, star: Expr, input: Batch, mut out: Vec<Item>) fails { Error } {
+priv fn expand_star(mut nodes: Vec<Expr>, star: Expr, input: Batch, mut out: Vec<Item>, selected: Map<str, str>) fails { Error } {
     let matched = Vec.filled(star.edits.len(), false)
     let bare = star.qualifier.is_empty()
     let deferred: Map<str, u64> = Map.new()
@@ -82,6 +104,7 @@ priv fn expand_star(mut nodes: Vec<Expr>, star: Expr, input: Batch, mut out: Vec
     for i in 0..input.columns.len() {
         let col: view Column = input.columns[i]
         if col.hidden || (!bare && !std.text.eq_ignore_ascii_case(col.qualifier, star.qualifier)) { continue }
+        if !selected.is_empty() && !selected.contains(col.name) { continue }
         // A coalesced USING key immediately precedes its first qualified input.
         let source = if bare && col.qualifier.is_empty() && i + 1 < input.columns.len() &&
             input.columns[i + 1].qualified_only && std.text.eq_ignore_ascii_case(input.columns[i + 1].name, col.name) {

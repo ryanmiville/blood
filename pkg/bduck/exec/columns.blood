@@ -1,0 +1,155 @@
+namespace bduck
+
+// Expansion multiplies a SELECT expression by the number of matching
+// columns. Bound that product before cloning expressions or output labels.
+@derive(Copy)
+priv struct ColumnBudget {
+    priv remaining: u64 = 65_536,
+    priv bytes: u64 = MAX_MATERIALIZED_BYTES,
+}
+
+priv fn charge_columns(mut budget: ColumnBudget, bytes: u64) fails { Error } {
+    if budget.remaining == 0 || bytes > budget.bytes { fail .Limit("Column expansion limit exceeded") }
+    budget.remaining -= 1
+    budget.bytes -= bytes
+}
+
+priv fn column_selector(nodes: [Expr], id: u64) -> Option<u64> {
+    let expr: view Expr = nodes[id]
+    if expr.kind == .Call && expr.name == "columns" { return .Some(id) }
+    if expr.kind is .Column | .Star { return .None }
+    for arg in expr.args {
+        if column_selector(nodes, arg) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+// Resolve selectors against the complete source before deciding which keys
+// are hidden or which columns can be pruned. WHERE combines matches with AND.
+priv fn expand_select_list(mut nodes: Vec<Expr>, mut q: Query, input: Batch, params: [Value]) -> u64 fails { Error } {
+    let budget = ColumnBudget {}
+    q.items = expand_projection(mut nodes, q.items, input, params, mut budget)?
+    if q.filter is .Some(id) && column_selector(nodes, id).is_some() {
+        let terms: Vec<u64> = []
+        conjuncts(nodes, id, mut terms)
+        let filters: Vec<u64> = []
+        for term in terms {
+            if column_selector(nodes, term).is_none() { filters.push(term); continue }
+            let items = expand_projection(mut nodes, [Item { id: term }], input, params, mut budget)?
+            for item in items { filters.push(item.id) }
+        }
+        q.filter = .Some(conjunction(mut nodes, filters))
+    }
+    let order: Vec<Sort> = []
+    for term in q.order {
+        if column_selector(nodes, term.id).is_none() { order.push(term); continue }
+        let items = expand_projection(mut nodes, [Item { id: term.id }], input, params, mut budget)?
+        for item in items { order.push(Sort { id: item.id, desc: term.desc, nulls_first: term.nulls_first }) }
+    }
+    q.order = move order
+    add_sort_keys(nodes, mut q)?
+}
+
+// A selector names the full input column with \0, even when the pattern
+// matches only part of the name. Missing numbered captures expand to "".
+priv fn columns_alias(alias: str, name: str, move captures: Option<regex.Captures>) -> str fails { Error } {
+    if alias.is_empty() { return name.clone() }
+    let out = std.bytes.Bytes.new()
+    let groups: u64 = if captures.is_some() { 9 } else { 0 }
+    if captures.is_none() { captures = .Some(regex.Captures.span(0, name.len())) }
+    expand_replacement(mut out, alias, groups, name, captures, true) catch {
+        Error.Invalid(message) => fail .Bind("Invalid COLUMNS alias: $message")
+        e => fail e
+    }
+    if out.is_empty() { return name.clone() }
+    out.to_str() ?? fail .Bind("Invalid COLUMNS alias")
+}
+
+priv fn matching_columns(nodes: [Expr], id: u64, alias: str, input: Batch, params: [Value], mut budget: ColumnBudget)
+    -> Map<str, str> fails { Error } {
+    if references_column(nodes, id) || aggregate_call(nodes, id) || has_window(nodes, id) {
+        fail .Bind("COLUMNS requires a constant regular expression")
+    }
+    let unit = Batch { rows: 1 }
+    let _ = infer(nodes, id, unit, params)?
+    let .Text(pattern) = eval(nodes, id, unit, 0, params)? else {
+        fail .Bind("COLUMNS requires a VARCHAR regular expression or a star")
+    }
+    let compiled = compile_regex(pattern, RegexOptions { kind: .Matches }) catch {
+        Error.Invalid(message) => fail .Bind(message)
+        e => fail e
+    }
+    let work = compiled.pattern.work()
+    let names: Map<str, str> = Map.new()
+    for col in input.columns {
+        if col.hidden || col.qualified_only || names.contains(col.name) { continue }
+        let found = regex.captures(compiled.pattern, mut work, col.name)
+        if found.is_none() { continue }
+        let label = columns_alias(alias, col.name, move found)?
+        charge_columns(mut budget, label.len())?
+        names.insert(col.name.clone(), move label)
+    }
+    if names.is_empty() { fail .Bind("No matching columns found for regex '$pattern'") }
+    names
+}
+
+// Substitute the same column at every occurrence. Keep ordinary subtrees
+// shared and copy only the path from each selector to the result.
+priv fn substitute_column(mut nodes: Vec<Expr>, id: u64, selector: u64, column: u64, mut budget: ColumnBudget)
+    -> u64 fails { Error } {
+    if id == selector { return column }
+    if nodes[id].kind == .Call && nodes[id].name == "columns" {
+        let arg = nodes[id].args[0]
+        if !same_expr(nodes, selector, id) || (nodes[arg].kind == .Star && expr_name(nodes, selector) != expr_name(nodes, id)) {
+            fail .Bind("Multiple different COLUMNS selectors in one expression")
+        }
+        return column
+    }
+    if nodes[id].kind == .Column || nodes[id].args.is_empty() { return id }
+    charge_columns(mut budget, nodes[id].name.len())?
+    let args: Vec<u64> = []
+    let changed = false
+    for i in 0..nodes[id].args.len() {
+        let child = nodes[id].args[i]
+        let replacement = substitute_column(mut nodes, child, selector, column, mut budget)?
+        if replacement != child { changed = true }
+        args.push(replacement)
+    }
+    if !changed { return id }
+    let expr = nodes[id].clone()
+    expr.args = move args
+    let base = expr.args.len() - expr.argument_order.len()
+    for i in 0..expr.argument_order.len() { expr.argument_order[i].id = expr.args[base + i] }
+    let next = nodes.len()
+    nodes.push(move expr)
+    next
+}
+
+priv fn expand_columns(mut nodes: Vec<Expr>, item: Item, selector: u64, input: Batch, params: [Value],
+    mut out: Vec<Item>, mut budget: ColumnBudget) fails { Error } {
+    let arg = nodes[selector].args[0]
+    let wildcard = nodes[arg].kind == .Star
+    let star = if wildcard { nodes[arg].clone() } else { Expr { kind: .Star } }
+    let names: Map<str, str> = if wildcard { Map.new() } else {
+        matching_columns(nodes, arg, item.alias, input, params, mut budget)?
+    }
+    let matches: Vec<Item> = []
+    expand_star(mut nodes, star, input, mut matches, names)?
+    if matches.is_empty() { fail .Bind("COLUMNS selector matched no columns") }
+    for matched in move matches {
+        let id = substitute_column(mut nodes, item.id, selector, matched.id, mut budget)?
+        let col: view Expr = nodes[matched.id]
+        let alias = if item.alias.is_empty() {
+            if item.id == selector { matched.alias.clone() }
+            else if col.kind == .Column { col.name.clone() }
+            else { expr_name(nodes, id) }
+        } else if !wildcard { names.get(col.name) ?? fail .Bind("Missing COLUMNS match") }
+        else if col.kind == .Column { columns_alias(item.alias, col.name, .None)? }
+        else { item.alias.clone() }
+        charge_columns(mut budget, alias.len())?
+        // A transform assigns the column name to its result. ORDER BY
+        // resolves that name before the original, untransformed column.
+        let implicit = item.alias.is_empty() && item.id == selector && matched.implicit
+        out.push(Item { id, alias: move alias, implicit, hidden: item.hidden })
+    }
+}
