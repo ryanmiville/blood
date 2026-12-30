@@ -164,6 +164,7 @@ priv fn prepare_correlation(mut nodes: Vec<Expr>, mut q: Query, receiver: Subque
     q.filter = if local.is_empty() { .None } else { .Some(conjunction(mut nodes, local)) }
     let sliced = !q.order.is_empty() || q.limit.is_some() || q.offset != 0
     if receiver.relation || captures > 0 || sliced || (grouped && (residual || receiver.kind == .Exists)) {
+        if has_unnest(nodes, q.items) { fail .Unsupported("UNNEST in a deferred correlated projection") }
         let filter: Option<u64> = if pending.is_empty() { .None } else { .Some(conjunction(mut nodes, pending)) }
         if sliced {
             // The ordinary query tail must never slice the shared inner input.
@@ -213,7 +214,7 @@ priv fn index_probe(move probe: Probe, move result: Batch) -> Probe fails { Erro
         let op = probe.conditions[i].op
         if is_key(op) {
             keys.push(JoinKey {
-                left: i, right: column, ty: result.columns[column].ty,
+                left: i, right: column, ty: result.columns[column].ty.clone(),
                 null_safe: op == "is not distinct from",
             })
         }
@@ -338,7 +339,7 @@ priv fn evaluate_probe(probe: Probe, nodes: [Expr], expr: Expr, input: Batch, ro
                 if probe.kind == .Exists { return .Bool(true) }
                 matched = true
                 for i in 0..states.len() {
-                    accumulate(mut states[i], bound.aggregates[i], nodes, context, 0, params)?
+                    accumulate_group(mut states[i], bound.aggregates[i], nodes, context, 0, params, mut remaining)?
                 }
                 continue
             }

@@ -1,0 +1,271 @@
+namespace bduck
+
+/// A SQL LIST or fixed-length ARRAY. The element carries its own decimal
+/// precision, independent of the enclosing column.
+@derive(Eq, Show)
+pub struct ListType {
+    priv data: Box<ListType.Data>,
+}
+
+@derive(Eq, Show)
+priv struct ListType.Data {
+    priv element: Type,
+    priv precision: Option<u8>,
+    priv length: Option<u64>,
+    priv depth: u64,
+}
+
+/// A missing length means LIST. ARRAY bounds are 1 through 100,000.
+pub fn ListType.new(element: Type, precision: Option<u8> = .None, length: Option<u64> = .None) -> ListType fails { Error } {
+    if length is .Some(n) && (n == 0 || n > 100_000) { fail .Bind("ARRAY size must be between 1 and 100000") }
+    if element is .Decimal(scale) {
+        let width = precision ?? decimal.Decimal128.MAX_PRECISION
+        if width == 0 || width > decimal.Decimal128.MAX_PRECISION || scale > width {
+            fail .Bind("Invalid DECIMAL($width,$scale) element")
+        }
+    } else if precision.is_some() { fail .Bind("Only DECIMAL elements have a precision") }
+    if element is .List(child) && child.data.view().depth >= arrow.MAX_NESTING_DEPTH {
+        fail .Limit("LIST nesting exceeds the Arrow depth limit")
+    }
+    list_type(element.clone(), precision, length)
+}
+
+// Combination casts preserve the greater of two validated nesting depths.
+priv fn list_type(move element: Type, precision: Option<u8>, length: Option<u64>) -> ListType {
+    let depth = if element is .List(child) { 1 + child.data.view().depth } else { 1u64 }
+    let width: Option<u8> = if element is .Decimal { .Some(precision ?? decimal.Decimal128.MAX_PRECISION) } else { precision }
+    ListType { data: Box.new(ListType.Data { element: move element, precision: width, length, depth }) }
+}
+
+pub fn ListType.element(ty: ListType) -> view Type from { ty } { ty.data.view().element }
+
+pub fn ListType.precision(ty: ListType) -> Option<u8> { ty.data.view().precision }
+
+pub fn ListType.length(ty: ListType) -> Option<u64> { ty.data.view().length }
+
+priv fn list_type_name(ty: ListType) -> str {
+    let element = sql_type_name(ty.element(), ty.precision())
+    if ty.length() is .Some(n) { "${element}[$n]" } else { "${element}[]" }
+}
+
+/// An owned, typed list parameter or result. NULL containers use Value.Null.
+@derive(Show)
+pub struct ListValue {
+    priv data: Box<ListValue.Data>,
+}
+
+@derive(Show)
+priv struct ListValue.Data {
+    priv ty: ListType,
+    priv values: Vec<Value>,
+    priv bytes: u64,
+}
+
+pub fn ListValue.ty(value: ListValue) -> view ListType from { value } { value.data.view().ty }
+
+pub fn ListValue.values(value: ListValue) -> [Value] from { value } { value.data.view().values.view_of() }
+
+priv fn list_overhead(ty: ListType) -> u64 {
+    std.mem.size_of<ListValue.Data>() + ty.data.view().depth * std.mem.size_of<ListType.Data>()
+}
+
+priv fn validate_value(value: Value, ty: Type, precision: Option<u8>, name: str) fails { Error } {
+    if value is .Int(n) {
+        let _ = checked_integer(n, ty)?
+    } else if ty == .Float && value is .Real(x) {
+        // FLOAT cells are widened for execution. Never silently round a
+        // caller-supplied DOUBLE to fit a FLOAT declaration.
+        if !x.is_nan() && x.to_f32().to_f64().to_bits() != x.to_bits() {
+            fail .Invalid("Value in $name is not exactly representable as FLOAT")
+        }
+    } else if !(value is .Null) && type_of(value) != ty {
+        fail .Invalid("wrong value type for $name")
+    }
+    if value is .Decimal(d) { check_decimal_precision(d, precision ?? decimal.Decimal128.MAX_PRECISION)? }
+}
+
+/// Validate physical values without converting them. The 512 MiB batch limit
+/// includes all child slots, nested type descriptors and variable payloads.
+pub fn ListValue.new(ty: ListType, move values: Vec<Value>) -> ListValue fails { Error } {
+    let remaining = list_budget(ty, values.len())?
+    for value in values {
+        validate_value(value, ty.element(), ty.precision(), "list element")?
+        charge_element(mut remaining, value)?
+    }
+    ListValue { data: Box.new(ListValue.Data {
+        ty: ty.clone(), values: move values, bytes: MAX_MATERIALIZED_BYTES - remaining,
+    }) }
+}
+
+priv fn list_budget(ty: ListType, count: u64) -> u64 fails { Error } {
+    if ty.length() is .Some(n) && n != count { fail .Invalid("Expected $n ARRAY elements, found $count") }
+    let remaining = check_batch_size(count, 1)?
+    let overhead = list_overhead(ty)
+    if overhead > remaining { fail .Limit("List exceeds the materialization limit") }
+    remaining - overhead
+}
+
+priv fn charge_element(mut remaining: u64, value: Value) fails { Error } {
+    let bytes = payload_bytes(value)
+    if bytes > remaining { fail .Limit("List exceeds the materialization limit") }
+    remaining -= bytes
+}
+
+// Aggregates collect one element at a time. Grow the owned buffer without
+// revalidating or copying its prefix on each input row.
+priv fn push_list_element(mut list: ListValue, move value: Value, limit: u64 = MAX_MATERIALIZED_BYTES) fails { Error } {
+    let ty = list.ty()
+    if ty.length().is_some() { fail .Invalid("Cannot grow a fixed-size ARRAY") }
+    validate_value(value, ty.element(), ty.precision(), "list element")?
+    let remaining = limit.checked_sub(list.data.view().bytes) ?? fail .Limit("List exceeds the materialization limit")
+    remaining = remaining.checked_sub(std.mem.size_of<Value>()) ?? fail .Limit("List exceeds the materialization limit")
+    charge_element(mut remaining, value)?
+    let data = list.data.view_of_mut()
+    data[0].values.push(move value)
+    data[0].bytes = limit - remaining
+}
+
+// TRY_CAST substitutes NULL for a bad child; a wrong fixed length makes
+// the whole ARRAY null. Resource failures are never conversion failures.
+priv fn cast_list(value: Value, ty: ListType, tolerant: bool) -> Value fails { Error } {
+    if value is .Null { return .Null }
+    if value is .Text(text) {
+        return parse_list(text, ty, tolerant) catch {
+            Error.Invalid if tolerant => Value.Null,
+            _ => ?,
+        }
+    }
+    let .List(list) = value else {
+        if tolerant { return .Null }
+        fail .Invalid("Expected a list for ${list_type_name(ty)}")
+    }
+    if list.ty() == ty { return value.clone() }
+    let source = list.values()
+    if tolerant && ty.length() is .Some(n) && source.len() != n { return .Null }
+    let remaining = list_budget(ty, source.len())?
+    let values: Vec<Value> = Vec.with_capacity(source.len())
+    for v in source {
+        let item = if ty.element() == .Text && v is .Decimal {
+            Value.Text(v.format(list.ty().precision()))
+        } else { cast_item(v, ty, list.ty().element(), tolerant)? }
+        charge_element(mut remaining, item)?
+        values.push(move item)
+    }
+    .List(ListValue.new(ty, move values)?)
+}
+
+priv fn cast_item(value: Value, ty: ListType, source: Type, tolerant: bool) -> Value fails { Error } {
+    if ty.element() is .List(child) { return cast_list(value, child, tolerant)? }
+    cast_result(value, ty.element(), ty.precision(), source) catch {
+        Error.Invalid if tolerant => Value.Null,
+        _ => ?,
+    }
+}
+
+priv fn compare_lists(a: Value, b: Value, ty: ListType) -> Ordering fails { Error } {
+    if a is .Text { return compare_lists(cast_list(a, ty, false)?, b, ty)? }
+    if b is .Text { return compare_lists(a, cast_list(b, ty, false)?, ty)? }
+    let .List(left) = a else { fail .Invalid("Cannot compare a list with a scalar") }
+    let .List(right) = b else { fail .Invalid("Cannot compare a list with a scalar") }
+    let x = left.values()
+    let y = right.values()
+    if ty.length().is_some() && x.len() != y.len() {
+        fail .Invalid("Cannot compare arrays of different sizes")
+    }
+    for i in 0..std.num.min(x.len(), y.len()) {
+        let order = compare_as(x[i], y[i], ty.element())?
+        if order != .Equal { return order }
+    }
+    x.len().cmp(y.len())
+}
+
+// Nested strings, temporal values and binary data use the same quoting
+// rules. Plain scalar output, including SQL NULL, retains its spelling.
+priv fn append_list_item(mut out: str, item: Value, ty: ListType) {
+    let text = item.format(ty.precision(), ty.element())
+    if !(item is .Text | .Blob | .Temporal | .Interval) {
+        out.push(text)
+        return
+    }
+    let quote = text.is_empty() || std.text.eq_ignore_ascii_case(text, "null") ||
+        std.text.is_ascii_space(text.byte(0)) || std.text.is_ascii_space(text.byte(text.len() - 1))
+    for i in 0..text.len() {
+        if text.byte(i) is ',' | ':' | '=' | '{' | '}' | '[' | ']' | '(' | ')' | '\'' | '"' | '\\' {
+            quote = true
+            break
+        }
+    }
+    if !quote { out.push(text); return }
+    out.push("'")
+    let at: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) is '\'' | '\\' {
+            out.push(text[at..i])
+            out.push("\\")
+            at = i
+        }
+    }
+    out.push(text[at..text.len()])
+    out.push("'")
+}
+
+// CAST from VARCHAR reads the list display format. Quotes escape with a
+// backslash, and an unquoted NULL is distinct from the text 'NULL'.
+priv fn parse_list_item(raw: str) -> Value fails { Error } {
+    let text = raw.trim()
+    if std.text.eq_ignore_ascii_case(text, "null") { return .Null }
+    if text.is_empty() || !(text.byte(0) is '\'' | '"') { return .Text(move text) }
+    let quote = text.byte(0)
+    if text.len() < 2 || text.byte(text.len() - 1) != quote { fail .Invalid("Malformed quoted list element") }
+    let out = ""
+    let start: u64 = 1
+    let i: u64 = 1
+    while i < text.len() - 1 {
+        if text.byte(i) == quote { fail .Invalid("Unexpected quote inside list element") }
+        if text.byte(i) == '\\' {
+            out.push(text[start..i])
+            i += 1
+            if i == text.len() - 1 { fail .Invalid("Unterminated list escape") }
+            start = i
+        }
+        i += 1
+    }
+    out.push(text[start..i])
+    .Text(move out)
+}
+
+priv fn parse_list(raw: str, ty: ListType, tolerant: bool) -> Value fails { Error } {
+    let text = raw.trim()
+    if !text.starts_with("[") || !text.ends_with("]") { fail .Invalid("Expected a bracketed list") }
+    let remaining = MAX_MATERIALIZED_BYTES - list_overhead(ty)
+    let values: Vec<Value> = []
+    let first = std.text.skip_bytes(text, 1, std.text.is_ascii_space)
+    if first == text.len() - 1 { return .List(ListValue.new(ty, move values)?) }
+    let depth: u64 = 0
+    let quote: Option<u8> = .None
+    let i = first
+    while i < text.len() {
+        let byte = text.byte(i)
+        if quote is .Some(q) {
+            if byte == q { quote = .None }
+            else if byte == '\\' { i += 1 }
+        } else if byte is '\'' | '"' {
+            quote = .Some(byte)
+        } else if byte == '[' {
+            depth += 1
+            if depth >= arrow.MAX_NESTING_DEPTH { fail .Limit("List text exceeds the nesting limit") }
+        } else if byte == ']' && depth > 0 {
+            depth -= 1
+        } else if depth == 0 && byte is ',' | ']' {
+            if byte == ']' && i != text.len() - 1 { fail .Invalid("Unexpected closing bracket in list") }
+            remaining = remaining.checked_sub(std.mem.size_of<Value>()) ?? fail .Limit("Too many list elements")
+            let item = cast_item(parse_list_item(text[first..i])?, ty, .Text, tolerant)?
+            charge_element(mut remaining, item)?
+            values.push(move item)
+            first = i + 1
+        }
+        i += 1
+    }
+    if first != text.len() { fail .Invalid("Unterminated quote or bracket in list") }
+    .List(ListValue.new(ty, move values)?)
+}

@@ -1,6 +1,5 @@
 namespace bduck
 
-@derive(Copy)
 priv enum Scalar {
     Conditional,
     Extremum,
@@ -142,7 +141,7 @@ priv fn scalar_type(name: str, args: [Type], places: i64 = 0) -> Type fails { Er
             for i in start..args.len() { ty = common_type(ty, args[i]) }
             ty
         }
-        .NullIf => args[0]
+        .NullIf => args[0].clone()
         .Concat => .Text
         .Binary(result) => {
             if args[0] == .Null { return result }
@@ -171,7 +170,7 @@ priv fn scalar_type(name: str, args: [Type], places: i64 = 0) -> Type fails { Er
             if text_selection(name) {
                 if !(args[0] is .Text | .Null) { fail .Bind("$name requires a VARCHAR") }
                 // Unlike a single subscript, slice bounds cast to BIGINT.
-                if name == "array_slice" || name == "list_slice" { return args[0] }
+                if name == "array_slice" || name == "list_slice" { return args[0].clone() }
                 for i in 1..args.len() {
                     if !integer_cell(args[i]) && !(args[i] is .Null | .Text) { fail .Bind("$name requires BIGINT indices") }
                 }
@@ -179,6 +178,7 @@ priv fn scalar_type(name: str, args: [Type], places: i64 = 0) -> Type fails { Er
             }
             for arg in args {
                 if arg == .Blob && name != "octet_length" { fail .Bind("$name does not accept BLOB") }
+                if arg is .List { fail .Bind("$name requires a VARCHAR") }
             }
             if name == "chr" && args[0] is .UInteger | .UBigInt | .UHugeInt {
                 fail .Bind("chr requires an INTEGER code point")
@@ -216,7 +216,7 @@ priv fn scalar_type(name: str, args: [Type], places: i64 = 0) -> Type fails { Er
                 fail .Bind("$name requires integer precision")
             }
             if args[0] is .Decimal(scale) {
-                if name == "abs" { return args[0] }
+                if name == "abs" { return args[0].clone() }
                 return .Decimal(std.num.clamp(places, 0, scale.to_i64()).to_u8())
             }
             if args[0] == .Float { return .Float }
@@ -227,7 +227,7 @@ priv fn scalar_type(name: str, args: [Type], places: i64 = 0) -> Type fails { Er
                 if args[0] == .UBigInt { return .HugeInt }
                 return .Int
             }
-            args[0]
+            args[0].clone()
         }
     }
 }
@@ -245,7 +245,7 @@ priv fn scalar_call_type(nodes: [Expr], expr: Expr, args: [Type], input: Batch, 
         // A string literal can bind to DOUBLE. A VARCHAR column needs a cast.
         let types: Vec<Type> = []
         for i in 0..args.len() {
-            types.push(if args[i] == .Text && nodes[expr.args[i]].kind == .Literal { .Real } else { args[i] })
+            types.push(if args[i] == .Text && nodes[expr.args[i]].kind == .Literal { .Real } else { args[i].clone() })
         }
         return scalar_type(expr.name, types)?
     }
@@ -281,37 +281,37 @@ priv fn scalar_call_type(nodes: [Expr], expr: Expr, args: [Type], input: Batch, 
     }
     if expr.name == "nextafter" && args.len() == 2 {
         if args[0] == .Text && nodes[expr.args[0]].kind == .Literal {
-            return scalar_type(expr.name, [.Null, args[1]])?
+            return scalar_type(expr.name, [.Null, args[1].clone()])?
         }
         if args[1] == .Text && nodes[expr.args[1]].kind == .Literal {
-            return scalar_type(expr.name, [args[0], .Null])?
+            return scalar_type(expr.name, [args[0].clone(), .Null])?
         }
     }
     // Only a single text literal can take its integer type from the other argument.
     if args.len() == 2 && (args[0] == .Text || args[1] == .Text) &&
         scalar_signature(expr.name, args.len())? is .Gcd | .Lcm {
         if args[0] == .Text && nodes[expr.args[0]].kind == .Literal {
-            return scalar_type(expr.name, [.Int, args[1]])?
+            return scalar_type(expr.name, [.Int, args[1].clone()])?
         }
         if args[1] == .Text && nodes[expr.args[1]].kind == .Literal {
-            return scalar_type(expr.name, [args[0], .Int])?
+            return scalar_type(expr.name, [args[0].clone(), .Int])?
         }
     }
     if args.len() == 2 && (expr.name == "round" || expr.name == "round_even" || expr.name == "roundbankers") {
         let kind = nodes[expr.args[1]].kind
         if args[1] is .Int && kind is .Column | .Cast { fail .Bind("${expr.name} requires INTEGER precision") }
-        let precision = if args[1] is .Text && kind == .Literal { Type.Integer } else { args[1] }
+        let precision = if args[1] is .Text && kind == .Literal { Type.Integer } else { args[1].clone() }
         if args[0] is .Decimal {
             let .Some(n) = round_places(nodes, expr.args[1], input, params)? else {
                 if args[1] is .Null { return .Null }
                 fail .Bind("DECIMAL rounding precision cannot be NULL")
             }
-            return scalar_type(expr.name, [args[0], precision], n)?
+            return scalar_type(expr.name, [args[0].clone(), precision], n)?
         }
         if args[1] == .Int && kind != .Param && !adopts_width(nodes, expr.args[1], .Integer) {
             fail .Bind("${expr.name} requires INTEGER precision")
         }
-        return scalar_type(expr.name, [args[0], precision])?
+        return scalar_type(expr.name, [args[0].clone(), precision])?
     }
     if args.len() == 2 && (expr.name == "date_part" || expr.name == "datepart") {
         check_calendar_arguments(expr.name, args)?

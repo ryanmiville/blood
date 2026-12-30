@@ -55,6 +55,34 @@ COPY (SELECT * FROM orders ORDER BY id) TO 'orders.arrow' (FORMAT ARROW);
 * [Delta Lake](scan/delta.md) and [Iceberg](scan/iceberg.md) scans read supported local Parquet snapshots, including partitioned tables. Delta reads typed partition values from the transaction log and accepts a pinned version. Iceberg applies supported position deletes, accepts one partition spec and requires all data columns in the Parquet files. Both scan every live data file. Keep directories stable during a scan.
 * [bduck.remote](remote/README.md) uses a caller-provided HTTP client for ranged reads from a trusted URL. It supports presigned URLs. SQL itself has no network provider.
 
+## Lists and fixed arrays
+
+Use `INTEGER[]` for a list and `INTEGER[3]` for an array of exactly three elements. Elements can themselves be lists or arrays. A NULL list, an empty list and a one-element list containing NULL are distinct.
+
+```sql
+CREATE TABLE samples(id INTEGER, prices DECIMAL(9,2)[], point INTEGER[2]);
+INSERT INTO samples VALUES
+    (1, [1.25, NULL, 3.50], array_value(4, 5)),
+    (2, [], array_value(6, 7)),
+    (3, NULL, array_value(8, 9));
+SELECT id, prices[-1], list_count(prices), point[1]
+FROM samples ORDER BY id;
+```
+
+Positive indexes start at one. Negative indexes count from the end. An index of zero or a missing element returns NULL. Slice endpoints are inclusive. Use `prices[1:2]` for the first two elements and `prices[::-1]` to reverse the list. `array_length` includes NULL elements and `list_count` counts only non-NULL elements.
+
+Use `list(price ORDER BY id)` or `array_agg(price ORDER BY id)` to collect values in order, including NULLs. The aggregate returns NULL for an empty group. `UNNEST` expands a single level. In the select list, shorter inputs are padded with NULLs and an empty or NULL input alone emits no rows. In the `FROM` clause, pass a single independent list expression. Recursive and lateral expansion are unsupported.
+
+For a typed Blood parameter, declare the element type once and pass owned values to `ListValue.new`. The constructor checks the element type, decimal precision and fixed length. Use `Value.Null` for a missing container.
+
+```blood
+let pair = bduck.ListType.new(.Integer, .None, .Some(2))?
+let point = bduck.ListValue.new(pair, [.Int(4), .Int(5)])?
+let result = db.query_params("SELECT ?[2]", [.List(move point)])?
+```
+
+Native tables retain list types and dimensions through checkpoint and reopen. Arrow exports use List and FixedSizeList. Imports also accept LargeList. Nested tables decode Arrow buffers during validation and read. Flat tables keep their existing layout. Native list defaults use a checked, single-cell Arrow stream capped at 64 MiB. Older readers reject tables with nested fields. Nested columns cannot be exported to Parquet or DuckDB checkpoints.
+
 ## Opening databases
 
 For a writable database use `Database.open("sales.bduck")`. A path ending in `.duckdb` opens an existing upstream file read-only. All other paths open or create a **BDUCK v2** database. Each handle sees a stable snapshot. `BEGIN`, `COMMIT` and `ROLLBACK` group changes within a writable handle. Earlier autocommits survive an error in a script.

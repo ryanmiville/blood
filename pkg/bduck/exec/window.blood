@@ -409,9 +409,12 @@ priv fn frame_aggregate(
     agg: Aggregate, parts: FrameParts, rows: [WindowRow], nodes: [Expr], input: Batch, params: [Value], order: [u64],
 ) -> Value fails { Error } {
     let state = Accumulator {}
+    let remaining = MAX_MATERIALIZED_BYTES
     if order.is_empty() {
         for part in [parts.before, parts.current, parts.after] {
-            for j in part.start..part.end { accumulate(mut state, agg, nodes, input, rows[j].source, params)? }
+            for j in part.start..part.end {
+                accumulate_group(mut state, agg, nodes, input, rows[j].source, params, mut remaining)?
+            }
         }
     } else {
         // The window order determines membership. Visit the union of the
@@ -420,10 +423,11 @@ priv fn frame_aggregate(
             if (j >= parts.before.start && j < parts.before.end) ||
                 (j >= parts.current.start && j < parts.current.end) ||
                 (j >= parts.after.start && j < parts.after.end) {
-                accumulate(mut state, agg, nodes, input, rows[j].source, params)?
+                accumulate_group(mut state, agg, nodes, input, rows[j].source, params, mut remaining)?
             }
         }
     }
+    if agg.kind == .List { return move state.value }
     finish_aggregate(state, agg)?
 }
 
@@ -432,8 +436,10 @@ priv fn frame_aggregate(
 priv fn window_partition(
     expr: Expr, spec: Window, aggregate: Option<Aggregate>, rows: [WindowRow],
     nodes: [Expr], input: Batch, params: [Value], mut output: Column,
+    mut remaining: u64,
 ) fails { Error } {
     let state = Accumulator {}
+    let working = MAX_MATERIALIZED_BYTES
     let previous: Option<FrameSpan> = .None
     let value: Value = .Null
     let exclusion: Exclusion = if spec.frame is .Some(frame) { frame.exclusion ?? .NoOthers } else { .NoOthers }
@@ -487,14 +493,26 @@ priv fn window_partition(
                         let next = span.start
                         if previous is .Some(old) {
                             if old.start == span.start && old.end <= span.end { next = old.end }
-                            else { state = Accumulator {} }
+                            else { state = Accumulator {}; working = MAX_MATERIALIZED_BYTES }
                         }
-                        for j in next..span.end { accumulate(mut state, agg, nodes, input, rows[j].source, params)? }
-                        value = finish_aggregate(state, agg)?
+                        for j in next..span.end {
+                            accumulate_group(mut state, agg, nodes, input, rows[j].source, params, mut working)?
+                        }
+                        if agg.kind != .List { value = finish_aggregate(state, agg)? }
                     }
                     previous = .Some(span)
                 }
-                output.values[rows[i].source] = value.clone()
+                // Growing list prefixes already hold the complete result.
+                // Charge every owned snapshot before copying its elements.
+                let current: view Value = if agg.kind == .List && exclusion == .NoOthers && order.is_empty() {
+                    state.value
+                } else { value }
+                let bytes = payload_bytes(current)
+                if spec.frame.is_none() && i == start && bytes > remaining / (end - start) {
+                    fail .Limit("Window values exceed the materialization limit")
+                }
+                remaining = remaining.checked_sub(bytes) ?? fail .Limit("Window values exceed the materialization limit")
+                output.values[rows[i].source] = current.to_owned()
             } else {
                 let result = window_value(expr, spec, exclusion, peers, i, rows, nodes, input, params, mut arguments)?
                 output.values[rows[i].source] = if output.ty is .Decimal(scale) && output.precision is .Some(width) {
@@ -516,27 +534,17 @@ priv fn window_column(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> 
     let precision: Option<u8> = if aggregate is .Some(agg) { agg.precision }
         else if ty is .Decimal { expr_precision(nodes, expr.args[0], input, params)? }
         else { .None }
+    let remaining = check_batch_size(input.rows, 1)?
     let output = Column { name: "", ty, precision, values: Vec.filled(input.rows, Value.Null) }
     let rows = window_rows(spec, nodes, input, params)?
     let start: u64 = 0
     while start < rows.len() {
         let end = start + 1
         while end < rows.len() && rows[end].partition == rows[start].partition { end += 1 }
-        window_partition(expr, spec, aggregate, rows[start..end], nodes, input, params, mut output)?
+        window_partition(expr, spec, aggregate, rows[start..end], nodes, input, params, mut output, mut remaining)?
         start = end
     }
     output
-}
-
-/// Collect only expressions reachable from this projection. The arena also holds
-/// expressions from other SELECTs, whose column bindings belong to their own inputs.
-priv fn collect_windows(nodes: [Expr], id: u64, mut ids: Vec<u64>) {
-    if nodes[id].window is .Some {
-        if !ids.contains(id) { ids.push(id) }
-        return
-    }
-    if nodes[id].kind == .Column { return }
-    for arg in nodes[id].args { collect_windows(nodes, arg, mut ids) }
 }
 
 priv fn query_has_window(nodes: [Expr], q: Query) -> bool {
@@ -556,8 +564,8 @@ priv fn windows(
     mut nodes: Vec<Expr>, items: [Item], mut input: Batch, params: [Value], predicate: Option<u64> = .None,
 ) fails { Error } {
     let ids: Vec<u64> = []
-    for item in items { collect_windows(nodes, item.id, mut ids) }
-    if predicate is .Some(id) { collect_windows(nodes, id, mut ids) }
+    for item in items { collect_projection_calls(nodes, item.id, .Window, mut ids) }
+    if predicate is .Some(id) { collect_projection_calls(nodes, id, .Window, mut ids) }
     for id in ids {
         bind_expr(mut nodes, id, input)?
         let index = input.columns.len()

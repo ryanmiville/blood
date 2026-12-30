@@ -106,9 +106,25 @@ provide { sql.duckdb.Memory } {
 
 The adapter uses a binary `sql.Val.Ext` cell with 16 little-endian bytes. Months and days occupy four bytes each, followed by eight bytes for microseconds. Cast to `VARCHAR` in SQL to read formatted text as `str`.
 
+## Lists and arrays
+
+Use `sql.duckdb.List` for both variable-length SQL lists and fixed-length arrays. The wrapped `bduck.ListValue` retains the element type and any decimal precision. Its `ty().length()` returns `.None` for a list and `.Some(n)` for an array of length `n`. Use `Option<sql.duckdb.List>` for a nullable column. A null element inside a list is a `bduck.Value.Null`.
+
+```blood
+provide { sql.duckdb.Memory } {
+    let ty = bduck.ListType.new(.Integer, .None, .Some(3))?
+    let points = sql.duckdb.List { value: bduck.ListValue.new(ty, [.Int(4), .Null, .Int(9)])? }
+    let result = sql"SELECT $points".scalar<sql.duckdb.List>()?
+    assert result.value.ty().length() == .Some(3)
+    assert result.value.values()[1] is .Null
+}
+```
+
+Each non-null cell uses a binary `sql.Val.Ext` containing one native Arrow IPC stream with a single row and column. The adapter checks the dialect, tag, shape and canonical encoding. Cells above 64 MiB exceed the encoding limit. Invalid extensions return `sql.Error.Usage` on binding or `sql.Error.Decode` on decoding.
+
 ## Statements and transactions
 
-- Bind `NULL`, boolean, integer, `sql.duckdb.HugeInt`, the unsigned wrappers above, `sql.duckdb.Decimal`, `sql.duckdb.Temporal`, `sql.duckdb.Interval`, double, UTF-8 text and binary values through `sql"…"`, `?`, `?1` or `$1`. Unrecognized extension values fail with `sql.Error.Usage`. Reusable `sql.Stmt` handles bind fresh values on each call. The engine parses each execution and keeps no plan cache.
+- Bind `NULL`, boolean, integer, `sql.duckdb.HugeInt`, the unsigned wrappers above, `sql.duckdb.Decimal`, `sql.duckdb.Temporal`, `sql.duckdb.Interval`, `sql.duckdb.List`, double, UTF-8 text and binary values through `sql"…"`, `?`, `?1` or `$1`. Unrecognized extension values fail with `sql.Error.Usage`. Reusable `sql.Stmt` handles bind fresh values on each call. The engine parses each execution and keeps no plan cache.
 - Use `Vec<u8>` for a `BLOB` parameter or result. The adapter stores raw bytes in `sql.Val.Bytes`. An empty vector stays distinct from SQL NULL, which decodes to `.None` in `Option<Vec<u8>>`.
 - Signed integer results through `BIGINT` decode into `i8`, `i16`, `i32` and `i64` with range checks. Plain integer parameters bind as `BIGINT`. Use `?::INTEGER` to enforce a signed 32-bit parameter or supply a day offset.
 - `FLOAT` results decode into `f32` or an exactly widened `f64`. Floating-point parameters bind as `DOUBLE`. Use `?::FLOAT` for 32-bit arithmetic.

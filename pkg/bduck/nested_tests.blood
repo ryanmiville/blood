@@ -1,0 +1,121 @@
+namespace bduck
+
+test "LIST and ARRAY descriptors validate precision, shape and nesting before allocation" {
+    assert (try ListType.new(.Int, .Some(8))) is .Err(.Bind)
+    assert (try ListType.new(.Decimal(5), .Some(4))) is .Err(.Bind)
+    assert (try ListType.new(.Decimal(1), .Some(39))) is .Err(.Bind)
+    assert ListType.new(.Decimal(1))?.precision() == .Some(38)
+    assert (try ListType.new(.Int, .None, .Some(0))) is .Err(.Bind)
+    assert (try ListType.new(.Int, .None, .Some(100_001))) is .Err(.Bind)
+    let pair = ListType.new(.TinyInt, .None, .Some(2))?
+    assert (try ListValue.new(pair, [.Int(1)])) is .Err(.Invalid)
+    assert (try ListValue.new(pair, [.Int(1), .Int(128)])) is .Err(.Invalid)
+    assert (try ListValue.new(pair, [.Int(1), .Text("2")])) is .Err(.Invalid)
+    assert (try ListValue.new(ListType.new(.Float)?, [.Real(0.1)])) is .Err(.Invalid)
+    let ty = ListType.new(.Text)?
+    assert (try list_budget(ty, std.u64.MAX)) is .Err(.Limit)
+    let list = ListValue.new(ty, [.Text("λ"), .Null])?
+    let bytes = list_overhead(ty) + 2 * std.mem.size_of<Value>() + 2
+    assert payload_bytes(.List(list.clone())) == bytes
+    assert (try push_list_element(mut list, .Text("x"), bytes + std.mem.size_of<Value>())) is .Err(.Limit)
+    assert list.values().len() == 2
+    for _ in 1..arrow.MAX_NESTING_DEPTH { ty = ListType.new(.List(move ty))? }
+    assert (try ListType.new(.List(move ty))) is .Err(.Limit)
+}
+
+test "typed nested parameters preserve empty lists, null containers and null elements" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let pair = ListType.new(.Integer, .None, .Some(2))?
+        let ty = ListType.new(.List(pair.clone()))?
+        let value = ListValue.new(ty, [.List(ListValue.new(pair, [.Null, .Int(2)])?), .Null])?
+        let rows = db.query_params("SELECT ? AS t, ? AS e, ?::INTEGER[2][] AS n", [
+            .List(move value), .List(ListValue.new(ty, [])?), .Null,
+        ])?
+        for column in rows.columns { assert column.ty is .List(descriptor) && descriptor == ty }
+        let .List(outer) = rows.columns[0].values[0] else { assert false }
+        assert outer.ty() == ty && outer.values()[1] is .Null
+        let .List(inner) = outer.values()[0] else { assert false }
+        assert inner.ty() == pair && inner.values()[0] is .Null && inner.values()[1] is .Int(2)
+        assert rows.columns[1].values[0] is .List(empty) && empty.values().is_empty()
+        assert rows.columns[2].values[0] is .Null
+    }
+}
+
+test "list constructors and casts keep nested decimal precision and localize conversion failures" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let rows = db.query("""
+            SELECT typeof([]), typeof([NULL]), typeof([[1],[2.1]]), typeof(array_value(1,2)),
+                   ['1', '2']::TINYINT[], TRY_CAST(['1','bad'] AS INT[2]),
+                   TRY_CAST([1] AS INT[2]), TRY_CAST('[' AS INT[]),
+                   TRY_CAST('[[1,2],[3],[4,bad]]' AS INT[2][]),
+                   CAST(CAST(['NULL', NULL, 'λ', 'a,b', '', 'a''b'] AS VARCHAR) AS VARCHAR[])
+        """)?
+        let expected = [
+            "\"NULL\"[]", "\"NULL\"[]", "DECIMAL(11,1)[][]", "INTEGER[2]",
+            "[1, 2]", "[1, NULL]", "NULL", "NULL", "[[1, 2], NULL, [4, NULL]]",
+            "['NULL', NULL, λ, 'a,b', '', 'a\\'b']",
+        ]
+        for i in 0..expected.len() { assert rows.columns[i].values[0].format() == expected[i] }
+        for bad in ["[1]::INT[2]", "[128]::TINYINT[]", "'[1,2'::INT[]", "['x']::INTEGER[]"] {
+            assert (try db.query("SELECT $bad")) is .Err(.Invalid)
+        }
+        for bad in ["[1,[2]]", "array_value()", "[['x'],[1]]", "['2'] || [1]", "list_contains(['1'],1)", "[1][1.5]",
+                    "['11'] > [2]", "[TRUE,1.1]", "concat([1],1)"] {
+            assert (try db.query("SELECT $bad")) is .Err(.Bind)
+        }
+    }
+}
+
+test "typed list children and flexible string literals use distinct combination casts" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let rows = db.query("""
+            SELECT [[1], '[2]'], ['TRUE',FALSE], [TRUE,1], [2] = ['02'],
+                   [0.11::DECIMAL(2,2)]::VARCHAR[], coalesce(NULL::INTEGER[], '[1,2]'),
+                   concat(NULL, array_value(1,2), [3.5])
+        """)?
+        let expected = ["[[1], [2]]", "[true, false]", "[1, 1]", "false", "[.11]", "[1, 2]", "[1.0, 2.0, 3.5]"]
+        for i in 0..expected.len() { assert rows.columns[i].values[0].format() == expected[i] }
+    }
+}
+
+test "list functions distinguish null operands, null children and out of range indexes" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let rows = db.query("""
+            SELECT [1,2][-1], array_value(1,2)[0], [1,2][3], [1,2,3,4,5][::-2], [1,2,3][-9:-1],
+                   list_contains([NULL,1],NULL), list_position([NULL],NULL), list_count([NULL,1]),
+                   array_length([NULL,1]), [1] || NULL::INT[], [1] + NULL, NULL::INT[] + NULL::INT[],
+                   list_concat([1],NULL,[2.1]), list_append([1],NULL), list_prepend(NULL,[2])
+        """)?
+        let expected = [
+            "2", "NULL", "NULL", "[5, 3, 1]", "[1, 2, 3]", "NULL", "1", "1", "2",
+            "NULL", "[1]", "[]", "[1.0, 2.1]", "[1, NULL]", "[NULL, 2]",
+        ]
+        for i in 0..expected.len() { assert rows.columns[i].values[0].format() == expected[i] }
+        assert (try db.query("SELECT [1,2][1:2:0]")) is .Err(.Invalid)
+    }
+}
+
+test "nested NULLs compare equal within list keys and sort after non-null elements" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let sql = """
+            SELECT k, count(*) FROM (VALUES ([[1]]), ([[NULL]]), (NULL), ([]), ([[1],[2]]),
+                ([[NULL]]), ([[]]), ([[1,2]]), (NULL)) t(k) GROUP BY k ORDER BY k
+        """
+        let rows = db.query(sql)?
+        let keys = ["[]", "[[]]", "[[1]]", "[[1], [2]]", "[[1, 2]]", "[[NULL]]", "NULL"]
+        assert rows.rows == keys.len()
+        for i in 0..keys.len() { assert rows.columns[0].values[i].format() == keys[i] }
+        assert rows.columns[1].values[5] is .Int(2) && rows.columns[1].values[6] is .Int(2)
+        compare_group_paths(sql, 1)?
+        let joined = db.query("""
+            SELECT count(*) FROM (VALUES ([1,NULL]), ([NULL,2]), (NULL)) a(k)
+            JOIN (VALUES ([1,NULL]), ([2]), (NULL)) b(k) ON a.k=b.k
+        """)?
+        assert joined.columns[0].values[0] is .Int(1)
+    }
+}

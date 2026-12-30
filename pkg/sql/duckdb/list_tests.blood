@@ -1,0 +1,84 @@
+namespace sql.duckdb
+
+@derive(sql.Row)
+priv struct ListRow {
+    priv items: List,
+    priv coordinates: List,
+    priv missing: Option<List>,
+}
+
+test "list and array parameters preserve typed empty values, null elements and lengths" {
+    provide { Memory } {
+        let ty = bduck.ListType.new(.Integer, .None, .Some(3))?
+        let points = List { value: bduck.ListValue.new(ty, [.Int(4), .Null, .Int(9)])? }
+        let result = sql"SELECT $points".scalar<List>()?
+        assert result.value.ty().length() == .Some(3)
+        assert result.value.ty().element() == bduck.Type.Integer
+        assert result.value.values()[0] is .Int(4)
+        assert result.value.values()[1] is .Null
+        assert result.value.values()[2] is .Int(9)
+        assert sql"SELECT typeof($points)".scalar<str>()? == "INTEGER[3]"
+        let empty = List { value: bduck.ListValue.new(bduck.ListType.new(.Text)?, [])? }
+        let stmt = sql.frag("SELECT ?").prepare()?
+        let cell = sql.ToVal.to_val(empty)?
+        let list = stmt.scalar<List>([cell])?
+        assert list.value.ty().element() == bduck.Type.Text
+        assert list.value.ty().length().is_none()
+        assert list.value.values().is_empty()
+        assert stmt.scalar_opt<List>([sql.null()])?.is_none()
+        assert (try stmt.scalar<str>([sql.ToVal.to_val(points)?])) is .Err(.Decode)
+    }
+}
+
+test "nested list rows retain decimal precision and nullable arrays across reopen" {
+    provide { std.sys.MemFs } {
+        let path = "/lists.bduck"
+        let inner = bduck.ListType.new(.Decimal(2), .Some(6), .Some(2))?
+        let outer = bduck.ListType.new(.List(inner.clone()))?
+        let amount = decimal.Decimal128.parse_exact("-12.30")?
+        let pair = bduck.ListValue.new(inner, [.Decimal(amount), .Null])?
+        let items = List { value: bduck.ListValue.new(outer, [.List(move pair), .Null])? }
+        let coordinates = List { value: bduck.ListValue.new(bduck.ListType.new(.Integer, .None, .Some(2))?, [.Int(-4), .Int(5)])? }
+        let missing: Option<List> = .None
+        provide { Open(path) } {
+            sql.exec_script("CREATE TABLE t(items DECIMAL(6,2)[2][], coordinates INT[2], missing INT[])")?
+            assert sql"INSERT INTO t VALUES ($items, $coordinates, $missing)".exec()? == 1
+        }
+        provide { Open(path) } {
+            let row = sql"SELECT missing, coordinates, items FROM t".query_one<ListRow>()?
+            assert row.missing.is_none()
+            assert row.coordinates.value.ty().length() == .Some(2)
+            assert row.coordinates.value.values()[0] is .Int(-4)
+            assert row.items.value.values()[1] is .Null
+            let .List(child) = row.items.value.values()[0] else { assert false; return }
+            assert child.ty().length() == .Some(2)
+            assert child.ty().precision() == .Some(6)
+            assert child.values()[0] is .Decimal(d) && d.exact_eq(amount)
+            assert child.values()[1] is .Null
+        }
+    }
+}
+
+test "list extension checks reject foreign tags, raw blobs, truncated streams and trailing data" {
+    let ty = bduck.ListType.new(.Blob)?
+    let value = bduck.ListValue.new(ty, [.Blob([0, 128, 255]), .Null])?
+    let cell = sql.ToVal.to_val(List { value: value.clone() })?
+    let .Some((dialect, tag, binary, bytes)) = cell.as_ext() else { assert false; return }
+    assert dialect == .Duckdb && tag == LIST && binary
+    assert into_val(.List(move value))? == cell
+    let decoded = sql.FromVal.from_val<List>(cell)?
+    assert decoded.value.values()[0] is .Blob(b) && b == [0u8, 128, 255]
+    let extra = bytes.to_vec()
+    extra.push(0)
+    for bad in [
+        sql.ext(.Postgres, LIST, true, bytes.to_vec()),
+        sql.ext(.Duckdb, LIST, false, bytes.to_vec()),
+        sql.ext(.Duckdb, LIST, true, []),
+        sql.ext(.Duckdb, LIST, true, bytes[0..bytes.len() - 8].to_vec()),
+        sql.ext(.Duckdb, LIST, true, move extra),
+        sql.bytes(bytes),
+    ] {
+        assert (try sql.FromVal.from_val<List>(bad)) is .Err(.Decode)
+        if bad is .Ext { assert (try bind(bad)) is .Err(.Usage) }
+    }
+}

@@ -71,10 +71,12 @@ priv fn inspect_tables(bytes: [u8], journal: Journal, previous: Map<str, Table>)
         } else {
             let (layout, used) = inspect_arrow(bytes[at..at + len])?
             charge_catalog(mut remaining, used)?
-            let (ids, size) = read_ids(layout.schema(), layout.num_rows(), remaining)?
-            charge_catalog(mut remaining, size)?
             let before = remaining
-            let constraints = read_constraints(layout.schema(), mut remaining)?
+            let (ids, constraints) = with_stored_schema<(RowIds, Vec<Constraint>)>(layout) { schema =>
+                let (ids, size) = read_ids(schema, stored_rows(layout), remaining)?
+                charge_catalog(mut remaining, size)?
+                (move ids, read_constraints(schema, mut remaining)?)
+            }?
             if constrained != !constraints.is_empty() { fail .Invalid("Constraint metadata mismatch for '$name'") }
             if constrained {
                 check_constraints(load_stored(bytes[at..at + len], layout, [])?, constraints) catch {
@@ -85,7 +87,7 @@ priv fn inspect_tables(bytes: [u8], journal: Journal, previous: Map<str, Table>)
             }
             tables.insert(name.clone(), Table {
                 data: .Stored { at, len, layout: move layout }, ids: move ids, constraints: move constraints,
-                used: used + size + (before - remaining),
+                used: used + (before - remaining),
             })
         }
     }

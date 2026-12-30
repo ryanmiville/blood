@@ -1,7 +1,7 @@
 namespace bduck
 
 // The expression is bound with no input, no parameters and no query scope.
-// Persist a canonical scalar only. Reopening a catalog never executes SQL.
+// Persist a converted value only. Reopening a catalog never executes SQL.
 priv fn bind_default(p: Parser, id: u64, ty: Type, precision: Option<u8>) -> Option<str> fails { Error } {
     if p.params != 0 || references_column(p.nodes, id) || aggregate_call(p.nodes, id) || has_window(p.nodes, id) {
         fail .Bind("DEFAULT requires a constant scalar expression")
@@ -10,11 +10,25 @@ priv fn bind_default(p: Parser, id: u64, ty: Type, precision: Option<u8>) -> Opt
     let source = infer(p.nodes, id, unit, [])?
     let value = cast_result(eval(p.nodes, id, unit, 0, [])?, ty, precision, source)?
     if value is .Null { return .None }
+    // Preserve nested types and exact cell contents independently of
+    // display formatting with the same one-cell IPC used for parameters.
+    if value is .List(list) { return .Some(std.enc.base64_str(list.to_ipc()?, .Standard)) }
     .Some(value.format(.None, ty))
 }
 
 priv fn default_value(column: Column, literal: Option<str>) -> Value fails { Error } {
     let .Some(text) = literal else { return .Null }
+    if column.ty is .List(expected) {
+        if text.len() > std.enc.base64_encoded_len(arrow.DEFAULT_MAX_MESSAGE_BYTES, .Standard) {
+            fail .Limit("List DEFAULT exceeds the IPC cell limit")
+        }
+        let bytes = std.enc.base64_decode_vec(text, .Standard) catch {
+            std.Malformed => fail .Invalid("Invalid DEFAULT for '${column.name}'"),
+        }
+        let list = ListValue.from_ipc(bytes)?
+        if list.ty() != expected { fail .Invalid("List DEFAULT type does not match '${column.name}'") }
+        return .List(move list)
+    }
     if column.ty == .Text { return .Text(text.clone()) }
     let value = cast_result(.Text(text.clone()), column.ty, column.precision)?
     if value.format(.None, column.ty) != text { fail .Invalid("Invalid DEFAULT for '${column.name}'") }
@@ -22,11 +36,13 @@ priv fn default_value(column: Column, literal: Option<str>) -> Value fails { Err
 }
 
 priv fn column_defaults(table: Batch, constraints: [Constraint]) -> Vec<Value> fails { Error } {
+    let remaining = check_batch_size(1, table.columns.len())?
     let values = Vec.filled<Value>(table.columns.len(), .Null)
     for rule in constraints {
         if rule.kind is .Default(literal) {
             let slot = rule.slots[0]
             values[slot] = default_value(table.columns[slot], literal)?
+            charge_default(mut remaining, values[slot], 1)?
         }
     }
     values

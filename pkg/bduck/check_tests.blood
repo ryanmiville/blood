@@ -1,5 +1,25 @@
 namespace bduck
 
+test "CHECK binds LIST and ARRAY subscripts to row columns across renames" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE ranges(
+                id INT, limits INTEGER[2] CHECK (limits[1] < limits[2]),
+                tags INTEGER[] CHECK (tags[1:2] <> [9,9])
+            );
+            INSERT INTO ranges VALUES (1,[1,2],[1,2]),(2,NULL,NULL),(3,[0,1],[]);
+            ALTER TABLE ranges RENAME COLUMN limits TO bounds
+            """)?
+        assert (try db.query("UPDATE ranges SET bounds=[2,1] WHERE id=1")) is .Err(.CheckViolation)
+        assert (try db.query("INSERT INTO ranges VALUES (4,[1,2],[9,9,1])")) is .Err(.CheckViolation)
+        let out = db.query("SELECT bounds[-1],tags[1] FROM ranges ORDER BY id")?
+        assert out.rows == 3 && out.columns[0].values[0] is .Int(2)
+        assert out.columns[0].values[1] is .Null && out.columns[1].values[2] is .Null
+        assert (try db.query("CREATE TABLE bad(xs INT[] CHECK (xs[?] > 0))")) is .Err(.Bind)
+    }
+}
+
 test "CHECK binds physical columns after defaults, preserves unknown truth and rejects false" {
     provide { std.sys.MemFs } {
         let db = Database.memory()

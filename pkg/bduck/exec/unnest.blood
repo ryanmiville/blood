@@ -1,0 +1,113 @@
+namespace bduck
+
+priv fn has_unnest(nodes: [Expr], items: [Item]) -> bool {
+    for item in items {
+        if has_projection_call(nodes, item.id, .Unnest) { return true }
+    }
+    false
+}
+
+priv fn unnest_column(nodes: [Expr], arg: u64, input: Batch, params: [Value], move name: str) -> Column fails { Error } {
+    if has_projection_call(nodes, arg, .Unnest) { fail .Unsupported("Nested UNNEST calls") }
+    let ty = infer(nodes, arg, input, params)?
+    if ty is .Null { return Column { name: move name, ty: .Null } }
+    let .List(list) = ty else { fail .Bind("UNNEST requires a LIST or ARRAY") }
+    Column { name: move name, ty: list.element().to_owned(), precision: list.precision() }
+}
+
+priv fn unnest_values(move value: Value) -> Vec<Value> fails { Error } {
+    match move value {
+        .Null => [],
+        .List(list) => {
+            let data = list.data.take()
+            move data.values
+        },
+        _ => fail .Invalid("Expected a LIST or ARRAY in UNNEST"),
+    }
+}
+
+priv fn unnest_table(nodes: [Expr], source: Source, params: [Value]) -> Batch fails { Error } {
+    if source.args.len() != 1 { fail .Bind("UNNEST requires one LIST or ARRAY argument") }
+    let arg = source.args[0]
+    if references_column(nodes, arg) { fail .Unsupported("Lateral UNNEST table input") }
+    let unit = Batch { rows: 1 }
+    let alias = !source.alias.is_empty() && source.columns.is_empty()
+        && !std.text.eq_ignore_ascii_case(source.alias, "unnest")
+    let name = if alias { source.alias.clone() } else { "unnest" }
+    let column = unnest_column(nodes, arg, unit, params, move name)?
+    if column.ty == .Null && infer(nodes, arg, unit, params)? == .Null {
+        fail .Bind("UNNEST in FROM requires a typed LIST or ARRAY")
+    }
+    column.values = unnest_values(eval(nodes, arg, unit, 0, params)?)?
+    let result = Batch { rows: column.values.len(), columns: [move column] }
+    // With a table alias alone DuckDB exposes that name in stars but
+    // keeps the original column spelling available to explicit references.
+    if alias {
+        if validate_batch(result)? > MAX_MATERIALIZED_BYTES / 2 { fail .Limit("UNNEST aliases exceed the materialization limit") }
+        let original = result.columns[0].clone()
+        original.name = "unnest"
+        original.hidden = true
+        result.columns.push(move original)
+    }
+    result
+}
+
+// Windows and QUALIFY see one row per input. UNNEST then expands the
+// surviving rows, before evaluating the surrounding scalar expressions.
+// Keep a single source row in the context, so a large input list is not
+// copied into every one of its own elements.
+priv fn project_select(mut nodes: Vec<Expr>, items: [Item], move input: Batch, params: [Value])
+    -> Batch fails { Error } {
+    let calls: Vec<u64> = []
+    for item in items { collect_projection_calls(nodes, item.id, .Unnest, mut calls) }
+    if calls.is_empty() { return project(nodes, items, input, params)? }
+    let context = empty_like(input)
+    let args: Vec<u64> = []
+    for id in calls {
+        let expr: view Expr = nodes[id]
+        if expr.distinct || expr.filtered || !expr.argument_order.is_empty() || expr.ignore_nulls || expr.args.len() != 1 {
+            fail .Bind("UNNEST requires one LIST or ARRAY argument")
+        }
+        let arg = expr.args[0]
+        args.push(arg)
+        context.columns.push(unnest_column(nodes, arg, input, params, expr.name.clone())?)
+    }
+    let width = input.columns.len()
+    for i in 0..calls.len() {
+        nodes[calls[i]] = Expr { kind: .Column, args: [width + i] }
+    }
+    let result = project(nodes, items, context, params)?
+    context.rows = 1
+    for column in mut context.columns { column.values.push(.Null) }
+    let payload: u64 = 0
+    for row in 0..input.rows {
+        let lists: Vec<Vec<Value>> = []
+        let count: u64 = 0
+        let remaining = check_batch_size(1, args.len())?
+        for arg in args {
+            let values = unnest_values(project_value(nodes, arg, input, row, params, mut remaining)?)?
+            count = std.num.max(count, values.len())
+            lists.push(move values)
+        }
+        if count == 0 { continue }
+        let limit = check_batch_size(result.rows + count, items.len())?
+        let budget = limit.checked_sub(payload) ?? fail .Limit("UNNEST exceeds the materialization limit")
+        for i in 0..width {
+            context.columns[i].values[0] = std.mem.replace(mut input.columns[i].values[row], Value.Null)
+        }
+        for index in 0..count {
+            for i in 0..lists.len() {
+                context.columns[width + i].values[0] = if index < lists[i].len() {
+                    std.mem.replace(mut lists[i][index], Value.Null)
+                } else { Value.Null }
+            }
+            for i in 0..items.len() {
+                let value = project_value(nodes, items[i].id, context, 0, params, mut budget)?
+                result.columns[i].values.push(move value)
+            }
+        }
+        payload = limit - budget
+        result.rows += count
+    }
+    result
+}

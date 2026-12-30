@@ -4,7 +4,7 @@ priv fn empty_like(input: Batch) -> Batch {
     let out = Batch {}
     for col in input.columns {
         out.columns.push(Column {
-            name: col.name.clone(), qualifier: col.qualifier.clone(), ty: col.ty, precision: col.precision,
+            name: col.name.clone(), qualifier: col.qualifier.clone(), ty: col.ty.clone(), precision: col.precision,
             hidden: col.hidden, qualified_only: col.qualified_only,
         })
     }
@@ -36,13 +36,36 @@ priv fn filter_batch(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> B
     take_rows(input, selected)
 }
 
-priv fn has_window(nodes: [Expr], id: u64) -> bool {
-    if nodes[id].window.is_some() { return true }
+@derive(Copy, Eq)
+priv enum ProjectionCall { Window, Unnest }
+
+priv fn projection_call(expr: Expr, stage: ProjectionCall) -> bool {
+    match stage {
+        .Window => expr.window.is_some(),
+        .Unnest => expr.kind == .Call && (expr.name == "unnest" || expr.name == "unlist"),
+    }
+}
+
+priv fn has_projection_call(nodes: [Expr], id: u64, stage: ProjectionCall) -> bool {
+    if projection_call(nodes[id], stage) { return true }
     if nodes[id].kind == .Column { return false }
     for child in nodes[id].args {
-        if has_window(nodes, child) { return true }
+        if has_projection_call(nodes, child, stage) { return true }
     }
     false
+}
+
+priv fn has_window(nodes: [Expr], id: u64) -> bool { has_projection_call(nodes, id, .Window) }
+
+// The arena also holds expressions belonging to other SELECTs. Collect
+// only reachable calls, stopping at bound column slots and shared sites.
+priv fn collect_projection_calls(nodes: [Expr], id: u64, stage: ProjectionCall, mut ids: Vec<u64>) {
+    if projection_call(nodes[id], stage) {
+        if !ids.contains(id) { ids.push(id) }
+        return
+    }
+    if nodes[id].kind == .Column { return }
+    for arg in nodes[id].args { collect_projection_calls(nodes, arg, stage, mut ids) }
 }
 
 priv fn modified_stars(nodes: [Expr], q: Query) -> bool {
@@ -163,6 +186,13 @@ priv fn expand_star(mut nodes: Vec<Expr>, star: Expr, input: Batch, mut out: Vec
     if star.edits.is_empty() && before == out.len() { fail .Bind("Star expression has no matching columns") }
 }
 
+priv fn project_value(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value], mut budget: u64)
+    -> Value fails { Error } {
+    let value = eval(nodes, id, input, row, params)?
+    budget = budget.checked_sub(payload_bytes(value)) ?? fail .Limit("Projected values exceed the materialization limit")
+    value
+}
+
 priv fn project(nodes: [Expr], items: [Item], input: Batch, params: [Value]) -> Batch fails { Error } {
     let out = Batch { rows: input.rows }
     let budget = check_batch_size(input.rows, items.len())?
@@ -171,9 +201,7 @@ priv fn project(nodes: [Expr], items: [Item], input: Batch, params: [Value]) -> 
         let (ty, precision) = infer_info(nodes, item.id, input, params)?
         let values: Vec<Value> = Vec.with_capacity(input.rows)
         for row in 0..input.rows {
-            let value = eval(nodes, item.id, input, row, params)?
-            budget = budget.checked_sub(payload_bytes(value)) ?? fail .Limit("Projected values exceed the materialization limit")
-            values.push(move value)
+            values.push(project_value(nodes, item.id, input, row, params, mut budget)?)
         }
         out.columns.push(Column { name: move name, ty, values: move values, precision })
     }
@@ -229,7 +257,7 @@ priv fn promote_column(mut column: Column, ty: Type, precision: Option<u8>) fail
     for i in 0..column.values.len() {
         column.values[i] = cast_result(column.values[i], ty, precision, column.ty)?
     }
-    column.ty = ty
+    column.ty = ty.clone()
 }
 
 // With ALL, a matching right row is consumed once. Without ALL, removing
@@ -262,7 +290,7 @@ priv fn matching_rows(left: Batch, right: Batch, op: SetOperation) -> Vec<u64> {
 }
 
 priv fn missing_column(column: Column, rows: u64) -> Column {
-    Column { name: column.name.clone(), ty: column.ty, precision: column.precision, values: Vec.filled(rows, .Null) }
+    Column { name: column.name.clone(), ty: column.ty.clone(), precision: column.precision, values: Vec.filled(rows, .Null) }
 }
 
 // Preserve the first spelling of each label. Only the right operand needs
@@ -342,7 +370,7 @@ priv fn values_batch(nodes: [Expr], source: Source, params: [Value]) -> Batch fa
             let (ty, p) = infer_info(nodes, row[c], unit, params)?
             if !typed { include_result(mut types, nodes, row[c], ty, false, p)? }
         }
-        let (ty, precision) = if typed { (source.targets[c].ty, source.targets[c].precision) } else { (types.ty, types.precision) }
+        let (ty, precision) = if typed { (source.targets[c].ty.clone(), source.targets[c].precision) } else { (types.ty, types.precision) }
         let values: Vec<Value> = Vec.with_capacity(rows.len())
         for row in rows {
             if typed && nodes[row[c]].kind == .Default {

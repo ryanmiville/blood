@@ -1,0 +1,179 @@
+namespace bduck
+
+@derive(Copy, Eq)
+priv enum ListCall { Extract, Slice, Length, Count, Contains, Position, Reverse }
+
+// Several list functions share spellings with the VARCHAR operations.
+priv fn list_call(name: str, n: u64, sequence: bool) -> Option<ListCall> {
+    match name {
+        "list_extract" | "array_extract" if sequence && n == 2 => .Some(.Extract),
+        "list_slice" | "array_slice" if sequence && (n == 3 || n == 4) => .Some(.Slice),
+        "length" | "len" if sequence && n == 1 => .Some(.Length),
+        "array_length" if n == 1 || n == 2 => .Some(.Length),
+        "list_count" if n == 1 => .Some(.Count),
+        "contains" if sequence && n == 2 => .Some(.Contains),
+        "list_contains" | "array_contains" | "list_has" | "array_has" if n == 2 => .Some(.Contains),
+        "array_position" | "list_position" | "list_indexof" | "array_indexof" if n == 2 => .Some(.Position),
+        "list_reverse" | "array_reverse" if n == 1 => .Some(.Reverse),
+        _ => .None,
+    }
+}
+
+priv fn list_info(call: ListCall, args: [Type], nodes: [Expr], expr: Expr) -> (Type, Option<u8>) fails { Error } {
+    if !(args[0] is .List | .Null) { fail .Bind("${expr.name} requires a LIST or ARRAY") }
+    if args.len() == 2 {
+        let literal = args[1] == .Text && nodes[expr.args[1]].kind is .Literal | .Param
+        if (call == .Extract || call == .Length) && !integer_cell(args[1]) && args[1] != .Null && !literal {
+            fail .Bind("${expr.name} requires a BIGINT index")
+        }
+        if (call == .Contains || call == .Position) && !literal && args[0] is .List(ty) {
+            check_list_pair(ty.element(), args[1])?
+        }
+    }
+    match call {
+        .Count | .Length => (.Int, .None),
+        .Contains => (.Bool, .None),
+        .Position => (.Integer, .None),
+        .Extract => {
+            let .List(ty) = args[0] else { return (.Null, .None) }
+            (ty.element().to_owned(), ty.precision())
+        },
+        .Slice | .Reverse => {
+            let .List(ty) = args[0] else { return (.Null, .None) }
+            (.List(list_type(ty.element().to_owned(), ty.precision(), .None)), .None)
+        },
+    }
+}
+
+priv fn construct_list(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value]) -> Value fails { Error } {
+    let .List(ty) = infer(nodes, id, input, params)? else { fail .Invalid("Missing list type") }
+    let remaining = list_budget(ty, nodes[id].args.len())?
+    let values: Vec<Value> = Vec.with_capacity(nodes[id].args.len())
+    for arg in nodes[id].args {
+        let value = eval(nodes, arg, input, row, params)?
+        let element = if value is .List(child) && ty.element() is .List(target) && child.ty() == target {
+            move value
+        } else { cast_result(value, ty.element(), ty.precision())? }
+        charge_element(mut remaining, element)?
+        values.push(move element)
+    }
+    .List(ListValue.new(ty, move values)?)
+}
+
+priv fn list_scalar(call: ListCall, args: [Value], nodes: [Expr], expr: Expr) -> Value fails { Error } {
+    if args[0] is .Null { return .Null }
+    if call != .Position {
+        for arg in args { if arg is .Null { return .Null } }
+    }
+    let .List(list) = args[0] else { fail .Bind("${expr.name} requires a LIST or ARRAY") }
+    let values = list.values()
+    let n = values.len().to_i64()
+    match call {
+        .Length => {
+            if args.len() == 2 && scalar_integer(args[1])? != 1 { fail .Unsupported("Only dimension 1 is supported") }
+            .Int(n)
+        },
+        .Count => {
+            let count: i64 = 0
+            for v in values { if !(v is .Null) { count += 1 } }
+            .Int(count)
+        },
+        .Contains | .Position => {
+            let ty = comparison_type(list.ty().element(), type_of(args[1]))
+            let needle = cast(args[1], ty)?
+            for i in 0..values.len() {
+                if compare_as(values[i], needle, ty)? == .Equal {
+                    return if call == .Contains { .Bool(true) } else { .Int(i.to_i64() + 1) }
+                }
+            }
+            if call == .Contains { .Bool(false) } else { .Null }
+        },
+        .Extract => {
+            let index = scalar_integer(args[1])?
+            let at = if index < 0 { n + index } else { index - 1 }
+            if at < 0 || at >= n { return .Null }
+            values[at.to_u64()].clone()
+        },
+        .Reverse => slice_list(list, n, 1, -1)?,
+        .Slice => {
+            let step: i64 = if args.len() == 4 { scalar_integer(args[3])? } else { 1 }
+            if step == 0 { fail .Invalid("Slice step cannot be zero") }
+            let first = if step < 0 && nodes[expr.args[1]].qualifier == "omitted" { n } else { scalar_integer(args[1])? }
+            let last = if step < 0 && nodes[expr.args[2]].qualifier == "omitted" { 1i64 } else { scalar_integer(args[2])? }
+            slice_list(list, first, last, step)?
+        },
+    }
+}
+
+// Convert inclusive SQL bounds to a half-open interval. Reverse scans
+// exchange endpoints, so even the smallest BIGINT stride is representable.
+priv fn slice_list(list: ListValue, first: i64, last: i64, step: i64) -> Value fails { Error } {
+    let values = list.values()
+    let n = values.len().to_i64()
+    let lo = if step < 0 { last } else { first }
+    let hi = if step < 0 { first } else { last }
+    let start = std.num.clamp(if lo < 0 { n + lo } else { lo - 1 }, 0, n).to_u64()
+    let end = std.num.clamp(if hi < 0 { n + hi + 1 } else { hi }, 0, n).to_u64()
+    let stride = step.unsigned_abs()
+    let count = if end > start { 1 + (end - start - 1) / stride } else { 0u64 }
+    let out: Vec<Value> = Vec.with_capacity(count)
+    for i in 0..count {
+        let slot = if step < 0 { end - 1 - i * stride } else { start + i * stride }
+        out.push(values[slot].clone())
+    }
+    let ty = list_type(list.ty().element().to_owned(), list.ty().precision(), .None)
+    .List(ListValue.new(ty, move out)?)
+}
+
+// A typed child (even a VARCHAR inside a literal list) cannot adopt an
+// unrelated element type in the way an untyped string literal can.
+priv fn check_list_pair(a: Type, b: Type) fails { Error } {
+    if a == .Null || b == .Null || a == b { return }
+    if a is .List(x) && b is .List(y) { return check_list_pair(x.element(), y.element())? }
+    if a is .Temporal(x) && b is .Temporal(y) && temporal_common(x, y).is_some() { return }
+    if integral_type(a) && (integral_type(b) || b == .Bool) || integral_type(b) && a == .Bool { return }
+    if (a is .Decimal | .Float | .Real || integral_type(a)) &&
+        (b is .Decimal | .Float | .Real || integral_type(b)) { return }
+    fail .Bind("Incompatible list elements require an explicit cast")
+}
+
+priv fn concat_list_type(left: Type, right: Type) -> Type fails { Error } {
+    if !(left is .List | .Null) || !(right is .List | .Null) {
+        fail .Bind("List concatenation requires list operands")
+    }
+    check_list_pair(left, right)?
+    let .List(ty) = common_type(left, right) else { return .Null }
+    .List(list_type(ty.element().to_owned(), ty.precision(), .None))
+}
+
+// list_append and list_prepend concatenate a singleton LIST, including
+// a NULL element. list_concat and + skip NULL containers, || propagates them.
+priv fn concat_call(name: str, n: u64) -> bool {
+    name == "list_concat" || name == "array_concat" ||
+        n == 2 && (name == "list_append" || name == "array_append" || name == "list_prepend" || name == "array_prepend")
+}
+
+priv fn singleton(name: str, i: u64) -> bool {
+    if i == 0 { return name == "list_prepend" || name == "array_prepend" }
+    name == "list_append" || name == "array_append"
+}
+
+priv fn extend_list(mut out: ListValue, part: Value) fails { Error } {
+    let .List(list) = part else { return }
+    for item in list.values() {
+        let value = cast_result(item, out.ty().element(), out.ty().precision(), list.ty().element())?
+        push_list_element(mut out, move value)?
+    }
+}
+
+priv fn eval_concat(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value], ty: ListType) -> Value fails { Error } {
+    let expr: view Expr = nodes[id]
+    let out = ListValue.new(ty, [])?
+    for i in 0..expr.args.len() {
+        let part = eval(nodes, expr.args[i], input, row, params)?
+        if singleton(expr.name, i) {
+            push_list_element(mut out, cast_result(part, ty.element(), ty.precision())?)?
+        } else { extend_list(mut out, part)? }
+    }
+    .List(move out)
+}

@@ -55,27 +55,32 @@ priv fn group_row_selected(fd: std.os.Fd, mark: Option<u64>, row: u64) -> bool
 
 priv fn fold_groups(
     fd: std.os.Fd, layout: GroupSpill, order: SortPlan, plan: GroupPlan, input: Batch, run_size: u64, mut grouped: Batch,
+    mut remaining: u64,
 ) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let reader = sort_runs(fd, order, input, run_size)?
     let states: Vec<Accumulator> = []
     let previous: Vec<Value> = []
     let position = std.bytes.Bytes.new()
+    let slots = MAX_MATERIALIZED_BYTES - check_batch_size(1, grouped.columns.len())?
     while advance_run(mut reader, fd, order, input)? {
         let row = reader.head.row
         if grouped.rows == 0 || compare_order(order.order, previous, reader.head.keys)? != .Equal {
             if grouped.rows != 0 { finish_group(states, plan, mut grouped)? }
             states = Vec.filled(plan.aggregates.len(), Accumulator {})
             grouped.rows += 1
-            let _ = check_batch_size(grouped.rows, grouped.columns.len())?
+            remaining = remaining.checked_sub(slots) ?? fail .Limit("GROUP BY exceeds the materialization limit")
             position.clear()
             position.push_u64_le(grouped.rows)
             let _ = std.sys.Fs.write_at(fd, layout.positions + row * 8, position)?
             previous = std.mem.take(mut reader.head.keys)
-            for i in 0..previous.len() { grouped.columns[i].values.push(previous[i].clone()) }
+            for i in 0..previous.len() {
+                remaining = remaining.checked_sub(payload_bytes(previous[i])) ?? fail .Limit("GROUP BY values exceed the materialization limit")
+                grouped.columns[i].values.push(previous[i].clone())
+            }
         }
         for i in 0..plan.aggregates.len() {
             if !plan.aggregates[i].order.is_empty() || !group_row_selected(fd, layout.marks[i], row)? { continue }
-            accumulate(mut states[i], plan.aggregates[i], order.nodes, input, row, order.params)?
+            accumulate_group(mut states[i], plan.aggregates[i], order.nodes, input, row, order.params, mut remaining)?
         }
     }
     if grouped.rows != 0 { finish_group(states, plan, mut grouped)? }
@@ -85,7 +90,7 @@ priv fn fold_groups(
 // lead the sort so the results line up with fold_groups before restoration.
 priv fn fold_ordered_run(
     fd: std.os.Fd, mark: Option<u64>, order: SortPlan, agg: Aggregate, input: Batch,
-    run_size: u64, mut values: Vec<Value>,
+    run_size: u64, mut values: Vec<Value>, mut remaining: u64,
 ) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let reader = sort_runs(fd, order, input, run_size)?
     let keys = order.order[0..order.order.len() - agg.order.len()]
@@ -101,7 +106,7 @@ priv fn fold_ordered_run(
             state = Accumulator {}
         }
         if group_row_selected(fd, mark, reader.head.row)? {
-            accumulate(mut state, agg, order.nodes, input, reader.head.row, order.params)?
+            accumulate_group(mut state, agg, order.nodes, input, reader.head.row, order.params, mut remaining)?
         }
     }
     if groups != values.len() { fail Error.Io("Missing ordered aggregate group") }
@@ -158,14 +163,15 @@ priv fn reduce_on_disk(
         plan.aggregates[i].filter = .None
     }
     let order = SortPlan { nodes, params, order: keys, columns: Vec.filled(keys.len(), Option.None) }
-    fold_groups(fd, layout, order, plan, input, run_size, mut grouped)?
+    let remaining = MAX_MATERIALIZED_BYTES
+    fold_groups(fd, layout, order, plan, input, run_size, mut grouped, mut remaining)?
     for i in 0..plan.aggregates.len() {
         let agg: view Aggregate = plan.aggregates[i]
         if agg.order.is_empty() { continue }
         let terms = keys.clone()
         for term in agg.order { terms.push(term) }
         let sorted = SortPlan { nodes, params, order: terms, columns: Vec.filled(terms.len(), Option.None) }
-        fold_ordered_run(fd, layout.marks[i], sorted, agg, input, run_size, mut grouped.columns[keys.len() + i].values)?
+        fold_ordered_run(fd, layout.marks[i], sorted, agg, input, run_size, mut grouped.columns[keys.len() + i].values, mut remaining)?
     }
     restore_groups(fd, layout.positions, input.rows, mut grouped)?
 }

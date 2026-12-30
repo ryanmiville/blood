@@ -199,7 +199,8 @@ test "Native inspection matches the decoded table charge and retains the decimal
     }
     let data = encode_arrow(input)?
     let (layout, bytes) = inspect_arrow(data)?
-    let schema = arrow_columns(layout.schema(), 0)?
+    let .Flat(flat) = layout else { assert false }
+    let schema = arrow_columns(flat.schema(), 0)?
     let restored = load_stored(data, layout, [])?
     assert restored.rows == input.rows && restored.columns.len() == input.columns.len()
     for i in 0..input.columns.len() {
@@ -251,9 +252,10 @@ test "native journal preserves signed widths through row selection, projection a
     let (layout, bytes) = inspect_arrow(file)?
     assert bytes == validate_batch(input)?
     let physical = [arrow.DataType.Int8, .Int16, .Int32, .Int64]
+    let .Flat(flat) = layout else { assert false }
     for i in 0..physical.len() {
-        assert layout.schema().fields[i].data_type == physical[i]
-        assert layout.primitive_view(file, i)?.byte_width() == 1u64 << i
+        assert flat.schema().fields[i].data_type == physical[i]
+        assert flat.primitive_view(file, i)?.byte_width() == 1u64 << i
     }
     let selected = load_stored(file, layout, ["REGULAR", "small"], .Some([2, 0, 1]))?
     assert selected.rows == 3 && selected.columns.len() == 2
@@ -291,11 +293,12 @@ test "native unsigned widths and sparse row IDs survive projection, reopen and c
     let (layout, bytes) = inspect_arrow(file)?
     assert bytes == validate_batch(input)?
     let physical = [arrow.DataType.UInt8, .UInt16, .UInt32, .UInt64]
+    let .Flat(flat) = layout else { assert false }
     for i in 0..physical.len() {
-        assert layout.schema().fields[i].data_type == physical[i]
-        assert layout.primitive_view(file, i)?.byte_width() == 1u64 << i
+        assert flat.schema().fields[i].data_type == physical[i]
+        assert flat.primitive_view(file, i)?.byte_width() == 1u64 << i
     }
-    assert layout.schema().fields[4].metadata == [UHUGEINT_EXTENSION.clone()]
+    assert flat.schema().fields[4].metadata == [UHUGEINT_EXTENSION.clone()]
     let selected = load_stored(file, layout, ["E", "d", "B"], .Some([2, 0, 1]))?
     assert selected.rows == 3 && selected.columns.len() == 3
     assert selected.columns[0].values[0] is .Int(65535)
@@ -329,8 +332,9 @@ test "native FLOAT survives projection, reordered selection, reopen and checkpoi
     let bytes = encode_arrow(batch, .Native)?
     let (layout, charged) = inspect_arrow(bytes)?
     assert charged == validate_batch(batch)?
-    assert layout.primitive_view(bytes, 0)?.byte_width() == 4
-    assert layout.primitive_view(bytes, 1)?.byte_width() == 8
+    let .Flat(flat) = layout else { assert false }
+    assert flat.primitive_view(bytes, 0)?.byte_width() == 4
+    assert flat.primitive_view(bytes, 1)?.byte_width() == 8
     let selected = load_stored(bytes, layout, ["f"], .Some([2, 1, 0]))?
     assert selected.columns.len() == 1 && selected.columns[0].ty == .Float
     assert selected.columns[0].values[0] is .Real(n) && n.to_bits() == (-0.0f64).to_bits()

@@ -234,13 +234,15 @@ priv fn FileReader.read_batch_with_budget(
     mut r: FileReader,
     src: [u8],
     idx: u64,
-    mut budget: RecordBudget
+    mut budget: RecordBudget,
+    required_compression: Option<IpcCompression> = .None
 ) -> RecordBatch fails { Error } {
     if idx >= r.record_blocks.len() { fail .OutOfBounds }
     if src.len() < r.footer_start { fail .UnexpectedEof }
     let data_region: [u8] = src[0u64..r.footer_start]
     let (msg, root) = parse_file_block_root(data_region, r.record_blocks[idx], FB_MSG_RECORD_BATCH, r.options)?
     let .Some(rb) = root.get_table(8)? else { fail .InvalidBatch }
+    if required_compression is .Some(codec) && decode_body_compression(rb)? != codec { fail .UnsupportedCompression }
     let body: [u8] = data_region[msg.body_start..msg.body_start + msg.body_len]
     decode_record_batch_ipc_with_budget(
         r.schema,
@@ -254,9 +256,13 @@ priv fn FileReader.read_batch_with_budget(
 }
 
 /// Random-access owned decode of RecordBatch `idx`, enforcing per-batch data and metadata limits.
-pub fn FileReader.read_batch(mut r: FileReader, src: [u8], idx: u64) -> RecordBatch fails { Error } {
+/// Pass .Some(.None) to require an uncompressed record body, or .Some(codec)
+/// to require that specific compression. The default accepts all supported codecs.
+/// Dictionary batches were already handled when opening the reader.
+pub fn FileReader.read_batch(mut r: FileReader, src: [u8], idx: u64, required_compression: Option<IpcCompression> = .None)
+    -> RecordBatch fails { Error } {
     let budget = record_budget(r.options)
-    r.read_batch_with_budget(src, idx, mut budget)?
+    r.read_batch_with_budget(src, idx, mut budget, required_compression)?
 }
 
 /// Random-access zero-copy `BatchLayout` decode of uncompressed flat RecordBatch `idx`.

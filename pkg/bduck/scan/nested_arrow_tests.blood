@@ -1,0 +1,78 @@
+namespace bduck
+
+test "Arrow ARRAY ignores reserved timestamp ticks only under a null parent" {
+    for masked in [true, false] {
+        let ty = arrow.DataType.Timestamp { unit: .Microsecond, timezone: .None }
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_u64_le(std.i64.MAX.to_u64())
+        bytes.push_u64_le(7)
+        let child = arrow.PrimitiveArray.from_parts(ty.clone(), arrow.Buffer.from_bytes(move bytes),
+            arrow.NullBuffer.new_valid(2), 0, 2)?
+        let mask = arrow.NullBuilder.new()
+        if masked { mask.append_null() } else { mask.append_valid() }
+        mask.append_valid()
+        let item = arrow.Field.new("item", move ty, false)
+        let array = arrow.Array.FixedSizeList(arrow.FixedSizeListArray.from_parts(
+            move item, 1, .Primitive(move child), mask.finish(), 0, 2,
+        )?)
+        let schema = arrow.Schema.new([arrow.Field.new("ts", array.data_type(), true)])
+        let record = arrow.RecordBatch.new(schema.clone(), [move array])?
+        let file = arrow.write_file(schema, [record.clone()])?
+        if !masked {
+            assert (try Batch.from_arrow(record)) is .Err(.Invalid)
+            assert (try inspect_arrow(file)) is .Err(.Invalid)
+            continue
+        }
+        let (layout, used) = inspect_arrow(file)?
+        for batch in [Batch.from_arrow(record)?, load_stored(file, layout, [])?] {
+            assert validate_batch(batch)? == used
+            assert batch.columns[0].values[0] is .Null
+            let .List(row) = batch.columns[0].values[1] else { assert false }
+            assert row.ty().length() == .Some(1)
+            assert row.values()[0] is .Temporal(t) && t.raw() == 7
+        }
+    }
+}
+
+test "Arrow LIST of decimal ARRAY retains child precision through stream and native IPC" {
+    let fixed = ListType.new(.Decimal(2), .Some(6), .Some(2))?
+    let list = ListType.new(.List(fixed.clone()))?
+    let amount = decimal.Decimal128.parse_exact("-91.07")?
+    let pair = ListValue.new(fixed, [.Decimal(amount), .Null])?
+    let outer = ListValue.new(list, [.Null, .List(move pair)])?
+    let cell = ListValue.from_ipc(outer.to_ipc()?)?
+    assert cell.ty() == list
+    let batch = Batch { rows: 3, columns: [Column {
+        name: "amounts", ty: .List(list.clone()),
+        values: [.List(move outer), .Null, .List(ListValue.new(list, [])?)],
+    }] }
+    let record = batch.to_arrow()?
+    let stream = arrow.write_stream(record.schema(), [record.clone()])?
+    let file = encode_arrow(batch, .Native)?
+    let (layout, used) = inspect_arrow(file)?
+    assert validate_batch(batch)? == used
+    for result in [read_arrow(stream)?, load_stored(file, layout, [])?] {
+        assert result.columns[0].ty == batch.columns[0].ty
+        let .List(first) = result.columns[0].values[0] else { assert false }
+        assert first.values()[0] is .Null
+        let .List(values) = first.values()[1] else { assert false }
+        assert values.ty() == fixed
+        assert values.values()[0] is .Decimal(d) && d.exact_eq(amount)
+        assert values.values()[1] is .Null
+        assert result.columns[0].values[1] is .Null
+        assert result.columns[0].values[2] is .List(empty) && empty.values().is_empty()
+    }
+}
+
+test "nested Arrow rejects malformed extension metadata before reading values" {
+    let child = arrow.Field.new("item", .Int64, true)
+    child.metadata.push(DECIMAL_EXTENSION.clone())
+    let array = arrow.Array.FixedSizeList(arrow.FixedSizeListArray.from_parts(
+        move child, 1, arrow.Array.from_i64s([0]), arrow.NullBuffer.new_valid(1), 0, 1,
+    )?)
+    let schema = arrow.Schema.new([arrow.Field.new("bad", array.data_type(), true)])
+    let record = arrow.RecordBatch.new(schema.clone(), [move array])?
+    assert (try Batch.from_arrow(record)) is .Err(.Invalid)
+    let file = arrow.write_file(schema, [move record])?
+    assert (try inspect_arrow(file)) is .Err(.Invalid)
+}

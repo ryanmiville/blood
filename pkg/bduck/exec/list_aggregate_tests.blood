@@ -1,0 +1,122 @@
+namespace bduck
+
+@budget(max_heap_allocs: 0)
+priv fn extend_integer_list(mut state: Accumulator, agg: Aggregate, nodes: [Expr]) fails { Error } {
+    let remaining = MAX_MATERIALIZED_BYTES - payload_bytes(state.value)
+    for i in 0..64 { accumulate_group(mut state, agg, nodes, Batch {}, i, [], mut remaining)? }
+}
+
+test "list accumulation reuses the owned element buffer without copying its prefix" {
+    let ty = ListType.new(.Integer)?
+    let list = ListValue.new(ty, Vec.with_capacity(64))?
+    let state = Accumulator { value: .List(move list) }
+    let agg = Aggregate { kind: .List, ty: .List(move ty), arg: .Some(0) }
+    let nodes: Vec<Expr> = [Expr { kind: .Literal, value: .Int(7) }]
+    extend_integer_list(mut state, agg, nodes)?
+    assert state.value is .List(result) && result.values().len() == 64
+}
+
+test "list and array_agg preserve NULL elements and return typed NULL for no input" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        for name in ["list", "array_agg"] {
+            let rows = db.query("""
+                SELECT $name(x), $name(x) FILTER (x IS NULL), $name(x) FILTER (false),
+                       $name(DISTINCT x ORDER BY x NULLS FIRST)
+                FROM (VALUES (1),(NULL),(2),(1),(NULL)) t(x)
+                """)?
+            for col in rows.columns {
+                let .List(ty) = col.ty else { fail Error.Invalid("Expected list result") }
+                assert ty.element() == .Integer
+                assert ty.length().is_none()
+            }
+            assert rows.columns[0].values[0].format() == "[1, NULL, 2, 1, NULL]"
+            assert rows.columns[1].values[0].format() == "[NULL, NULL]"
+            assert rows.columns[2].values[0] is .Null
+            assert rows.columns[3].values[0].format() == "[NULL, 1, 2]"
+            let empty = db.query("SELECT $name(i::DECIMAL(7,2)), typeof($name(i::DECIMAL(7,2))) FROM range(0) t(i)")?
+            assert empty.rows == 1
+            assert empty.columns[0].values[0] is .Null
+            assert empty.columns[1].values[0] is .Text("DECIMAL(7,2)[]")
+        }
+    }
+}
+
+test "list aggregates preserve nested list, array and decimal metadata" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let b = db.query("""
+            SELECT list([x,x+1] ORDER BY x NULLS FIRST), array_agg(array_value(x,x+1) ORDER BY x),
+                   list(3.400::DECIMAL(6,3)), list(x ORDER BY x)[2]
+            FROM (VALUES (1),(NULL),(3)) t(x)
+            """)?
+        assert b.columns[0].values[0].format() == "[[NULL, NULL], [1, 2], [3, 4]]"
+        assert b.columns[1].values[0].format() == "[[1, 2], [3, 4], [NULL, NULL]]"
+        assert b.columns[2].values[0].format() == "[3.400, 3.400, 3.400]"
+        assert b.columns[3].values[0] is .Int(3)
+        assert sql_type_name(b.columns[0].ty, .None) == "INTEGER[][]"
+        assert sql_type_name(b.columns[1].ty, .None) == "INTEGER[2][]"
+        assert sql_type_name(b.columns[2].ty, .None) == "DECIMAL(6,3)[]"
+    }
+}
+
+test "grouped lists preserve encounter order and separate sort keys across spills" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let sql = """
+            SELECT g, list(x ORDER BY y DESC) FILTER (y>1),
+                   array_agg(DISTINCT x ORDER BY x NULLS FIRST), list(x)
+            FROM (VALUES (1,1,4),(1,NULL,1),(2,4,1),(1,1,2),(1,NULL,3)) t(g,x,y)
+            GROUP BY g ORDER BY g
+            """
+        let b = db.query(sql)?
+        assert b.columns[1].values[0].format() == "[1, NULL, 1]"
+        assert b.columns[1].values[1] is .Null
+        assert b.columns[2].values[0].format() == "[NULL, 1]"
+        assert b.columns[3].values[0].format() == "[1, NULL, 1, NULL]"
+        for size in 1..4 { compare_group_paths(sql, size)? }
+        assert std.sys.Fs.list("/")?.is_empty()
+    }
+}
+
+test "window lists preserve each frame independently across exclusions and ordered DISTINCT" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let b = db.query("""
+            SELECT list(x) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW),
+                   array_agg(x ORDER BY i DESC) OVER (ORDER BY i ROWS 1 PRECEDING EXCLUDE CURRENT ROW),
+                   list(DISTINCT x ORDER BY i) FILTER (x IS NOT NULL) OVER (ORDER BY i),
+                   list(x) OVER (ORDER BY i)
+            FROM (VALUES (1,NULL),(2,2),(3,2),(4,1)) t(i,x) ORDER BY i
+            """)?
+        let expected = ["[NULL]", "[NULL, 2]", "[2, 2]", "[2, 1]"]
+        for i in 0..4 { assert b.columns[0].values[i].format() == expected[i] }
+        assert b.columns[1].values[0] is .Null
+        assert b.columns[1].values[1].format() == "[NULL]"
+        assert b.columns[2].values[0] is .Null
+        assert b.columns[2].values[3].format() == "[2, 1]"
+        assert b.columns[3].values[0].format() == "[NULL]"
+        assert b.columns[3].values[3].format() == "[NULL, 2, 2, 1]"
+    }
+}
+
+test "list aggregates reject invalid arguments and account for nested payloads before growth" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        for call in ["list()", "array_agg(*)", "list(1,2)", "list(sum(i))", "array_agg(DISTINCT i ORDER BY j)"] {
+            assert (try db.query("SELECT $call FROM (VALUES (1,2)) t(i,j)")) is .Err(.Bind)
+        }
+        assert (try db.query("SELECT list(i) OVER () FROM range(10000) t(i)")) is .Err(.Limit)
+    }
+    let child = ListValue.new(ListType.new(.Text)?, [.Text("hello"), .Null])?
+    let ty = ListType.new(.List(child.ty().to_owned()))?
+    let nodes: Vec<Expr> = [Expr { kind: .Literal, value: .List(move child) }]
+    let agg = Aggregate { kind: .List, ty: .List(ty.clone()), arg: .Some(0) }
+    let capacity = list_overhead(ty) + std.mem.size_of<Value>() + payload_bytes(nodes[0].value)
+    let remaining = capacity
+    let state = Accumulator {}
+    accumulate_group(mut state, agg, nodes, Batch {}, 0, [], mut remaining)?
+    assert payload_bytes(state.value) == capacity
+    assert remaining == 0
+    assert (try accumulate_group(mut state, agg, nodes, Batch {}, 0, [], mut remaining)) is .Err(.Limit)
+}

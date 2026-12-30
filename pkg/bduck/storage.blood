@@ -26,7 +26,7 @@ priv struct Table {
 }
 
 priv enum Table.Data {
-    Stored { at: u64, len: u64, layout: arrow.BatchLayout },
+    Stored { at: u64, len: u64, layout: StoredLayout },
     Duckdb(StoredTable),
     Loaded(Batch),
 }
@@ -57,7 +57,8 @@ pub fn Database.memory() -> Database { Database {} }
 /// sync the parent directory. Durability depends on the filesystem and device.
 /// An incomplete final transaction is ignored and removed by the next writer.
 /// Opening verifies the journal and inspects the currently visible IPC tables.
-/// Constrained tables are checked on open. Others materialize on demand.
+/// Constrained tables are checked on open. Other SQL values materialize on demand.
+/// Nested tables decode the Arrow buffers for inspection and again on read.
 /// The file is limited to 256 MiB, expanded values, text and binary payloads, row ID
 /// metadata and constraints together to 512 MiB.
 pub fn Database.open(path: str) -> Database needs { std.sys.Fs } fails { Error } {
@@ -290,7 +291,7 @@ priv fn get_table(db: Database, name: str, scan: Scan = Scan { all: true }, alia
             move batch
         },
         .Stored { at, len, layout } => {
-            if !scan.all && scan.names.is_empty() { Batch { rows: layout.num_rows() } }
+            if !scan.all && scan.names.is_empty() { Batch { rows: stored_rows(layout) } }
             else { load_stored(db.snapshot[at..at + len], layout, scan.names)? }
         },
         .Loaded(batch) => scan_loaded(batch, scan),

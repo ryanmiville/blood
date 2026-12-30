@@ -1,0 +1,77 @@
+namespace bduck
+
+test "list syntax lowers bracket and ARRAY literals to ordinary calls" {
+    let p = parsed_expr("[[], ARRAY[1 + 2, ?,], array_value(3, 4), NULL,]")?
+    let root: view Expr = p.nodes[p.nodes.len() - 1]
+    assert root.kind == .Call && root.name == "list_value" && root.args.len() == 4
+    assert p.nodes[root.args[0]].name == "list_value" && p.nodes[root.args[0]].args.is_empty()
+    assert p.nodes[root.args[1]].name == "list_value" && p.nodes[root.args[1]].args.len() == 2
+    assert p.nodes[root.args[2]].name == "array_value"
+    assert p.params == 1
+    assert expr_name(p.nodes, p.nodes.len() - 1) == "list_value(list_value(), (ARRAY[(1 + 2), ?]), array_value(3, 4), NULL)"
+    for sql in ["[", "[,]", "[1,,2]", "[1,2", "array[1 2]", "[1,2][]"] {
+        assert (try parsed_expr(sql)) is .Err(.Syntax)
+    }
+}
+
+test "list syntax keeps slice omissions distinct from NULLs, signed steps and index casts" {
+    let p = parsed_expr("xs[:][2::INT]")?
+    let extract: view Expr = p.nodes[p.nodes.len() - 1]
+    assert extract.name == "list_extract" && p.nodes[extract.args[1]].kind == .Cast
+    let slice: view Expr = p.nodes[extract.args[0]]
+    assert slice.name == "list_slice" && slice.args.len() == 3
+    assert p.nodes[slice.args[1]].value is .Int(1)
+    assert p.nodes[slice.args[2]].value is .Int(end) && end == std.i64.MAX
+    assert p.nodes[slice.args[2]].qualifier == "omitted"
+    for (sql, label) in [
+        ("xs[::-1]", "xs[:-:-1]"), ("xs[2::-1]", "xs[2:-:-1]"), ("xs[: :2]", "xs[:-:2]"),
+        ("xs[1:-:2]", "xs[1:-:2]"), ("xs[3:1:-1]", "xs[3:1:-1]"), ("xs[NULL:-1]", "xs[NULL:-1]"),
+    ] {
+        let parsed = parsed_expr(sql)?
+        let id = parsed.nodes.len() - 1
+        assert parsed.nodes[id].name == "list_slice" && expr_name(parsed.nodes, id) == label
+    }
+    for sql in ["xs[::2]", "xs[1:-]", "xs[1:2:]", "xs[1:2:3:4]", "xs[2::2]"] {
+        assert (try parsed_expr(sql)).is_err()
+    }
+}
+
+test "list syntax tracks element precision and dimensions in casts and declarations" {
+    for (source, expected) in [
+        ("int[]", "INTEGER[]"), ("BIGINT ARRAY", "BIGINT[]"), ("int ARRAY[2]", "INTEGER[2]"),
+        ("decimal(9,2)[][3]", "DECIMAL(9,2)[][3]"), ("numeric ARRAY[2][]", "DECIMAL(18,3)[2][]"),
+        ("double precision[2][3]", "DOUBLE[2][3]"), ("timestamp(0)[]", "TIMESTAMP_S[]"),
+        ("interval[]", "INTERVAL[]"), ("BLOB[1]", "BLOB[1]"), ("VARCHAR(8)[]", "VARCHAR[]"),
+    ] {
+        let p = Parser { tokens: tokenize("v $source NOT NULL")? }
+        let definition = parse_column_definition(mut p)?
+        assert p.at == p.tokens.len() && definition.kinds[0] == .NotNull
+        assert definition.column.precision.is_none()
+        assert sql_type_name(definition.column.ty, .None) == expected
+        let casted = parsed_expr("TRY_CAST(? AS $source)")?
+        let node: view Expr = casted.nodes[casted.nodes.len() - 1]
+        assert node.qualifier == "try" && node.precision.is_none() && node.scale.is_none()
+        assert node.list_type is .Some(list) && definition.column.ty is .List(ty) && list == ty
+        let shorthand = parsed_expr("NULL::$source")?
+        assert expr_name(shorthand.nodes, shorthand.nodes.len() - 1) == "CAST(NULL AS $expected)"
+    }
+}
+
+test "list syntax rejects invalid fixed lengths and excessive nesting" {
+    for bound in ["0", "100001", "1.5", "-1", "1+2", "?", "NULL", "1:2"] {
+        assert (try parsed_expr("NULL::INT[$bound]")).is_err()
+        let p = Parser { tokens: tokenize("v INT[$bound]")? }
+        assert (try parse_column_definition(mut p)).is_err()
+    }
+    let _ = parsed_expr("NULL::INT[100000]")?
+    let too_deep = std.text.repeat("[]", arrow.MAX_NESTING_DEPTH + 1)
+    assert (try parsed_expr("NULL::INT$too_deep")) is .Err(.Limit)
+}
+
+test "list syntax retains complete parameter types and detects dimension conflicts" {
+    let types = parameter_types(r"SELECT CAST($1 AS DECIMAL(9,3)[][2]), $2::INT ARRAY, $3::INT[], $3::INT[2]")?
+    assert types.len() == 3
+    assert types[0] is .Some(.List(list)) && list_type_name(list) == "DECIMAL(9,3)[][2]"
+    assert types[1] is .Some(.List(list)) && list_type_name(list) == "INTEGER[]"
+    assert types[2].is_none()
+}

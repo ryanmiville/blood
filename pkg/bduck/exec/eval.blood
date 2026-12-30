@@ -33,7 +33,7 @@ priv fn parameter_index(expr: Expr, params: [Value]) -> u64 fails { Error } {
 }
 
 priv fn numeric_type(op: str, ty: Type) -> Type fails { Error } {
-    if integral_type(ty) || ty is .Float | .Real | .Decimal | .Null { return ty }
+    if integral_type(ty) || ty is .Float | .Real | .Decimal | .Null { return ty.clone() }
     fail .Bind("Operator '$op' requires numeric arguments")
 }
 
@@ -70,6 +70,7 @@ priv fn cast_result(value: Value, ty: Type, precision: Option<u8>, source: Type 
 }
 
 priv fn check_scalar_call(expr: Expr) fails { Error } {
+    if projection_call(expr, .Unnest) { fail .Bind("UNNEST is only valid in a SELECT list or as a table source") }
     if expr.window is .Some || expr.distinct { fail .Bind("Unexpected window or DISTINCT on '${expr.name}'") }
     if expr.name == "in" && (expr.args.is_empty() || (expr.args.len() == 1 && expr.members.is_none())) {
         fail .Bind("IN requires at least one candidate")
@@ -95,20 +96,20 @@ priv fn integer_literal(nodes: [Expr], id: u64) -> Option<i64> {
 // Only a known minimum needs a wider result. Look through a single
 // integer cast without executing it or evaluating expressions at bind time.
 priv fn negation_type(nodes: [Expr], id: u64, ty: Type, params: [Value]) -> Type fails { Error } {
-    if !signed_integer(ty) { return ty }
+    if !signed_integer(ty) { return ty.clone() }
     let operand: view Expr = nodes[id]
-    if operand.kind == .Cast && operand.qualifier == "scalar" { return ty }
+    if operand.kind == .Cast && operand.qualifier == "scalar" { return ty.clone() }
     let arg = if operand.kind == .Cast { operand.args[0] } else { id }
     let number = integer_literal(nodes, arg)
     if nodes[arg].kind == .Param && params[parameter_index(nodes[arg], params)?] is .Int(n) {
         number = .Some(n)
     }
-    let .Some(n) = number else { return ty }
+    let .Some(n) = number else { return ty.clone() }
     if ty == .TinyInt && n == std.i8.MIN.to_i64() { return .SmallInt }
     if ty == .SmallInt && n == std.i16.MIN.to_i64() { return .Integer }
     if ty == .Integer && n == std.i32.MIN.to_i64() { return .Int }
     if ty == .Int && n == std.i64.MIN { return .HugeInt }
-    ty
+    ty.clone()
 }
 
 priv fn literal_fits(n: i64, ty: Type) -> bool {
@@ -138,12 +139,13 @@ priv fn expression_binary_type(op: str, nodes: [Expr], a: u64, b: u64, left: Typ
 
 priv fn binary_type(op: str, left: Type, right: Type) -> Type fails { Error } {
     if bitwise_operator(op) { return bitwise_type(op, left, right)? }
+    if op == "+" && (left is .List || right is .List) { return concat_list_type(left, right)? }
     if (op == "+" || op == "-") && (left is .Temporal || right is .Temporal) ||
         is_arithmetic(op) && (left == .Interval || right == .Interval) {
         return date_operation_type(op, left, right)?
     }
     match op {
-        "^" => scalar_type("pow", [left, right])?,
+        "^" => scalar_type("pow", [left.clone(), right.clone()])?,
         "+" | "-" | "*" | "/" | "//" | "%" => {
             let ty = arithmetic_type(numeric_type(op, left)?, numeric_type(op, right)?)
             if ty == .Float { return .Float }
@@ -163,6 +165,7 @@ priv fn binary_type(op: str, left: Type, right: Type) -> Type fails { Error } {
         },
         "||" => {
             if left == .Null || right == .Null { return .Null }
+            if left is .List || right is .List { return concat_list_type(left, right)? }
             if left == .Blob && right == .Blob { .Blob } else { .Text }
         },
         "like" | "ilike" => {
@@ -178,7 +181,6 @@ priv fn binary_type(op: str, left: Type, right: Type) -> Type fails { Error } {
 // String literals and bound text can adopt a temporal type. A VARCHAR
 // column or explicit VARCHAR cast requires an explicit conversion. Keep
 // this distinction even if several untyped strings precede the first date.
-@derive(Copy)
 priv struct ResultTypes {
     priv ty: Type = .Null,
     priv precision: Option<u8> = .None,
@@ -197,7 +199,18 @@ priv fn include_result(mut types: ResultTypes, nodes: [Expr], id: u64, ty: Type,
     if ty == .Null { return }
     let expr: view Expr = nodes[id]
     let literal = ty == .Text && (expr.kind is .Literal | .Param)
-    if types.ty == .Blob || ty == .Blob {
+    if types.ty is .List || ty is .List {
+        if types.ty is .List && literal { return }
+        if !(types.ty == .Text && types.flexible) { check_list_pair(types.ty, ty)? }
+        types.ty = common_type(types.ty, ty)
+    } else if types.ty == .Bool || ty == .Bool {
+        if types.ty == .Bool && literal { return }
+        if ty == .Bool && types.ty == .Text && types.flexible { types.ty = .Bool }
+        else if types.ty == .Null || integral_type(ty) { types.ty = ty.clone() }
+        else if !integral_type(types.ty) && types.ty != ty {
+            fail .Bind("Combining BOOLEAN and other non-integer types requires an explicit cast")
+        }
+    } else if types.ty == .Blob || ty == .Blob {
         if types.ty == .Blob && literal { return }
         // A single untyped string can adopt BLOB. A prior pair of
         // strings or a string and NULL has already resolved to VARCHAR.
@@ -214,11 +227,11 @@ priv fn include_result(mut types: ResultTypes, nodes: [Expr], id: u64, ty: Type,
         types.ty = .Temporal(unit)
     } else if ty is .Temporal | .Interval {
         if !types.flexible { fail .Bind("Temporal values require a compatible type or an explicit cast") }
-        types.ty = ty
+        types.ty = ty.clone()
     } else if types.ty is .Decimal || ty is .Decimal {
         if types.ty is .Decimal && literal { return }
         if types.ty == .Text && types.flexible {
-            types.ty = ty
+            types.ty = ty.clone()
             types.precision = precision
         } else {
             if types.ty == .Text || ty == .Text { fail .Bind("Combining VARCHAR and DECIMAL results requires an explicit cast") }
@@ -228,13 +241,13 @@ priv fn include_result(mut types: ResultTypes, nodes: [Expr], id: u64, ty: Type,
         }
         types.flexible = false
     } else if previous is .Some(prev) && !number && adopts_width(nodes, prev, ty) {
-        types.ty = ty
+        types.ty = ty.clone()
     } else if number && adopts_width(nodes, id, types.ty) {
         return
     } else if literal && (integral_type(types.ty) || types.ty is .Float | .Real) {
         return
     } else if (integral_type(ty) || ty is .Float | .Real) && types.ty == .Text && types.flexible {
-        types.ty = ty
+        types.ty = ty.clone()
     } else if (types.ty == .Text && ty is .Float | .Real) || (ty == .Text && types.ty is .Float | .Real) {
         fail .Bind("Combining VARCHAR and floating-point results requires an explicit cast")
     } else if (types.ty == .Text && integral_type(ty)) || (ty == .Text && integral_type(types.ty)) {
@@ -272,7 +285,7 @@ priv fn binary_info(op: str, nodes: [Expr], a: u64, b: u64, input: Batch, params
         if left == .Text && nodes[a].kind == .Literal { return (mod_literal_type(right)?, .None) }
         if right == .Text && nodes[b].kind == .Literal { return (mod_literal_type(left)?, .None) }
     }
-    if (left is .Temporal | .Interval | .Blob || right is .Temporal | .Interval | .Blob) &&
+    if (left is .Temporal | .Interval | .Blob | .List || right is .Temporal | .Interval | .Blob | .List) &&
         (op == "<" || op == "<=" || op == ">" || op == ">=") {
         let types = ResultTypes {}
         include_result(mut types, nodes, a, left, true, lp)?
@@ -337,7 +350,7 @@ priv fn infer_info(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> (Ty
         },
         .Column => {
             let col: view Column = input.columns[resolve_column(input, expr)?]
-            (col.ty, col.precision)
+            (col.ty.clone(), col.precision)
         },
         .Param => (type_of(params[parameter_index(expr, params)?]), .None),
         .Star => fail .Bind("Unexpected '*' in expression"),
@@ -345,6 +358,7 @@ priv fn infer_info(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> (Ty
         .Binary => binary_info(expr.name, nodes, expr.args[0], expr.args[1], input, params)?,
         .Cast => {
             let source = infer(nodes, expr.args[0], input, params)?
+            if expr.list_type is .Some(list) { return (.List(list.clone()), .None) }
             if expr.name == "interval" && interval_unit(expr.qualifier).is_some() &&
                 !(source is .Text | .Null) { let _ = numeric_type("INTERVAL", source)? }
             if expr.scale is .Some(scale) { return (.Decimal(scale), expr.precision) }
@@ -369,6 +383,16 @@ priv fn infer_info(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> (Ty
 
 priv fn call_info(nodes: [Expr], expr: Expr, input: Batch, params: [Value]) -> (Type, Option<u8>) fails { Error } {
     check_scalar_call(expr)?
+    if concat_call(expr.name, expr.args.len()) {
+        if expr.args.is_empty() { return (.Text, .None) }
+        let result = Type.Null
+        for i in 0..expr.args.len() {
+            let (ty, p) = infer_info(nodes, expr.args[i], input, params)?
+            if singleton(expr.name, i) { ty = .List(ListType.new(ty, p)?) }
+            result = concat_list_type(result, ty)?
+        }
+        return (result, .None)
+    }
     if arithmetic_alias(expr.name, expr.args.len()) is .Some(op) {
         if expr.args.len() == 1 { return unary_info(op, nodes, expr.args[0], input, params)? }
         return binary_info(op, nodes, expr.args[0], expr.args[1], input, params)?
@@ -382,6 +406,7 @@ priv fn call_info(nodes: [Expr], expr: Expr, input: Batch, params: [Value]) -> (
     let args: Vec<Type> = []
     let result = ResultTypes {}
     let first: Option<u8> = .None
+    let construct = expr.name == "list_value" || expr.name == "array_value"
     let combine = expr.name == "if" || expr.name == "ifnull" || expr.name == "coalesce" ||
         expr.name == "least" || expr.name == "greatest"
     let start: u64 = if expr.name == "if" { 1 } else { 0 }
@@ -389,7 +414,7 @@ priv fn call_info(nodes: [Expr], expr: Expr, input: Batch, params: [Value]) -> (
         let arg = expr.args[i]
         let (ty, p) = infer_info(nodes, arg, input, params)?
         if i == 0 { first = p }
-        if (combine || expr.name == "between") && i >= start {
+        if (combine || construct || expr.name == "between") && i >= start {
             include_result(mut result, nodes, arg, ty, i == start, p)?
         }
         args.push(ty)
@@ -413,6 +438,22 @@ priv fn call_info(nodes: [Expr], expr: Expr, input: Batch, params: [Value]) -> (
     if expr.name == "like_escape" || expr.name == "ilike_escape" {
         if !(args[2] is .Null | .Text) { fail .Bind("LIKE ESCAPE requires a text escape character") }
         return (binary_type("like", args[0], args[1])?, .None)
+    }
+    if construct {
+        let length: Option<u64> = if expr.name == "array_value" { .Some(args.len()) } else { .None }
+        return (.List(ListType.new(result.ty, result.precision, length)?), .None)
+    }
+    if expr.name == "concat" {
+        for arg in args {
+            if arg is .List {
+                let ty = Type.Null
+                for item in args { ty = concat_list_type(ty, item)? }
+                return (ty, .None)
+            }
+        }
+    }
+    if list_call(expr.name, args.len(), !args.is_empty() && args[0] is .List) is .Some(call) {
+        return list_info(call, args, nodes, expr)?
     }
     if combine {
         let _ = scalar_signature(expr.name, args.len())?
@@ -704,6 +745,16 @@ priv fn typed_binary(op: str, nodes: [Expr], a: u64, b: u64, left: Value, right:
         let (ty, _) = binary_info(op, nodes, a, b, input, params)?
         return bitwise_value(op, left, right, ty)?
     }
+    if (op == "+" || op == "||") && (left is .List || right is .List || (left is .Null && right is .Null)) {
+        if op == "||" && (left is .Null || right is .Null) { return .Null }
+        let (ty, _) = binary_info(op, nodes, a, b, input, params)?
+        if ty is .List(list) {
+            let out = ListValue.new(list, [])?
+            extend_list(mut out, left)?
+            extend_list(mut out, right)?
+            return .List(move out)
+        }
+    }
     if op == "||" {
         if left is .Null || right is .Null { return .Null }
         if left is .Blob(a_bytes) && right is .Blob(b_bytes) {
@@ -726,8 +777,8 @@ priv fn typed_binary(op: str, nodes: [Expr], a: u64, b: u64, left: Value, right:
         if left is .UInt | .UHugeInt | .Real || right is .UInt | .UHugeInt | .Real {
             let l = infer(nodes, a, input, params)?
             let r = infer(nodes, b, input, params)?
-            if l == .Text || (!literal_number(nodes, b) && adopts_width(nodes, a, r)) { l = r }
-            if r == .Text || (!literal_number(nodes, a) && adopts_width(nodes, b, l)) { r = l }
+            if l == .Text || (!literal_number(nodes, b) && adopts_width(nodes, a, r)) { l = r.clone() }
+            if r == .Text || (!literal_number(nodes, a) && adopts_width(nodes, b, l)) { r = l.clone() }
             let ty = binary_type(op, l, r)?
             if ty == .Bool { return typed_compare(op, left, right, comparison_type(l, r))? }
             return typed_arithmetic(op, left, right, ty)?
@@ -783,7 +834,7 @@ priv fn comparison_input(nodes: [Expr], id: u64, input: Batch, row: u64, params:
     let value = eval(nodes, id, input, row, params)?
     let input_type = infer(nodes, id, input, params)?
     if integral_type(ty) && (value is .Text || adopts_width(nodes, id, ty)) {
-        return (cast(value, ty)?, ty)
+        return (cast(value, ty)?, ty.clone())
     }
     (move value, input_type)
 }
@@ -849,7 +900,14 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
         } else { .Null }
         return apply_regex(compiled.view(), text, replacement)?
     }
+    if expr.name == "concat" || concat_call(expr.name, expr.args.len()) {
+        let ty = infer(nodes, id, input, params)?
+        if ty is .List(list) { return eval_concat(nodes, id, input, row, params, list)? }
+        if ty == .Null { return .Null }
+        if expr.args.is_empty() { return .Text("") }
+    }
     match expr.name {
+        "list_value" | "array_value" => construct_list(nodes, id, input, row, params)?,
         "like_escape" | "ilike_escape" => {
             let value = eval(nodes, expr.args[0], input, row, params)?
             let pattern = eval(nodes, expr.args[1], input, row, params)?
@@ -897,6 +955,9 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
                 if value is .Real | .Decimal && (expr.name == "concat" || expr.name == "concat_ws") {
                     args.push(.Text(format_operand(value, nodes, arg, input, params)?))
                 } else { args.push(move value) }
+            }
+            if list_call(expr.name, args.len(), !args.is_empty() && args[0] is .List | .Null) is .Some(call) {
+                return list_scalar(call, args, nodes, expr)?
             }
             // Resolve temporal literals before comparing. A typed NULL
             // also contributes to the result type of an extremum.
@@ -1006,6 +1067,7 @@ priv fn eval(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value]) ->
         .Cast => {
             if !(expr.value is .Null) { return expr.value.clone() }
             let value = eval(nodes, expr.args[0], input, row, params)?
+            if expr.list_type is .Some(ty) { return cast_list(value, ty, expr.qualifier == "try")? }
             if expr.scale is .Some(scale) && expr.precision is .Some(precision) {
                 if expr.qualifier == "try" { return cast_fixed_decimal(value, scale, precision) ?? .Null }
                 return cast_fixed_decimal(value, scale, precision)?

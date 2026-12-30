@@ -149,3 +149,74 @@ test "default metadata rejects malformed literals and guards data-only boundarie
         assert remaining == 1
     }
 }
+
+test "nested defaults keep string contents, null children, array dimensions and decimal precision" {
+    provide { std.sys.MemFs } {
+        let writer = Database.open("/db")?
+        let _ = writer.query("""
+            CREATE TABLE t(id INT, labels VARCHAR[] DEFAULT ['NULL',NULL,'a,b','λ',''],
+                prices DECIMAL(6,2)[2][] DEFAULT [[1.25,NULL],[2.30,3.40]]);
+            INSERT INTO t(id) VALUES (1);
+            ALTER TABLE t ADD samples INT[2] DEFAULT [4,5];
+            INSERT INTO t VALUES (2,NULL,NULL,NULL);
+            CHECKPOINT
+            """)?
+        let db = Database.open("/db")?
+        let _ = db.query("""
+            UPDATE t SET labels=DEFAULT, prices=DEFAULT, samples=DEFAULT WHERE id=2;
+            INSERT INTO t(id) VALUES (3)
+            """)?
+        let reopened = Database.open("/db")?
+        assert lookup_table(db, "t")?.used == lookup_table(reopened, "t")?.used
+        let result = db.query("SELECT * FROM t ORDER BY id")?
+        assert result.rows == 3
+        for row in 0..result.rows {
+            let .List(labels) = result.columns[1].values[row] else { assert false }
+            assert labels.values().len() == 5
+            assert labels.values()[0] is .Text("NULL")
+            assert labels.values()[1] is .Null
+            assert labels.values()[2] is .Text("a,b")
+            assert labels.values()[3] is .Text("λ")
+            assert labels.values()[4] is .Text("")
+            let .List(prices) = result.columns[2].values[row] else { assert false }
+            let .List(pair) = prices.values()[0] else { assert false }
+            assert pair.ty().length() == .Some(2)
+            assert pair.ty().precision() == .Some(6)
+            assert pair.ty().element() == .Decimal(2)
+            assert pair.values()[0].format() == "1.25"
+            assert pair.values()[1] is .Null
+            assert result.columns[3].values[row].format() == "[4, 5]"
+        }
+        let info = db.query("PRAGMA table_info('t')")?
+        assert info.columns[4].values[3] is .Text("[4, 5]")
+        assert (try db.query("ALTER TABLE t ALTER samples SET DEFAULT [0]")).is_err()
+        assert db.query("INSERT INTO t(id) VALUES (4) RETURNING samples")?.columns[0].values[0].format() == "[4, 5]"
+    }
+}
+
+test "LIST defaults reject damaged IPC and mismatched nested types on recovery" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE source_value(v DECIMAL(5,2)[2] DEFAULT [1.25,2.50]);
+            CREATE TABLE wider(v DECIMAL(6,2)[2]);
+            CREATE TABLE shorter(v DECIMAL(5,2)[1]);
+            CREATE TABLE variable(v DECIMAL(5,2)[])
+            """)?
+        let rules = lookup_table(db, "source_value")?.constraints.clone()
+        let .Default(.Some(text)) = rules[0].kind else { assert false }
+        let column = get_table(db, "source_value")?.columns[0].clone()
+        assert (try default_value(column, .Some("!"))) is .Err(.Invalid)
+        let bytes = std.enc.base64_decode_vec(text, .Standard)?
+        bytes.push(0)
+        assert (try default_value(column, .Some(std.enc.base64_str(bytes, .Standard)))) is .Err(.Invalid)
+        for name in ["wider", "shorter", "variable"] {
+            let table = lookup_table(db, name)?.to_owned()
+            table.constraints = rules.clone()
+            let broken = Database.memory()
+            broken.tables.insert(name.clone(), move table)
+            let (image, _) = encode_record(broken, .Checkpoint, std.crypto.sha256(CATALOG_MAGIC))?
+            assert (try decode_catalog("/wrong", move image)) is .Err(.Invalid)
+        }
+    }
+}

@@ -7,11 +7,56 @@ priv fn decimal_at(values: arrow.PrimitiveView, row: u64, scale: u8) -> decimal.
     decimal_from_words(lo, hi, scale)?
 }
 
-/// Inspect one native table without allocating its SQL values. Retain the
-/// validated spans into the immutable snapshot and charge the full decoded size.
-priv fn inspect_arrow(bytes: [u8]) -> (arrow.BatchLayout, u64) fails { Error } {
+// Flat IPC has zero-copy spans. For nested IPC retain only the schema
+// and row count, and use Arrow's checked decoder for the child buffers.
+priv enum StoredLayout {
+    Flat(arrow.BatchLayout),
+    Nested { schema: arrow.Schema, rows: u64 },
+}
+
+priv fn with_stored_schema<T>(layout: StoredLayout, use_schema: (arrow.Schema) -> T fails E) -> T fails E {
+    match layout { .Flat(flat) => use_schema(flat.schema())?, .Nested { schema, .. } => use_schema(schema)? }
+}
+
+priv fn stored_rows(layout: StoredLayout) -> u64 {
+    match layout { .Flat(flat) => flat.num_rows(), .Nested { rows, .. } => rows }
+}
+
+// Mixed schemas must not widen the set of allowed native scalar encodings.
+priv fn native_field(field: arrow.Field) fails { Error } {
+    match field.data_type {
+        .List { item } | .FixedSizeList { item, .. } => native_field(item.view())?,
+        .LargeList | .Dictionary | .Date64 | .Time32 | .LargeUtf8 | .LargeBinary | .Struct =>
+            fail .Invalid("Unexpected Arrow encoding in bduck table"),
+        _ => (),
+    }
+}
+
+priv fn inspect_nested(mut reader: arrow.FileReader, bytes: [u8]) -> (StoredLayout, u64) fails { Error } {
+    for field in reader.schema().fields { native_field(field)? }
+    let schema = arrow_columns(reader.schema(), 0)?
+    let _ = check_table(schema)?
+    let batch = reader.read_batch(bytes, 0, .Some(.None)) catch { e => fail arrow_error(e) }
+    let remaining = check_batch_size(batch.num_rows(), batch.num_columns())?
+    for i in 0..batch.num_columns() {
+        let col: view Column = schema.columns[i]
+        let encoding = temporal_encoding(batch.schema().fields[i])
+        for row in 0..batch.num_rows() {
+            let _ = arrow_value(col.ty, col.precision, batch.column(i), row, encoding, mut remaining, .Inspect)?
+        }
+    }
+    let layout = StoredLayout.Nested { schema: batch.schema().to_owned(), rows: batch.num_rows() }
+    (move layout, MAX_MATERIALIZED_BYTES - remaining)
+}
+
+/// Inspect one native table without allocating SQL values and charge its full decoded size.
+priv fn inspect_arrow(bytes: [u8]) -> (StoredLayout, u64) fails { Error } {
     let reader = arrow.FileReader.new(bytes) catch { e => fail arrow_error(e) }
     if reader.num_batches() != 1 { fail .Invalid("Expected one Arrow record batch per table") }
+    let nested = for field in reader.schema().fields {
+        if field.data_type is .List | .FixedSizeList { break true }
+    } else { false }
+    if nested { return inspect_nested(mut reader, bytes)? }
     let layout = reader.read_batch_layout(bytes, 0) catch { e => fail arrow_error(e) }
     let schema = arrow_columns(layout.schema(), 0)?
     let _ = check_table(schema)?
@@ -59,12 +104,17 @@ priv fn inspect_arrow(bytes: [u8]) -> (arrow.BatchLayout, u64) fails { Error } {
     // Count both UTF-8 and binary payloads in valid slots.
     let len = layout.binary_payload_bytes() ?? fail .Invalid("Missing Arrow payload size")
     if len > remaining { fail .Limit("batch exceeds the materialization limit") }
-    (move layout, MAX_MATERIALIZED_BYTES - remaining + len)
+    (.Flat(move layout), MAX_MATERIALIZED_BYTES - remaining + len)
 }
 
 // Only native tables reach this path. The journal owns the bytes for as
 // long as the layout is visible, including across a concurrent checkpoint.
-priv fn load_stored(bytes: [u8], layout: arrow.BatchLayout, names: [str], selection: Option<[u64]> = .None) -> Batch fails { Error } {
+priv fn load_stored(bytes: [u8], stored: StoredLayout, names: [str], selection: Option<[u64]> = .None) -> Batch fails { Error } {
+    let .Flat(layout) = stored else {
+        let reader = arrow.FileReader.new(bytes) catch { e => fail arrow_error(e) }
+        let batch = reader.read_batch(bytes, 0, .Some(.None)) catch { e => fail arrow_error(e) }
+        return project_arrow(batch, names, selection)?
+    }
     let selected = projected_names(names)
     let out = Batch { rows: if selection is .Some(rows) { rows.len() } else { layout.num_rows() } }
     for i in 0..layout.num_columns() {
@@ -73,6 +123,7 @@ priv fn load_stored(bytes: [u8], layout: arrow.BatchLayout, names: [str], select
         let (ty, precision) = arrow_field_type(field)?
         let values: Vec<Value> = Vec.with_capacity(out.rows)
         match ty {
+            .List => fail .Invalid("Unexpected list in flat Arrow layout"),
             .Null => for _ in 0..out.rows { values.push(.Null) },
             .Bool => {
                 let bits = layout.bool_view(bytes, i) catch { e => fail arrow_error(e) }

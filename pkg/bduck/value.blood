@@ -12,6 +12,7 @@ priv fn type_of(v: Value) -> Type {
         .Decimal(d) => .Decimal(d.scale())
         .Text(_) => .Text
         .Blob => .Blob
+        .List(list) => .List(list.ty().to_owned())
         .Temporal(t) => .Temporal(t.unit())
         .Interval => .Interval
     }
@@ -21,6 +22,7 @@ priv fn type_of(v: Value) -> Type {
 priv fn payload_bytes(v: Value) -> u64 {
     if v is .Text(s) { return s.len() }
     if v is .Blob(bytes) { return bytes.len() }
+    if v is .List(list) { return list.data.view().bytes }
     0
 }
 
@@ -68,7 +70,7 @@ priv fn unsigned_integer(ty: Type) -> bool {
 }
 
 priv fn integral_type(ty: Type) -> bool {
-    signed_integer(ty) || ty == .HugeInt || unsigned_integer(ty)
+    signed_integer(ty) || ty is .HugeInt || unsigned_integer(ty)
 }
 
 // The width of a Value.Int belongs to its column or bound expression.
@@ -125,6 +127,7 @@ priv fn sql_type_name(ty: Type, precision: Option<u8>) -> str {
         .Bool => "BOOLEAN"
         .Text => "VARCHAR"
         .Blob => "BLOB"
+        .List(list) => list_type_name(list)
         .Float => "FLOAT"
         .Real => "DOUBLE"
         .Decimal(scale) => "DECIMAL(${precision ?? 38},$scale)"
@@ -168,7 +171,7 @@ priv fn parse_type(name: str) -> Type fails { Error } {
 // DuckDB combination casts widen a signed and an unsigned integer to a
 // signed type. For UHUGEINT the next type is chosen from the signed side.
 priv fn unsigned_common(u: Type, other: Type) -> Type requires unsigned_integer(u) {
-    if other is .Null | .Bool { return u }
+    if other is .Null | .Bool { return u.clone() }
     if unsigned_integer(other) {
         if u == .UHugeInt || other == .UHugeInt { return .UHugeInt }
         if u == .UBigInt || other == .UBigInt { return .UBigInt }
@@ -190,6 +193,14 @@ priv fn unsigned_common(u: Type, other: Type) -> Type requires unsigned_integer(
 }
 
 priv fn common_type(a: Type, b: Type) -> Type {
+    if a is .List(x) && b is .List(y) {
+        let length = if x.length() is .Some(n) && y.length() is .Some(m) { Option.Some(std.num.max(n, m)) }
+            else if x.length().is_some() { x.length() } else { y.length() }
+        let (element, precision) = combined_type(x.element(), x.precision(), y.element(), y.precision())
+        return .List(list_type(move element, precision, length))
+    }
+    if a is .List { return a.clone() }
+    if b is .List { return b.clone() }
     if a is .Blob || b is .Blob { return .Blob }
     if a is .Text || b is .Text { return .Text }
     if a == .Interval || b == .Interval { return .Interval }
@@ -199,15 +210,15 @@ priv fn common_type(a: Type, b: Type) -> Type {
         // CASE and ordered comparisons require an explicit cast.
         if clock_unit(x) && clock_unit(y) { return .Temporal(.TimeNs) }
         // For clocks mixed with dates, the cast fails on a non-null clock.
-        return if clock_unit(x) { b } else { a }
+        return if clock_unit(x) { b.clone() } else { a.clone() }
     }
-    if a is .Temporal { return a }
-    if b is .Temporal { return b }
+    if a is .Temporal { return a.clone() }
+    if b is .Temporal { return b.clone() }
     if a is .Real || b is .Real { return .Real }
     if a is .Float || b is .Float { return .Float }
     if a is .Decimal(x) && b is .Decimal(y) { return .Decimal(std.num.max(x, y)) }
-    if a is .Decimal { return a }
-    if b is .Decimal { return b }
+    if a is .Decimal { return a.clone() }
+    if b is .Decimal { return b.clone() }
     if unsigned_integer(a) { return unsigned_common(a, b) }
     if unsigned_integer(b) { return unsigned_common(b, a) }
     if a is .HugeInt || b is .HugeInt { return .HugeInt }
@@ -221,14 +232,15 @@ priv fn common_type(a: Type, b: Type) -> Type {
 // Comparisons coerce text to the other operand's type. Result columns
 // combining text with a numeric type promote both operands to text.
 priv fn comparison_type(a: Type, b: Type) -> Type {
-    if a is .Text && !(b is .Null) { return b }
-    if b is .Text && !(a is .Null) { return a }
+    if a is .Text && !(b is .Null) { return b.clone() }
+    if b is .Text && !(a is .Null) { return a.clone() }
     common_type(a, b)
 }
 
 priv fn truth(v: Value) -> bool fails { Error } {
     match v {
         .Blob => fail .Invalid("cannot cast BLOB to BOOLEAN")
+        .List => fail .Invalid("cannot cast LIST or ARRAY to BOOLEAN")
         .Null => false
         .Bool(b) => b
         .Int(i) => i != 0
@@ -340,6 +352,7 @@ priv fn decimal_from_real(x: f64, scale: u8, precision: u8) -> decimal.Decimal12
 priv fn cast_decimal(v: Value, scale: u8) -> decimal.Decimal128 fails { Error } {
     match v {
         .Blob => fail .Invalid("cannot cast BLOB to DECIMAL")
+        .List => fail .Invalid("cannot cast LIST or ARRAY to DECIMAL")
         .Null => fail .Invalid("cannot convert NULL to a decimal value")
         .Bool(b) => decimal_scale(if b { decimal.Decimal128.ONE } else { decimal.Decimal128.ZERO }, scale)?
         .Int(i) => decimal_scale(decimal.Decimal128.from_i64(i), scale)?
@@ -359,6 +372,7 @@ priv fn cast_decimal(v: Value, scale: u8) -> decimal.Decimal128 fails { Error } 
 priv fn cast_huge_integer(v: Value) -> uint.I128 fails { Error } {
     match v {
         .Blob => fail .Invalid("cannot cast BLOB to an integer")
+        .List => fail .Invalid("cannot cast LIST or ARRAY to an integer")
         .Null => fail .Invalid("cannot convert NULL to an integer")
         .Bool(b) => if b { uint.I128.ONE } else { uint.I128.ZERO }
         .Int(n) => uint.I128.from_i64(n)
@@ -394,6 +408,7 @@ pub fn Value.to_u64(v: Value) -> u64 fails { Error } {
 priv fn cast_float(v: Value) -> f32 fails { Error } {
     match v {
         .Blob => fail .Invalid("cannot cast BLOB to FLOAT")
+        .List => fail .Invalid("cannot cast LIST or ARRAY to FLOAT")
         .Null => fail .Invalid("cannot convert NULL to FLOAT")
         .Bool(b) => if b { 1.0 } else { 0.0 }
         .Int(i) => i.to_f32()
@@ -419,6 +434,7 @@ pub fn cast(v: Value, ty: Type) -> Value fails { Error } {
     if ty is .Bool { return .Bool(truth(v)?) }
     if ty is .Float { return .Real(cast_float(v)?.to_f64()) }
     if ty is .Text { return .Text(v.format()) }
+    if ty is .List(list) { return cast_list(v, list, false)? }
     if ty is .Blob {
         if v is .Blob { return v.clone() }
         if v is .Text(s) { return .Blob(parse_blob(s)?) }
@@ -458,6 +474,7 @@ pub fn cast(v: Value, ty: Type) -> Value fails { Error } {
         .Real(x) => .Real(x)
         .Decimal(d) => .Real(d.to_f64())
         .Blob => fail .Invalid("cannot cast BLOB to DOUBLE")
+        .List => fail .Invalid("cannot cast LIST or ARRAY to DOUBLE")
         .Temporal(t) => fail .Invalid("cannot cast ${temporal_name(t.unit())} to DOUBLE")
         .Interval => fail .Invalid("cannot cast INTERVAL to DOUBLE")
         .Text(s) => {
@@ -486,6 +503,7 @@ priv fn compare(a: Value, b: Value) -> Ordering fails { Error } {
 priv fn compare_as(a: Value, b: Value, ty: Type) -> Ordering fails { Error } {
     if a is .Null { return if b is .Null { .Equal } else { .Greater } }
     if b is .Null { return .Less }
+    if ty is .List(list) { return compare_lists(a, b, list)? }
     if ty == .Text && a is .Text(x) && b is .Text(y) { return x.cmp(y) }
     if ty == .Blob && a is .Blob(x) && b is .Blob(y) { return std.bytes.cmp(x, y) }
     if ty == .Int && a is .Int(x) && b is .Int(y) { return x.cmp(y) }
@@ -523,6 +541,11 @@ priv fn append_text_key(mut encoded: str, s: str) {
 priv fn key(v: Value) -> str {
     match v {
         .Blob(bytes) => "b${std.enc.hex_str(bytes)}:"
+        .List(list) => {
+            let out = "l${list.values().len()}:"
+            for item in list.values() { out.push(key(item)) }
+            move out
+        }
         .Null => "n"
         .Bool(b) => if b { "t" } else { "f" }
         .Int(i) => "i$i:"
@@ -593,6 +616,15 @@ pub fn Value.format(v: Value, precision: Option<u8> = .None, ty: Type = .Real) -
         }
         .Text(s) => s.clone()
         .Blob(bytes) => format_blob(bytes)
+        .List(list) => {
+            let out = "["
+            for i in 0..list.values().len() {
+                if i > 0 { out.push(", ") }
+                append_list_item(mut out, list.values()[i], list.ty())
+            }
+            out.push("]")
+            move out
+        }
         .Temporal(t) => t.format()
         .Interval(i) => i.format()
     }

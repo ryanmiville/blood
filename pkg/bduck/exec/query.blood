@@ -32,6 +32,7 @@ priv fn read_source(db: Database, mut p: Parser, q: Query, source: Source, param
         return .Input(sequence_batch(seq)?)
     } else if source.function {
         match name {
+            "unnest" => unnest_table(p.nodes, source, params)?,
             "read_csv" | "read_csv_auto" | "read_arrow" | "read_parquet" | "parquet_scan" |
             "duckdb_file_columns" | "read_duckdb" | "delta_scan" | "iceberg_scan" =>
                 match move scan_file(mut p.nodes, q, source, params, db.options)? {
@@ -109,7 +110,7 @@ priv fn add_sort_keys(nodes: [Expr], mut q: Query) -> u64 fails { Error } {
         }
         // A wildcard omits virtual rowids and may exclude a whole join
         // input. Keep those keys while the source columns are still in scope.
-        if star && !needs_rowid(nodes, id) && !has_window(nodes, id) && !aggregate_call(nodes, id) &&
+        if star && !needs_rowid(nodes, id) && !has_window(nodes, id) && !has_projection_call(nodes, id, .Unnest) && !aggregate_call(nodes, id) &&
             !(nodes[id].kind == .Column && (width > 1 || q.sources.len() > 1 || !nodes[id].qualifier.is_empty())) { continue }
         if q.group_all && !aggregate_call(nodes, id) && !has_window(nodes, id) { continue }
         if !star && (order_position(nodes, id, width)?.is_some() || nodes[id].kind == .Literal) { continue }
@@ -271,7 +272,7 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
     // EXISTS binds the select list but need not evaluate it. Correlated
     // probes still need their key columns, and set operations need the rows.
     if exists_only && q.receiver is .Some(receiver) && p.nodes[receiver.node].probe.is_none() {
-        if !query_has_window(p.nodes, q) {
+        if !query_has_window(p.nodes, q) && !has_unnest(p.nodes, q.items) {
             for item in q.items { let _ = infer(p.nodes, item.id, input, params)? }
             for id in q.distinct_on { let _ = order_position(p.nodes, id, q.items.len() - hidden)? }
             q.distinct = false
@@ -282,7 +283,7 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
     if q.qualify is .Some(id) { bind_clause(mut p.nodes, id, q.items, input)? }
     windows(mut p.nodes, q.items, mut input, params, q.qualify)?
     for item in q.items { bind_expr(mut p.nodes, item.id, input)? }
-    project(p.nodes, q.items, input, params)?
+    project_select(mut p.nodes, q.items, move input, params)?
 }
 
 priv fn execute_query(db: Database, mut p: Parser, id: u64, params: [Value], mut scope: Vec<Relation>, depth: u64)

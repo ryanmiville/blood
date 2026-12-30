@@ -265,16 +265,42 @@ priv fn parse_type_name(mut p: Parser) -> str fails { Error } {
     name
 }
 
-priv fn parse_cast_target(mut p: Parser, arg: u64, mode: str) -> u64 fails { Error } {
+// DDL and casts build the same type from the innermost scalar outward.
+// Each suffix owns its element's precision, including DECIMAL inside a list.
+priv fn parse_declared_type(mut p: Parser) -> (str, Type, Option<u8>, bool) fails { Error } {
     let name = parse_type_name(mut p)?
-    let node = Expr { kind: .Cast, name: move name, qualifier: mode.clone(), args: [arg] }
-    if (try parse_type(node.name)) is .Ok(.Decimal) {
-        node.name = "decimal"
-        node.explicit_width = peek(p) == "(" && peek(p, 1) != ")"
-        let (precision, scale) = parse_decimal_type(mut p)?
-        node.precision = .Some(precision)
-        node.scale = .Some(scale)
+    let ty = parse_type(name)?
+    let precision: Option<u8> = .None
+    let explicit_width = false
+    if ty is .Decimal {
+        name = "decimal"
+        explicit_width = peek(p) == "(" && peek(p, 1) != ")"
+        let (width, scale) = parse_decimal_type(mut p)?
+        ty = .Decimal(scale)
+        precision = .Some(width)
     }
+    while peek(p) == "[" || peek(p) == "array" {
+        let _ = eat(mut p, "array")
+        let length: Option<u64> = .None
+        if eat(mut p, "[") && !eat(mut p, "]") {
+            if eat(mut p, "-") { fail .Syntax("Array size must be positive") }
+            if peek(p) != "<number>" { fail .Syntax("Expected a constant array size") }
+            length = .Some(parse_count(mut p) ?? fail .Bind("Expected an integer array size"))
+            if peek(p) == ":" { fail .Syntax("Parenthesize a cast before slicing its result") }
+            expect(mut p, "]")?
+        }
+        let list = ListType.new(ty, precision, length)?
+        ty = .List(move list)
+        precision = .None
+    }
+    (move name, move ty, precision, explicit_width)
+}
+
+priv fn parse_cast_target(mut p: Parser, arg: u64, mode: str) -> u64 fails { Error } {
+    let (name, ty, precision, explicit_width) = parse_declared_type(mut p)?
+    let node = Expr { kind: .Cast, name: move name, qualifier: mode.clone(), args: [arg], precision, explicit_width }
+    if ty is .Decimal(scale) { node.scale = .Some(scale) }
+    if move ty is .List(list) { node.list_type = .Some(move list) }
     append_expr(mut p, move node)?
 }
 
@@ -369,6 +395,19 @@ priv fn parse_atom(mut p: Parser) -> u64 fails { Error } {
     let kind = p.tokens[p.at].kind
     let word = peek(p)
     if eat(mut p, "default") { return append_expr(mut p, Expr { kind: .Default })? }
+    if word == "[" || (word == "array" && peek(p, 1) == "[") {
+        // ARRAY[...] and [...] both construct LISTs. Only array_value()
+        // and fixed-length casts produce ARRAYs.
+        let qualifier = if eat(mut p, "array") { "array" } else { "" }
+        p.at += 1
+        let args: Vec<u64> = []
+        while !eat(mut p, "]") {
+            args.push(parse_expr(mut p)?)
+            if eat(mut p, "]") { break }
+            expect(mut p, ",")?
+        }
+        return append_expr(mut p, Expr { kind: .Call, name: "list_value", qualifier: move qualifier, args: move args })?
+    }
     if word == "(" {
         p.at += 1
         if starts_subquery(p) { return parse_subquery(mut p, .Scalar, [])? }
@@ -513,24 +552,36 @@ priv fn precedence(op: str) -> u64 {
     }
 }
 
-// A missing endpoint spans the rest of the string. Keep explicit NULLs
-// distinct and preserve bracket syntax for output labels and grouping.
+// The lexer normally treats :: as a cast. Before a sign it can instead
+// separate the start and step of a slice, as in xs[2::-1].
+priv fn signed_slice_step(p: Parser) -> bool {
+    peek(p) == "::" && (peek(p, 1) == "-" || peek(p, 1) == "+")
+}
+
+// Keep omitted endpoints distinct from explicit NULLs. Reverse slices use
+// the omission markers to choose their defaults after evaluating the step.
 priv fn parse_subscript(mut p: Parser, lhs: u64) -> u64 fails { Error } {
     if peek(p) == "]" { fail .Syntax("Empty subscript") }
-    let start = if peek(p) == ":" {
+    let start = if peek(p) == ":" || signed_slice_step(p) {
         append_expr(mut p, Expr { kind: .Literal, value: .Int(1), qualifier: "omitted" })?
     } else { parse_expr(mut p)? }
-    if !eat(mut p, ":") {
+    let joined = signed_slice_step(p)
+    if joined { p.at += 1 }
+    else if !eat(mut p, ":") {
         expect(mut p, "]")?
-        return append_expr(mut p, Expr { kind: .Call, name: "array_extract", qualifier: "[]", args: [lhs, start] })?
+        return append_expr(mut p, Expr { kind: .Call, name: "list_extract", qualifier: "[]", args: [lhs, start] })?
     }
-    if peek(p) == ":" { fail .Unsupported("String slices with a step") }
-    let end = if peek(p) == "]" {
-        append_expr(mut p, Expr { kind: .Literal, value: .Int(-1), qualifier: "omitted" })?
+    if !joined && peek(p) == "-" && peek(p, 1) == ":" { p.at += 1 }
+    let end = if joined || peek(p) == "]" || peek(p) == ":" {
+        append_expr(mut p, Expr { kind: .Literal, value: .Int(std.i64.MAX), qualifier: "omitted" })?
     } else { parse_expr(mut p)? }
-    if eat(mut p, ":") { fail .Unsupported("String slices with a step") }
+    let args: Vec<u64> = [lhs, start, end]
+    if joined || eat(mut p, ":") {
+        if peek(p) == "]" { fail .Bind("Expected a slice step") }
+        args.push(parse_expr(mut p)?)
+    }
     expect(mut p, "]")?
-    append_expr(mut p, Expr { kind: .Call, name: "array_slice", qualifier: "[]", args: [lhs, start, end] })?
+    append_expr(mut p, Expr { kind: .Call, name: "list_slice", qualifier: "[]", args: move args })?
 }
 
 priv fn parse_predicate(mut p: Parser, lhs: u64, op: str) -> u64 fails { Error } {
@@ -595,10 +646,10 @@ priv fn parse_precedence(mut p: Parser, minimum: u64) -> u64 fails { Error } {
         if level < minimum { break }
         // A column's NOT NULL may directly follow its DEFAULT expression.
         if op == "not" && peek(p, 1) == "null" { break }
+        if op == "::" && signed_slice_step(p) { break }
         p.at += 1
         if op == "::" {
             lhs = parse_cast_target(mut p, lhs, "")?
-            if peek(p) == "[" { fail .Unsupported("Array casts require a nested type. Parenthesize a cast before indexing") }
         } else if op == "[" {
             lhs = parse_subscript(mut p, lhs)?
         } else if op == "!" {

@@ -1,0 +1,111 @@
+namespace bduck
+
+test "native LIST preserves nested bytes and nulls through selection, refresh and checkpoint" {
+    let ty = ListType.new(.Blob)?
+    let a = ListValue.new(ty, [.Blob([0, 255]), .Null, .Blob([])])?
+    let empty = ListValue.new(ty, [])?
+    let source = Batch { rows: 3, columns: [
+        Column { name: "id", ty: .Int, values: [.Int(1), .Int(2), .Int(3)] },
+        Column { name: "items", ty: .List(ty.clone()), values: [.List(a.clone()), .Null, .List(empty.clone())] },
+    ] }
+    let file = encode_arrow(source, .Native)?
+    let (layout, size) = inspect_arrow(file)?
+    assert layout is .Nested
+    assert size == validate_batch(source)?
+    assert size == 9 * std.mem.size_of<Value>() + 2 * list_overhead(ty) + 2
+    let selected = load_stored(file, layout, ["ITEMS"], .Some([2, 0, 1]))?
+    assert selected.columns.len() == 1
+    let values: [Value] = selected.columns[0].values
+    assert values[0] is .List(v) && v.values().is_empty()
+    let .List(row) = values[1] else { assert false }
+    assert row.ty() == ty
+    assert row.values()[0] is .Blob(bytes) && bytes == [0, 255]
+    assert row.values()[1] is .Null
+    assert row.values()[2] is .Blob(bytes) && bytes.is_empty()
+    assert values[2] is .Null
+    provide { std.sys.MemFs } {
+        let db = Database.open("/nested")?
+        db.register_ipc("t", file)?
+        let reader = Database.open("/nested")?
+        assert reader.query("SELECT id FROM t ORDER BY id")?.rows == 3
+        let _ = db.query_params("UPDATE t SET items=? WHERE id=2", [.List(a.clone())])?
+        assert reader.query("SELECT items FROM t WHERE id=2")?.columns[0].values[0] is .Null
+        reader.refresh()?
+        assert reader.query("SELECT items FROM t WHERE id=2")?.columns[0].values[0] is .List(v) && v.values().len() == 3
+        let _ = reader.query("DELETE FROM t WHERE id=1; CHECKPOINT")?
+        let saved = Database.open("/nested")?
+        let result = saved.query("SELECT rowid, items FROM t ORDER BY id")?
+        assert result.rows == 2
+        assert result.columns[0].values[0] is .Int(1)
+        assert result.columns[1].values[0] is .List(v) && v.values()[0] is .Blob(bytes) && bytes == [0, 255]
+        assert result.columns[1].values[1] is .List(v) && v.values().is_empty()
+        assert (try saved.query("COPY t TO '/nested.parquet'")) is .Err(.Unsupported)
+        assert !std.sys.Fs.exists("/nested.parquet")?
+    }
+}
+
+test "Arrow LargeList and sliced FixedSizeList resolve offsets in the child array" {
+    let offsets: Vec<u8> = []
+    for n in [0u64, 2, 2, 4] { offsets.push_u64_le(n) }
+    let large = arrow.ListArray.from_parts(
+        arrow.Field.new("item", .Int64, true), true, arrow.Buffer.from_slice(offsets),
+        arrow.Array.from_i64s([9, 8, 7, 6]), arrow.NullBuffer.none(2), 1, 2,
+    )?
+    let fixed = arrow.FixedSizeListArray.from_parts(
+        arrow.Field.new("item", .Int64, true), 2, arrow.Array.from_i64s([0, 1, 2, 3, 4, 5]),
+        arrow.NullBuffer.none(3), 0, 3,
+    )?
+    let a = arrow.Array.List(move large)
+    let b = arrow.Array.FixedSizeList(fixed.into_slice(1, 2)?)
+    let schema = arrow.Schema.new([arrow.Field.new("a", a.data_type(), true), arrow.Field.new("b", b.data_type(), true)])
+    let record = arrow.RecordBatch.new(move schema, [move a, move b])?
+    let out = Batch.from_arrow(record)?
+    assert out.columns[0].ty is .List(t) && t.length().is_none()
+    assert out.columns[1].ty is .List(t) && t.length() == .Some(2)
+    assert out.columns[0].values[0] is .List(v) && v.values().is_empty()
+    assert out.columns[0].values[1] is .List(v) && v.values()[1] is .Int(6)
+    assert out.columns[1].values[0] is .List(v) && v.values()[0] is .Int(2)
+    assert out.columns[1].values[1] is .List(v) && v.values()[1] is .Int(5)
+    let exported = out.to_arrow()?
+    assert exported.column(0) is .List(v) && !v.is_large()
+    assert exported.column(1) is .FixedSizeList(v) && v.list_size() == 2
+}
+
+test "Arrow nested budgets reject oversized children and null ARRAY padding before allocation" {
+    let large = MAX_MATERIALIZED_BYTES / std.mem.size_of<Value>() + 1
+    let offsets: Vec<u8> = []
+    offsets.push_u32_le(0)
+    offsets.push_u32_le(large.to_u32())
+    let array = arrow.Array.List(arrow.ListArray.from_parts(
+        arrow.Field.new("item", .Null, true), false, arrow.Buffer.from_slice(offsets),
+        .Null(arrow.NullArray.new(large)), arrow.NullBuffer.none(1), 0, 1,
+    )?)
+    let schema = arrow.Schema.new([arrow.Field.new("x", array.data_type(), true)])
+    let record = arrow.RecordBatch.new(move schema, [move array])?
+    assert (try Batch.from_arrow(record)) is .Err(.Limit)
+    let bytes = arrow.write_file(record.schema(), [record.clone()])?
+    assert (try inspect_arrow(bytes)) is .Err(.Limit)
+    let inner = ListType.new(.Int, .None, .Some(100000))?
+    let outer = ListType.new(.List(move inner), .None, .Some(100000))?
+    let oversized = Batch { rows: 1, columns: [Column { name: "x", ty: .List(move outer), values: [.Null] }] }
+    assert (try oversized.to_arrow()) is .Err(.Limit)
+}
+
+test "Arrow list dictionaries charge repeated children and native inspection rejects compression" {
+    let ty = ListType.new(.Text)?
+    let list = ListValue.new(ty, [.Text("abc"), .Null])?
+    let batch = Batch { rows: 1, columns: [Column { name: "s", ty: .List(ty.clone()), values: [.List(move list)] }] }
+    let record = batch.to_arrow()?
+    let .Primitive(keys) = arrow.Array.from_u8s([0, 0]) else { assert false }
+    let dict = arrow.Array.Dictionary(arrow.DictionaryArray.from_parts(.UInt8, false, move keys, record.column(0).to_owned())?)
+    let charge = payload_bytes(batch.columns[0].values[0])
+    let remaining = 2 * charge - 1
+    let _ = arrow_value(batch.columns[0].ty, .None, dict, 0, .Interchange, mut remaining)?
+    assert remaining == charge - 1
+    assert (try arrow_value(batch.columns[0].ty, .None, dict, 1, .Interchange, mut remaining)) is .Err(.Limit)
+    for compression in [arrow.IpcCompression.Zstd, .Lz4Frame] {
+        let bytes = arrow.write_file_with(record.schema(), [record.clone()], arrow.IpcWriteOptions { compression })?
+        assert (try inspect_arrow(bytes)) is .Err(.Unsupported)
+        assert read_arrow(bytes)?.columns[0].values[0] is .List(v) && v.values()[0] is .Text(s) && s == "abc"
+    }
+}

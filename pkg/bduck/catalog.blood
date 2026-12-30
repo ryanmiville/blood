@@ -96,8 +96,9 @@ priv struct CatalogColumn {
 
 // Native metadata stores a converted value, not the original expression.
 // Distinguish an explicit DEFAULT NULL from the absence of a default.
-priv fn catalog_default(col: Column, literal: Option<str>) -> Value {
+priv fn catalog_default(col: Column, literal: Option<str>) -> Value fails { Error } {
     let .Some(text) = literal else { return .Text("NULL") }
+    if col.ty is .List { return .Text(default_value(col, literal)?.format(.None, col.ty)) }
     if col.ty == .Text { return .Text(quoted_text(text)) }
     if col.ty is .Temporal | .Interval {
         let ty = sql_type_name(col.ty, col.precision)
@@ -106,7 +107,7 @@ priv fn catalog_default(col: Column, literal: Option<str>) -> Value {
     .Text(text.clone())
 }
 
-priv fn catalog_columns(columns: [Column], constraints: [Constraint]) -> Vec<CatalogColumn> {
+priv fn catalog_columns(columns: [Column], constraints: [Constraint]) -> Vec<CatalogColumn> fails { Error } {
     let fields: Vec<CatalogColumn> = []
     for col in columns {
         fields.push(CatalogColumn { name: col.name.clone(), sql_type: sql_type_name(col.ty, col.precision) })
@@ -114,7 +115,7 @@ priv fn catalog_columns(columns: [Column], constraints: [Constraint]) -> Vec<Cat
     for rule in constraints {
         if rule.kind is .Default(literal) {
             let slot = rule.slots[0]
-            fields[slot].default_sql = catalog_default(columns[slot], literal)
+            fields[slot].default_sql = catalog_default(columns[slot], literal)?
             continue
         }
         for slot in rule.slots { set_column_flags(mut fields[slot].flags, rule.kind) }
@@ -131,13 +132,15 @@ priv fn relation_columns(db: Database, scope: CatalogScope, name: str) -> Vec<Ca
         defer std.sys.Fs.close_quiet(move fd)
         let (file, _) = local_parquet(fd, v.path, Source {}, v.binary_as_string) { _ => Scan { all: true } }?
         check_view_file(fd, v.path, v.stamp)?
-        return catalog_columns(file.schema.columns, [])
+        return catalog_columns(file.schema.columns, [])?
     }
     if scope == .Temp { fail .Bind("Unknown temporary view '$name'") }
     let table = lookup_table(db, name)?
     match table.data {
-        .Loaded(batch) => catalog_columns(batch.columns, table.constraints),
-        .Stored { layout, .. } => catalog_columns(arrow_columns(layout.schema(), 0)?.columns, table.constraints),
+        .Loaded(batch) => catalog_columns(batch.columns, table.constraints)?,
+        .Stored { layout, .. } => with_stored_schema<Vec<CatalogColumn>>(layout) { schema =>
+            catalog_columns(arrow_columns(schema, 0)?.columns, table.constraints)?
+        }?,
         .Duckdb(relation) => {
             let fields: Vec<CatalogColumn> = []
             for col in relation.columns {
