@@ -220,21 +220,105 @@ test "Iceberg reads the current snapshot, a pinned snapshot and the original emp
     }
 }
 
-test "Iceberg honors whole-file removals, refuses row deletes and rejects schema evolution" {
+test "Iceberg honors whole-file removals, applies position deletes and rejects schema evolution" {
     provide { std.sys.MemFs } {
         iceberg_fixture()?
         let removed = read_iceberg("/ice/metadata/v4.metadata.json")?
         assert removed.rows == 2
         let deletes = "/ice/metadata/v5.metadata.json"
-        assert (try read_iceberg(deletes)) is .Err(.Unsupported("Iceberg row deletes"))
-        // A writer may omit the summary. The manifest list must still detect deletes.
+        let db = Database.memory()
+        let after = db.query("SELECT id, label FROM iceberg_scan('$deletes')")?
+        assert after.rows == 1
+        assert after.columns[0].values[0] is .Int(3)
+        assert after.columns[1].values[0] is .Null
+        // Writers can omit totals. Incorrect totals must still fail.
         let original = std.sys.Fs.read_text(deletes)?
-        let text = original.replace("\"total-delete-files\":\"1\"", "\"total-delete-files\":\"0\"")
-        std.sys.write_text(deletes, text.replace("\"total-position-deletes\":\"1\"", "\"total-position-deletes\":\"0\""))?
-        assert (try read_iceberg(deletes)) is .Err(.Unsupported("Iceberg row deletes"))
+        let text = original.replace("\"total-delete-files\":\"1\",", "")
+        std.sys.write_text(deletes, text.replace("\"total-position-deletes\":\"1\",", ""))?
+        assert read_iceberg(deletes)?.rows == 1
+        std.sys.write_text(deletes, original.replace("\"total-delete-files\":\"1\"", "\"total-delete-files\":\"0\""))?
+        assert (try read_iceberg(deletes)) is .Err(.Invalid("Iceberg delete file count mismatch"))
+        std.sys.write_text(deletes, original.replace("\"total-position-deletes\":\"1\"", "\"total-position-deletes\":\"0\""))?
+        assert (try read_iceberg(deletes)) is .Err(.Invalid("Iceberg position count mismatch"))
         assert (try read_iceberg("/ice")) is .Err(.Unsupported("Iceberg schema evolution"))
         std.sys.write_text("/ice/metadata/version-hint.text", "2")?
         assert (try read_iceberg("/ice")) is .Err(.Invalid)
+    }
+}
+
+test "Iceberg data sequence inheritance applies only to added files and rejects mismatched manifest contents" {
+    let item = ManifestItem {}
+    check_manifest_item(mut item, .Some(.Data), 3)?
+    assert item.sequence == .Some(3)
+    item.sequence = .Some(1)
+    check_manifest_item(mut item, .Some(.Data), 3)?
+    assert item.sequence == .Some(1)
+    item.sequence = .Some(4)
+    assert (try check_manifest_item(mut item, .Some(.Data), 3)) is .Err(.Invalid)
+    item.status = .Existing
+    item.sequence = .None
+    assert (try check_manifest_item(mut item, .Some(.Data), 3)) is .Err(.Invalid("Missing Iceberg sequence number"))
+    item.sequence = .Some(3)
+    assert (try check_manifest_item(mut item, .Some(.Deletes), 3)) is .Err(.Invalid("Iceberg file content mismatch"))
+    item.content = .Equality
+    assert (try check_manifest_item(mut item, .Some(.Deletes), 3)) is .Err(.Unsupported("Iceberg equality deletes"))
+}
+
+priv fn write_positions(move paths: Vec<str>, move positions: Vec<i64>, id: i32 = 2147483545)
+    -> ManifestItem needs { std.sys.Fs } fails { parquet.Writer.Error, std.sys.IoError } {
+    let rows = paths.len()
+    let bytes = parquet.encode([
+        parquet.Field { name: "file_path", column_type: .String, field_id: .Some(2147483546) },
+        parquet.Field { name: "pos", column_type: .Int64, field_id: .Some(id) },
+    ], [
+        parquet.Column { values: .String(move paths) },
+        parquet.Column { values: .Int64(move positions) },
+    ])?
+    std.sys.Fs.write("/ice/remove.parquet", bytes)?
+    ManifestItem { content: .Deletes, path: "remove.parquet", size: bytes.len(), rows, sequence: .Some(4), partition: "north" }
+}
+
+test "Iceberg position deletes require the original URI, partition and eligible sequence and preserve file offsets" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ice")?
+        let files = IcebergFiles { data: [
+            ManifestItem { path: "file:/table/b", rows: 2, sequence: .Some(4), partition: "north" },
+            ManifestItem { path: "file:/table/a", rows: 3, sequence: .Some(2), partition: "north" },
+            ManifestItem { path: "file:/table/c", rows: 1, sequence: .Some(5), partition: "north" },
+            ManifestItem { path: "file:/table/d", rows: 1, sequence: .Some(3), partition: "south" },
+        ], rows: 7 }
+        // The URI alias and orphan must never be opened or rebased. Newer
+        // data and other partitions are ineligible even if the URI matches.
+        files.deletes.push(write_positions([
+            "file:///table/a", "file:/table/a", "file:/table/a", "file:/table/b", "file:/table/c", "file:/table/d", "file:/table/removed",
+        ], [0, 2, 2, 1, 0, 0, 9])?)
+        let budget = MAX_MATERIALIZED_BYTES
+        let mask = iceberg_positions("/ice", "/table", files, mut budget)?
+        assert mask == [false, true, false, false, true, false, false]
+        files.deletes[0].reference = .Some("file:/table/b")
+        assert (try iceberg_positions("/ice", "/table", files, mut budget)) is .Err(.Invalid("Iceberg referenced data file mismatch"))
+    }
+}
+
+test "Iceberg checks delete positions, order, field IDs, file sizes and materialization limits" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ice")?
+        let data = ManifestItem { path: "a", rows: 2, sequence: .Some(1), partition: "north" }
+        let files = IcebergFiles { data: [move data], rows: 2, deletes: [write_positions(["a"], [2])?] }
+        let budget = MAX_MATERIALIZED_BYTES
+        assert (try iceberg_positions("/ice", "/table", files, mut budget)) is .Err(.Invalid("Iceberg delete position outside data file"))
+        files.deletes[0] = write_positions(["a"], [-1])?
+        assert (try iceberg_positions("/ice", "/table", files, mut budget)) is .Err(.Invalid("Invalid Iceberg position delete"))
+        files.deletes[0] = write_positions(["a", "a"], [1, 0])?
+        assert (try iceberg_positions("/ice", "/table", files, mut budget)) is .Err(.Invalid("Unsorted Iceberg position deletes"))
+        files.deletes[0] = write_positions(["a"], [1], 2)?
+        assert (try iceberg_positions("/ice", "/table", files, mut budget)) is .Err(.Invalid)
+        files.deletes[0] = write_positions(["a"], [1])?
+        files.deletes[0].size += 1
+        assert (try iceberg_positions("/ice", "/table", files, mut budget)) is .Err(.Invalid)
+        files.deletes[0].size -= 1
+        budget = 0
+        assert (try iceberg_positions("/ice", "/table", files, mut budget)) is .Err(.Limit)
     }
 }
 

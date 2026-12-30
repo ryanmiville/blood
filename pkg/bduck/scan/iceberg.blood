@@ -13,9 +13,12 @@ priv struct IcebergSchema {
 
 priv struct IcebergSnapshot {
     priv id: i64,
+    priv sequence: u64,
     priv list: str,
     priv row_count: Option<u64> = .None,
     priv file_count: Option<u64> = .None,
+    priv delete_count: Option<u64> = .None,
+    priv position_count: Option<u64> = .None,
 }
 
 @derive(Eq)
@@ -139,11 +142,15 @@ priv fn iceberg_snapshot(doc: std.json.Cursor, schema_id: u64) -> Option<Iceberg
         if snapshot.u64_or("schema-id", schema_id)? != schema_id { fail .Unsupported("Iceberg schema evolution") }
         if snapshot.opt_field("key-id")?.is_some() { fail .Unsupported("Encrypted Iceberg manifest list") }
         let list = snapshot.field("manifest-list")?.as_str()?
-        let value = IcebergSnapshot { id, list: move list }
+        let sequence = snapshot.field("sequence-number")?.as_u64()?
+        if sequence > std.i64.MAX.to_u64() || sequence > doc.field("last-sequence-number")?.as_u64()? {
+            fail .Invalid("Invalid Iceberg snapshot sequence number")
+        }
+        let value = IcebergSnapshot { id, sequence, list: move list }
         if snapshot.opt_field("summary")? is .Some(summary) {
-            for key in ["total-delete-files", "total-position-deletes", "total-equality-deletes"] {
-                if iceberg_metric(summary, key)?.unwrap_or(0) != 0 { fail .Unsupported("Iceberg row deletes") }
-            }
+            if iceberg_metric(summary, "total-equality-deletes")?.unwrap_or(0) != 0 { fail .Unsupported("Iceberg equality deletes") }
+            value.delete_count = iceberg_metric(summary, "total-delete-files")?
+            value.position_count = iceberg_metric(summary, "total-position-deletes")?
             value.row_count = iceberg_metric(summary, "total-records")?
             value.file_count = iceberg_metric(summary, "total-data-files")?
         }
@@ -277,36 +284,104 @@ priv fn iceberg_metadata(root: str, relative: str, mut budget: IcebergBudget) ->
     bytes
 }
 
+priv struct IcebergFiles {
+    priv data: Vec<ManifestItem> = [],
+    priv deletes: Vec<ManifestItem> = [],
+    priv rows: u64 = 0,
+}
+
 priv fn iceberg_files(root: str, table: IcebergTable, snapshot: IcebergSnapshot, mut budget: IcebergBudget)
-    -> Vec<ManifestItem> needs { std.sys.Fs } fails { Error, std.json.Bad } {
+    -> IcebergFiles needs { std.sys.Fs } fails { Error, std.json.Bad } {
     let list = iceberg_relative(table.location, snapshot.list)?
     let data = iceberg_metadata(root, list, mut budget)?
-    let manifests = manifest_items(data, .List, table, mut budget)?
+    let manifests = manifest_items(data, .None, snapshot.sequence, table, mut budget)?
     if manifests.len() > 1024 { fail .Limit("Iceberg snapshot exceeds 1024 manifests") }
     let seen = std.BTreeSet.new<str>()
     let _ = seen.insert(move list)
-    let files: Vec<ManifestItem> = []
-    let rows: u64 = 0
+    let files = IcebergFiles {}
+    let positions: u64 = 0
     let remaining = MAX_CATALOG_BYTES
     for manifest in manifests {
         let path = iceberg_relative(table.location, manifest.path)?
         if !seen.insert(path.clone()) { fail .Invalid("Duplicate Iceberg manifest '$path'") }
         let bytes = iceberg_metadata(root, path, mut budget)?
         if bytes.len() != manifest.size { fail .Invalid("Iceberg manifest size mismatch") }
-        for item in manifest_items(bytes, .Entry, table, mut budget)? {
-            if files.len() >= 8192 { fail .Limit("Iceberg snapshot exceeds 8192 data files") }
-            if item.size > remaining { fail .Limit("Iceberg data files exceed $MAX_CATALOG_BYTES bytes") }
+        let sequence = manifest.sequence ?? fail .Invalid("Missing Iceberg manifest sequence")
+        let items = manifest_items(bytes, .Some(manifest.content), sequence, table, mut budget)?
+        for item in move items {
+            if files.data.len() + files.deletes.len() >= 8192 { fail .Limit("Iceberg snapshot exceeds 8192 live files") }
+            if item.size > remaining { fail .Limit("Iceberg Parquet files exceed $MAX_CATALOG_BYTES bytes") }
             remaining -= item.size
             let relative = iceberg_relative(table.location, item.path)?
             if !seen.insert(relative.clone()) { fail .Invalid("Duplicate live Iceberg file '$relative'") }
-            rows = rows.checked_add(item.rows) ?? fail .Limit("Iceberg row count overflow")
-            files.push(ManifestItem { path: move relative, size: item.size, rows: item.rows })
+            if item.content == .Data {
+                files.rows = files.rows.checked_add(item.rows) ?? fail .Limit("Iceberg row count overflow")
+                files.data.push(move item)
+            } else {
+                positions = positions.checked_add(item.rows) ?? fail .Limit("Iceberg position count overflow")
+                files.deletes.push(move item)
+            }
         }
     }
-    if snapshot.file_count is .Some(n) && n != files.len() { fail .Invalid("Iceberg data file count mismatch") }
-    if snapshot.row_count is .Some(n) && n != rows { fail .Invalid("Iceberg snapshot row count mismatch") }
-    let _ = check_batch_size(rows, table.schema.ids.len())?
+    if snapshot.file_count is .Some(n) && n != files.data.len() { fail .Invalid("Iceberg data file count mismatch") }
+    if snapshot.row_count is .Some(n) && n != files.rows { fail .Invalid("Iceberg snapshot row count mismatch") }
+    if snapshot.delete_count is .Some(n) && n != files.deletes.len() { fail .Invalid("Iceberg delete file count mismatch") }
+    if snapshot.position_count is .Some(n) && n != positions { fail .Invalid("Iceberg position count mismatch") }
+    let space = check_batch_size(files.rows, table.schema.ids.len())?
+    if positions > space / (2 * std.mem.size_of<Value>()) { fail .Limit("Iceberg deletes exceed the materialization limit") }
     files
+}
+
+// Delete records refer to exact manifest URIs, never decoded local paths.
+// Stale references to files no longer live in the snapshot are harmless.
+// A repeated position sets the same bit, even across several delete files.
+priv fn iceberg_positions(root: str, location: str, files: IcebergFiles, mut remaining: u64)
+    -> Vec<bool> needs { std.sys.Fs } fails { Error } {
+    if files.deletes.is_empty() { return [] }
+    let removed = Vec.filled(files.rows, false)
+    let targets = std.BTreeMap.new<str, (u64, u64)>()
+    let start: u64 = 0
+    for i in 0..files.data.len() {
+        targets.insert(files.data[i].path.clone(), (i, start))
+        start += files.data[i].rows
+    }
+    for file in files.deletes {
+        let relative = iceberg_relative(location, file.path)?
+        let positions = Batch { columns: [Column { name: "file_path", ty: .Text }, Column { name: "pos", ty: .Int }] }
+        append_local_parquet(mut positions, root, relative, [2147483546, 2147483545], .Some(file.size), [.ByteArray, .Int64])?
+        if positions.rows != file.rows { fail .Invalid("Iceberg position delete row count mismatch") }
+        let used = validate_batch(positions)?
+        if used > remaining { fail .Limit("Iceberg deletes exceed the materialization limit") }
+        remaining -= used
+        // A delete file is sorted by path and then position. Resolve the
+        // partition and sequence once per path, including stale paths.
+        let previous = ""
+        let last: i64 = -1
+        let active: Option<(u64, u64)> = .None
+        for row in 0..positions.rows {
+            let .Text(path) = positions.columns[0].values[row] else { fail .Invalid("Null Iceberg delete path") }
+            let .Int(pos) = positions.columns[1].values[row] else { fail .Invalid("Null Iceberg delete position") }
+            if path.is_empty() || path.contains("\0") || pos < 0 { fail .Invalid("Invalid Iceberg position delete") }
+            if path.len() > 16384 { fail .Limit("Iceberg path too long") }
+            if path < previous || (path == previous && pos < last) { fail .Invalid("Unsorted Iceberg position deletes") }
+            if path != previous {
+                if file.reference is .Some(uri) && uri != path { fail .Invalid("Iceberg referenced data file mismatch") }
+                active = .None
+                if targets.get_cloned(path) is .Some((i, offset)) {
+                    let target: view ManifestItem = files.data[i]
+                    if target.sequence <= file.sequence && target.partition == file.partition {
+                        active = .Some((offset, target.rows))
+                    }
+                }
+                previous = path.clone()
+            }
+            last = pos
+            let .Some((offset, rows)) = active else { continue }
+            if pos.to_u64() >= rows { fail .Invalid("Iceberg delete position outside data file") }
+            removed[offset + pos.to_u64()] = true
+        }
+    }
+    removed
 }
 
 // Only the caller's local table root may be opened. The Avro and Parquet
@@ -319,17 +394,20 @@ priv fn read_iceberg(path: str) -> Batch needs { std.sys.Fs } fails { Error } {
         std.json.Bad { at, .. } => fail .Invalid("Invalid Iceberg metadata JSON at byte $at"),
         _ => ?,
     }
-    let files: Vec<ManifestItem> = []
+    let files = IcebergFiles {}
     if table.current is .Some(snapshot) {
         files = iceberg_files(root, table, snapshot, mut budget) catch {
             std.json.Bad { at, .. } => fail .Invalid("Invalid Iceberg manifest schema at byte $at"),
             _ => ?,
         }
     }
+    let remaining = MAX_MATERIALIZED_BYTES
+    let removed = iceberg_positions(root, table.location, files, mut remaining)?
     let out = Batch { columns: std.mem.take(mut table.schema.columns) }
-    for file in files {
+    for file in files.data {
         let start = out.rows
-        append_local_parquet(mut out, root, file.path, table.schema.ids, .Some(file.size), table.schema.physical)?
+        let relative = iceberg_relative(table.location, file.path)?
+        append_local_parquet(mut out, root, relative, table.schema.ids, .Some(file.size), table.schema.physical)?
         if out.rows - start != file.rows { fail .Invalid("Iceberg file row count mismatch for '${file.path}'") }
     }
     for i in 0..out.columns.len() {
@@ -337,6 +415,10 @@ priv fn read_iceberg(path: str) -> Batch needs { std.sys.Fs } fails { Error } {
         for value in out.columns[i].values {
             if value is .Null { fail .Invalid("Null in required Iceberg column '${out.columns[i].name}'") }
         }
+    }
+    if !files.deletes.is_empty() {
+        if validate_batch(out)? > remaining { fail .Limit("Iceberg snapshot exceeds the materialization limit") }
+        compact_deleted_rows(removed, mut out)
     }
     out
 }

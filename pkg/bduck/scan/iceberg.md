@@ -10,7 +10,7 @@ SELECT id, label FROM iceberg_scan('warehouse/visits') ORDER BY id
 SELECT count(*) FROM iceberg_scan('warehouse/visits/metadata/v2.metadata.json')
 ```
 
-The reader follows the Avro manifest list and data manifests. It skips removed
+The reader follows the Avro manifest list, data manifests and delete manifests. It skips removed
 files and checks the live Parquet files against the declared sizes, row counts,
 field IDs, names, order and types. An empty snapshot retains its schema.
 Supported types are boolean, int, long, float, double, string and decimal.
@@ -29,22 +29,36 @@ partition tuples in spec order. It reads every live file, without partition
 pruning. All table columns, including identity partition columns, must be
 present in Parquet. Directory names never supply column values.
 
+## Position deletes
+
+The reader applies live v2 Parquet position delete files with the two columns
+`file_path` and `pos`, sorted by path and then by zero-based position. It matches
+the original manifest URI exactly, even after the table has moved. Only rows
+from the same partition whose data sequence number is at most the delete's
+data sequence number are eligible. Repeated positions remove a row once.
+References to files no longer live in the snapshot have no effect.
+
+For a snapshot containing six data rows and four matching deletes, the
+metadata's `total-records` is six and `SELECT count(*)` returns two.
+
+## Local files
+
 Use an immutable local table directory. The reader rebases absolute paths under
 the declared table location onto the supplied root, so a complete local copy
 can move. It accepts relative paths and local `file:/` and `file:///` URIs.
 Remote storage, escaping paths, symbolic links below the root, compressed
-table JSON, partition or schema evolution, nested fields, encrypted files
-and position or equality deletes are unsupported.
+table JSON, partition or schema evolution, nested fields, encrypted files,
+equality deletes and delete files that include deleted row values are unsupported.
 
 ## Limits per scan
 
 - Each metadata file is limited to 16 MiB. Metadata input and decoded Avro
   blocks each have a 64 MiB total limit. Avro codecs are null, deflate,
   Snappy with CRC32 and Zstandard.
-- The reader accepts up to 1,024 manifests, 8,192 live data files and 4,096
+- The reader accepts up to 1,024 manifests, 8,192 live files and 4,096
   columns. A spec can have up to 1,024 fields within the Avro schema limit.
-  Parquet files total at most 256 MiB. Materialized values and text
-  payloads share a 512 MiB limit.
+  Data and delete files together total at most 256 MiB of Parquet. Materialized
+  values and text payloads across both kinds of file share a 512 MiB limit.
 - Avro permits 128 header keys, 1,024 schema nodes, 24 schema levels below
   the root, 65,536 records and 8,388,608 decoded values across the scan.
   JSON permits 64 levels below the root and 8,192 keys per object.
@@ -52,4 +66,6 @@ and position or equality deletes are unsupported.
 
 The implementation follows the [Apache Iceberg table specification](https://iceberg.apache.org/spec/)
 and [Apache Avro object container format](https://avro.apache.org/docs/1.12.0/specification/#object-container-files).
-Apache Iceberg 1.9.2 generated the regression fixtures. The reader runs in Blood.
+Apache Iceberg 1.9.2 generated the regression fixtures. Its `IcebergGenerics.read`
+returned IDs 2 and 3 before the position delete and only ID 3 afterward.
+The reader runs in Blood.
