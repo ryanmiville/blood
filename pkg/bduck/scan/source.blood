@@ -437,17 +437,19 @@ priv fn scan_file(mut nodes: Vec<Expr>, q: Query, source: Source, params: [Value
         return .Input(read_delta(path, delta_version(version)?)?)
     }
     if source.name == "iceberg_scan" { return .Input(read_iceberg(path)?) }
-    if table || metadata {
-        let immutable = immutable_checkpoint_option(nodes, source, if table { 2 } else { 1 })?
-        if metadata {
-            if immutable { return .Input(scan_immutable_checkpoint(path, .None, Scan {})?) }
-            return .Input(duckdb_file_columns(checkpoint_bytes(path)?)?)
-        }
-        let name = eval(nodes, source.args[1], Batch { rows: 1 }, 0, params)?
-        let .Text(relation) = move name else { fail .Bind("Expected a table name") }
-        let scan = scan_plan(nodes, q, source, params)?
-        if immutable { return .Input(scan_immutable_checkpoint(path, .Some(move relation), scan)?) }
-        return .Input(scan_duckdb(checkpoint_bytes(path)?, relation, scan)?)
+    if metadata {
+        let immutable = immutable_checkpoint_option(nodes, source, 1)?
+        let result = with_checkpoint_file<Batch>(path, immutable) { bytes =>
+            let db = decode_checkpoint(bytes)?
+            checkpoint_columns(mut db, bytes)?
+        }?
+        return .Input(move result)
+    }
+    if table {
+        let (relation, immutable, scan) = checkpoint_arguments(nodes, q, source, params)?
+        return with_checkpoint_file<Scanned>(path, immutable) { bytes =>
+            query_checkpoint_table(bytes, relation, scan, nodes, q, source, params, options)?
+        }?
     }
     let bytes = std.sys.Fs.read(path) catch { e => fail .Io("$e") }
     match source.name {

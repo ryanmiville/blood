@@ -17,28 +17,33 @@ priv fn immutable_checkpoint_option(nodes: [Expr], source: Source, positional: u
 // duckdb_file_columns(path, immutable = true) require a trusted, closed
 // local file in a stable directory. DuckDB locks are advisory. Truncation
 // by a writer that ignores them can fault the process during a mapped read.
-priv fn scan_immutable_checkpoint(path: str, table: Option<str>, scan: Scan) -> Batch needs { std.sys.Fs } fails { Error } {
+priv fn with_checkpoint_file<T>(path: str, immutable: bool, read: ([u8]) -> T fails E)
+    -> T needs { std.sys.Fs } fails { Error, E } {
+    if !immutable {
+        let bytes = checkpoint_bytes(path)?
+        return read(bytes)?
+    }
     check_wal_path(path)?
-    mapped_checkpoint(path, table, scan) catch {
-        std.sys.IoError { kind, .. } => fail .Io("Cannot map DuckDB checkpoint '$path': $kind"),
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { e => fail .Io("Cannot open DuckDB checkpoint '$path': $e") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let (initial, file) = lock_checkpoint_reader(fd, path, false) catch {
+        std.sys.IoError { kind, .. } => fail .Io("Cannot lock DuckDB checkpoint '$path': $kind"),
         _ => ?,
     }
-}
-
-priv fn mapped_checkpoint(path: str, table: Option<str>, scan: Scan) -> Batch
-    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let (initial, file) = lock_checkpoint_reader(fd, path, false)?
     if initial.len > MAX_MAPPED_DUCKDB_BYTES { fail .Limit("DuckDB mapping exceeds 64 GiB") }
-    let mapping = std.sys.Fs.mmap_ro_fd(fd)?
+    let mapping = std.sys.Fs.mmap_ro_fd(fd) catch { e => fail .Io("Cannot map DuckDB checkpoint '$path': $e") }
     defer { let _ = try std.ReadMap.close(move mapping) }
     if mapping.len() != initial.len { fail .Io("DuckDB checkpoint changed at '$path'") }
-    check_checkpoint_reader(fd, initial, path, file, false)?
-    let bytes = mapping.view_of()
-    let db = decode_checkpoint(bytes)?
-    let batch = if table is .Some(relation) { scan_checkpoint_table(mut db, bytes, relation, scan)? }
-        else { checkpoint_columns(mut db, bytes)? }
-    check_checkpoint_reader(fd, initial, path, file, false)?
-    move batch
+    check_mapped_checkpoint(fd, initial, path, file)?
+    let result = read(mapping.view_of())?
+    check_mapped_checkpoint(fd, initial, path, file)?
+    move result
+}
+
+priv fn check_mapped_checkpoint(fd: std.os.Fd, initial: std.sys.Stat, path: str, file: DuckdbTarget)
+    needs { std.sys.Fs } fails { Error } {
+    check_checkpoint_reader(fd, initial, path, file, false) catch {
+        std.sys.IoError { kind, .. } => fail .Io("Cannot verify DuckDB checkpoint '$path': $kind"),
+        _ => ?,
+    }
 }

@@ -1,0 +1,61 @@
+namespace bduck
+
+test "checkpoint streams compact delete masks before filtering and offset across groups" {
+    provide { std.sys.MemFs } {
+        let sample = deletion_sample()?
+        std.sys.Fs.write("/orders", sample[0..143360].to_vec())?
+        let db = Database.memory()
+        let sql = """
+            SELECT o.k + ? AS n FROM read_duckdb(?, 't') o(k)
+            WHERE k >= 16379 AND k % 2 = 1 LIMIT 7 OFFSET 2
+            """
+        let seen: u64 = 0
+        let rows = db.query_batches(sql, [.Int(3), .Text("/orders")]) { record =>
+            let batch = Batch.from_arrow(record)?
+            assert batch.columns[0].name == "n"
+            for v in batch.columns[0].values {
+                assert v is .Int(n) && n == 16386 + seen.to_i64() * 2
+                seen += 1
+            }
+            true
+        }?
+        assert rows == 7 && seen == 7
+        let counts = db.query("SELECT count(*),sum(id),count(DISTINCT id%7) FROM read_duckdb('/orders','t')")?
+        assert counts.columns[0].values[0] is .Int(8806)
+        assert counts.columns[1].values[0].format() == "85747821"
+        assert counts.columns[2].values[0] is .Int(7)
+        let grouped = db.query("""
+            SELECT x.k%2 AS parity,count(*) AS n,sum(x.k) AS total
+            FROM read_duckdb('/orders','t') x(k) WHERE x.k>=16384 GROUP BY 1 ORDER BY 1
+            """)?
+        assert grouped.rows == 2
+        assert grouped.columns[1].values[0] is .Int(307)
+        assert grouped.columns[1].values[1] is .Int(307)
+        let calls: u64 = 0
+        let empty = db.query_batches("SELECT id FROM read_duckdb('/orders','t') WHERE id > 20000", []) { batch =>
+            calls += 1
+            assert batch.num_rows() == 0
+            true
+        }?
+        assert calls == 1 && empty == 0
+    }
+}
+
+test "checkpoint streams stop before evaluating later rows and propagate consumer errors" {
+    provide { std.sys.MemFs } {
+        let sample = deletion_sample()?
+        std.sys.Fs.write("/orders", sample[0..143360].to_vec())?
+        let db = Database.memory()
+        let sql = "SELECT CASE WHEN id < 16384 THEN id ELSE CAST('bad' AS INT) END FROM read_duckdb('/orders','t')"
+        let n = db.query_batches(sql, []) { _ => false }?
+        assert n == VECTOR_ROWS
+        assert (try db.query_batches(sql, [], { _ => true })).is_err()
+        let stopped = db.query_batches("SELECT id FROM read_duckdb('/orders','t')", []) { _ =>
+            fail SinkFailure {}
+        } catch {
+            SinkFailure => 0u64,
+            _ => ?,
+        }
+        assert stopped == 0
+    }
+}

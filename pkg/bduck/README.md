@@ -302,6 +302,8 @@ SELECT * FROM duckdb_file_columns('sales.duckdb');
 SELECT count(*) FROM read_duckdb('sales.duckdb', 'orders');
 ```
 
+With `read_duckdb(path, table)`, eligible aggregates and unordered projections through `Database.query_batches` decode one projected row group at a time. Persisted deletions are applied before filtering, offsets and aggregation. A result can span more rows than fit in one batch. Each decoded group and the accumulated aggregate state must still fit their budgets. A consumer that returns false stops the scan before the next group.
+
 For a trusted, closed local file larger than 256 MiB, use `read_duckdb('sales.duckdb', 'orders', immutable = true)` or `duckdb_file_columns('sales.duckdb', immutable = true)` with SystemFs on macOS or Linux. The literal option maps a single-link file of up to 64 GiB for the query. Metadata, decompression and result limits still apply. The default file reads, byte APIs and WAL operations keep their existing limits.
 
 Keep the file and its directory unchanged for the entire mapped query. The reader checks the file, obtains a shared lock and rejects a WAL sidecar. Locks are advisory. **A writer that ignores the lock and truncates the file can crash a process reading mapped pages.**
@@ -542,7 +544,7 @@ Native storage and Arrow use `bduck.interval` on `FixedSizeBinary(16)`, with no 
 
 Eligible integer scans run in vectors. On native files the engine reads projected non-null integer columns directly from the Arrow snapshot for supported queries. A single-table scan can also use leading text and temporal comparisons in `WHERE` to skip rows before decoding projected columns. It evaluates the full condition on the remaining rows. A scan that needs `rowid` skips this pruning and the stored vector path to retain original positions. Other supported aggregate queries on flat native tables read the projected columns in batches of up to 2,048 rows. They keep the group states across batches, including exact decimal sums and distinct counts. Ordered aggregates, lists and windows use the general executor. Group keys and distinct values still consume memory as their counts grow.
 
-The regular session API runs serially. `Database.query_batches` delivers up to 2,048 rows per Arrow batch and stops when the consumer returns false. Simple unordered projections and filters on sequences and Parquet stream directly. Other plans materialize first.
+The regular session API runs serially. `Database.query_batches` delivers up to 2,048 rows per Arrow batch and stops when the consumer returns false. Simple unordered projections and filters on sequences, Parquet and `read_duckdb` stream directly. Other plans materialize first.
 
 Use `db.query_parallel(sql, params, threads)` to split a reduction over a flat native snapshot, a local Parquet file, a temporary Parquet view or an integer sequence. A positive thread count caps the number of workers. Native workers share checked Arrow views, including text dictionaries, and reduce consecutive vector ranges. They support multiple grouping keys, integer counts and sums, averages, unfiltered DECIMAL sums and averages, and integer, BOOLEAN or DECIMAL extrema. A partial group budget or decimal overflow risk causes a retry in input order. Each Parquet worker reads one projected row group at a time and holds its own aggregate state. The merge follows input order and retains exact integer totals for `SUM` and `AVG`. The standalone `bduck.query_parallel` needs only `std.tasks.Tasks` and accepts sequences only.
 

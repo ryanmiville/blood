@@ -1,0 +1,37 @@
+namespace bduck
+
+priv fn checkpoint_arguments(nodes: [Expr], q: Query, source: Source, params: [Value])
+    -> (str, bool, Scan) fails { Error } {
+    let immutable = immutable_checkpoint_option(nodes, source, 2)?
+    let name = eval(nodes, source.args[1], Batch { rows: 1 }, 0, params)?
+    let .Text(relation) = move name else { fail .Bind("Expected a table name") }
+    (move relation, immutable, scan_plan(nodes, q, source, params)?)
+}
+
+priv fn checkpoint_input(table: StoredTable, scan: Scan, source: Source) -> (Batch, Vec<u64>) fails { Error } {
+    let (input, indices) = checkpoint_projection(table, scan)?
+    let name = if source.alias.is_empty() { source.name.clone() } else { source.alias.clone() }
+    qualify(mut input, name, source.columns)?
+    (move input, move indices)
+}
+
+priv fn query_checkpoint_table(
+    bytes: [u8], relation: str, scan: Scan, nodes: [Expr], q: Query, source: Source, params: [Value], options: Options,
+) -> Scanned fails { Error } {
+    let db = decode_checkpoint(bytes)?
+    let table = checkpoint_relation(mut db, bytes, relation)?
+    if q.sources.len() == 1 && allow_vectors(q, options) && needs_grouping(nodes, q) {
+        let (input, indices) = checkpoint_input(table, scan, source)?
+        let candidate = prepare_reduction(nodes, q, params, input, options.group_rows == 0)?
+        if move candidate is .Some(reduction) {
+            let groups = group_scan(reduction.bound, reduction.plan, input, params)?
+            let remaining: u64 = 0
+            let _ = read_checkpoint_groups(mut db, bytes, table, indices, mut input, mut remaining, .Stream) { batch =>
+                consume_groups(mut groups, reduction.bound, reduction.plan, reduction.query.filter, batch, params)?
+                true
+            }?
+            return .Projected(project_reduction(move reduction, move groups, params)?)
+        }
+    }
+    .Input(scan_checkpoint_table(mut db, bytes, table, scan)?)
+}

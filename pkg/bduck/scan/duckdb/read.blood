@@ -1323,6 +1323,15 @@ priv fn scan_checkpoint(mut db: Checkpoint, bytes: [u8], table: StoredTable, sca
 priv fn scan_checkpoint_with_limit(
     mut db: Checkpoint, bytes: [u8], table: StoredTable, scan: Scan, mut remaining: u64, retain_groups: bool = false,
 ) -> (Batch, CheckpointLayout) fails { Error } {
+    let (batch, indices) = checkpoint_projection(table, scan)?
+    let available = check_batch_size(table.rows, indices.len())?
+    charge_catalog(mut remaining, MAX_MATERIALIZED_BYTES - available)?
+    let delivery = if retain_groups { CheckpointDelivery.Replay } else { CheckpointDelivery.Snapshot }
+    let layout = read_checkpoint_groups(mut db, bytes, table, indices, mut batch, mut remaining, delivery) { _ => true }?
+    (move batch, move layout)
+}
+
+priv fn checkpoint_projection(table: StoredTable, scan: Scan) -> (Batch, Vec<u64>) fails { Error } {
     // A vacuum can leave gaps between whole row groups. In that case a
     // physical slot index no longer identifies the original row.
     if table.next_row_id != table.rows { fail .Unsupported("Non-contiguous DuckDB row IDs") }
@@ -1336,21 +1345,37 @@ priv fn scan_checkpoint_with_limit(
         let ty = duckdb_type(column)?
         batch.columns.push(Column { name: column.name.clone(), ty, precision: column.precision })
     }
-    let available = check_batch_size(table.rows, indices.len())?
-    charge_catalog(mut remaining, MAX_MATERIALIZED_BYTES - available)?
-    let .Some(pointer) = table.pointer else { return (move batch, CheckpointLayout {}) }
+    (move batch, move indices)
+}
+
+@derive(Copy)
+priv enum CheckpointDelivery { Snapshot, Replay, Stream }
+
+// A materialized snapshot retains physical row IDs for WAL replay. A
+// streaming reader instead applies each group's delete mask immediately,
+// before publishing the group, and recycles its own payload budget.
+priv fn read_checkpoint_groups(
+    mut db: Checkpoint, bytes: [u8], table: StoredTable, indices: [u64], mut batch: Batch,
+    mut remaining: u64, delivery: CheckpointDelivery, visit: (Batch) -> bool fails E,
+) -> CheckpointLayout fails { Error, E } {
+    let .Some(pointer) = table.pointer else { return CheckpointLayout {} }
     let data = db.metadata(bytes, pointer)?
     let r = Metadata { data, version: db.version }
     r.table_stats(table.columns)?
     let groups = r.fixed(8)?
     let layout = CheckpointLayout {}
+    let physical: u64 = 0
+    let streaming = delivery is .Stream
     for _ in 0..groups {
-        let (rows, pointers, deletes) = r.group(batch.rows, table.rows - batch.rows, table.columns.len())?
-        if retain_groups { layout.starts.push(batch.rows) }
+        let (rows, pointers, deletes) = r.group(physical, table.rows - physical, table.columns.len())?
+        physical += rows
+        if streaming { remaining = check_batch_size(rows, indices.len())? }
+        if delivery is .Replay { layout.starts.push(batch.rows) }
         if !deletes.is_empty() {
             if layout.removed.is_empty() {
-                charge_catalog(mut remaining, table.rows * std.mem.size_of<bool>())?
-                layout.removed = Vec.filled(table.rows, false)
+                let slots = if streaming { rows } else { table.rows }
+                charge_catalog(mut remaining, slots * std.mem.size_of<bool>())?
+                layout.removed = Vec.filled(slots, false)
             }
             let masks = db.metadata(bytes, deletes[0], deletes)?
             checkpoint_deletes(masks, deletes.len(), batch.rows, rows, mut layout.removed)?
@@ -1361,9 +1386,15 @@ priv fn scan_checkpoint_with_limit(
             db.column(bytes, pointers[slot], table.columns[slot], ty, rows, mut remaining, mut batch.columns[i].values)?
         }
         batch.rows += rows
+        if streaming {
+            compact_deleted_rows(layout.removed, mut batch)
+            if batch.rows > 0 && !visit(batch)? { return move layout }
+            layout.removed.clear()
+            batch = empty_like(batch)
+        }
     }
-    if batch.rows != table.rows { fail .Invalid("DuckDB table row count mismatch") }
-    (move batch, move layout)
+    if physical != table.rows { fail .Invalid("DuckDB table row count mismatch") }
+    move layout
 }
 
 // A NULL slot may hold arbitrary bits. Validate logical types immediately
@@ -1430,12 +1461,16 @@ priv fn main_tables(mut file: Checkpoint, bytes: [u8]) -> Map<str, StoredTable> 
 
 priv fn scan_duckdb(bytes: [u8], table: str, scan: Scan) -> Batch fails { Error } {
     let db = checkpoint(bytes)?
-    scan_checkpoint_table(mut db, bytes, table, scan)?
+    let item = checkpoint_relation(mut db, bytes, table)?
+    scan_checkpoint_table(mut db, bytes, item, scan)?
 }
 
-priv fn scan_checkpoint_table(mut db: Checkpoint, bytes: [u8], table: str, scan: Scan) -> Batch fails { Error } {
+priv fn checkpoint_relation(mut db: Checkpoint, bytes: [u8], name: str) -> StoredTable fails { Error } {
     let tables = main_tables(mut db, bytes)?
-    let .Some(item) = tables.get_view(std.text.ascii_lower_str(table)) else { fail .Bind("No DuckDB table 'main.$table'") }
+    tables.remove(std.text.ascii_lower_str(name)) ?? fail .Bind("No DuckDB table 'main.$name'")
+}
+
+priv fn scan_checkpoint_table(mut db: Checkpoint, bytes: [u8], item: StoredTable, scan: Scan) -> Batch fails { Error } {
     let (batch, removed) = scan_checkpoint(mut db, bytes, item, scan)?
     compact_deleted_rows(removed, mut batch)
     move batch

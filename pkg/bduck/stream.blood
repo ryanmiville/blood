@@ -5,9 +5,10 @@ namespace bduck
 /// Empty results deliver one zero-row batch carrying the schema. Failures can
 /// follow earlier batches and stop delivery immediately.
 ///
-/// Unordered projections and filters over a single sequence, Parquet scan or
-/// temporary Parquet view stream directly. Parquet retains the footer and
-/// one projected row group. Eligible grouped Parquet scans and inner joins without
+/// Unordered projections and filters over a single sequence, read_duckdb,
+/// Parquet scan or temporary Parquet view stream directly. File scans
+/// decode one projected row group at a time. A mapped DuckDB checkpoint
+/// must remain unchanged during callbacks. Eligible grouped Parquet scans and inner joins without
 /// LIMIT can stream the final merge when group_rows and scratch are set.
 /// Other plans materialize their result before splitting it into batches.
 pub fn Database.query_batches(
@@ -28,6 +29,9 @@ priv fn run_query_batches(
     if stream_projection(p.nodes, q) {
         let source: view Source = q.sources[0]
         if is_sequence(source) { return stream_sequence(mut p.nodes, q, params, consume)? }
+        if source.function && source.name == "read_duckdb" {
+            return stream_checkpoint(mut p.nodes, q, params, consume)?
+        }
         if parquet_source(db, p.nodes, source, params)? is .Some(files) {
             if single_parquet_file(files, p.nodes, q, source, params)? {
                 return stream_parquet(mut p.nodes, q, params, files.paths[0], files.expected, files.binary_as_string, consume)?
@@ -115,6 +119,47 @@ priv fn Projection.emit(
 priv fn Projection.finish(plan: Projection, consume: (arrow.RecordBatch) -> bool fails E) -> u64 fails { Error, E } {
     if plan.sent == 0 { let _ = consume(plan.schema.to_arrow()?)? }
     plan.sent
+}
+
+priv fn stream_checkpoint(
+    mut nodes: Vec<Expr>, q: Query, params: [Value], consume: (arrow.RecordBatch) -> bool fails E,
+) -> u64 needs { std.sys.Fs } fails { Error, E } {
+    let source: view Source = q.sources[0]
+    let path = scan_path(nodes, source, params)?
+    let (relation, immutable, scan) = checkpoint_arguments(nodes, q, source, params)?
+    with_checkpoint_file<u64>(path, immutable) { bytes =>
+        stream_checkpoint_batches(bytes, relation, scan, mut nodes, q, params, consume)?
+    }?
+}
+
+priv fn stream_checkpoint_batches(
+    bytes: [u8], relation: str, scan: Scan, mut nodes: Vec<Expr>, q: Query, params: [Value],
+    consume: (arrow.RecordBatch) -> bool fails E,
+) -> u64 fails { Error, E } {
+    let source: view Source = q.sources[0]
+    let db = decode_checkpoint(bytes)?
+    let table = checkpoint_relation(mut db, bytes, relation)?
+    let (input, indices) = checkpoint_input(table, scan, source)?
+    let plan = bind_projection(mut nodes, q, input, params)?
+    if plan.limit == 0 { return plan.finish(consume)? }
+    let remaining: u64 = 0
+    let _ = read_checkpoint_groups(mut db, bytes, table, indices, mut input, mut remaining, .Stream) { batch =>
+        plan.emit_group(nodes, batch, params) { record => consume(record)? }?
+    }?
+    plan.finish(consume)?
+}
+
+priv fn Projection.emit_group(
+    mut plan: Projection, nodes: [Expr], batch: Batch, params: [Value], consume: (arrow.RecordBatch) -> bool fails E,
+) -> bool fails { Error, E } {
+    let at: u64 = 0
+    while at < batch.rows {
+        let count = std.num.min(VECTOR_ROWS, batch.rows - at)
+        let page = slice_batch(batch, at, count)
+        if !plan.emit(nodes, move page, params, consume)? { return false }
+        at += count
+    }
+    true
 }
 
 priv fn stream_sequence(
