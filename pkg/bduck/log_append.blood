@@ -28,34 +28,86 @@ priv fn write_append(mut bytes: Vec<u8>, name: str, batch: Batch, start: u64, co
     true
 }
 
-// Only tables with live appended rows need rebuilding. Make a single
-// native record for the snapshot so projected, parallel and indexed
-// scans continue to use the existing checked layout. The disk image
-// and the publication boundary still end at the last verified digest.
+// Compare logical columns because each frame can choose its own dictionary
+// and physical lane width. Row ID gaps and constraints live on the base.
+priv fn inspect_append(part: [u8], before: u64, ids: RowIds, fields: [Column],
+    mut remaining: u64) -> StoredLayout fails { Error } {
+    let (layout, used) = inspect_arrow(part)?
+    charge_catalog(mut remaining, used)?
+    if stored_rows(layout) == 0 || !fits_range(ids.gaps, before + stored_rows(layout), false) {
+        fail .Invalid("Invalid stored append row IDs")
+    }
+    let extra = with_stored_schema<Batch>(layout) { schema =>
+        if !schema.metadata.is_empty() { fail Error.Invalid("Unexpected append metadata") }
+        arrow_columns(schema, 0)?
+    }?
+    if extra.columns.len() != fields.len() { fail .Invalid("Wrong append column count") }
+    for i in 0..fields.len() {
+        let a: view Column = fields[i]
+        let b: view Column = extra.columns[i]
+        if a.name != b.name || a.ty != b.ty || a.precision != b.precision {
+            fail .Invalid("Wrong append schema for '${a.name}'")
+        }
+    }
+    move layout
+}
+
+// Retained suffix layouts have a separate budget. In particular a compact
+// dictionary can contain unreferenced words that the SQL row budget omits.
+priv fn append_layout_bytes(layout: arrow.BatchLayout, available: u64) -> u64 fails { Error } {
+    let used = std.mem.size_of<StoredFrame>()
+    for i in 0..layout.num_columns() {
+        if used > available { break }
+        let field: view arrow.Field = layout.schema().fields[i]
+        used += std.mem.size_of<arrow.ColumnSpan>() + std.mem.size_of<arrow.Field>() + field.name.len()
+        for entry in field.metadata {
+            used += std.mem.size_of<arrow.MetadataEntry>() + entry.key.len() + entry.value.len()
+        }
+        if field.data_type is .Dictionary {
+            let entries = layout.binary_dictionary_values(i) catch { e => fail arrow_error(e) }
+            used += (entries.len() + 1) * 4
+            for j in 0..entries.len() { used += entries.bytes_at(j).len() }
+        }
+    }
+    used
+}
+
+priv fn flat_appends(bytes: [u8], at: u64, len: u64, base: arrow.BatchLayout, ids: RowIds,
+    frames: [AppendFrame], mut remaining: u64, mut layouts: u64) -> Option<StoredLayout> fails { Error } {
+    let fields = arrow_columns(base.schema(), 0)?
+    let slots = remaining
+    let available = layouts
+    let rows = base.num_rows()
+    let end = at + len
+    let parts: Vec<StoredFrame> = [StoredFrame { offset: 0, len, layout: base.clone() }]
+    for frame in frames {
+        if frame.before != rows || frame.at < end || frame.at > bytes.len() || frame.len > bytes.len() - frame.at {
+            fail .Invalid("Incorrect stored append boundary")
+        }
+        end = frame.at + frame.len
+        let next = inspect_append(bytes[frame.at..end], rows, ids, fields.columns, mut slots)?
+        let .Flat(layout) = move next else { fail .Invalid("Nested append to a flat table") }
+        let size = append_layout_bytes(layout, available)?
+        if size > available { return .None }
+        available -= size
+        rows += layout.num_rows()
+        parts.push(StoredFrame { offset: frame.at - at, len: frame.len, layout: move layout })
+    }
+    remaining = slots
+    layouts = available
+    .Some(.Frames { parts: move parts, rows })
+}
+
+// Nested and constrained tables still need a combined native record.
+// This path also bounds memory if retaining all layouts would be costly.
 priv fn restore_appends(bytes: [u8], at: u64, len: u64, base: StoredLayout, ids: RowIds,
     constraints: [Constraint], frames: [AppendFrame], mut remaining: u64) -> std.bytes.Bytes fails { Error } {
     let rows = load_stored(bytes[at..at + len], base, [])?
     for frame in frames {
         if frame.before != rows.rows { fail .Invalid("Incorrect stored append row count") }
         let part = bytes[frame.at..frame.at + frame.len]
-        let (layout, used) = inspect_arrow(part)?
-        charge_catalog(mut remaining, used)?
-        if stored_rows(layout) == 0 || !fits_range(ids.gaps, rows.rows + stored_rows(layout), false) {
-            fail .Invalid("Invalid stored append row IDs")
-        }
-        with_stored_schema<()>(layout) { schema =>
-            if !schema.metadata.is_empty() { fail Error.Invalid("Unexpected append metadata") }
-        }?
+        let layout = inspect_append(part, rows.rows, ids, rows.columns, mut remaining)?
         let extra = load_stored(part, layout, [])?
-        if extra.columns.len() != rows.columns.len() { fail .Invalid("Wrong append column count") }
-        for i in 0..rows.columns.len() {
-            let a: view Column = rows.columns[i]
-            let b: view Column = extra.columns[i]
-            // VARCHAR dictionaries can differ between independent batches.
-            if a.name != b.name || a.ty != b.ty || a.precision != b.precision {
-                fail .Invalid("Wrong append schema for '${a.name}'")
-            }
-        }
         append_union(mut rows, move extra)
     }
     native_table_ipc(rows, ids, constraints)?

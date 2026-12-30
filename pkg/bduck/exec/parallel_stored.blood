@@ -126,26 +126,30 @@ priv fn parallel_stored(db: Database, nodes: [Expr], q: Query, params: [Value], 
     let catalog: view Database = catalog_database(db, source.catalog)?
     let .Some(table) = catalog.tables.get_view(name) else { return .None }
     let .Stored { at, len, layout: stored } = table.data else { fail .Unsupported("Expected a stored native table") }
-    let .Flat(layout) = stored else { fail .Unsupported("Expected a flat native table") }
+    let layout: view arrow.BatchLayout = match stored {
+        .Flat(flat) => flat,
+        .Frames { parts, .. } => parts[0].layout,
+        .Nested => fail .Unsupported("Expected a flat native table"),
+    }
     let projected = table_projection(nodes, q, source, name, params)?
     if projected.rowid { fail .Unsupported("Parallel scans do not support rowid") }
     let bytes = catalog.snapshot.view_of()[at..at + len]
     let (fields, input, slots) = stored_projection(layout, projected, source)?
-    if plan_stored_vectors(nodes, q, params, bytes, layout, input, slots)? is .Some((plan, columns)) {
+    if plan_stored_vectors(nodes, q, params, bytes, stored, input, slots)? is .Some(plan) {
         if !plan.grouped { fail .Unsupported("Expected a native GROUP BY or aggregate") }
-        let lanes = VectorSource.Stored { schema: input, columns }
-        return .Some(finish_partition(scan_partitions(move plan, lanes, layout.num_rows(), threads)?)?)
+        let lanes = VectorSource.Stored { schema: input, bytes, layout: stored, slots }
+        return .Some(finish_partition(scan_partitions(move plan, lanes, stored_rows(stored), threads)?)?)
     }
-    let selection = stored_selection(nodes, q, params, fields, bytes, layout)?
+    let selection = if stored is .Flat { stored_selection(nodes, q, params, fields, bytes, layout)? }
+        else { StoredSelection {} }
     let .Some(reduction) = prepare_reduction(nodes, q, params, input, false)? else {
         fail .Unsupported("Expected a native GROUP BY or aggregate")
     }
     let scan = group_scan(reduction.bound, reduction.plan, input, params)?
     check_parallel_reductions(scan, reduction.plan)?
-    let views = flat_views(bytes, layout, slots)?
-    let rows = if selection.filtered { selection.rows.len() } else { layout.num_rows() }
+    let rows = if selection.filtered { selection.rows.len() } else { stored_rows(stored) }
     let vectors = StoredVectors {
-        views, reduction, params,
+        bytes, layout: stored, slots, reduction, params,
         selection: if selection.filtered { .Some(selection.rows.view_of()) } else { .None },
     }
     let grouped = scan_stored_partitions(vectors, move scan, input, rows, threads)?

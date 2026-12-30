@@ -1,0 +1,82 @@
+namespace bduck
+
+test "flat append recovery retains typed frame spans across refresh, rewrite and checkpoint" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/db")?
+        let _ = db.query("""
+            CREATE TABLE t(i BIGINT, label VARCHAR, price DECIMAL(9,2));
+            INSERT INTO t SELECT range, 'same', 1.25 FROM range(4096);
+            DELETE FROM t WHERE i=0 OR i=4095;
+            CHECKPOINT;
+            INSERT INTO t VALUES (4294967296,'last',-10.25);
+            CREATE TABLE other AS SELECT 7 AS other_id;
+            INSERT INTO t VALUES (NULL,NULL,NULL)
+        """)?
+        let opened = Database.open("/db")?
+        let bytes = std.sys.Fs.read("/db")?
+        assert read_catalog("/db", opened)? is .Unchanged
+        assert !opened.reassembled && opened.snapshot == bytes
+        {
+            let table = lookup_table(opened, "t")?
+            let .Stored { at, len, layout } = table.data else { assert false }
+            let .Frames { parts, rows } = layout else { assert false }
+            assert rows == 4096 && parts.len() == 3
+            assert parts[0].offset == 0 && parts[2].offset + parts[2].len == len
+            assert parts[0].layout.schema().fields[1].data_type is .Dictionary
+            assert parts[1].layout.schema().fields[1].data_type is .Utf8
+            let selected = [4095u64, 0, 4094]
+            let data = load_stored(opened.snapshot[at..at + len], layout, ["label","price"], .Some(selected))?
+            assert data.columns[0].values[0] is .Null && data.columns[0].values[1].format() == "same"
+            assert data.columns[0].values[2].format() == "last" && data.columns[1].values[2].format() == "-10.25"
+            assert data.columns[1].precision == .Some(9)
+            assert row_id(table.ids, rows - 1) == 4097
+        }
+        let _ = db.query("INSERT INTO t VALUES (-32769,'new',1.50)")?
+        assert read_catalog("/db", opened)? is .Appended
+        opened.refresh()?
+        assert !opened.reassembled && opened.snapshot == std.sys.Fs.read("/db")?
+        let full = "SELECT rowid,* FROM t ORDER BY rowid"
+        check_vector_batch(opened.query(full)?, db.query(full)?)?
+        let _ = opened.query("INSERT INTO t VALUES (17,'after',NULL)")?
+        let next = Database.open("/db")?
+        let .Stored { layout: .Frames { parts, .. }, .. } = lookup_table(next, "t")?.data else { assert false }
+        assert parts.len() == 5
+        let expected = next.query(full)?
+        next.checkpoint()?
+        let folded = Database.open("/db")?
+        assert lookup_table(folded, "t")?.data is .Stored { layout: .Flat, .. }
+        check_vector_batch(folded.query(full)?, expected)?
+        assert folded.query("FROM other")?.columns[0].values[0] is .Int(7)
+    }
+}
+
+test "flat append frame validation checks offsets, row IDs, row count and combined budgets" {
+    let base = encode_arrow(sample_table(1), .Native)?
+    let (.Flat(layout), used) = inspect_arrow(base)? else { assert false }
+    let bytes = base.view_of().to_vec()
+    bytes.push_bytes(base)
+    let frame = AppendFrame { before: 2, at: base.len(), len: base.len() }
+    let rows = used - 1
+    let retained = MAX_CATALOG_BYTES
+    let ids = RowIds {}
+    assert (try flat_appends(bytes, 0, base.len(), layout, ids, [frame], mut rows, mut retained)) is .Err(.Limit)
+    rows = used
+    retained = 0
+    assert flat_appends(bytes, 0, base.len(), layout, ids, [frame], mut rows, mut retained)?.is_none()
+    assert rows == used && retained == 0
+    retained = append_layout_bytes(layout, MAX_CATALOG_BYTES)?
+    let kept = flat_appends(bytes, 0, base.len(), layout, ids, [frame], mut rows, mut retained)?
+    assert kept is .Some(.Frames { rows: 4, .. }) && rows == 0 && retained == 0
+    rows = used
+    let overlap = AppendFrame { before: 2, at: 0, len: base.len() }
+    assert (try flat_appends(bytes, 0, base.len(), layout, ids, [overlap], mut rows, mut retained)) is .Err(.Invalid)
+    let wrong = AppendFrame { before: 3, at: base.len(), len: base.len() }
+    assert (try flat_appends(bytes, 0, base.len(), layout, ids, [wrong], mut rows, mut retained)) is .Err(.Invalid)
+    let huge = AppendFrame { before: 2, at: base.len(), len: std.u64.MAX }
+    assert (try flat_appends(bytes, 0, base.len(), layout, ids, [huge], mut rows, mut retained)) is .Err(.Invalid)
+    let bad = encode_arrow(sample_table(2), .Native, [RowGap { position: 0, skipped: 1 }])?
+    bytes.truncate(base.len())
+    bytes.push_bytes(bad)
+    let metadata = AppendFrame { before: 2, at: base.len(), len: bad.len() }
+    assert (try flat_appends(bytes, 0, base.len(), layout, ids, [metadata], mut rows, mut retained)) is .Err(.Invalid)
+}

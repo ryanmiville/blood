@@ -53,7 +53,7 @@ priv fn decode_catalog(path: str, move bytes: Vec<u8>, identity: Option<std.sys.
     // an unchanged journal on the next commit or refresh.
     bytes.truncate(journal.end)
     db.tables = inspect_tables(mut bytes, journal, db.tables)?
-    db.reassembled = !journal.appends.is_empty()
+    db.reassembled = bytes.len() != journal.end
     db.views = move journal.views
     validate_stored_views(db)?
     db.snapshot = move bytes
@@ -69,10 +69,22 @@ priv fn extend_catalog(mut db: Database, move image: Vec<u8>) fails { Error } {
     let prefix = Journal { end: start, checksum: file.checksum, views: db.views.clone() }
     for i in 0..db.tables.len() {
         let table: view Table = db.tables.values_view()[i]
-        let .Stored { at, len, .. } = table.data else {
+        let .Stored { at, len, layout } = table.data else {
             fail .Invalid("Expected a stored table in the verified snapshot")
         }
-        prefix.entries.insert(db.tables.keys_view()[i].clone(), (at, len, !table.constraints.is_empty()))
+        let name = db.tables.keys_view()[i]
+        let base_len = if layout is .Frames { parts, .. } {
+            let frames: Vec<AppendFrame> = []
+            let rows = parts[0].layout.num_rows()
+            for j in 1..parts.len() {
+                let part: view StoredFrame = parts[j]
+                frames.push(AppendFrame { before: rows, at: at + part.offset, len: part.len })
+                rows += part.layout.num_rows()
+            }
+            prefix.appends.insert(name.clone(), move frames)
+            parts[0].len
+        } else { len }
+        prefix.entries.insert(name.clone(), (at, base_len, !table.constraints.is_empty()))
     }
     let journal = recover(image, .Some(move prefix))?
     if journal.end == start { return }
@@ -83,7 +95,7 @@ priv fn extend_catalog(mut db: Database, move image: Vec<u8>) fails { Error } {
     inherit_session_views(db, mut next)?
     db.tables = move next.tables
     db.views = move next.views
-    db.reassembled = !journal.appends.is_empty()
+    db.reassembled = image.len() != journal.end
     db.snapshot = move image
     db.file = .Some(Backing { path: file.path.clone(), end: journal.end, checksum: journal.checksum, identity: file.identity })
 }
@@ -91,6 +103,7 @@ priv fn extend_catalog(mut db: Database, move image: Vec<u8>) fails { Error } {
 priv fn inspect_tables(mut bytes: Vec<u8>, journal: Journal, previous: Map<str, Table>) -> Map<str, Table> fails { Error } {
     let tables: Map<str, Table> = Map.new()
     let remaining = MAX_MATERIALIZED_BYTES
+    let layouts = MAX_CATALOG_BYTES
     for i in 0..journal.views.len() {
         charge_catalog(mut remaining, view_bytes(journal.views.values_view()[i]) + journal.views.keys_view()[i].len())?
     }
@@ -112,15 +125,24 @@ priv fn inspect_tables(mut bytes: Vec<u8>, journal: Journal, previous: Map<str, 
             }?
             if constrained != !constraints.is_empty() { fail .Invalid("Constraint metadata mismatch for '$name'") }
             if journal.appends.get_view(name) is .Some(frames) {
-                let record = restore_appends(bytes, at, len, layout, ids, constraints, frames.view_of(), mut remaining)?
-                at = bytes.len()
-                len = record.len()
-                if len > before - remaining || len > MAX_CATALOG_BYTES {
-                    fail .Limit("Reassembled table exceeds its storage budget")
+                let kept: Option<StoredLayout> = if !constrained && layout is .Flat(base) {
+                    flat_appends(bytes, at, len, base, ids, frames.view_of(), mut remaining, mut layouts)?
+                } else { .None }
+                if move kept is .Some(parts) {
+                    layout = move parts
+                    let last = frames[frames.len() - 1]
+                    len = last.at + last.len - at
+                } else {
+                    let record = restore_appends(bytes, at, len, layout, ids, constraints, frames.view_of(), mut remaining)?
+                    at = bytes.len()
+                    len = record.len()
+                    if len > before - remaining || len > MAX_CATALOG_BYTES {
+                        fail .Limit("Reassembled table exceeds its storage budget")
+                    }
+                    let (rebuilt, _) = inspect_arrow(record)?
+                    layout = move rebuilt
+                    bytes.push_bytes(record)
                 }
-                let (rebuilt, _) = inspect_arrow(record)?
-                layout = move rebuilt
-                bytes.push_bytes(record)
             }
             let primary: Option<PrimaryOrder> = if constrained {
                 check_constraints(load_stored(bytes[at..at + len], layout, [])?, constraints) catch {
@@ -295,6 +317,14 @@ priv fn encode_record(db: Database, kind: RecordKind, previous: [u8; 32])
         if db.tables.get_view(name) is .Some(table) {
             let constrained = !table.constraints.is_empty()
             match table.data {
+                .Stored { at, len, layout } if layout is .Frames => {
+                    // A checkpoint is a complete table, never a slice through
+                    // interleaved records, digests and other tables' bytes.
+                    let rows = load_stored(db.snapshot[at..at + len], layout, [])?
+                    let ipc = native_table_ipc(rows, table.ids, table.constraints)?
+                    let _ = inspect_arrow(ipc)?
+                    write_table_record(mut bytes, name, constrained, ipc)?
+                },
                 .Duckdb => fail .Unsupported("Cannot append to a DuckDB checkpoint"),
                 .Stored { at, len, .. } => write_table_record(mut bytes, name, constrained, db.snapshot[at..at + len])?,
                 .Loaded(batch) => {
@@ -438,7 +468,7 @@ priv fn merge_catalog(db: Database, move image: Vec<u8>, move journal: Journal, 
     image.truncate(journal.end)
     let merged = Database { snapshot: move image, changed: db.changed.clone() }
     merged.tables = inspect_tables(mut merged.snapshot, journal, merged.tables)?
-    merged.reassembled = !journal.appends.is_empty()
+    merged.reassembled = merged.snapshot.len() != journal.end
     merged.views = move journal.views
     validate_stored_views(merged)?
     for name in db.changed.items_view() {

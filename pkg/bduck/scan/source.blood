@@ -251,6 +251,17 @@ priv fn scan_table(
             return .Input(move input)
         }
     }
+    if single && table.data is .Stored { at, len, layout: stored } && stored is .Frames { parts, .. } &&
+        allow_vectors(q, db.options) {
+        let bytes = catalog.snapshot.view_of()[at..at + len]
+        let (_, input, slots) = stored_projection(parts[0].layout, scan, source)?
+        if vector_stored(nodes, q, params, bytes, stored, input, slots)? is .Some(result) {
+            return .Projected(move result)
+        }
+        if reduce_stored(nodes, q, params, bytes, stored, move input, slots, .None, db.options)? is .Some(result) {
+            return .Projected(move result)
+        }
+    }
     // Row identifiers need the original slots. Stored pruning would renumber them.
     if single && table.data is .Stored { at, len, layout: stored } && stored is .Flat(layout) {
         let bytes = catalog.snapshot.view_of()[at..at + len]
@@ -264,12 +275,12 @@ priv fn scan_table(
             return .Input(move input)
         }
         let vectors = allow_vectors(q, db.options)
-        if vectors && vector_stored(nodes, q, params, bytes, layout, input, slots)? is .Some(result) {
+        if vectors && vector_stored(nodes, q, params, bytes, stored, input, slots)? is .Some(result) {
             return .Projected(move result)
         }
         let selection = stored_selection(nodes, q, params, fields, bytes, layout)?
         let rows: Option<[u64]> = if selection.filtered { .Some(selection.rows.view_of()) } else { .None }
-        if vectors && reduce_stored(nodes, q, params, bytes, layout, move input, slots, rows, db.options)? is .Some(result) {
+        if vectors && reduce_stored(nodes, q, params, bytes, stored, move input, slots, rows, db.options)? is .Some(result) {
             return .Projected(move result)
         }
         if selection.filtered { return .Input(load_stored(bytes, stored, scan.names, rows)?) }

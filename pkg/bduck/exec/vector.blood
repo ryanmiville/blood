@@ -763,7 +763,7 @@ priv fn merge_partition(mut plan: IntPlan, mut groups: IntGroups, part: IntParti
 @derive(Copy)
 priv enum VectorSource {
     Sequence { start: i64, step: i64 },
-    Stored { schema: view Batch, columns: [arrow.PrimitiveView] },
+    Stored { schema: view Batch, bytes: [u8], layout: view StoredLayout, slots: [u64] },
     Parquet { file: view ParquetPlan, fd: view std.os.Fd, size: u64, columns: [parquet.Projection], groups: [u64] },
 }
 
@@ -774,7 +774,7 @@ priv fn read_partition(move plan: IntPlan, source: VectorSource, offset: u64, co
             let first = start.wrapping_add(step.wrapping_mul(offset.to_i64()))
             scan_partition(move plan, first, step, count)?
         },
-        .Stored { schema, columns } => stored_integer_partition(move plan, schema, columns, offset, count)?,
+        .Stored { schema, bytes, layout, slots } => stored_integer_partition(move plan, schema, bytes, layout, slots, offset, count)?,
         .Parquet { file, fd, size, columns, groups } => {
             let result = parquet_partition(move plan, file, columns, groups[offset..offset + count]) { rg, requested =>
                 read_local_group(file, fd, size, rg, requested)?
@@ -985,41 +985,54 @@ priv fn vector_inputs(columns: u64, lanes: u64) -> Vec<Vec<i64>> {
     inputs
 }
 
-/// Borrow the projected Arrow columns from a validated journal snapshot.
+// Validate the whole projected input before running any integer kernels.
+// A later nullable part must use the same general path as a nullable base.
 priv fn plan_stored_vectors(
-    nodes: [Expr], q: Query, params: [Value], bytes: [u8], layout: arrow.BatchLayout, schema: Batch, slots: [u64],
-) -> Option<(IntPlan, Vec<arrow.PrimitiveView>)> from { bytes } fails { Error } {
+    nodes: [Expr], q: Query, params: [Value], bytes: [u8], stored: StoredLayout, schema: Batch, slots: [u64],
+) -> Option<IntPlan> fails { Error } {
     if !supports_vector_scan(nodes, q) || vector_lanes(slots.len()) == 0 { return .None }
-    let columns: Vec<arrow.PrimitiveView> = []
-    for slot in 0..slots.len() {
-        if !integer_cell(schema.columns[slot].ty) { return .None }
-        let data = stored_primitive(layout, bytes, slots[slot])?
-        if data.null_count() != 0 { return .None }
-        columns.push(data)
-    }
-    // The general path owns binding errors, including aliases in expressions
-    // that the integer kernels cannot evaluate.
+    for column in schema.columns { if !integer_cell(column.ty) { return .None } }
+    // Let the general path report aliases or expression binding errors.
     let candidate = plan_vectors(nodes, q, schema, params) ?? .None
-    let .Some(plan) = move candidate else { return .None }
-    .Some((move plan, move columns))
+    if candidate.is_none() { return .None }
+    let valid = true
+    visit_stored_ranges(bytes, stored, 0, stored_rows(stored)) { data, layout, _, _ =>
+        for slot in slots {
+            if stored_primitive(layout, data, slot)?.null_count() != 0 { valid = false; break }
+        }
+        valid
+    }?
+    if valid { move candidate } else { .None }
 }
 
 priv fn vector_stored(
-    nodes: [Expr], q: Query, params: [Value], bytes: [u8], layout: arrow.BatchLayout, schema: Batch, slots: [u64],
+    nodes: [Expr], q: Query, params: [Value], bytes: [u8], layout: StoredLayout, schema: Batch, slots: [u64],
 ) -> Option<Batch> fails { Error } {
-    let .Some((plan, columns)) = plan_stored_vectors(nodes, q, params, bytes, layout, schema, slots)? else { return .None }
-    .Some(finish_partition(stored_integer_partition(move plan, schema, columns, 0, layout.num_rows())?)?)
+    let .Some(plan) = plan_stored_vectors(nodes, q, params, bytes, layout, schema, slots)? else { return .None }
+    .Some(finish_partition(stored_integer_partition(move plan, schema, bytes, layout, slots, 0, stored_rows(layout))?)?)
 }
 
 // Only the current vector is copied into writable lanes for compaction.
 priv fn stored_integer_partition(
-    move plan: IntPlan, schema: Batch, columns: [arrow.PrimitiveView], offset: u64, count: u64,
+    move plan: IntPlan, schema: Batch, bytes: [u8], stored: StoredLayout, slots: [u64], offset: u64, count: u64,
 ) -> IntPartition fails { Error } {
     let groups = initial_groups(mut plan)
-    let lanes = std.num.min(count, vector_lanes(columns.len()))
-    let batch = IntBatch { input: vector_inputs(columns.len(), lanes) }
-    let at = offset
-    let end = offset + count
+    let lanes = std.num.min(count, vector_lanes(slots.len()))
+    let batch = IntBatch { input: vector_inputs(slots.len(), lanes) }
+    visit_stored_ranges(bytes, stored, offset, offset + count) { data, layout, start, end =>
+        let columns: Vec<arrow.PrimitiveView> = []
+        for slot in slots { columns.push(stored_primitive(layout, data, slot)?) }
+        consume_integer_columns(mut plan, mut groups, mut batch, schema, columns, start, end, lanes)?
+        !plan.full()
+    }?
+    IntPartition { plan: move plan, groups: move groups }
+}
+
+priv fn consume_integer_columns(
+    mut plan: IntPlan, mut groups: IntGroups, mut batch: IntBatch, schema: Batch, columns: [arrow.PrimitiveView],
+    start: u64, end: u64, lanes: u64,
+) fails { Error } {
+    let at = start
     while at < end && !plan.full() {
         let n = std.num.min(lanes, end - at)
         for i in 0..columns.len() {
@@ -1037,7 +1050,6 @@ priv fn stored_integer_partition(
         run_vector(mut plan, mut groups, mut batch, n)?
         at += n
     }
-    IntPartition { plan: move plan, groups: move groups }
 }
 
 priv fn plan_parquet_vectors(nodes: [Expr], q: Query, params: [Value], scan: ParquetPlan)

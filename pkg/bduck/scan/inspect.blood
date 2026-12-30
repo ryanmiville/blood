@@ -12,15 +12,32 @@ priv fn decimal_at(values: arrow.PrimitiveView, row: u64, scale: u8) -> decimal.
 // and row count, and use Arrow's checked decoder for the child buffers.
 priv enum StoredLayout {
     Flat(arrow.BatchLayout),
+    Frames { parts: Vec<StoredFrame>, rows: u64 },
     Nested { schema: arrow.Schema, rows: u64 },
 }
 
+// Relative to the table's span, including any intervening journal records.
+// Each part retains its own checked column offsets and text dictionaries.
+priv struct StoredFrame {
+    priv offset: u64,
+    priv len: u64,
+    priv layout: arrow.BatchLayout,
+}
+
+priv fn frame_bytes(bytes: [u8], part: StoredFrame) -> [u8] from { bytes } {
+    bytes[part.offset..part.offset + part.len]
+}
+
 priv fn with_stored_schema<T>(layout: StoredLayout, use_schema: (arrow.Schema) -> T fails E) -> T fails E {
-    match layout { .Flat(flat) => use_schema(flat.schema())?, .Nested { schema, .. } => use_schema(schema)? }
+    match layout {
+        .Flat(flat) => use_schema(flat.schema())?,
+        .Frames { parts, .. } => use_schema(parts[0].layout.schema())?,
+        .Nested { schema, .. } => use_schema(schema)?,
+    }
 }
 
 priv fn stored_rows(layout: StoredLayout) -> u64 {
-    match layout { .Flat(flat) => flat.num_rows(), .Nested { rows, .. } => rows }
+    match layout { .Flat(flat) => flat.num_rows(), .Frames { rows, .. } | .Nested { rows, .. } => rows }
 }
 
 // Mixed schemas must not widen the set of allowed native scalar encodings.
@@ -146,6 +163,17 @@ priv fn inspect_arrow(bytes: [u8]) -> (StoredLayout, u64) fails { Error } {
 // Only native tables reach this path. The journal owns the bytes for as
 // long as the layout is visible, including across a concurrent checkpoint.
 priv fn load_stored(bytes: [u8], stored: StoredLayout, names: [str], selection: Option<[u64]> = .None) -> Batch fails { Error } {
+    if stored is .Frames { parts, rows } {
+        let fields = arrow_columns(parts[0].layout.schema(), 0)?
+        let (out, columns) = flat_projection(fields, names, names.is_empty())
+        for column in mut out.columns { column.values.reserve(rows) }
+        for part in parts {
+            let views = flat_views(frame_bytes(bytes, part), part.layout, columns)?
+            read_flat(mut out, views, 0, part.layout.num_rows(), .None, true)?
+        }
+        if selection is .Some(indices) { return take_rows(out, indices) }
+        return move out
+    }
     let .Flat(layout) = stored else {
         let reader = arrow.FileReader.new(bytes) catch { e => fail arrow_error(e) }
         let batch = reader.read_batch(bytes, 0, .Some(.None)) catch { e => fail arrow_error(e) }
@@ -226,23 +254,24 @@ priv fn stored_primitive(layout: arrow.BatchLayout, bytes: [u8], i: u64) -> arro
 
 // The optional selection indexes physical rows in the original layout.
 // Reuse column buffers when a reduction consumes successive ranges.
-priv fn read_flat(mut out: Batch, views: [FlatView], start: u64, count: u64, selection: Option<[u64]>) fails { Error } {
-    out.rows = count
+priv fn read_flat(mut out: Batch, views: [FlatView], start: u64, count: u64, selection: Option<[u64]>,
+    append: bool = false) fails { Error } {
+    out.rows = if append { out.rows + count } else { count }
     for c in 0..views.len() {
         let ty = out.columns[c].ty
         let values = std.mem.take(mut out.columns[c].values)
-        values.clear()
+        if !append { values.clear() }
         values.reserve(count)
         match views[c] {
-            .Null => for _ in 0..out.rows { values.push(.Null) },
+            .Null => for _ in 0..count { values.push(.Null) },
             .Bool(bits) => {
-                for pos in 0..out.rows {
+                for pos in 0..count {
                     let row = if selection is .Some(rows) { rows[start + pos] } else { start + pos }
                     values.push(if bits.is_valid(row) { Value.Bool(bits.value(row)) } else { Value.Null })
                 }
             },
             .Binary(data) => {
-                for pos in 0..out.rows {
+                for pos in 0..count {
                     let row = if selection is .Some(rows) { rows[start + pos] } else { start + pos }
                     if !data.is_valid(row) { values.push(.Null); continue }
                     if ty == .Blob { values.push(.Blob(data.bytes_at(row).to_vec())); continue }
@@ -251,14 +280,14 @@ priv fn read_flat(mut out: Batch, views: [FlatView], start: u64, count: u64, sel
                 }
             },
             .Dictionary { data, words } => {
-                for pos in 0..out.rows {
+                for pos in 0..count {
                     let row = if selection is .Some(rows) { rows[start + pos] } else { start + pos }
                     if !data.is_valid(row) { values.push(.Null); continue }
                     values.push(.Text(words[data.key_index(row)].clone()))
                 }
             },
             .Fixed(data) => {
-                for pos in 0..out.rows {
+                for pos in 0..count {
                     let row = if selection is .Some(rows) { rows[start + pos] } else { start + pos }
                     if !data.nulls().is_valid(row) { values.push(.Null); continue }
                     if ty is .Decimal(scale) { values.push(.Decimal(compact_decimal(data.bytes_at(row), scale)?)) }
@@ -266,7 +295,7 @@ priv fn read_flat(mut out: Batch, views: [FlatView], start: u64, count: u64, sel
                 }
             },
             .Primitive(data, encoding) => {
-                for pos in 0..out.rows {
+                for pos in 0..count {
                     let row = if selection is .Some(rows) { rows[start + pos] } else { start + pos }
                     if !data.is_valid(row) { values.push(.Null); continue }
                     if ty == .Float { values.push(.Real(data.f32_at(row).to_f64())) }

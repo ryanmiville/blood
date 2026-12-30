@@ -313,9 +313,10 @@ priv fn prepare_reduction(nodes: [Expr], q: Query, params: [Value], schema: Batc
 
 // Read only the projected fields of a flat native table. The selection
 // indexes the same physical rows across all vector ranges and workers.
-@derive(Copy)
 priv struct StoredVectors {
-    priv views: [FlatView],
+    priv bytes: [u8],
+    priv layout: view StoredLayout,
+    priv slots: [u64],
     priv selection: Option<[u64]>,
     priv reduction: view BoundReduction,
     priv params: [Value],
@@ -324,11 +325,44 @@ priv struct StoredVectors {
 priv fn consume_stored(
     source: StoredVectors, mut scan: GroupedScan, move input: Batch, start: u64, end: u64,
 ) fails { Error } {
+    visit_stored_ranges(source.bytes, source.layout, start, end) { bytes, layout, first, stop =>
+        consume_flat(source, mut scan, mut input, bytes, layout, first, stop)?
+        true
+    }?
+}
+
+// Worker ranges use table positions. Each frame carries independent integer
+// widths and dictionaries. Resolve its ranges locally and in source order.
+priv fn visit_stored_ranges(
+    bytes: [u8], stored: StoredLayout, start: u64, end: u64,
+    visit: ([u8], arrow.BatchLayout, u64, u64) -> bool fails E,
+) fails { Error, E } {
+    match stored {
+        .Flat(layout) => { let _ = visit(bytes, layout, start, end)? },
+        .Frames { parts, .. } => {
+            let base = 0u64
+            for part in parts {
+                if base >= end { break }
+                let next = base + part.layout.num_rows()
+                if start < next && !visit(frame_bytes(bytes, part), part.layout,
+                    std.num.max(start, base) - base, std.num.min(end, next) - base)? { break }
+                base = next
+            }
+        },
+        .Nested => fail .Invalid("Expected flat native scan columns"),
+    }
+}
+
+priv fn consume_flat(
+    source: StoredVectors, mut scan: GroupedScan, mut input: Batch, bytes: [u8], layout: arrow.BatchLayout,
+    start: u64, end: u64,
+) fails { Error } {
+    let views = flat_views(bytes, layout, source.slots)?
     let at = start
     let reduction = source.reduction
     while at < end {
         let n = std.num.min(VECTOR_ROWS, end - at)
-        read_flat(mut input, source.views, at, n, source.selection)?
+        read_flat(mut input, views, at, n, source.selection)?
         consume_groups(mut scan, reduction.bound, reduction.plan, reduction.query.filter, input, source.params)?
         at += n
     }
@@ -340,15 +374,14 @@ priv fn project_reduction(move reduction: BoundReduction, move scan: GroupedScan
 }
 
 priv fn reduce_stored(
-    nodes: [Expr], q: Query, params: [Value], bytes: [u8], layout: arrow.BatchLayout,
+    nodes: [Expr], q: Query, params: [Value], bytes: [u8], layout: StoredLayout,
     move input: Batch, slots: [u64], selection: Option<[u64]>, options: Options,
 ) -> Option<Batch> fails { Error } {
     let candidate = prepare_reduction(nodes, q, params, input, options.group_rows == 0)?
     let .Some(reduction) = move candidate else { return .None }
     let scan = group_scan(reduction.bound, reduction.plan, input, params)?
-    let views = flat_views(bytes, layout, slots)?
-    let count = if selection is .Some(rows) { rows.len() } else { layout.num_rows() }
-    let source = StoredVectors { views, selection, reduction, params }
+    let count = if selection is .Some(rows) { rows.len() } else { stored_rows(layout) }
+    let source = StoredVectors { bytes, layout, slots, selection, reduction, params }
     consume_stored(source, mut scan, move input, 0, count)?
     .Some(project_reduction(move reduction, move scan, params)?)
 }
