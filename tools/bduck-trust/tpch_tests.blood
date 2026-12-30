@@ -47,9 +47,26 @@ test "TPC-H only interpolates supported scale factors" {
     assert scale_factor(.Tpch, .None)? == "0.001"
     assert scale_factor(.Tpch, .Some("0.01"))? == "0.01"
     assert scale_factor(.Tpch, .Some("0.1"))? == "0.1"
-    assert (try scale_factor(.Tpch, .Some("1"))).is_err()
+    assert scale_factor(.Tpch, .Some("1"))? == "1"
+    assert (try scale_factor(.Tpch, .Some("2"))).is_err()
     assert (try scale_factor(.Tpch, .Some("0.01); DROP TABLE lineitem; --"))).is_err()
     assert (try validate(cli.parse<Options>(["--scale", "0.01"])?)).is_err()
+}
+
+test "TPC-H Parquet views use the same quoted path in generation and both CLI queries" {
+    let opts = cli.parse<Options>(["--group", "tpch", "--lazy", "--scale", "1"])?
+    validate(opts)?
+    let generate = generation_sql("/tmp/o'neil", opts)?
+    let prefix = parquet_views("/tmp/o'neil")?
+    assert generate.contains("CALL dbgen(sf=1);") && !generate.contains("FORMAT CSV")
+    assert prefix.lines().len() == TABLES.len()
+    for table in TABLES {
+        let file = "/tmp/o''neil/$table.parquet"
+        assert generate.contains("COPY $table TO '$file' (FORMAT PARQUET, COMPRESSION SNAPPY);")
+        assert prefix.contains("CREATE TEMP VIEW $table AS SELECT * FROM read_parquet('$file');")
+    }
+    assert (try validate(cli.parse<Options>(["--group", "tpch", "--scale", "1"])?)).is_err()
+    assert (try validate(cli.parse<Options>(["--group", "tpch", "--lazy", "--shared-checkpoint"])?)).is_err()
 }
 
 test "TPC-H registration casts decimal text directly and preserves column order" {

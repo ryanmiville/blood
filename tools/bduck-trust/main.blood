@@ -12,7 +12,7 @@ priv struct Options {
     priv group: Group,
     @cli.Command(value_name: "PATH", help: "DuckDB extension directory for tpch or tpcds")
     priv extension_directory: Option<str>,
-    @cli.Command(value_name: "SF", help: "TPC-H scale (0.001 default, 0.01 or 0.1) or TPC-DS scale (0.01 default or 0.1)")
+    @cli.Command(value_name: "SF", help: "TPC-H scale (0.001 default, 0.01, 0.1 or 1 with --lazy) or TPC-DS scale (0.01 default or 0.1)")
     priv scale: Option<str>,
     @cli.Command(help: "Read one DuckDB checkpoint in both CLIs (optional for tpch, always used for tpcds)")
     priv shared_checkpoint: bool,
@@ -32,7 +32,7 @@ priv struct Options {
     priv slt: Option<str>,
     @cli.Command(value_name: "PATH", help: "Use a local Parquet file as the workload table")
     priv parquet: Option<str>,
-    @cli.Command(help: "Create a temporary view inside every --workload --parquet invocation")
+    @cli.Command(help: "Use temporary Parquet views per query with --group tpch or --workload --parquet")
     priv lazy: bool,
     @cli.Command(value_name: "NAME", help: "Table name for --parquet (default hits)")
     priv table: Option<str>,
@@ -71,14 +71,17 @@ priv fn validate(options: Options) fails { Error } {
     if options.workload.is_none() && options.parquet.is_some() {
         fail Error { message: "--parquet requires --workload" }
     }
-    if options.lazy && options.parquet.is_none() {
-        fail Error { message: "--lazy requires --workload and --parquet" }
+    if options.lazy && options.group == .Tpch {
+        if options.shared_checkpoint { fail Error { message: "choose either --lazy or --shared-checkpoint" } }
+    } else if options.lazy && options.parquet.is_none() {
+        fail Error { message: "--lazy requires --group tpch or --workload with --parquet" }
     }
     if options.parquet.is_none() && options.table.is_some() {
         fail Error { message: "--table requires --parquet" }
     }
     if options.group is .Tpch | .Tpcds {
-        let _ = scale_factor(options.group, options.scale)?
+        let scale = scale_factor(options.group, options.scale)?
+        if scale == "1" && !options.lazy { fail Error { message: "TPC-H --scale 1 requires --lazy for Parquet input" } }
     } else if options.scale.is_some() || options.extension_directory.is_some() || options.shared_checkpoint {
         fail Error { message: "--scale, --extension-directory and --shared-checkpoint require --group tpch or tpcds" }
     }
@@ -212,13 +215,19 @@ priv fn run(options: Options, directory: str) -> u8 needs { std.sys.Env, std.sys
     if options.slt is .Some(path) { return run_slt(engines, path)? }
     let benchmark = options.group is .Tpch | .Tpcds
     let shared = options.shared_checkpoint || options.group == .Tpcds
-    if benchmark || (options.parquet.is_some() && !options.lazy) {
+    if (benchmark || options.parquet.is_some()) && !options.lazy {
         engines.oracle_db = std.path.join(directory, "oracle.duckdb")
         engines.candidate_db = if shared { engines.oracle_db.clone() }
             else { std.path.join(directory, "candidate.db") }
     }
     let queries = if options.workload is .Some(file) {
         external_workload(engines, file, options)?
+    } else if benchmark && options.lazy {
+        let queries = benchmark_queries(engines, directory, options)?
+        let bytes: u64 = 0
+        for table in TABLES { bytes += std.sys.Fs.stat(benchmark_parquet(directory, table))?.len }
+        std.sys.Stdio.write_out("TPC-H\tshared Parquet views\t$bytes bytes\tsetup included in every invocation\n")?
+        move queries
     } else if benchmark {
         let queries = benchmark_queries(engines, directory, options)?
         let candidate_size = std.sys.Fs.stat(engines.candidate_db)?.len

@@ -76,8 +76,22 @@ priv fn scale_factor(group: Group, scale: Option<str>) -> str fails { Error } {
         "0.001" => "0.001",
         "0.01" => "0.01",
         "0.1" => "0.1",
-        _ => fail Error { message: "--scale must be 0.001, 0.01 or 0.1" },
+        "1" => "1",
+        _ => fail Error { message: "--scale must be 0.001, 0.01, 0.1 or 1" },
     }
+}
+
+priv fn benchmark_parquet(directory: str, table: str) -> str {
+    std.path.join(directory, "$table.parquet")
+}
+
+priv fn parquet_views(directory: str) -> str fails { Error } {
+    let prefix = ""
+    for table in TABLES {
+        prefix.push(parquet_setup(benchmark_parquet(directory, table), table, .View)?)
+        prefix.push("\n")
+    }
+    prefix
 }
 
 priv fn generation_sql(directory: str, options: Options) -> str fails { Error } {
@@ -92,9 +106,15 @@ priv fn generation_sql(directory: str, options: Options) -> str fails { Error } 
         generate.push("SELECT query_nr, hex(query) FROM tpcds_queries() ORDER BY query_nr;")
         return generate
     }
+    if options.lazy { generate.push("SET threads=4;") }
     generate.push("LOAD tpch; CALL dbgen(sf=$scale);")
     if options.shared_checkpoint {
         generate.push("CHECKPOINT;")
+    } else if options.lazy {
+        for table in TABLES {
+            let path = benchmark_parquet(directory, table).replace("'", "''")
+            generate.push("COPY $table TO '$path' (FORMAT PARQUET, COMPRESSION SNAPPY);")
+        }
     } else {
         for table in TABLES {
             let csv = csv_path(directory, table)
@@ -110,6 +130,11 @@ priv fn benchmark_queries(engines: Engines, directory: str, options: Options)
     let generate = generation_sql(directory, options)?
     let queries = decode_queries(options.group, execute(reference(engines, generate))?.rows)?
     if options.group == .Tpcds || options.shared_checkpoint { return move queries }
+    if options.lazy {
+        let prefix = parquet_views(directory)?
+        for i in 0..queries.len() { queries[i].sql = "$prefix${queries[i].sql}" }
+        return move queries
+    }
     let metadata = "SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_schema='main' ORDER BY table_name, ordinal_position;"
     let schema = execute(reference(engines, metadata))?.rows
     let register = registration(directory, schema)?

@@ -107,11 +107,14 @@ The optional `tpch` group requires the [DuckDB TPC-H extension](https://duckdb.o
 ./bduck-trust --bduck /tmp/bduck --group tpch --check-only
 ./bduck-trust --bduck /tmp/bduck --group tpch --extension-directory /path/to/extensions --scale 0.01 --check-only
 ./bduck-trust --bduck /tmp/bduck --group tpch --scale 0.1 --shared-checkpoint
+./bduck-trust --bduck /tmp/bduck --group tpch --scale 1 --lazy --check-only
 ```
 
 DuckDB generates the eight tables at scale factor 0.001 by default. Use `--scale 0.01` or `--scale 0.1` for larger inputs. The 30-second limit applies separately to generation, import and each query. DuckDB exports each table to CSV with a header. bduck reads the fields as text using `read_csv(..., all_varchar = true)` and casts each column to its DuckDB schema type during table creation. This preserves the original decimal text through the cast to `DECIMAL(15,2)`. The harness gets all 22 queries from `tpch_queries()` and sends their original text to both CLIs. Each CLI opens its own temporary database for each query. Timed runs include opening the database and exclude fixture generation and import.
 
 With `--shared-checkpoint`, DuckDB checkpoints the generated tables and closes the file. Both CLIs then open that same file for each query. This skips CSV conversion and exercises bduck's DuckDB storage reader. The harness prints both database sizes before the first query in either mode.
+
+With `--group tpch --lazy`, DuckDB exports all eight tables to Snappy-compressed Parquet files. Each invocation creates eight temporary views before running the original query. Both CLIs read the same files. Timings include the view setup and exclude generation. The harness reports the combined Parquet size. This mode also supports scale 1, where limits on materialized rows can prevent some queries from finishing. Choose either `--lazy` or `--shared-checkpoint`.
 
 The comparison is byte-for-byte. Differences in printed precision or trailing zeros count as failures. This small-scale comparison covers CLI behavior and SQL compatibility.
 
