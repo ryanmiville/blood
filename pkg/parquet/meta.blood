@@ -260,6 +260,14 @@ pub struct SchemaElement {
     pub is_non_lex_bytes: bool,
 }
 
+priv const CONVERTED_INTERVAL: i32 = 21
+
+/// INTERVAL is a converted type with no corresponding LogicalType.
+/// Each value carries unsigned months, days and milliseconds.
+pub fn SchemaElement.is_interval(field: SchemaElement) -> bool {
+    field.converted_type == .Some(CONVERTED_INTERVAL)
+}
+
 /// Resolved flat leaf column descriptor.
 @derive(Eq, Show)
 pub struct LeafColumn {
@@ -689,6 +697,10 @@ priv fn decode_schema_element(data: [u8], mut cur: ThriftCursor, depth: u64) -> 
             let integer = integer_annotation(converted_type, logical, phys_type)?
             let is_unsigned = integer is .Some(i) && !i.signed
             let temporal = temporal_annotation(converted_type, logical, phys_type)?
+            if converted_type == .Some(CONVERTED_INTERVAL) &&
+                (phys_type != .Some(.FixedLenByteArray) || type_length != .Some(12) || logical.is_some()) {
+                fail .InvalidThrift
+            }
             let logical_decimal: Option<(i32, i32)> = if logical is .Some(annotation) { annotation.decimal } else { .None }
             let is_decimal = converted_type == .Some(5) || logical_decimal.is_some()
             if logical_decimal is .Some((s, p)) {
@@ -750,7 +762,7 @@ priv fn decode_schema_element(data: [u8], mut cur: ThriftCursor, depth: u64) -> 
             let ct: i32 = thrift_read_i32(data, mut cur)?
             converted_type = .Some(ct)
             if ct == 0 || ct == 19 { is_utf8 = true }
-            if ct == 5 || ct == 21 {
+            if ct == 5 || ct == CONVERTED_INTERVAL {
                 is_non_lex_bytes = true
             }
         } else if fh.field_id == 7 && fh.wire_type == CT_I32 {

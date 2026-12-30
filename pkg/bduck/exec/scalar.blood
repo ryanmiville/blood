@@ -71,6 +71,10 @@ priv fn scalar_signature(name: str, count: u64) -> Scalar fails { Error } {
         "dayname" | "monthname" if one => .Calendar(.Text)
         "last_day" if one => .Calendar(.Temporal(.Date))
         "date_part" | "datepart" if two => .Calendar(.Int)
+        "date_add" if two => .Calendar(.Null)
+        "to_years" | "to_months" | "to_weeks" | "to_days" | "to_quarters" | "to_decades" |
+        "to_centuries" | "to_millennia" | "to_hours" | "to_minutes" | "to_seconds" |
+        "to_milliseconds" | "to_microseconds" if one => .Calendar(.Interval)
         "date_trunc" | "datetrunc" if two => .Calendar(.Temporal(.Timestamp))
         "date_diff" | "datediff" if three => .Calendar(.Int)
         "make_date" if three => .Calendar(.Temporal(.Date))
@@ -87,6 +91,12 @@ priv fn timestamp_constructor(name: str) -> bool {
 }
 
 priv fn check_calendar_arguments(name: str, args: [Type]) fails { Error } {
+    if args[args.len() - 1] == .Interval {
+        if args.len() == 2 && args[0] is .Text | .Null { return }
+        if args.len() == 1 && name != "last_day" && name != "monthname" && name != "dayname" &&
+            !timestamp_constructor(name) { return }
+        fail .Bind("$name does not accept these INTERVAL arguments")
+    }
     if timestamp_constructor(name) {
         for i in 0..args.len() {
             let arg = args[i]
@@ -183,8 +193,15 @@ priv fn scalar_type(name: str, args: [Type], places: i64 = 0) -> Type fails { Er
             ty
         }
         .Calendar(ty) => {
+            if name == "date_add" { return date_operation_type("+", args[0], args[1])? }
+            if ty == .Interval {
+                if name == "to_seconds" || name == "to_milliseconds" { let _ = numeric_type(name, args[0])? }
+                else if !integer_cell(args[0]) && args[0] != .Null { fail .Bind("$name requires an integer") }
+                return .Interval
+            }
             check_calendar_arguments(name, args)?
-            if name == "epoch_ms" && !(args[0] is .Temporal) { return .Temporal(.Timestamp) }
+            if (name == "date_trunc" || name == "datetrunc") && args[1] == .Interval { return .Interval }
+            if name == "epoch_ms" && !(args[0] is .Temporal | .Interval) { return .Temporal(.Timestamp) }
             ty
         }
         .Numeric(ty) => {

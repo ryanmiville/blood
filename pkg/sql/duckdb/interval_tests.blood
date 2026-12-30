@@ -1,0 +1,65 @@
+namespace sql.duckdb
+
+@derive(Copy, sql.Row)
+priv struct IntervalRow {
+    priv span: Interval,
+    priv optional: Option<Interval>,
+}
+
+test "interval cells preserve each signed component at its full width" {
+    let span = Interval { value: bduck.Interval {
+        months: std.i32.MIN, days: std.i32.MAX, micros: std.i64.MIN,
+    } }
+    let cell = sql.ToVal.to_val(span)?
+    let .Some((dialect, tag, binary, bytes)) = cell.as_ext() else { assert false; return }
+    assert dialect == .Duckdb && tag == INTERVAL && binary && bytes.len() == 16
+    assert std.bytes.load_i32_le(bytes, 0) == span.value.months
+    assert std.bytes.load_i32_le(bytes, 4) == span.value.days
+    assert std.bytes.load_i64_le(bytes, 8) == span.value.micros
+    assert sql.FromVal.from_val<Interval>(cell)? == span
+    assert bind(cell)? is .Interval(x) && x == span.value
+    assert into_val(.Interval(span.value)) == cell
+    assert (try sql.FromVal.from_val<HugeInt>(cell)) is .Err(.Decode)
+    assert (try sql.FromVal.from_val<str>(cell)) is .Err(.Decode)
+}
+
+test "interval parameters and nullable derived fields retain mixed signs across reopen" {
+    provide { std.sys.MemFs } {
+        let path = "/intervals.bduck"
+        let span = Interval { value: bduck.Interval { months: 2, days: -3, micros: 456789 } }
+        let optional: Option<Interval> = .None
+        provide { Open(path) } {
+            sql.exec_script("CREATE TABLE durations (span INTERVAL, optional INTERVAL)")?
+            assert sql"INSERT INTO durations VALUES ($span, $optional)".exec()? == 1
+        }
+        provide { Open(path) } {
+            let row = sql"SELECT optional, span FROM durations".query_one<IntervalRow>()?
+            assert row.span == span
+            assert row.optional.is_none()
+            assert sql"SELECT optional FROM durations".scalar_opt<Interval>()?.is_none()
+            assert sql"SELECT span::VARCHAR FROM durations".scalar<str>()? == span.value.format()
+        }
+    }
+}
+
+test "interval bindings distinguish zero from NULL and reject malformed extensions" {
+    provide { Memory } {
+        let zero = Interval { value: bduck.Interval {} }
+        assert sql"SELECT $zero".scalar<Interval>()? == zero
+        let stmt = sql.frag("SELECT ?").prepare()?
+        let cell = sql.ToVal.to_val(zero)?
+        assert stmt.scalar<Interval>([cell])? == zero
+        assert stmt.scalar_opt<Interval>([sql.null()])?.is_none()
+        for invalid in [
+            sql.ext(.Postgres, INTERVAL, true, Vec.filled(16, 0u8)),
+            sql.ext(.Duckdb, INTERVAL, false, Vec.filled(16, 0u8)),
+            sql.ext(.Duckdb, INTERVAL, true, Vec.filled(15, 0u8)),
+            sql.ext(.Duckdb, INTERVAL, true, Vec.filled(17, 0u8)),
+        ] {
+            assert (try sql.FromVal.from_val<Interval>(invalid)) is .Err(.Decode)
+            assert (try stmt.scalar<Interval>([invalid.clone()])) is .Err(.Usage)
+        }
+        assert (try sql.FromVal.from_val<Interval>(sql.ext(.Duckdb, HUGEINT, true, Vec.filled(16, 0u8)))) is .Err(.Decode)
+        assert (try sql.FromVal.from_val<Interval>(sql.text("1 day"))) is .Err(.Decode)
+    }
+}

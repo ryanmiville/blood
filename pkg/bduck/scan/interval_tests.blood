@@ -1,0 +1,128 @@
+namespace bduck
+
+test "INTERVAL retains all three signed components in Arrow, native projections and checkpoints" {
+    let a = Interval { months: std.i32.MIN, days: std.i32.MAX, micros: std.i64.MIN }
+    let b = Interval { months: std.i32.MAX, days: std.i32.MIN, micros: std.i64.MAX }
+    let input = Batch { rows: 3, columns: [
+        Column { name: "span", ty: .Interval, values: [.Interval(a), .Null, .Interval(b)] },
+    ] }
+    let record = input.to_arrow()?
+    let field = record.schema().fields[0]
+    assert field.data_type == arrow.DataType.FixedSizeBinary { byte_width: 16 }
+    assert field.metadata == [arrow.MetadataEntry { key: "ARROW:extension:name", value: "bduck.interval" }]
+    let .FixedSizeBinary(data) = record.column(0) else { assert false }
+    assert !data.is_valid(1)
+    assert std.bytes.load_i32_le(data.bytes_at(0), 0) == a.months
+    assert std.bytes.load_i32_le(data.bytes_at(0), 4) == a.days
+    assert std.bytes.load_i64_le(data.bytes_at(0), 8) == a.micros
+    let file = encode_arrow(input, .Native)?
+    let (layout, charge) = inspect_arrow(file)?
+    assert charge == validate_batch(input)?
+    let selected = load_stored(file, layout, ["span"], .Some([2, 1, 0]))?
+    assert selected.columns[0].values[0] is .Interval(v) && v == b
+    assert selected.columns[0].values[1] is .Null
+    assert selected.columns[0].values[2] is .Interval(v) && v == a
+    let stream = arrow.write_stream(record.schema(), [record.clone()])?
+    for result in [Batch.from_arrow(record)?, read_arrow(file)?, read_arrow(stream)?] {
+        assert result.columns[0].ty == .Interval
+        assert result.columns[0].values[0] is .Interval(v) && v == a
+        assert result.columns[0].values[1] is .Null
+        assert result.columns[0].values[2] is .Interval(v) && v == b
+    }
+    assert read_arrow(arrow.write_stream(record.schema(), [])?)?.columns[0].ty == .Interval
+    provide { std.sys.MemFs } {
+        let db = Database.open("/durations")?
+        db.register("spans", record)?
+        let writer = Database.open("/durations")?
+        let _ = writer.query_params("UPDATE spans SET span=? WHERE span IS NULL", [.Interval(a)])?
+        writer.checkpoint()?
+        let saved = get_table(Database.open("/durations")?, "spans")?
+        assert saved.columns[0].values[1] is .Interval(v) && v == a
+        assert saved.columns[0].values[2] is .Interval(v) && v == b
+    }
+}
+
+test "INTERVAL rejects wrong Arrow widths, ambiguous names and malformed parameters before reading rows" {
+    let field = arrow.Field.new("span", .FixedSizeBinary { byte_width: 16 }, true)
+    let params = arrow.MetadataEntry { key: "ARROW:extension:metadata", value: "nanoseconds" }
+    let tag = INTERVAL_EXTENSION.clone()
+    let invalid: Vec<Vec<arrow.MetadataEntry>> = [
+        [tag.clone(), tag.clone()], [tag.clone(), HUGEINT_EXTENSION.clone()], [tag.clone(), move params],
+    ]
+    for metadata in invalid {
+        field.metadata = metadata.clone()
+        let record = arrow.RecordBatch.new_empty(arrow.Schema.new([field.clone()]))?
+        assert (try Batch.from_arrow(record)) is .Err(.Invalid)
+        let file = arrow.write_file(record.schema(), [record.clone()])?
+        assert (try inspect_arrow(file)) is .Err(.Invalid)
+    }
+    field.metadata = [move tag]
+    for ty in [arrow.DataType.Int64, .FixedSizeBinary { byte_width: 12 }] {
+        field.data_type = ty.clone()
+        let record = arrow.RecordBatch.new_empty(arrow.Schema.new([field.clone()]))?
+        assert (try Batch.from_arrow(record)) is .Err(.Invalid)
+        let file = arrow.write_file(record.schema(), [record.clone()])?
+        assert (try inspect_arrow(file)) is .Err(.Invalid)
+    }
+}
+
+test "Parquet INTERVAL only accepts exact unsigned components with the correct annotation" {
+    let raw = std.enc.hex_decode_vec("ffffff7fffffff7fffffffff")?
+    let bytes = parquet.encode([
+        parquet.Field { name: "span", column_type: .FixedBinary { len: 12 }, nullable: true },
+        parquet.Field { name: "id", column_type: .Int32 },
+    ], [
+        parquet.Column { values: .Binary([raw.clone(), []]), valid: .Some([true, false]) },
+        parquet.Column { values: .Int32([2, 1]) },
+    ], parquet.Writer.Options { dictionary: false, codec: .Uncompressed, statistics: false })?
+    assert (try plan_parquet(bytes, [], [])) is .Err(.Unsupported)
+    let meta = parquet.read_metadata_slice(bytes)?
+    meta.schema[1].converted_type = .Some(21)
+    meta.schema[1].is_non_lex_bytes = true
+    meta.leaves[0].is_non_lex_bytes = true
+    let result = Batch.read_parquet_with(bytes.len(), meta, [0], [0]) { at, len => bytes.slice(at, at + len) }?
+    assert result.columns[0].ty == .Interval
+    let expected = Interval { months: std.i32.MAX, days: std.i32.MAX, micros: std.u32.MAX.to_i64() * 1000 }
+    assert result.columns[0].values[0] is .Interval(v) && v == expected
+    assert result.columns[0].values[1] is .Null
+    assert (try parquet_interval(raw[0..11])) is .Err(.Invalid)
+    for offset in [3u64, 7] {
+        raw[offset] = 128
+        assert (try parquet_interval(raw)) is .Err(.Invalid)
+        raw[offset] = 127
+    }
+    assert (try encode_parquet(result)) is .Err(.Unsupported)
+
+    // The first row loses the sort. Its month must still be checked.
+    let pos = std.bytes.rfind(bytes, raw) ?? fail Error.Invalid("Missing interval")
+    bytes[pos + 3] = 128
+    let file = parquet_projection(move meta, [], [])?
+    let p = Parser { tokens: tokenize("SELECT * FROM '/t.parquet' ORDER BY id LIMIT 1")? }
+    let id = parse_query(mut p)?
+    let ordered = try topk_parquet(p.nodes, p.queries[id], [], file, parquet_columns(file), Options {}) { rg, columns, rows, budget =>
+        parquet.read_selected_with(bytes.len(), file.meta, rg, columns, rows, mut budget) { at, len =>
+            bytes.slice(at, at + len)
+        } catch { e => fail Error.Invalid("$e") }
+    }
+    assert ordered is .Err(.Invalid(msg)) && msg.contains("month or day range")
+}
+
+test "COPY preserves signed INTERVAL fields in Arrow and CSV and rejects Parquet before publishing" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let interval = Interval { months: 13, days: -2, micros: -1 }
+        let _ = db.query("CREATE TABLE t(id INTEGER, span INTERVAL)")?
+        let _ = db.query_params("INSERT INTO t VALUES (1, ?), (2, NULL)", [.Interval(interval)])?
+        let _ = db.query("COPY t TO '/t.csv'; COPY t TO '/t.arrow'")?
+        let csv_data = std.sys.Fs.read("/t.csv")?
+        assert std.text.from_utf8_slice(csv_data)? == "id,span\n1,1 year 1 month -2 days -00:00:00.000001\n2,\n"
+        for sql in ["SELECT span FROM read_arrow('/t.arrow')", "SELECT span::INTERVAL FROM read_csv('/t.csv')"] {
+            let result = db.query(sql)?
+            assert result.columns[0].ty == .Interval
+            assert result.columns[0].values[0] is .Interval(v) && v == interval
+            assert result.columns[0].values[1] is .Null
+        }
+        assert (try db.query("COPY t TO '/t.parquet'")) is .Err(.Unsupported)
+        assert !std.sys.Fs.exists("/t.parquet")?
+    }
+}

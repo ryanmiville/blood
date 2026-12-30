@@ -29,8 +29,14 @@ priv fn window_rows(spec: Window, nodes: [Expr], input: Batch, params: [Value]) 
         let ty = infer(nodes, offset, input, params)?
         if spec.frame is .Some(frame) && frame.unit == .Range {
             if spec.order.len() != 1 { fail .Bind("RANGE offsets require one ORDER BY expression") }
-            let _ = numeric_type("RANGE", infer(nodes, spec.order[0].id, input, params)?)?
-            let _ = numeric_type("RANGE", ty)?
+            let key = infer(nodes, spec.order[0].id, input, params)?
+            if ty == .Interval {
+                let _ = date_operation_type("+", key, ty)?
+                let _ = date_operation_type("-", key, ty)?
+            } else {
+                let _ = numeric_type("RANGE", key)?
+                let _ = numeric_type("RANGE", ty)?
+            }
         }
     }
     let rows: Vec<WindowRow> = Vec.with_capacity(input.rows)
@@ -82,7 +88,7 @@ priv fn window_type(expr: Expr, nodes: [Expr], input: Batch, params: [Value]) ->
     if n >= 2 { let _ = infer(nodes, expr.args[1], input, params)? }
     if n == 3 {
         let fallback = infer(nodes, expr.args[2], input, params)?
-        if integral_type(ty) || ty is .Temporal | .Decimal | .Float | .Real { return ty }
+        if integral_type(ty) || ty is .Temporal | .Interval | .Decimal | .Float | .Real { return ty }
         return common_type(ty, fallback)
     }
     ty
@@ -133,7 +139,7 @@ priv fn frame_point(
     std.num.min(size, base.saturating_add(n.to_u64()))
 }
 
-// Numeric RANGE offsets move in the direction of the ordering. Search for
+// RANGE offsets move in the direction of the ordering. Search for
 // the lower or upper edge so every row tied with the endpoint is included.
 priv fn range_point(
     bound: RowBound, upper: bool, spec: Window, position: u64, peers: Peers,
@@ -147,7 +153,8 @@ priv fn range_point(
         .Preceding(id) | .Following(id) => id,
     }
     let offset = eval(nodes, id, input, rows[position].source, params)?
-    if offset is .Null || compare(offset, .Int(0))? == .Less { fail .Invalid("Expected a nonnegative RANGE offset") }
+    let zero: Value = if offset is .Interval { .Interval(Interval {}) } else { .Int(0) }
+    if offset is .Null || compare(offset, zero)? == .Less { fail .Invalid("Expected a nonnegative RANGE offset") }
     let current: view Value = rows[position].keys[0]
     if current is .Null { return edge }
     let op = if (bound is .Preceding) != spec.order[0].desc { "-" } else { "+" }

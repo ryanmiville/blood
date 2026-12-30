@@ -13,6 +13,7 @@ priv fn type_of(v: Value) -> Type {
         .Text(_) => .Text
         .Blob => .Blob
         .Temporal(t) => .Temporal(t.unit())
+        .Interval => .Interval
     }
 }
 
@@ -128,6 +129,7 @@ priv fn sql_type_name(ty: Type, precision: Option<u8>) -> str {
         .Real => "DOUBLE"
         .Decimal(scale) => "DECIMAL(${precision ?? 38},$scale)"
         .Temporal(unit) => temporal_name(unit)
+        .Interval => "INTERVAL"
         .TinyInt | .SmallInt | .Integer | .Int | .HugeInt |
         .UTinyInt | .USmallInt | .UInteger | .UBigInt | .UHugeInt => integer_name(ty)
     }
@@ -152,6 +154,7 @@ priv fn parse_type(name: str) -> Type fails { Error } {
         "double" | "double precision" | "float8" => .Real
         "varchar" | "text" | "string" | "char" | "bpchar" | "nvarchar" => .Text
         "date" => .Temporal(.Date)
+        "interval" => .Interval
         "time" | "time without time zone" => .Temporal(.Time)
         "time_ns" => .Temporal(.TimeNs)
         "timestamp_s" => .Temporal(.TimestampS)
@@ -189,6 +192,7 @@ priv fn unsigned_common(u: Type, other: Type) -> Type requires unsigned_integer(
 priv fn common_type(a: Type, b: Type) -> Type {
     if a is .Blob || b is .Blob { return .Blob }
     if a is .Text || b is .Text { return .Text }
+    if a == .Interval || b == .Interval { return .Interval }
     if a is .Temporal(x) && b is .Temporal(y) {
         if temporal_common(x, y) is .Some(unit) { return .Temporal(unit) }
         // UNION and equality promote mixed clock precisions even though
@@ -234,6 +238,7 @@ priv fn truth(v: Value) -> bool fails { Error } {
         .Real(x) => x != 0.0
         .Decimal(d) => !d.is_zero()
         .Temporal(t) => fail .Invalid("cannot cast ${temporal_name(t.unit())} to BOOLEAN")
+        .Interval => fail .Invalid("cannot cast INTERVAL to BOOLEAN")
         .Text(s) => match std.text.ascii_lower_str(s) {
             "true" | "t" | "yes" | "y" | "1" => true
             "false" | "f" | "no" | "n" | "0" => false
@@ -347,6 +352,7 @@ priv fn cast_decimal(v: Value, scale: u8) -> decimal.Decimal128 fails { Error } 
         .Decimal(d) => decimal_scale(d, scale)?
         .Text(s) => parse_decimal(numeric_text(s.trim(), 10)?, scale)?
         .Temporal(t) => fail .Invalid("cannot cast ${temporal_name(t.unit())} to DECIMAL")
+        .Interval => fail .Invalid("cannot cast INTERVAL to DECIMAL")
     }
 }
 
@@ -363,6 +369,7 @@ priv fn cast_huge_integer(v: Value) -> uint.I128 fails { Error } {
         .Decimal(d) => decimal_scale(d, 0)?.coefficient()
         .Text(s) => parse_huge_integer(s)?
         .Temporal(t) => fail .Invalid("cannot cast ${temporal_name(t.unit())} to an integer")
+        .Interval => fail .Invalid("cannot cast INTERVAL to an integer")
     }
 }
 
@@ -400,6 +407,7 @@ priv fn cast_float(v: Value) -> f32 fails { Error } {
             narrowed
         }
         .Temporal(t) => fail .Invalid("cannot cast ${temporal_name(t.unit())} to FLOAT")
+        .Interval => fail .Invalid("cannot cast INTERVAL to FLOAT")
         .Text(s) => std.num.parse_f32(numeric_text(s.trim(), 10)?) ?? fail .Invalid("cannot cast '$s' to FLOAT")
     }
 }
@@ -415,6 +423,11 @@ pub fn cast(v: Value, ty: Type) -> Value fails { Error } {
         if v is .Blob { return v.clone() }
         if v is .Text(s) { return .Blob(parse_blob(s)?) }
         fail .Invalid("cannot cast ${type_of(v)} to BLOB")
+    }
+    if ty == .Interval {
+        if v is .Interval(i) { return .Interval(i) }
+        if v is .Text(s) { return .Interval(Interval.parse(s)?) }
+        fail .Invalid("cannot cast ${type_of(v)} to INTERVAL")
     }
     if ty is .Temporal(unit) {
         if v is .Temporal(t) { return .Temporal(t.cast(unit)?) }
@@ -446,6 +459,7 @@ pub fn cast(v: Value, ty: Type) -> Value fails { Error } {
         .Decimal(d) => .Real(d.to_f64())
         .Blob => fail .Invalid("cannot cast BLOB to DOUBLE")
         .Temporal(t) => fail .Invalid("cannot cast ${temporal_name(t.unit())} to DOUBLE")
+        .Interval => fail .Invalid("cannot cast INTERVAL to DOUBLE")
         .Text(s) => {
             let x = std.num.parse_f64(numeric_text(s.trim(), 10)?) catch { _ => fail .Invalid("cannot cast '$s' to DOUBLE") }
             .Real(x)
@@ -489,6 +503,7 @@ priv fn compare_as(a: Value, b: Value, ty: Type) -> Ordering fails { Error } {
     if left is .Blob(x) && right is .Blob(y) { return std.bytes.cmp(x, y) }
     if left is .Real(x) && right is .Real(y) { return x.cmp(y) }
     if left is .Temporal(x) && right is .Temporal(y) { return x.raw().cmp(y.raw()) }
+    if left is .Interval(x) && right is .Interval(y) { return interval_ticks(x).cmp(interval_ticks(y)) }
     fail .Invalid("incompatible comparison")
 }
 
@@ -514,6 +529,7 @@ priv fn key(v: Value) -> str {
         .HugeInt(i) => "i$i:"
         .UInt(i) => "i$i:"
         .UHugeInt(i) => "i$i:"
+        .Interval(i) => "v${interval_ticks(i)}:"
         .Temporal(t) => {
             // Normalize units without narrowing the DATE range to i64 nanoseconds.
             if t.is_infinite() { return if t.raw() < 0 { "u-inf:" } else { "u+inf:" } }
@@ -578,5 +594,6 @@ pub fn Value.format(v: Value, precision: Option<u8> = .None, ty: Type = .Real) -
         .Text(s) => s.clone()
         .Blob(bytes) => format_blob(bytes)
         .Temporal(t) => t.format()
+        .Interval(i) => i.format()
     }
 }

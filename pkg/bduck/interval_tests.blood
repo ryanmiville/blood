@@ -1,0 +1,78 @@
+namespace bduck
+
+test "INTERVAL fields round-trip at each signed limit and preserve the clock sign" {
+    let limits = [
+        Interval {},
+        Interval { months: -13, days: 2, micros: -1 },
+        Interval { months: std.i32.MIN, days: std.i32.MAX, micros: std.i64.MIN },
+        Interval { months: std.i32.MAX, days: std.i32.MIN, micros: std.i64.MAX },
+    ]
+    let forms = [
+        "00:00:00", "-1 year -1 month 2 days -00:00:00.000001",
+        "-178956970 years -8 months 2147483647 days -2562047788:00:54.775808",
+        "178956970 years 7 months -2147483648 days 2562047788:00:54.775807",
+    ]
+    for i in 0..limits.len() {
+        let v = limits[i]
+        assert v.format() == forms[i]
+        assert Interval.parse(forms[i])? == v
+        assert Interval.from_le_bytes(v.to_le_bytes())? == v
+    }
+    let raw = std.enc.hex_decode_vec("f3ffffff02000000ffffffffffffffff")?
+    assert Interval.from_le_bytes(raw)? == limits[1]
+    assert (try Interval.from_le_bytes(raw[0..15])) is .Err(.Invalid)
+    for text in ["", "day", "2e10 days", "1 nanosecond", "1 day 3", "1:60:00", "00:01:60",
+                 "2147483648 months", "-2147483649 days", "2562047788:00:54.775808", "-2562047788:00:54.775809"] {
+        assert (try Interval.parse(text)) is .Err(.Invalid)
+    }
+}
+
+test "INTERVAL unit syntax truncates quantities while free-form fractions carry into smaller units" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let out = db.query_params("""
+            SELECT INTERVAL '1.5 years 2.75 months -3 week 3.75 days 1h 2m 5.1234567 s',
+                   INTERVAL '1.5' DAY, INTERVAL '1.5 days', INTERVAL 2.9 HOURS, INTERVAL (?-5) MONTHS,
+                   INTERVAL 1.5 SECOND, INTERVAL '0.0000005' SECOND, INTERVAL '0.0000005 seconds',
+                   to_milliseconds(1.5), to_microseconds(2), '1 month -2 days 03:04:05.000006'::INTERVAL,
+                   TRY_CAST('bad' AS INTERVAL), INTERVAL (NULL) WEEK
+            """, [.Int(4)])?
+        let expected = [
+            "1 year 8 months 4 days 31:02:05.123457", "1 day", "1 day 12:00:00", "02:00:00", "-1 month",
+            "00:00:01.5", "00:00:00", "00:00:00.000001", "00:00:00.0015", "00:00:00.000002",
+            "1 month -2 days 03:04:05.000006", "NULL", "NULL",
+        ]
+        for i in 0..expected.len() {
+            assert out.columns[i].ty == .Interval
+            assert out.columns[i].values[0].format() == expected[i]
+        }
+        assert (try db.query("SELECT INTERVAL 1")) is .Err(.Syntax)
+        assert (try db.query("SELECT INTERVAL 1 NANOSECOND")) is .Err(.Syntax)
+    }
+}
+
+test "INTERVAL keys compare thirty-day months while native defaults preserve each field" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/spans")?
+        let _ = db.query("CREATE TABLE spans(i INTERVAL DEFAULT INTERVAL '1 month' UNIQUE)")?
+        let _ = db.query("INSERT INTO spans DEFAULT VALUES")?
+        assert (try db.query("INSERT INTO spans VALUES (INTERVAL '30 days')")) is .Err(.UniqueViolation)
+        let span = Interval { months: -13, days: 2, micros: -1 }
+        let _ = db.query_params("INSERT INTO spans VALUES (?), (NULL)", [.Interval(span)])?
+        db.checkpoint()?
+        let saved = Database.open("/spans")?
+        let out = saved.query("SELECT i, typeof(i), i = '30 days' FROM spans ORDER BY i")?
+        assert out.columns[0].values[0] is .Interval(x) && x == span
+        assert out.columns[0].values[1] is .Interval(x) && x.months == 1 && x.days == 0
+        assert out.columns[0].values[2] is .Null
+        assert out.columns[1].values[2].format() == "INTERVAL"
+        assert out.columns[2].values[1] is .Bool(true)
+        let keys = saved.query("""
+            SELECT count(DISTINCT i), count(*) FILTER (WHERE i BETWEEN '1 day' AND '30 days')
+            FROM (VALUES (INTERVAL '30 days'), (INTERVAL '1 month'), (INTERVAL '1 day'),
+                         (INTERVAL '24 hours'), (INTERVAL '-1 day 23:59:59.999999'), (INTERVAL '-1 us')) t(i)
+            """)?
+        assert keys.columns[0].values[0] is .Int(3)
+        assert keys.columns[1].values[0] is .Int(4)
+    }
+}

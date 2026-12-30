@@ -1,0 +1,85 @@
+namespace bduck
+
+// DuckDB v2.0.1 CLI checkpoint followed by its WAL.
+// ATTACH 'interval.duckdb' AS sample (BLOCK_SIZE 65536);
+// USE sample;
+// CREATE TABLE spans(v INTERVAL, c INTERVAL);
+// INSERT INTO spans VALUES
+// (INTERVAL '13 months -4 days 01:02:03.000004', INTERVAL '-2 days'),
+// (INTERVAL '1 month', INTERVAL '-2 days'),
+// (INTERVAL '30 days', INTERVAL '-2 days'),
+// (INTERVAL '0 seconds', INTERVAL '-2 days'), (NULL,NULL);
+// CHECKPOINT;
+// PRAGMA disable_checkpoint_on_shutdown;
+// INSERT INTO spans VALUES (INTERVAL '-1 month 5 days -00:00:01.000001',NULL),(NULL,INTERVAL '1 day');
+priv fn interval_snapshot() -> Vec<u8> fails { std.Malformed, std.compress.gzip.Error } {
+    let data = ""
+    data.push("H4sIAAAAAAACA+3aTWgcVRwA8PcmWQlooCJYaqlI0WtstNBoEQQVBC8FUTwJMTubJpoPGlqC2BCi1FNuvXgoKNhLr71WPNhDehME")
+    data.push("EaxX66GhelNo8pw3O2m+26gUrP5+7O68j//7mJd5AzvZx08vvPPzyvMXX33rlTdu9IQ9OfPcwJGBwd3rh9rHhgYHj5YvHLl7P7NX")
+    data.push("pg4dPn9pcfnmuWJhbnAoAAAAAPfFYwf6Bq6vnP4y7lxdFHeSTURf9/CapQMAAIAHxg/Hnnn4/aMX9q/l0xbB938AAAB44I23Pvtu")
+    data.push("8fLcj2vf99uhGAlFO8QqMRbCVKiOvRPDY5PNk4GRXJNfVeVEqJNVRCfUMSmV4aGZ4YnpD8ocmxv3NPm6vjUzPTw5k9JS6Kau5bZV")
+    data.push("H2fKKnEwpdEQTuZHEFXRyJaiLBfNN2IZbseUOqHVjRgLrc2PK4B7Wt/31Y5qdfKOzpsungx1SeyEMBqWupkcd60pD/1F+KgnXP3t")
+    data.push("i1v9a32Mh3iiu0vv9FWGE9u7a2Lni21Dl+HbYtfhizC3YQZNbtdxP+/Zw8BFffvq1vfs+TzLfNdr1UPl22QZXj4eNv9+Kv6tv8KG")
+    data.push("ycR7n/X2WfyDCWyYRd1vNdR6aVWyFOb31VNsCtsh1CMXm+7IfXlNN+Q/js0NPI7ny8pu+/ft+60XzNqxd4eL6Pdt/xMAAAAAAAAA")
+    data.push("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA4L/q7DfLT18+/umb/VX6dkrp6uwv")
+    data.push("P+XyuEPsk3fvar551+lb6f8tL8Jqc1zzF/PWc8t6AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    data.push("AAAAAAAAAAAAAAAAAAAAAAAA91c7vFeGohP2zV6JU4cOn4+X4mJcjjfjuVgsxLnBodEQU9rfRF98/cNHvk8vPtoOB0arpkXvxPDY")
+    data.push("ZGtmenhyJlUWmrCl8T8+Wbj+9oV2eKLMYdUI7XAwpfqjkzOxDH0rqasTnsqHVtXw669+rYuq5HzzzuZz09xkdb3J1pD8ETecWDew")
+    data.push("1eRurJ499ezyS++2QzulPwHeioX69DACAA==")
+    std.compress.gzip.decompress(std.enc.base64_decode_vec(data, .Standard)?, 143604)?
+}
+
+test "DuckDB INTERVAL reads signed fields, omitted zero bounds and nullable upstream WAL vectors" {
+    let pair = interval_snapshot()?
+    let rows = read_duckdb_snapshot(pair[0..143360], pair[143360..143604], "spans")?
+    assert rows.rows == 7
+    assert rows.columns[0].ty == .Interval
+    assert rows.columns[0].values[0] is .Interval(i) && i == Interval { months: 13, days: -4, micros: 3723000004 }
+    assert rows.columns[0].values[1] is .Interval(i) && i == Interval { months: 1 }
+    assert rows.columns[0].values[2] is .Interval(i) && i == Interval { days: 30 }
+    assert rows.columns[0].values[3] is .Interval(i) && i == Interval {}
+    assert rows.columns[0].values[4] is .Null && rows.columns[1].values[4] is .Null
+    assert rows.columns[0].values[5] is .Interval(i) && i == Interval { months: -1, days: 5, micros: -1000001 }
+    assert rows.columns[1].values[5] is .Null && rows.columns[0].values[6] is .Null
+    assert rows.columns[1].values[6] is .Interval(i) && i == Interval { days: 1 }
+}
+
+test "DuckDB checkpoint and WAL preserve INTERVAL changes with mixed signs" {
+    let pair = interval_snapshot()?
+    let source = read_duckdb(pair[0..143360], "spans")?
+    let db = encode_duckdb(source, "spans")?
+    let tx = DuckdbTransaction.from_checkpoint(db)?
+    provide { std.sys.MemFs } {
+        let _ = tx.query("UPDATE spans SET v=? WHERE rowid=1", [.Interval(Interval { days: 31, micros: -1 })])?
+    }
+    let .Some(wal) = tx.wal()? else { fail Error.Invalid("Expected INTERVAL update") }
+    let result = read_duckdb_snapshot(db, wal, "spans")?
+    assert result.columns[0].values[0] is .Interval(i) && i == Interval { months: 13, days: -4, micros: 3723000004 }
+    assert result.columns[0].values[1] is .Interval(i) && i == Interval { days: 31, micros: -1 }
+    assert result.columns[1].values[3] is .Interval(i) && i == Interval { days: -2 }
+    assert result.columns[0].values[4] is .Null
+    let values = Batch { rows: 1, columns: [
+        Column { name: "v", ty: .Interval, values: [.Interval(Interval { days: 30 })] },
+    ] }
+    let edit = DuckdbEdit.Update { table: "spans", row_ids: [1], values: move values }
+    assert (try encode_duckdb_wal(db, [move edit])) is .Err(.Unsupported)
+    // A second edit can return to the base duration with different fields.
+    // The net change must reach the same validation as an explicit WAL edit.
+    provide { std.sys.MemFs } {
+        let _ = tx.query("UPDATE spans SET v=? WHERE rowid=1", [.Interval(Interval { days: 30 })])?
+    }
+    assert (try tx.wal()) is .Err(.Unsupported)
+}
+
+test "DuckDB INTERVAL rejects truncated payloads and out of range statistics" {
+    let r = Metadata { data: [0u8; 15] }
+    assert (try fixed_value(mut r, 27, 16)) is .Err(.Invalid)
+    for field in [1u16, 2u16] {
+        let bytes: Vec<u8> = []
+        bytes.push_u16_le(field)
+        binfmt.push_sleb128(mut bytes, 2147483648)
+        bytes.push_u16_le(65535)
+        let bound = Metadata { data: bytes }
+        assert (try interval_bound(mut bound)) is .Err(.Invalid)
+    }
+}

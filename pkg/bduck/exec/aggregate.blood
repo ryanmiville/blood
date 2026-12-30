@@ -205,6 +205,7 @@ priv fn plan_aggregate(nodes: [Expr], id: u64, input: Batch, params: [Value]) ->
         },
         .Avg if source is .Temporal(.Date) | .Temporal(.TimestampS) | .Temporal(.TimestampMs) => .Temporal(.TimestampNs),
         .Avg if source is .Temporal => source,
+        .Avg if source == .Interval => .Interval,
         .Avg | .Variance | .VariancePop | .Stddev | .StddevPop | .Quantile => {
             let _ = numeric_type(expr.name, source)?
             if kind == .Quantile && source is .Float | .Decimal { source } else { .Real }
@@ -339,6 +340,11 @@ priv fn accumulate(
                 let term = cast_decimal(value, scale)?
                 state.integer_total = add_decimal_total(state.integer_total, term)?
             },
+            .Interval => {
+                let .Interval(term) = value else { fail .Invalid("Expected an INTERVAL for AVG") }
+                let total = if state.value is .Interval(previous) { previous } else { Interval {} }
+                state.value = .Interval(combine_intervals(total, term)?)
+            },
             .Temporal => {
                 let .Temporal(t) = value else { fail .Invalid("Expected a temporal AVG argument") }
                 if !t.is_infinite() {
@@ -418,6 +424,7 @@ priv fn finish_aggregate(state: Accumulator, agg: Aggregate) -> Value fails { Er
         },
         .Avg => {
             if agg.ty is .Temporal(unit) { return temporal_average(state, unit)? }
+            if state.value is .Interval(total) { return .Interval(average_interval(total, state.count)?) }
             let total = if agg.source is .Float | .Real | .UHugeInt { state.total }
                 else { state.integer_total.to_f64() }
             .Real(total / state.count.to_f64())

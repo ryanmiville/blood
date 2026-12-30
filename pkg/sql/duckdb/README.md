@@ -92,9 +92,23 @@ The shared `sql.Val.Int` cell holds an `i64`. A plain `u64` parameter binds as a
 
 Above `i64.MAX`, results use a binary `sql.Val.Ext` cell specific to their unsigned type. Decode them with the matching wrapper. Plain integers and mismatched wrappers fail with `sql.Error.Decode`. Use an explicit SQL cast to change the result type.
 
+## Intervals
+
+Use `sql.duckdb.Interval` for a SQL `INTERVAL` parameter or result. Its `value` holds a `bduck.Interval` with signed months, days and microseconds. Each component round-trips independently, including mixed signs. Use `Option<sql.duckdb.Interval>` for nullable fields in derived rows.
+
+```blood
+provide { sql.duckdb.Memory } {
+    let span = sql.duckdb.Interval { value: bduck.Interval { months: 2, days: -3, micros: 456789 } }
+    let result = sql"SELECT $span".scalar<sql.duckdb.Interval>()?
+    assert result == span
+}
+```
+
+The adapter uses a binary `sql.Val.Ext` cell with 16 little-endian bytes. Months and days occupy four bytes each, followed by eight bytes for microseconds. Cast to `VARCHAR` in SQL to read formatted text as `str`.
+
 ## Statements and transactions
 
-- Bind `NULL`, boolean, integer, `sql.duckdb.HugeInt`, the unsigned wrappers above, `sql.duckdb.Decimal`, `sql.duckdb.Temporal`, double, UTF-8 text and binary values through `sql"…"`, `?`, `?1` or `$1`. Unrecognized extension values fail with `sql.Error.Usage`. Reusable `sql.Stmt` handles bind fresh values on each call. The engine parses each execution and keeps no plan cache.
+- Bind `NULL`, boolean, integer, `sql.duckdb.HugeInt`, the unsigned wrappers above, `sql.duckdb.Decimal`, `sql.duckdb.Temporal`, `sql.duckdb.Interval`, double, UTF-8 text and binary values through `sql"…"`, `?`, `?1` or `$1`. Unrecognized extension values fail with `sql.Error.Usage`. Reusable `sql.Stmt` handles bind fresh values on each call. The engine parses each execution and keeps no plan cache.
 - Use `Vec<u8>` for a `BLOB` parameter or result. The adapter stores raw bytes in `sql.Val.Bytes`. An empty vector stays distinct from SQL NULL, which decodes to `.None` in `Option<Vec<u8>>`.
 - Signed integer results through `BIGINT` decode into `i8`, `i16`, `i32` and `i64` with range checks. Plain integer parameters bind as `BIGINT`. Use `?::INTEGER` to enforce a signed 32-bit parameter or supply a day offset.
 - `FLOAT` results decode into `f32` or an exactly widened `f64`. Floating-point parameters bind as `DOUBLE`. Use `?::FLOAT` for 32-bit arithmetic.

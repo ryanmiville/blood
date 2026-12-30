@@ -33,6 +33,10 @@ priv fn parquet_type(leaf: parquet.LeafColumn, schema: parquet.SchemaElement) ->
 }
 
 priv fn parquet_column(leaf: parquet.LeafColumn, schema: parquet.SchemaElement) -> Column fails { Error } {
+    if schema.is_interval() {
+        if leaf.phys_type != .FixedLenByteArray || leaf.type_length != 12 { fail .Invalid("Invalid Parquet INTERVAL storage") }
+        return Column { name: leaf.name.clone(), ty: .Interval }
+    }
     if schema.temporal is .Some(annotation) {
         if annotation is .Time { utc: true, .. } | .Timestamp { utc: true, .. } {
             fail .Unsupported("UTC-adjusted Parquet column '${leaf.name}'")
@@ -84,7 +88,7 @@ priv fn parquet_predicate(filter: ScanFilter, leaf: parquet.LeafColumn, ty: Type
         .Blob(v) => .Bytes { v: v.clone() }
         // Parquet predicates use signed i64 literals. Temporal statistics
         // may also differ from the SQL unit.
-        .Null | .Bool | .HugeInt | .UInt | .UHugeInt | .Decimal | .Temporal => return .None
+        .Null | .Bool | .HugeInt | .UInt | .UHugeInt | .Decimal | .Temporal | .Interval => return .None
     }
     .Some(parquet.Predicate { col_index: leaf.col_index, op, value: move value })
 }
@@ -135,6 +139,18 @@ priv fn append_parquet_decimal(mut out: Column, col: parquet.Column, rows: std.R
     }
 }
 
+priv fn parquet_interval(bytes: [u8]) -> Value fails { Error } {
+    if bytes.len() != 12 { fail .Invalid("Expected a 12-byte Parquet INTERVAL") }
+    let months = std.bytes.load_u32_le(bytes, 0)
+    let days = std.bytes.load_u32_le(bytes, 4)
+    if months > std.i32.MAX.to_u32() || days > std.i32.MAX.to_u32() {
+        fail .Invalid("Parquet INTERVAL exceeds signed month or day range")
+    }
+    .Interval(Interval {
+        months: months.to_i32(), days: days.to_i32(), micros: std.bytes.load_u32_le(bytes, 8).to_i64() * 1000,
+    })
+}
+
 priv fn append_parquet(
     mut out: Column, mut col: parquet.Column, rows: std.Range, temporal: Option<parquet.Temporal>,
 ) fails { Error } {
@@ -158,6 +174,11 @@ priv fn append_parquet(
     if out.ty is .Decimal(scale) {
         let precision = out.precision ?? fail .Invalid("Missing Parquet decimal precision")
         append_parquet_decimal(mut out, col, rows, scale, precision)?
+        return
+    }
+    if out.ty == .Interval {
+        let .Binary(xs) = col.values else { fail .Invalid("Invalid Parquet INTERVAL storage") }
+        append_values(mut out, xs, col.valid, rows) { v => parquet_interval(v)? }?
         return
     }
     match col.values {
@@ -228,6 +249,8 @@ priv fn parquet_projection(move meta: parquet.FileMetaData, names: [str], filter
 /// columns return Value.UInt with all 64 bits, including the high bit.
 /// Unannotated BYTE_ARRAY columns preserve arbitrary bytes as Value.Blob.
 /// DECIMAL retains the declared scale and precision through 38 digits.
+/// INTERVAL widens milliseconds to microseconds and rejects month or day
+/// counts outside the signed 32-bit range.
 /// Millisecond timestamps become microsecond TIMESTAMP values. Both this
 /// reader and Parquet COPY reject finite values outside that range and
 /// preserve DuckDB's positive and negative infinity sentinels.

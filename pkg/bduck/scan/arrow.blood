@@ -65,6 +65,12 @@ priv const UHUGEINT_EXTENSION: arrow.MetadataEntry = arrow.MetadataEntry {
     key: "ARROW:extension:name", value: "bduck.uhugeint",
 }
 
+// MonthDayNano would overflow when scaling large microsecond counts.
+// Keep the three signed components intact in a fixed-width extension.
+priv const INTERVAL_EXTENSION: arrow.MetadataEntry = arrow.MetadataEntry {
+    key: "ARROW:extension:name", value: "bduck.interval",
+}
+
 // A binary carrier keeps readers without this extension from silently
 // interpreting the coefficient as a SQL integer.
 priv const DECIMAL_EXTENSION: arrow.MetadataEntry = arrow.MetadataEntry {
@@ -85,11 +91,12 @@ priv fn temporal_encoding(field: arrow.Field) -> ArrowEncoding {
 }
 
 priv fn arrow_field_type(field: arrow.Field) -> (Type, Option<u8>) fails { Error } {
-    let hugeint: Option<Type> = if field.metadata.contains(HUGEINT_EXTENSION) { .Some(.HugeInt) }
-        else if field.metadata.contains(UHUGEINT_EXTENSION) { .Some(.UHugeInt) } else { .None }
+    let fixed: Option<Type> = if field.metadata.contains(HUGEINT_EXTENSION) { .Some(.HugeInt) }
+        else if field.metadata.contains(UHUGEINT_EXTENSION) { .Some(.UHugeInt) }
+        else if field.metadata.contains(INTERVAL_EXTENSION) { .Some(.Interval) } else { .None }
     let temporal = temporal_encoding(field) == .Native
     let compact = field.metadata.contains(DECIMAL_EXTENSION)
-    if hugeint.is_some() || temporal || compact {
+    if fixed.is_some() || temporal || compact {
         let named = false
         let parameters: Option<view str> = .None
         for entry in field.metadata {
@@ -119,13 +126,13 @@ priv fn arrow_field_type(field: arrow.Field) -> (Type, Option<u8>) fails { Error
         if !(field.data_type is .Date32 | .Timestamp | .Duration) { fail .Invalid("Invalid Arrow bduck.temporal storage type") }
         return (.Temporal(arrow_temporal_unit(field.data_type)?), .None)
     }
-    arrow_type(field.data_type, hugeint)?
+    arrow_type(field.data_type, fixed)?
 }
 
-priv fn arrow_type(ty: arrow.DataType, hugeint: Option<Type>) -> (Type, Option<u8>) fails { Error } {
-    if hugeint is .Some(logical) && !(ty is .Dictionary) {
+priv fn arrow_type(ty: arrow.DataType, fixed: Option<Type>) -> (Type, Option<u8>) fails { Error } {
+    if fixed is .Some(logical) && !(ty is .Dictionary) {
         if ty is .FixedSizeBinary { byte_width } && byte_width == 16 { return (logical, .None) }
-        fail .Invalid("Arrow 128-bit integer requires FixedSizeBinary(16)")
+        fail .Invalid("Arrow ${sql_type_name(logical, .None)} requires FixedSizeBinary(16)")
     }
     match ty {
         .Null => (.Null, .None),
@@ -150,7 +157,7 @@ priv fn arrow_type(ty: arrow.DataType, hugeint: Option<Type>) -> (Type, Option<u
         .Utf8 | .LargeUtf8 => (.Text, .None),
         .Binary | .LargeBinary => (.Blob, .None),
         .Date32 | .Date64 | .Time32 | .Time64 | .Timestamp => (.Temporal(arrow_temporal_unit(ty)?), .None),
-        .Dictionary { value_type, .. } => arrow_type(value_type.view(), hugeint)?,
+        .Dictionary { value_type, .. } => arrow_type(value_type.view(), fixed)?,
         .FixedSizeBinary | .Duration | .List | .LargeList | .FixedSizeList | .Struct =>
             fail .Unsupported("Arrow type $ty"),
     }
@@ -265,7 +272,8 @@ priv fn arrow_primitive(ty: Type, values: arrow.PrimitiveArray, row: u64, encodi
 }
 
 // arrow_field_type validates the extension and width before decoding any slots.
-priv fn arrow_hugeint(ty: Type, bytes: [u8]) -> Value fails { Error } {
+priv fn arrow_fixed16(ty: Type, bytes: [u8]) -> Value fails { Error } {
+    if ty == .Interval { return .Interval(Interval.from_le_bytes(bytes)?) }
     if ty == .UHugeInt {
         let n = uint.U128.from_le_slice_exact(bytes) catch { std.Malformed => fail .Invalid("Invalid Arrow UHUGEINT width") }
         return .UHugeInt(n)
@@ -310,7 +318,7 @@ priv fn arrow_value(ty: Type, precision: Option<u8>, array: arrow.Array, row: u6
                 check_decimal_precision(d, precision ?? fail .Invalid("Missing decimal precision"))?
                 return .Decimal(d)
             }
-            arrow_hugeint(ty, values.bytes_at(row))?
+            arrow_fixed16(ty, values.bytes_at(row))?
         },
         .List | .FixedSizeList | .Struct => fail .Unsupported("nested Arrow column"),
     }
@@ -348,6 +356,8 @@ priv fn append_arrow(mut out: Batch, batch: arrow.RecordBatch, mut remaining: u6
 /// sentinels, or Duration in microseconds or nanoseconds since midnight.
 /// A bduck.decimal extension carries signed little-endian coefficients
 /// in 1, 2, 4 or 8 bytes and decimal(p,s) as extension metadata.
+/// A bduck.interval extension carries signed little-endian months, days
+/// and microseconds in FixedSizeBinary(16).
 /// Binary and LargeBinary become BLOB without UTF-8 conversion. Value slots
 /// and expanded text and binary payloads together must fit within 512 MiB.
 pub fn Batch.from_arrow(batch: arrow.RecordBatch) -> Batch fails { Error } {
@@ -496,12 +506,14 @@ priv fn arrow_array(column: Column, encoding: ArrowEncoding) -> arrow.Array fail
             }
             builder.finish()
         },
-        .HugeInt | .UHugeInt => {
+        .HugeInt | .UHugeInt | .Interval => {
             let builder = arrow.FixedSizeBinaryBuilder.with_capacity(16, n) catch { e => fail arrow_error(e) }
             for value in column.values {
                 if value is .HugeInt(v) {
                     builder.append(v.to_le_bytes()) catch { e => fail arrow_error(e) }
                 } else if value is .UHugeInt(v) {
+                    builder.append(v.to_le_bytes()) catch { e => fail arrow_error(e) }
+                } else if value is .Interval(v) {
                     builder.append(v.to_le_bytes()) catch { e => fail arrow_error(e) }
                 } else {
                     builder.append_null()
@@ -557,6 +569,9 @@ priv fn arrow_array(column: Column, encoding: ArrowEncoding) -> arrow.Array fail
 /// HUGEINT and UHUGEINT use `bduck.hugeint` and `bduck.uhugeint` respectively
 /// on FixedSizeBinary(16), with little-endian two's-complement or unsigned
 /// values and no extension parameters.
+/// INTERVAL uses `bduck.interval` on FixedSizeBinary(16) without parameters.
+/// Its three signed little-endian fields are months (i32), days (i32)
+/// and microseconds (i64).
 /// Standard Arrow export rejects SQL 24:00:00 and infinite dates or timestamps.
 pub fn Batch.to_arrow(batch: Batch) -> arrow.RecordBatch fails { Error } {
     arrow_record(batch, .Interchange)?
@@ -572,6 +587,7 @@ priv fn arrow_record(batch: Batch, encoding: ArrowEncoding, gaps: [RowGap] = [],
         let field = arrow.Field.new(column.name, array.data_type(), true)
         if column.ty == .HugeInt { field.metadata.push(HUGEINT_EXTENSION.clone()) }
         if column.ty == .UHugeInt { field.metadata.push(UHUGEINT_EXTENSION.clone()) }
+        if column.ty == .Interval { field.metadata.push(INTERVAL_EXTENSION.clone()) }
         if column.ty is .Decimal && field.data_type is .FixedSizeBinary {
             field.metadata.push(DECIMAL_EXTENSION.clone())
             field.metadata.push(arrow.MetadataEntry {

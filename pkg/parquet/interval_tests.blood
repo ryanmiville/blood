@@ -1,0 +1,25 @@
+namespace parquet
+
+test "INTERVAL requires twelve fixed bytes and no conflicting logical annotation" {
+    for (physical, width, uuid) in [
+        (PhysicalType.FixedLenByteArray, 12i32, false),
+        (.ByteArray, 12, false), (.FixedLenByteArray, 16, false), (.FixedLenByteArray, 12, true),
+    ] {
+        let bytes: Vec<u8> = []
+        let last: i16 = 0
+        thrift_write_i32_field(mut bytes, 1, mut last, physical_type_code(physical))
+        thrift_write_i32_field(mut bytes, 2, mut last, width)
+        thrift_write_str_field(mut bytes, 4, mut last, "duration")
+        thrift_write_i32_field(mut bytes, 6, mut last, 21)
+        if uuid { encode_empty_logical_type(mut bytes, mut last, 14) }
+        bytes.push_byte(CT_STOP)
+        let cursor = ThriftCursor.new(0, bytes.len())
+        if physical == .FixedLenByteArray && width == 12 && !uuid {
+            let field = decode_schema_element(bytes, mut cursor, 1)?
+            assert field.is_interval()
+            assert field.is_non_lex_bytes
+        } else {
+            assert (try decode_schema_element(bytes, mut cursor, 1)) is .Err(.InvalidThrift)
+        }
+    }
+}

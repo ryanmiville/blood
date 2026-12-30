@@ -1,0 +1,182 @@
+namespace bduck
+
+/// A SQL INTERVAL keeps months, calendar days and microseconds separate.
+/// The fields can have different signs. Structural equality preserves
+/// their representation, while SQL compares months as thirty days.
+@derive(Copy, Eq, Show)
+pub struct Interval {
+    pub months: i32 = 0,
+    pub days: i32 = 0,
+    pub micros: i64 = 0,
+}
+
+/// Encode signed months, days and microseconds, in that order.
+pub fn Interval.to_le_bytes(v: Interval) -> [u8; 16] {
+    let lo = v.months.to_u32().to_u64() | (v.days.to_u32().to_u64() << 32)
+    uint.I128 { hi: v.micros, lo }.to_le_bytes()
+}
+
+/// Decode exactly one 16-byte little-endian interval.
+pub fn Interval.from_le_bytes(bytes: [u8]) -> Interval fails { Error } {
+    if bytes.len() != 16 { fail .Invalid("Expected a 16-byte INTERVAL") }
+    Interval {
+        months: std.bytes.load_i32_le(bytes, 0),
+        days: std.bytes.load_i32_le(bytes, 4),
+        micros: std.bytes.load_i64_le(bytes, 8),
+    }
+}
+
+priv const DAY_US: i64 = DAY_NS / 1000
+
+priv fn interval_ticks(v: Interval) -> uint.I128 {
+    let days = v.months.to_i64() * 30 + v.days.to_i64()
+    let ticks = uint.I128.mul_wide(days, DAY_US.to_u64())
+    ticks.add_i64(v.micros)
+    ticks
+}
+
+priv fn interval_field(mut out: str, n: i32, name: str) {
+    if n == 0 { return }
+    if !out.is_empty() { out.push(" ") }
+    out.push("$n $name")
+    if n != 1 && n != -1 { out.push("s") }
+}
+
+/// Format as signed calendar fields and a clock with unbounded hours.
+pub fn Interval.format(v: Interval) -> str {
+    let out = ""
+    interval_field(mut out, v.months / 12, "year")
+    interval_field(mut out, v.months % 12, "month")
+    interval_field(mut out, v.days, "day")
+    if v.micros == 0 && !out.is_empty() { return out }
+    if !out.is_empty() { out.push(" ") }
+    if v.micros < 0 { out.push("-") }
+    let us = v.micros.unsigned_abs()
+    let hours = us / 3_600_000_000
+    if hours < 10 { out.push("0") }
+    let clock = format_calendar_time((us % 3_600_000_000).to_i64() * 1000)
+    out.push("$hours")
+    out.push(clock[2..clock.len()])
+    out
+}
+
+priv fn interval_i32(value: i64) -> i32 fails { Error } {
+    if !integer_fits(value, .Integer) { fail .Invalid("INTERVAL component outside INTEGER range") }
+    value.to_i32()
+}
+
+priv fn combine_intervals(a: Interval, b: Interval, subtract: bool = false) -> Interval fails { Error } {
+    let sign = if subtract { -1i64 } else { 1i64 }
+    let micros = if subtract { a.micros.checked_sub(b.micros) ?? fail .Invalid("INTERVAL subtraction overflow") }
+        else { a.micros.checked_add(b.micros) ?? fail .Invalid("INTERVAL addition overflow") }
+    Interval {
+        months: interval_i32(a.months.to_i64() + sign * b.months.to_i64())?,
+        days: interval_i32(a.days.to_i64() + sign * b.days.to_i64())?,
+        micros,
+    }
+}
+
+priv fn interval_unit(name: str) -> Option<str> from {} {
+    let unit = date_unit(name)
+    match unit {
+        "mil" | "millenium" | "millennia" | "millenniums" => .Some("millennium")
+        "centuries" => .Some("century")
+        "decades" => .Some("decade")
+        "yr" | "yrs" => .Some("year")
+        "mons" => .Some("month")
+        "hr" | "hrs" => .Some("hour")
+        "millennium" | "century" | "decade" | "year" | "quarter" | "month" | "week" | "day" => .Some(move unit)
+        _ => if clock_width(unit).is_some() { .Some(move unit) } else { .None }
+    }
+}
+
+priv fn interval_product(value: decimal.Decimal128, n: i64) -> decimal.Decimal128 fails { Error } {
+    value.checked_mul(decimal.Decimal128.from_i64(n)) ?? fail .Invalid("INTERVAL quantity overflow")
+}
+
+priv fn interval_whole(value: decimal.Decimal128, round: bool = false) -> i64 fails { Error } {
+    let n = if round { decimal_scale(value, 0)? } else { value.trunc() }
+    n.coefficient().to_i64() ?? fail .Invalid("INTERVAL quantity outside BIGINT range")
+}
+
+// A trailing SQL unit truncates its input before conversion, except for
+// SECOND and MILLISECOND, whose constructors round to even microseconds.
+priv fn qualified_interval(unit: str, value: Value) -> Value fails { Error } {
+    let n = if value is .Decimal(d) { d } else if value is .Int(i) { decimal.Decimal128.from_i64(i) }
+        else { decimal.Decimal128.parse_exact(value.format()) ?? fail .Invalid("Invalid INTERVAL quantity") }
+    if unit == "second" || unit == "millisecond" {
+        let us = interval_product(n, if unit == "second" { 1_000_000 } else { 1000 })?
+        let result = us.rescale(0, .HalfEven) ?? fail .Invalid("INTERVAL quantity overflow")
+        return .Interval(Interval { micros: interval_whole(result)? })
+    }
+    .Interval(interval_quantity(unit, n.trunc())?)
+}
+
+// A free-form string distributes fractional months to 30-day periods and
+// fractional days to microseconds.
+priv fn interval_quantity(unit: str, amount: decimal.Decimal128) -> Interval fails { Error } {
+    if clock_width(unit) is .Some(width) {
+        return Interval { micros: interval_whole(interval_product(amount, width / 1000)?, unit != "microsecond")? }
+    }
+    let months = 0i32
+    let days = amount
+    if unit == "month" || unit == "quarter" {
+        let total = if unit == "quarter" { interval_product(amount, 3)? } else { amount }
+        months = interval_i32(interval_whole(total)?)?
+        let part = total.checked_sub(total.trunc()) ?? fail .Invalid("INTERVAL fraction overflow")
+        days = interval_product(part, 30)?
+    } else if unit == "week" {
+        days = interval_product(amount, 7)?
+    } else if unit != "day" {
+        let width: i64 = match unit {
+            "year" => 12, "decade" => 120, "century" => 1200, "millennium" => 12000,
+            _ => fail .Invalid("Unknown INTERVAL unit '$unit'"),
+        }
+        return Interval { months: interval_i32(interval_whole(interval_product(amount, width)?, true)?)? }
+    }
+    let part = days.checked_sub(days.trunc()) ?? fail .Invalid("INTERVAL fraction overflow")
+    Interval {
+        months, days: interval_i32(interval_whole(days)?)?,
+        micros: interval_whole(interval_product(part, DAY_US)?, true)?,
+    }
+}
+
+// The sign on a clock applies to its full magnitude, including negative
+// sub-hour values. Form the signed hours first so i64.MIN round-trips.
+priv fn interval_clock(hours: str, tail: str) -> i64 fails { Error } {
+    let n = std.num.parse_i64(hours) ?? fail .Invalid("Invalid INTERVAL hours")
+    let base = n.checked_mul(3_600_000_000) ?? fail .Invalid("INTERVAL hour overflow")
+    if tail.contains("-") || tail.contains("+") || tail.ends_with("Z") { fail .Invalid("Invalid INTERVAL clock") }
+    let us = calendar_clock("00$tail")? / 1000
+    base.checked_add(if hours.starts_with("-") { -us } else { us }) ?? fail .Invalid("INTERVAL clock overflow")
+}
+
+/// Parse signed SQL interval fields and an optional clock.
+pub fn Interval.parse(text: str) -> Interval fails { Error } {
+    let input = std.text.ascii_lower_str(text.trim())
+    if input.is_empty() { fail .Invalid("Empty INTERVAL") }
+    let out = Interval {}
+    let at = 0u64
+    while at < input.len() {
+        let start = at
+        if input.byte(at) == '-' { at += 1 }
+        let end = std.text.skip_bytes(input, at, std.text.is_ascii_digit)
+        if at == end { fail .Invalid("Expected an INTERVAL quantity") }
+        at = end
+        if at < input.len() && input.byte(at) == ':' {
+            let clock = interval_clock(input[start..at], input[at..input.len()])?
+            return combine_intervals(out, Interval { micros: clock })?
+        }
+        if at < input.len() && input.byte(at) == '.' { at = std.text.skip_bytes(input, at + 1, std.text.is_ascii_digit) }
+        let value = decimal.Decimal128.parse_exact(input[start..at]) ?? fail .Invalid("Invalid INTERVAL quantity")
+        if at == input.len() && start == 0 { return interval_quantity("second", value)? }
+        let first = std.text.skip_bytes(input, at, std.text.is_ascii_space)
+        at = std.text.skip_bytes(input, first, std.text.is_ascii_alpha)
+        let word: view str = input[first..at]
+        let unit = interval_unit(word.to_owned()) ?? fail .Invalid("Expected an INTERVAL unit")
+        out = combine_intervals(out, interval_quantity(unit, value)?)?
+        at = std.text.skip_bytes(input, at, std.text.is_ascii_space)
+        if input.len() - at == 3 && input[at..input.len()] == "ago" { return combine_intervals(Interval {}, out, true)? }
+    }
+    out
+}

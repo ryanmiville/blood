@@ -1,0 +1,53 @@
+namespace bduck
+
+priv fn interval_part(v: Interval, unit: str) -> Value fails { Error } {
+    let months = v.months.to_i64()
+    let years = months / 12
+    let days = v.days.to_i64()
+    if clock_width(unit) is .Some(width) {
+        let whole = v.micros / (width / 1000)
+        if unit == "hour" { return .Int(whole) }
+        if unit == "minute" || unit == "second" { return .Int(whole % 60) }
+        return .Int(whole % (60_000_000_000 / width))
+    }
+    if epoch_width(unit) is .Some(width) {
+        // Integer epoch conversions use the same 30-day months as SQL
+        // comparisons. EPOCH instead converts full years to 365.25 days.
+        let raw = interval_ticks(v).to_i64() ?? fail .Invalid("INTERVAL epoch overflow")
+        if width == 1 { return .Int(raw.checked_mul(1000) ?? fail .Invalid("INTERVAL epoch overflow")) }
+        return .Int(raw / (width / 1000))
+    }
+    match unit {
+        "epoch" => .Real((years * 31_557_600 + (months % 12 * 30 + days) * 86_400).to_f64() + v.micros.to_f64() / 1_000_000.0),
+        "millennium" => .Int(years / 1000),
+        "century" => .Int(years / 100),
+        "decade" => .Int(years / 10),
+        "year" => .Int(years),
+        "quarter" => .Int(months % 12 / 3 + 1),
+        "month" => .Int(months % 12),
+        "day" => .Int(days),
+        _ => fail .Unsupported("Unknown INTERVAL part '$unit'"),
+    }
+}
+
+priv fn truncate_interval(v: Interval, unit: str) -> Interval fails { Error } {
+    let result = v
+    if clock_width(unit) is .Some(width) {
+        result.micros -= result.micros % (width / 1000)
+        return result
+    }
+    result.micros = 0
+    if unit == "day" { return result }
+    if unit == "week" {
+        result.days -= result.days % 7
+        return result
+    }
+    result.days = 0
+    let multiple: i32 = match unit {
+        "millennium" => 12000, "century" => 1200, "decade" => 120, "year" => 12,
+        "quarter" => 3, "month" => 1,
+        _ => fail .Unsupported("Cannot truncate INTERVAL to '$unit'"),
+    }
+    result.months -= result.months % multiple
+    result
+}

@@ -204,6 +204,7 @@ pub fn MetadataWriter.logical_type(mut w: MetadataWriter, column: Column) fails 
         .Real => w.property(100, 23),
         .Text | .Null => w.property(100, 25),
         .Blob => fail .Unsupported("DuckDB checkpoint export does not support BLOB"),
+        .Interval => w.property(100, 27),
         .Temporal(unit) => {
             let kind: u64 = match unit {
                 .Date => 15,
@@ -408,7 +409,7 @@ priv fn duckdb_fixed_segment(column: Column, values: [Value]) -> (Vec<u8>, u64) 
         .Bool | .TinyInt | .UTinyInt => 1,
         .SmallInt | .USmallInt => 2,
         .Integer | .UInteger | .Float => 4,
-        .HugeInt | .UHugeInt => 16,
+        .HugeInt | .UHugeInt | .Interval => 16,
         .Temporal(unit) => if unit == .Date { 4 } else { 8 },
         .Decimal(_) => scalar_width(duckdb_decimal_kind(duckdb_precision(column)?))?,
         _ => 8,
@@ -431,6 +432,10 @@ priv fn duckdb_fixed_segment(column: Column, values: [Value]) -> (Vec<u8>, u64) 
             },
             .Real(x) => if column.ty is .Float { x.to_f32().to_bits().to_u64() } else { x.to_bits() },
             .Temporal(t) => t.raw().to_u64(),
+            .Interval(v) => {
+                data.push_bytes(v.to_le_bytes())
+                continue
+            },
             .Decimal(d) => {
                 let coefficient = d.coefficient()
                 high = coefficient.hi.to_u64()
@@ -531,7 +536,7 @@ priv fn CheckpointWriter.table(mut db: CheckpointWriter, batch: Batch) -> u64 fa
 /// Encodes a fresh, unencrypted DuckDB v2.0 checkpoint with one main-schema
 /// table and uncompressed data. Untyped NULL columns become nullable VARCHAR.
 /// Preserves FLOAT, DOUBLE and signed and unsigned integer widths through
-/// 128 bits. Supports dates, times and timestamps at their original precision,
+/// 128 bits. Supports INTERVAL, dates, times and timestamps at their original precision,
 /// explicit DECIMAL precision through 38, up to 256 columns, overflow strings
 /// and 4096-byte names. The 256 MiB file limit includes headers, metadata
 /// and table data. Identical checkpoints carry

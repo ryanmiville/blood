@@ -103,11 +103,15 @@ priv fn require_wal_target(table: StoredTable) fails { Error } {
 priv fn check_wal_updates(base: Batch, columns: [u64], ids: [u64], values: Batch) fails { Error } {
     for i in 0..columns.len() {
         let col: view Column = values.columns[i]
-        if col.ty != .Real && col.ty != .Float { continue }
+        if col.ty != .Real && col.ty != .Float && col.ty != .Interval { continue }
         for j in 0..ids.len() {
             let before: view Value = base.columns[columns[i]].values[ids[j]]
             if col.values[j] is .Real(next) && before is .Real(old) && old == next && old.to_bits() != next.to_bits() {
                 fail .Unsupported("DuckDB may skip an update that changes only the sign of zero")
+            }
+            if col.values[j] is .Interval(next) && before is .Interval(old) &&
+                old != next && interval_ticks(old) == interval_ticks(next) {
+                fail .Unsupported("DuckDB may skip an INTERVAL update with an equal duration and different fields")
             }
         }
     }

@@ -492,7 +492,7 @@ priv fn scalar_width(kind: u64) -> u64 fails { Error } {
         12 | 29 => 2,
         13 | 22 | 30 => 4,
         14 | 23 | 31 => 8,
-        49 | 50 => 16,
+        27 | 49 | 50 => 16,
         _ => fail .Unsupported("DuckDB physical type $kind"),
     }
 }
@@ -527,6 +527,10 @@ priv fn hugeint_value(kind: u64, bits: uint.U128) -> Value {
 }
 
 priv fn fixed_value(mut r: Metadata, kind: u64, width: u64) -> Value fails { Error } {
+    if kind == 27 {
+        let at = r.take(width)?
+        return .Interval(Interval.from_le_bytes(r.data[at..at + width])?)
+    }
     if kind == 49 || kind == 50 { return hugeint_value(kind, fixed_hugeint(mut r)?) }
     scalar_value(kind, Metadata.fixed(mut r, width)?)?
 }
@@ -537,10 +541,28 @@ priv struct SegmentStats {
     priv minimum: Value = .Null,
 }
 
+// interval_t::Serialize omits zero fields and writes signed LEB128.
+// Flat vectors instead carry all three words at their native widths.
+priv fn interval_bound(mut r: Metadata) -> Interval fails { Error } {
+    let months = if r.optional(1)? { r.signed()? } else { 0i64 }
+    let days = if r.optional(2)? { r.signed()? } else { 0i64 }
+    let micros = if r.optional(3)? { r.signed()? } else { 0i64 }
+    if months.to_i32().to_i64() != months || days.to_i32().to_i64() != days {
+        fail .Invalid("Invalid DuckDB INTERVAL bound")
+    }
+    r.end()?
+    Interval { months: months.to_i32(), days: days.to_i32(), micros }
+}
+
 priv fn Metadata.bound(mut r: Metadata, kind: u64) -> Value fails { Error } {
     let value: Value = .Null
     if r.property(100)? == 1 {
         r.field(101)?
+        if kind == 27 {
+            let v = interval_bound(mut r)?
+            r.end()?
+            return .Interval(v)
+        }
         // Bounds store the high word first, signed only for HUGEINT.
         if kind == 49 || kind == 50 {
             let hi = if kind == 49 { r.number()? } else { r.signed()?.to_u64() }
@@ -582,7 +604,7 @@ priv fn Metadata.statistics(mut r: Metadata, kind: u64) -> SegmentStats fails { 
         }
         let _ = r.property(206)?
         if r.optional(207)? { let _ = r.number()? }
-    } else if kind != 53 {
+    } else if kind != 53 && (kind != 27 || r.version >= 69) {
         r.field(200)?
         stats.minimum = r.bound(kind)?
         r.field(201)?
@@ -981,6 +1003,9 @@ priv fn Checkpoint.column(mut db: Checkpoint, bytes: [u8], pointer: MetadataPoin
     let end = start + count
     for _ in 0..r.property(100)? {
         let segment = r.segment(kind, end - out.len(), db.verified.len())?
+        if kind == 27 && segment.encoding != 1 {
+            fail .Unsupported("DuckDB INTERVAL compression ${segment.encoding}")
+        }
         if segment.encoding == 2 {
             if kind == 25 { fail .Unsupported("DuckDB constant string") }
             for _ in 0..segment.count { out.push(segment.stats.minimum.clone()) }
@@ -1086,6 +1111,7 @@ priv fn scan_checkpoint_with_limit(
             19 => .Temporal(.Timestamp),
             20 => .Temporal(.TimestampNs),
             25 => .Text,
+            27 => .Interval,
             35 => .Temporal(.TimeNs),
             _ => fail .Unsupported("DuckDB column type ${column.sql_type}"),
         }
@@ -1149,7 +1175,8 @@ priv fn finish_duckdb_values(column: StoredColumn, ty: Type, mut values: Vec<Val
 /// Reads a main-schema table from a closed DuckDB checkpoint (storage 64–69).
 /// Preserves signed and unsigned integer widths through 128 bits for plain,
 /// constant, RLE and bit-packed data. Reads Roaring validity and BOOLEAN
-/// data, FLOAT and DOUBLE, DECIMAL through precision 38, dates, times and timestamps without time zones,
+/// data, FLOAT and DOUBLE, DECIMAL through precision 38, uncompressed INTERVAL,
+/// dates, times and timestamps without time zones,
 /// and plain (including overflow), dictionary, FSST or ZSTD VARCHAR.
 /// File size, cumulative metadata and cumulative ZSTD input are each
 /// limited to 256 MiB, expanded data to 512 MiB.

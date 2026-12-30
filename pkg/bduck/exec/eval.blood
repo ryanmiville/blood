@@ -138,7 +138,8 @@ priv fn expression_binary_type(op: str, nodes: [Expr], a: u64, b: u64, left: Typ
 
 priv fn binary_type(op: str, left: Type, right: Type) -> Type fails { Error } {
     if bitwise_operator(op) { return bitwise_type(op, left, right)? }
-    if (op == "+" || op == "-") && (left is .Temporal || right is .Temporal) {
+    if (op == "+" || op == "-") && (left is .Temporal || right is .Temporal) ||
+        is_arithmetic(op) && (left == .Interval || right == .Interval) {
         return date_operation_type(op, left, right)?
     }
     match op {
@@ -204,12 +205,14 @@ priv fn include_result(mut types: ResultTypes, nodes: [Expr], id: u64, ty: Type,
             fail .Bind("Combining BLOB and other types requires an explicit cast")
         }
         types.ty = .Blob
+    } else if types.ty == .Interval {
+        if !literal && ty != .Interval { fail .Bind("Combining INTERVAL with another type requires an explicit cast") }
     } else if types.ty is .Temporal(a) {
         if literal { return }
         let .Temporal(b) = ty else { fail .Bind("Temporal values require a compatible type or an explicit cast") }
         let unit = temporal_common(a, b) ?? fail .Bind("Incompatible temporal types")
         types.ty = .Temporal(unit)
-    } else if ty is .Temporal {
+    } else if ty is .Temporal | .Interval {
         if !types.flexible { fail .Bind("Temporal values require a compatible type or an explicit cast") }
         types.ty = ty
     } else if types.ty is .Decimal || ty is .Decimal {
@@ -269,12 +272,13 @@ priv fn binary_info(op: str, nodes: [Expr], a: u64, b: u64, input: Batch, params
         if left == .Text && nodes[a].kind == .Literal { return (mod_literal_type(right)?, .None) }
         if right == .Text && nodes[b].kind == .Literal { return (mod_literal_type(left)?, .None) }
     }
-    if (left is .Temporal | .Blob || right is .Temporal | .Blob) &&
+    if (left is .Temporal | .Interval | .Blob || right is .Temporal | .Interval | .Blob) &&
         (op == "<" || op == "<=" || op == ">" || op == ">=") {
         let types = ResultTypes {}
         include_result(mut types, nodes, a, left, true, lp)?
         include_result(mut types, nodes, b, right, false, rp)?
     }
+    if (left == .Interval || right == .Interval) && is_arithmetic(op) { return (binary_type(op, left, right)?, .None) }
     if (left is .Decimal || right is .Decimal) && is_arithmetic(op) {
         return decimal_binary_info(op, nodes, a, b, left, right, lp, rp)?
     }
@@ -315,6 +319,7 @@ priv fn unary_info(op: str, nodes: [Expr], arg: u64, input: Batch, params: [Valu
     match op {
         "+" => (numeric_type(op, ty)?, precision),
         "~" => (bitwise_type("~", ty, .Null)?, .None),
+        "-" if ty == .Interval => (.Interval, .None),
         "-" => (negation_type(nodes, arg, numeric_type(op, ty)?, params)?, precision),
         "not" | "is null" | "is not null" | "is true" | "is not true" | "is false" | "is not false" => (.Bool, .None),
         _ => fail .Unsupported("Unknown unary operator '$op'"),
@@ -339,7 +344,9 @@ priv fn infer_info(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> (Ty
         .Unary => unary_info(expr.name, nodes, expr.args[0], input, params)?,
         .Binary => binary_info(expr.name, nodes, expr.args[0], expr.args[1], input, params)?,
         .Cast => {
-            let _ = infer(nodes, expr.args[0], input, params)?
+            let source = infer(nodes, expr.args[0], input, params)?
+            if expr.name == "interval" && interval_unit(expr.qualifier).is_some() &&
+                !(source is .Text | .Null) { let _ = numeric_type("INTERVAL", source)? }
             if expr.scale is .Some(scale) { return (.Decimal(scale), expr.precision) }
             (parse_type(expr.name)?, .None)
         },
@@ -427,6 +434,7 @@ priv fn unary_value(op: str, value: Value) -> Value fails { Error } {
     if op == "not" { return .Bool(!truth(value)?) }
     if op == "+" && value is .Int | .HugeInt | .UInt | .UHugeInt | .Real | .Decimal { return value.clone() }
     if op == "-" {
+        if value is .Interval(x) { return .Interval(combine_intervals(Interval {}, x, true)?) }
         if value is .Real(x) { return .Real(-x) }
         if value is .Decimal(x) { return .Decimal(x.neg()) }
         if value is .UInt(x) {
@@ -504,7 +512,7 @@ priv fn decimal_operation(op: str, x: decimal.Decimal128, y: decimal.Decimal128,
 }
 
 priv fn arithmetic(op: str, a: Value, b: Value) -> Value fails { Error } {
-    if a is .Temporal || b is .Temporal { return date_operation(op, a, b)? }
+    if a is .Temporal | .Interval || b is .Temporal | .Interval { return date_operation(op, a, b)? }
     if op != "/" && a is .Int(x) && b is .Int(y) { return integer_operation(op, x, y)? }
     if op != "/" && a is .Int | .HugeInt && b is .Int | .HugeInt {
         return huge_integer_operation(op, cast_huge_integer(a)?, cast_huge_integer(b)?)?
@@ -765,7 +773,7 @@ priv fn check_member_types(left: Expr, ty: Type, right: Type) fails { Error } {
     if ty == .Null || right == .Null || ty == right { return }
     if ty == .Text && left.kind is .Literal | .Param { return }
     if ty is .Temporal(a) && right is .Temporal(b) && clock_unit(a) == clock_unit(b) { return }
-    if right is .Text | .Temporal | .Blob || ty is .Text | .Temporal | .Blob {
+    if right is .Text | .Temporal | .Interval | .Blob || ty is .Text | .Temporal | .Interval | .Blob {
         fail .Bind("Comparing these subquery types requires an explicit cast")
     }
 }
@@ -894,7 +902,7 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
             // also contributes to the result type of an extremum.
             if expr.name == "greatest" || expr.name == "least" {
                 let (ty, precision) = infer_info(nodes, id, input, params)?
-                if ty is .Temporal | .Decimal | .Float | .Real | .Blob || integral_type(ty) {
+                if ty is .Temporal | .Interval | .Decimal | .Float | .Real | .Blob || integral_type(ty) {
                     for i in 0..args.len() { args[i] = cast_result(args[i], ty, precision)? }
                 }
                 return cast(scalar(expr.name, args)?, ty)?
@@ -1003,6 +1011,9 @@ priv fn eval(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value]) ->
                 return cast_fixed_decimal(value, scale, precision)?
             }
             let ty = parse_type(expr.name)?
+            if ty == .Interval && !(value is .Null) && interval_unit(expr.qualifier).is_some() {
+                return qualified_interval(expr.qualifier, value)?
+            }
             if ty == .Text && value is .Decimal | .Real {
                 let (source, precision) = infer_info(nodes, expr.args[0], input, params)?
                 return .Text(value.format(precision, source))

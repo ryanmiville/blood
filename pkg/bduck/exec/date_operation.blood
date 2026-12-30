@@ -1,15 +1,124 @@
 namespace bduck
 
 priv fn date_operation_type(op: str, left: Type, right: Type) -> Type fails { Error } {
+    if left == .Interval || right == .Interval {
+        if op == "*" || (op == "/" && left == .Interval) {
+            let n = if left == .Interval { right } else { left }
+            let _ = numeric_type(op, n)?
+            return .Interval
+        }
+        if op == "+" || op == "-" {
+            if left == .Interval && (right == .Interval || (op == "-" && right == .Null)) { return .Interval }
+            if left is .Temporal(unit) && right == .Interval { return shifted_type(unit)? }
+            if op == "+" && right is .Temporal(unit) && left == .Interval { return shifted_type(unit)? }
+        }
+        fail .Bind("Incompatible INTERVAL operands for '$op'")
+    }
+    if op == "-" && right is .Temporal(b) && !clock_unit(b) {
+        if left == .Null { return if b == .Date { .Int } else { .Interval } }
+        if left is .Temporal(a) && !clock_unit(a) {
+            return if a == .Date && b == .Date { .Int } else { .Interval }
+        }
+    }
+    if left is .Temporal(unit) && unit != .Date && right == .Null { return shifted_type(unit)? }
+    if op == "+" && right is .Temporal(unit) && unit != .Date && left == .Null { return shifted_type(unit)? }
     if left == .Temporal(.Date) {
         if (op == "+" || op == "-") && (right is .TinyInt | .SmallInt | .Integer | .UTinyInt | .USmallInt | .Null) { return left }
-        if op == "-" && right == left { return .Int }
         if op == "+" && right == .Temporal(.Time) { return .Temporal(.Timestamp) }
     } else if op == "+" && right == .Temporal(.Date) {
         if left is .TinyInt | .SmallInt | .Integer | .UTinyInt | .USmallInt | .Null { return right }
         if left == .Temporal(.Time) { return .Temporal(.Timestamp) }
     }
     fail .Bind("Incompatible temporal operands for '$op'")
+}
+
+priv fn shifted_type(unit: TemporalUnit) -> Type fails { Error } {
+    match unit {
+        .Time | .TimestampNs => .Temporal(unit),
+        .TimeNs => fail .Bind("TIME_NS does not support INTERVAL arithmetic"),
+        .Date | .TimestampS | .TimestampMs | .Timestamp => .Temporal(.Timestamp),
+    }
+}
+
+// Subtract day and sub-day components separately. A difference of two
+// valid timestamps can exceed i64 microseconds. Use the same sign for
+// both components even when the subtraction crosses midnight.
+priv fn timestamp_difference(a: Temporal, b: Temporal) -> Interval fails { Error } {
+    if a.is_infinite() || b.is_infinite() { fail .Invalid("Cannot subtract infinite timestamps") }
+    let x = a.cast(.Timestamp)?.raw()
+    let y = b.cast(.Timestamp)?.raw()
+    let days = x.div_floor(DAY_US) - y.div_floor(DAY_US)
+    let micros = x.rem_floor(DAY_US) - y.rem_floor(DAY_US)
+    if days > 0 && micros < 0 { days -= 1; micros += DAY_US }
+    else if days < 0 && micros > 0 { days += 1; micros -= DAY_US }
+    Interval { days: interval_i32(days)?, micros }
+}
+
+// Apply calendar months first (clamping the day), then whole days, then
+// the clock. Split microseconds before scaling so neither signed extreme
+// can overflow nanoseconds. TIME wraps at midnight and ignores dates.
+priv fn shift_temporal(t: Temporal, offset: Interval, subtract: bool) -> Value fails { Error } {
+    let .Temporal(unit) = shifted_type(t.unit())? else { fail .Bind("Expected a temporal result") }
+    let fields = if unit == .Time { Interval { micros: offset.micros } } else { offset }
+    let delta = if subtract { combine_intervals(Interval {}, fields, true)? } else { fields }
+    let value = t.cast(unit)?
+    if value.is_infinite() { return .Temporal(value) }
+    let stamp = temporal_stamp(value)?
+    let ns = stamp.ns + (delta.micros % DAY_US) * 1000
+    stamp.ns = ns.rem_floor(DAY_NS)
+    if !stamp.clock_only {
+        let date = std.time.add_months_checked(stamp.date, delta.months.to_i64()) ?? fail .Invalid("INTERVAL month overflow")
+        let days = delta.days.to_i64() + delta.micros / DAY_US + ns.div_floor(DAY_NS)
+        stamp.date = std.time.add_days_checked(date, days) ?? fail .Invalid("INTERVAL day overflow")
+    }
+    .Temporal(from_stamp(unit, stamp)?)
+}
+
+priv fn scale_interval(v: Interval, factor: Value, divide: bool) -> Interval fails { Error } {
+    if !divide && factor is .Int(n) {
+        let _ = interval_i32(n)?
+        let months = v.months.to_i64().checked_mul(n) ?? fail .Invalid("INTERVAL month overflow")
+        let days = v.days.to_i64().checked_mul(n) ?? fail .Invalid("INTERVAL day overflow")
+        let micros = v.micros.checked_mul(n) ?? fail .Invalid("INTERVAL microsecond overflow")
+        return Interval { months: interval_i32(months)?, days: interval_i32(days)?, micros }
+    }
+    let scale = scalar_real(factor)?
+    if divide {
+        if scale == 0.0 { fail .Invalid("Division by zero in INTERVAL") }
+        scale = 1.0 / scale
+    }
+    let months = v.months.to_f64() * scale
+    let days = v.days.to_f64() * scale
+    if !in_integer_range(months) || !in_integer_range(days) { fail .Invalid("INTERVAL scale overflow") }
+    // DuckDB rounds fractional months to six decimal places in days,
+    // then fractional days to whole microseconds before scaling the clock.
+    let extra = round_real((months - months.trunc()) * 30.0, 6, true)
+    let fraction = (days - days.trunc()) + (extra - extra.trunc())
+    let residual = (fraction * DAY_US.to_f64()).round_ties_even().to_i64()
+    let micros = (v.micros.to_f64() * scale + (residual % DAY_US).to_f64()).round_ties_even()
+    if !in_integer_range(micros) { fail .Invalid("INTERVAL microsecond overflow") }
+    let carry = extra.to_i64() + residual / DAY_US
+    let d = days.to_i64().checked_add(carry) ?? fail .Invalid("INTERVAL day overflow")
+    Interval { months: interval_i32(months.to_i64())?, days: interval_i32(d)?, micros: micros.to_i64() }
+}
+
+// DuckDB 2.0.1 divides each component separately. Residual months add
+// thirty days apiece, residual days contribute fractional days, and the
+// signed microsecond remainder is added back to the quotient.
+priv fn average_interval(v: Interval, count: i64) -> Interval fails { Error } requires count > 0 {
+    let months = v.months.to_i64()
+    let days = v.days.to_i64()
+    let carry = (months % count) * 30
+    let residual = (days % count) + (carry % count)
+    let ticks = uint.I128.mul_wide(residual, DAY_US.to_u64())
+    let part = ticks.checked_div(uint.I128.from_i64(count)) ?? fail .Invalid("INTERVAL average overflow")
+    let micros = part.to_i64() ?? fail .Invalid("INTERVAL average overflow")
+    let clock = v.micros / count + v.micros % count
+    Interval {
+        months: (months / count).to_i32(),
+        days: interval_i32(days / count + carry / count)?,
+        micros: clock.checked_add(micros) ?? fail .Invalid("INTERVAL average overflow"),
+    }
 }
 
 // DATE uses signed epoch days. Combining a date with a time through
@@ -19,6 +128,16 @@ priv fn date_operation(op: str, a: Value, b: Value) -> Value fails { Error } {
     let left: Type = if a is .Int { .Integer } else { type_of(a) }
     let right: Type = if b is .Int { .Integer } else { type_of(b) }
     let target = date_operation_type(op, left, right)?
+    if a is .Interval(x) {
+        if b is .Interval(y) { return .Interval(combine_intervals(x, y, op == "-")?) }
+        if b is .Temporal(t) { return shift_temporal(t, x, false)? }
+        return .Interval(scale_interval(x, b, op == "/")?)
+    }
+    if b is .Interval(y) {
+        if a is .Temporal(t) { return shift_temporal(t, y, op == "-")? }
+        return .Interval(scale_interval(y, a, false)?)
+    }
+    if target == .Interval && a is .Temporal(x) && b is .Temporal(y) { return .Interval(timestamp_difference(x, y)?) }
     let swap = left != .Temporal(.Date)
     let day: view Value = if swap { b } else { a }
     let offset: view Value = if swap { a } else { b }
