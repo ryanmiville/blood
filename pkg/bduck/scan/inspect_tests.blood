@@ -1,5 +1,32 @@
 namespace bduck
 
+test "Date32 inspection checks the last valid day and ignores payload under nulls" {
+    for valid in [false, true] {
+        let days = std.bytes.Bytes.new()
+        days.push_u32_le(0)
+        days.push_u32_le(std.i32.MIN.to_u32())
+        let mask = arrow.NullBuilder.new()
+        mask.append_valid()
+        if valid { mask.append_valid() } else { mask.append_null() }
+        let values = arrow.PrimitiveArray.from_parts(.Date32, arrow.Buffer.from_bytes(move days), mask.finish(), 0, 2)?
+        let field = arrow.Field.new("d", .Date32, true)
+        for native in [false, true] {
+            if native { field.metadata.push(TEMPORAL_EXTENSION.clone()) }
+            let schema = arrow.Schema.new([field.clone()])
+            let batch = arrow.RecordBatch.new(schema.clone(), [.Primitive(values.clone())])?
+            let file = arrow.write_file(schema, [move batch])?
+            if valid {
+                assert (try inspect_arrow(file)) is .Err(.Invalid)
+            } else {
+                let (layout, _) = inspect_arrow(file)?
+                let result = load_stored(file, layout, [])?
+                assert result.columns[0].values[0] is .Temporal(t) && t.raw() == 0
+                assert result.columns[0].values[1] is .Null
+            }
+        }
+    }
+}
+
 test "native temporal fields preserve SQL infinities and standard Arrow rejects ambiguous ticks" {
     for unit in [TemporalUnit.Date, .TimestampS, .TimestampMs, .Timestamp, .TimestampNs] {
         let limit = infinity_ticks(unit)

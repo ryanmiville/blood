@@ -168,28 +168,40 @@ priv fn arrow_temporal_unit(ty: arrow.DataType) -> TemporalUnit fails { Error } 
     }
 }
 
+@inline
 priv fn check_arrow_temporal(t: Temporal, encoding: ArrowEncoding) fails { Error } {
     if encoding == .Native { return }
     if t.is_infinite() { fail .Invalid("Standard Arrow has no date or timestamp infinity sentinel") }
     if clock_unit(t.unit()) && t.raw() == DAY_NS / tick_ns(t.unit()) { fail .Invalid("Arrow time outside day") }
 }
 
-priv fn arrow_time(ty: arrow.DataType, values: arrow.PrimitiveView, row: u64, encoding: ArrowEncoding) -> Temporal fails { Error } {
-    let unit = arrow_temporal_unit(ty)?
-    let raw = match ty {
-        .Date32 => values.i32_at(row).to_i64(),
-        .Date64 => {
-            let ms = values.i64_at(row)
-            if ms % 86_400_000 != 0 { fail .Invalid("Arrow Date64 requires whole days") }
-            ms / 86_400_000
-        },
-        .Time32 { unit: precision } => values.i32_at(row).to_i64() * if precision == .Second { 1_000_000 } else { 1000 },
-        .Time64 | .Duration | .Timestamp => values.i64_at(row),
-        _ => fail .Unsupported("Arrow temporal type $ty"),
-    }
+@inline
+priv fn arrow_ticks(unit: TemporalUnit, raw: i64, encoding: ArrowEncoding) -> Temporal fails { Error } {
     let t = Temporal.from_raw(unit, raw)?
     check_arrow_temporal(t, encoding)?
     t
+}
+
+// Native tables store exact SQL ticks. Only Date32 has four-byte slots.
+@inline
+priv fn stored_time(unit: TemporalUnit, values: arrow.PrimitiveView, row: u64, encoding: ArrowEncoding) -> Temporal fails { Error } {
+    if unit == .Date { return arrow_ticks(.Date, values.i32_at(row).to_i64(), encoding)? }
+    arrow_ticks(unit, values.i64_at(row), encoding)?
+}
+
+priv fn arrow_time(ty: arrow.DataType, values: arrow.PrimitiveView, row: u64, encoding: ArrowEncoding) -> Temporal fails { Error } {
+    match ty {
+        .Date64 => {
+            let ms = values.i64_at(row)
+            if ms % 86_400_000 != 0 { fail .Invalid("Arrow Date64 requires whole days") }
+            arrow_ticks(.Date, ms / 86_400_000, encoding)?
+        },
+        .Time32 { unit } => {
+            let us = values.i32_at(row).to_i64() * if unit == .Second { 1_000_000 } else { 1000 }
+            arrow_ticks(.Time, us, encoding)?
+        },
+        _ => stored_time(arrow_temporal_unit(ty)?, values, row, encoding)?,
+    }
 }
 
 priv fn arrow_primitive(values: arrow.PrimitiveArray, row: u64, encoding: ArrowEncoding) -> Value fails { Error } {
