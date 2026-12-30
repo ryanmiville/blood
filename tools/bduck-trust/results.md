@@ -464,6 +464,60 @@ On the same scale 1 data, [batch comparisons](https://github.com/ryanmiville/blo
 
 For a separate four-worker test, replace the `lineitem` view in Q6 with a direct call to `read_parquet('lineitem.parquet')`. Use `--threads 4` for Blood and `SET threads=4` for DuckDB. After one warmup per engine, the median of six alternating runs was about 40 ms for Blood and 30 ms for DuckDB. Median peak RSS was 31.5 and 79.2 MiB respectively. These short runs include process startup and use the 10 ms resolution of macOS `/usr/bin/time -l`. Every output matched the original reference.
 
+### Four-worker ClickBench on the first public partition
+
+The [parallel Parquet release](https://github.com/ryanmiville/blood/commit/5f62d3040) matched DuckDB on all 43 queries over the 1,000,000 rows of `typed0.parquet`. These runs use the explicit tie-breakers described in the full public dataset section and a direct `read_parquet('typed0.parquet')` in place of `hits`. They also use a fresh CLI process per query, with `--threads 4` for Blood and `SET threads=4` for DuckDB. This measures CLI startup, scanning and result output together. The worker count is a ceiling. Queries with little work may run serially.
+
+Direct parallel coverage went from 9 queries to 28 with [mixed groups](https://github.com/ryanmiville/blood/commit/a11654572), 35 with [distinct counts](https://github.com/ryanmiville/blood/commit/109d9caeb), 39 with [text and date extrema](https://github.com/ryanmiville/blood/commit/39812a487) and 43 with [ordered limits](https://github.com/ryanmiville/blood/commit/5f62d3040). Previously unsupported queries could already run through the serial API.
+
+Every run matched the DuckDB reference output byte for byte. After one warmup per engine, six runs alternated execution order. The table reports medians of elapsed time and peak resident memory. Blood was faster on 22/43 and used less peak memory on 34/43. The summed medians were 2425.28 ms for Blood and 1387.44 ms for DuckDB. Q33 took 390.76 ms and reached 604.9 MiB in Blood. The largest grouped queries dominate total time and peak memory.
+
+| Query | Blood ms | DuckDB ms | Blood MiB | DuckDB MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Q1 | 4.44 | 22.25 | 8.7 | 33.7 |
+| Q2 | 6.24 | 23.33 | 10.4 | 36.7 |
+| Q3 | 8.32 | 23.60 | 10.8 | 37.5 |
+| Q4 | 6.83 | 24.13 | 11.0 | 38.3 |
+| Q5 | 8.95 | 24.01 | 14.1 | 43.3 |
+| Q6 | 12.69 | 24.11 | 15.8 | 43.1 |
+| Q7 | 28.98 | 22.01 | 10.0 | 33.8 |
+| Q8 | 6.53 | 23.74 | 10.6 | 37.2 |
+| Q9 | 18.87 | 25.93 | 19.2 | 46.8 |
+| Q10 | 40.60 | 29.20 | 20.6 | 51.4 |
+| Q11 | 10.47 | 25.10 | 13.7 | 44.7 |
+| Q12 | 13.02 | 25.23 | 15.4 | 45.8 |
+| Q13 | 16.67 | 24.88 | 20.9 | 46.8 |
+| Q14 | 22.74 | 26.05 | 40.0 | 52.0 |
+| Q15 | 19.78 | 25.59 | 23.4 | 48.1 |
+| Q16 | 11.25 | 25.07 | 22.8 | 46.9 |
+| Q17 | 41.89 | 28.52 | 65.4 | 59.3 |
+| Q18 | 41.76 | 28.69 | 65.5 | 59.3 |
+| Q19 | 144.57 | 36.05 | 292.2 | 95.4 |
+| Q20 | 4.70 | 21.17 | 8.8 | 34.3 |
+| Q21 | 38.35 | 38.02 | 37.9 | 83.8 |
+| Q22 | 42.25 | 31.06 | 39.5 | 89.7 |
+| Q23 | 78.62 | 38.03 | 63.8 | 98.2 |
+| Q24 | 71.36 | 55.54 | 38.1 | 157.0 |
+| Q25 | 22.91 | 25.67 | 14.8 | 44.7 |
+| Q26 | 18.74 | 23.99 | 12.8 | 39.0 |
+| Q27 | 23.07 | 25.67 | 14.8 | 44.9 |
+| Q28 | 45.33 | 34.98 | 38.5 | 86.3 |
+| Q29 | 95.13 | 147.11 | 36.0 | 88.5 |
+| Q30 | 6.65 | 26.60 | 10.8 | 42.3 |
+| Q31 | 26.45 | 26.92 | 23.2 | 50.3 |
+| Q32 | 37.94 | 27.97 | 66.5 | 62.1 |
+| Q33 | 390.76 | 41.29 | 604.9 | 123.0 |
+| Q34 | 164.19 | 45.58 | 256.7 | 172.4 |
+| Q35 | 175.15 | 46.32 | 290.1 | 175.7 |
+| Q36 | 13.17 | 25.18 | 28.1 | 46.3 |
+| Q37 | 133.64 | 35.15 | 154.6 | 121.6 |
+| Q38 | 64.58 | 26.45 | 31.5 | 53.3 |
+| Q39 | 55.01 | 29.04 | 36.1 | 90.1 |
+| Q40 | 299.43 | 51.23 | 399.9 | 207.3 |
+| Q41 | 50.80 | 25.99 | 23.1 | 53.9 |
+| Q42 | 47.25 | 25.54 | 17.3 | 48.2 |
+| Q43 | 55.14 | 25.46 | 14.7 | 47.6 |
+
 ### TPC-DS follow-up
 
 The [December 30 follow-up](https://github.com/ryanmiville/blood/commit/52d15cf2b) used the same TPC-DS method described above. Each time column sums medians over queries with exact output. Other local builds were running during the comparison, so timing differences between releases are indicative.
