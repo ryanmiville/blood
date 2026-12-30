@@ -241,6 +241,47 @@ priv fn matching_rows(left: Batch, right: Batch, op: SetOperation) -> Vec<u64> {
     rows
 }
 
+priv fn missing_column(column: Column, rows: u64) -> Column {
+    Column { name: column.name.clone(), ty: column.ty, precision: column.precision, values: Vec.filled(rows, .Null) }
+}
+
+// Preserve the first spelling of each label. Only the right operand needs
+// a permutation, which also maps its ORDER BY references to output slots.
+priv fn align_union(mut left: Batch, mut right: Batch) -> Vec<u64> fails { Error } {
+    let names = std.BTreeMap.new<str, u64>()
+    for i in 0..left.columns.len() {
+        let name = std.text.ascii_lower_str(left.columns[i].name)
+        if names.contains(name) { fail .Bind("Duplicate column '${left.columns[i].name}' in UNION BY NAME") }
+        names.insert(move name, i)
+    }
+    let missing = Vec.filled(left.columns.len(), true)
+    let slots: Vec<u64> = []
+    for column in right.columns {
+        let name = std.text.ascii_lower_str(column.name)
+        if names.get_cloned(name) is .Some(slot) {
+            if slot >= missing.len() || !missing[slot] { fail .Bind("Duplicate column '${column.name}' in UNION BY NAME") }
+            missing[slot] = false
+            slots.push(slot)
+        } else {
+            let slot = names.len()
+            names.insert(move name, slot)
+            slots.push(slot)
+        }
+    }
+    let _ = check_batch_size(left.rows + right.rows, names.len())?
+    let aligned = Vec.filled(names.len(), Column { name: "", ty: .Null })
+    for i in 0..slots.len() {
+        let slot = slots[i]
+        if slot == left.columns.len() { left.columns.push(missing_column(right.columns[i], left.rows)) }
+        aligned[slot] = std.mem.replace(mut right.columns[i], Column { name: "", ty: .Null })
+    }
+    for i in 0..missing.len() {
+        if missing[i] { aligned[i] = missing_column(left.columns[i], right.rows) }
+    }
+    right.columns = move aligned
+    slots
+}
+
 priv fn combine_batches(move left: Batch, move right: Batch, op: SetOperation) -> Batch fails { Error } {
     if left.columns.len() != right.columns.len() { fail .Bind("${set_name(op.kind)} requires equal column counts") }
     if op.kind == .Union { let _ = check_batch_size(left.rows + right.rows, left.columns.len())? }

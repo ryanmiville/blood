@@ -65,6 +65,70 @@ test "derived relations disambiguate labels after aliases but top-level SELECT k
     }
 }
 
+test "UNION ALL BY NAME preserves first spelling and fills missing columns with typed NULLs" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let b = db.query("""
+            SELECT 1::SMALLINT AS Id, 'one' AS Label, 1::DECIMAL(4,2) AS price
+            UNION ALL BY NAME
+            SELECT 12::UTINYINT AS Qty, 2::DECIMAL(4,1) AS Price, 7 AS LABEL, 2 AS id, true AS Pending
+            """)?
+        assert b.rows == 2
+        let names = ["Id", "Label", "price", "Qty", "Pending"]
+        assert b.columns.len() == names.len()
+        for i in 0..names.len() { assert b.columns[i].name == names[i] }
+        assert b.columns[0].ty == .Integer
+        assert b.columns[0].values[1] is .Int(2)
+        assert b.columns[1].ty == .Text
+        assert b.columns[1].values[1] is .Text("7")
+        assert b.columns[2].ty == .Decimal(2)
+        assert b.columns[2].precision == .Some(5)
+        assert b.columns[2].values[1].format() == "2.00"
+        assert b.columns[3].ty == .UTinyInt
+        assert b.columns[3].values[0] is .Null
+        assert b.columns[3].values[1] is .Int(12)
+        assert b.columns[4].ty == .Bool
+        assert b.columns[4].values[0] is .Null
+        assert b.columns[4].values[1] is .Bool(true)
+    }
+}
+
+test "UNION BY NAME aligns empty branches and removes duplicates after casting and padding" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let b = db.query("""
+            SELECT '1' AS k
+            UNION DISTINCT BY NAME SELECT NULL AS n, 1 AS K
+            UNION BY NAME SELECT 1::TINYINT AS n, DATE '2000-01-01' AS d WHERE false
+            """)?
+        assert b.rows == 1
+        assert b.columns[0].values[0] is .Text("1")
+        assert b.columns[1].ty == .TinyInt
+        assert b.columns[1].values[0] is .Null
+        assert b.columns[2].ty == .Temporal(.Date)
+        assert b.columns[2].values[0] is .Null
+        assert db.query("SELECT NULL AS a UNION BY NAME SELECT NULL AS b")?.rows == 1
+        assert db.query("SELECT NULL AS a UNION ALL BY NAME SELECT NULL AS b")?.rows == 2
+    }
+}
+
+test "UNION BY NAME rejects duplicate names on either side and invalid operator forms" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        for sql in [
+            "SELECT 1 AS x, 2 AS X UNION BY NAME SELECT 3 AS y",
+            "SELECT 1 AS x UNION ALL BY NAME SELECT 2 AS x, 3 AS x",
+            "SELECT 1 AS x UNION BY NAME SELECT 2 AS y, 3 AS Y WHERE false",
+            "SELECT 1, 2 UNION ALL SELECT 3",
+        ] { assert (try db.query(sql)) is .Err(.Bind) }
+        for op in ["INTERSECT BY NAME", "EXCEPT ALL BY NAME", "UNION BY POSITION", "UNION BY NAME ALL"] {
+            assert (try db.query("SELECT 1 $op SELECT 2")) is .Err(.Syntax)
+        }
+        let plan = db.query("EXPLAIN SELECT 1 UNION ALL BY NAME SELECT 2")?
+        assert plan.columns[1].values[0] is .Text(text) && text.contains("UNION ALL BY NAME")
+    }
+}
+
 test "intersection and difference count duplicate rows including NULLs" {
     provide { std.sys.MemFs } {
         let db = Database.memory()

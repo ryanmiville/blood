@@ -187,7 +187,7 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
         reduce_parquet_join(db, p.nodes, q, params)?
     } else if allow_vectors(q, db.options) { vector_query(p.nodes, q, params)? } else { .None }
     if move projected is .Some(batch) {
-        set_expressions(mut keys, p.nodes, q.items, hidden, batch.columns.len())
+        set_expressions(mut keys, p.nodes, q, hidden, batch.columns.len(), batch)
         resolve_order(mut p.nodes, mut q)
         return move batch
     }
@@ -212,7 +212,7 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
                 move data
             },
             .Projected(result) => {
-                set_expressions(mut keys, p.nodes, q.items, hidden, result.columns.len())
+                set_expressions(mut keys, p.nodes, q, hidden, result.columns.len(), result)
                 resolve_order(mut p.nodes, mut q)
                 return move result
             },
@@ -248,7 +248,7 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
     for id in q.outer_keys { let _ = resolve_column(input, p.nodes[id])? }
     q.items = expand_stars(mut p.nodes, q.items, input)?
     expand_distinct_stars(mut p.nodes, mut q, input, mut hidden)?
-    if !q.wrapped { set_expressions(mut keys, p.nodes, q.items, hidden, q.items.len()) }
+    if !q.wrapped { set_expressions(mut keys, p.nodes, q, hidden, q.items.len(), input) }
     if q.qualify.is_some() {
         for term in q.order {
             if has_window(p.nodes, term.id) { bind_clause(mut p.nodes, term.id, q.items, input)? }
@@ -320,11 +320,19 @@ priv fn execute_branch(db: Database, mut p: Parser, id: u64, params: [Value], mu
     if q.distinct {
         result = apply_distinct(p.nodes, mut q, move result, params, db.options, mut hidden)?
     }
-    if q.compound is .Some(op) {
+    if q.compound is .Some(operation) {
+        let op = operation
         if binding is .Some(cte) && cte.recursive {
             result = execute_recursive(db, mut p, cte, op, move result, params, mut scope, depth + 1)?
         } else {
-            let other = execute_branch(db, mut p, op.right, params, mut scope, depth + 1, mut keys)?
+            let other = if op.kind == .UnionByName {
+                let right_keys = keys.map { key => SetKey { id: key.id, source: key.source.clone() } }
+                let right = execute_branch(db, mut p, op.right, params, mut scope, depth + 1, mut right_keys)?
+                let slots = align_union(mut result, mut right)?
+                merge_set_keys(mut keys, right_keys, slots)
+                op.kind = .Union
+                move right
+            } else { execute_branch(db, mut p, op.right, params, mut scope, depth + 1, mut keys)? }
             result = combine_batches(move result, move other, op)?
             bind_set_keys(mut p.nodes, mut order, keys.view_of()[first..keys.len()])?
             keys.truncate(first)

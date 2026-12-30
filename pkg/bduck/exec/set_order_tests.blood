@@ -23,6 +23,56 @@ test "set operations sort on right labels and expressions while retaining left l
     }
 }
 
+test "UNION BY NAME remaps labels and expression keys to their aligned output slots" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let sql = """
+            SELECT x AS a, y+1 AS b FROM (VALUES (1,4)) t(x,y)
+            UNION ALL BY NAME
+            SELECT z AS c, y+1 AS b, x AS a FROM (VALUES (8,1,6),(3,2,7)) t(x,y,z)
+            """
+        for key in ["b", "y+1", "t.z", "z", "#3", "3"] {
+            let b = db.query("$sql ORDER BY $key")?
+            assert b.columns[0].values[0] is .Int(8)
+            assert b.columns[0].values[1] is .Int(3)
+            assert b.columns[0].values[2] is .Int(1)
+        }
+        assert db.query("$sql ORDER BY t.x LIMIT 1")?.columns[0].values[0] is .Int(1)
+        for key in ["unknown.x", "t.a", "#4", "4"] {
+            assert (try db.query("$sql ORDER BY $key")) is .Err(.Bind)
+        }
+        let same = "SELECT x AS a FROM range(2) t(x) UNION BY NAME SELECT x AS b FROM range(2) t(x)"
+        assert (try db.query("$same ORDER BY t.x")) is .Err(.Bind)
+        let other = db.query("""
+            SELECT x AS a FROM (VALUES (2),(1)) t(x)
+            UNION BY NAME SELECT x AS b FROM (VALUES (0)) u(x) ORDER BY x
+            """)?
+        assert other.columns[0].values[0] is .Int(1)
+        assert other.columns[1].values[2] is .Int(0)
+    }
+}
+
+test "nested set operators use the labels and column positions of their own operands" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let b = db.query("""
+            SELECT 1 AS x,2 AS y UNION ALL BY NAME
+            (SELECT 4 AS y,3 AS x UNION ALL SELECT 1 AS k,6 AS l ORDER BY l DESC LIMIT 1)
+            ORDER BY k
+            """)?
+        assert b.rows == 2
+        assert b.columns[0].values[0] is .Int(6)
+        assert b.columns[1].values[0] is .Int(1)
+        let c = db.query("""
+            (SELECT 1 AS x UNION BY NAME SELECT 2 AS y INTERSECT SELECT 2 AS z)
+            EXCEPT SELECT NULL,2 ORDER BY ALL
+            """)?
+        assert c.rows == 1 && c.columns.len() == 2
+        assert c.columns[0].values[0] is .Int(1)
+        assert c.columns[1].values[0] is .Null
+    }
+}
+
 test "a nested set keeps independent ordering and a derived relation hides internal aliases" {
     provide { std.sys.Fs.Empty } {
         let db = Database.memory()

@@ -3,12 +3,31 @@ namespace bduck
 // Resolve a set-level ORDER BY against the visible output of every arm.
 // A label wins over an expression match. Expressions mapping to different
 // positions are ambiguous. Nested sets may have their own order terms.
-@derive(Copy)
 priv struct SetKey {
     priv id: u64,
+    priv source: str = "",
     priv label: Option<u64> = .None,
     priv slot: Option<u64> = .None,
     priv ambiguous: bool = false,
+}
+
+priv fn record_set_slot(mut key: SetKey, slot: u64) {
+    if key.slot is .Some(previous) && previous != slot { key.ambiguous = true }
+    key.slot = .Some(slot)
+}
+
+// Compare expression matches only after translating right-side positions.
+// A label in an earlier arm still has priority over later labels.
+priv fn merge_set_keys(mut keys: Vec<SetKey>, right: [SetKey], slots: [u64]) {
+    for i in 0..keys.len() {
+        if keys[i].label.is_some() { continue }
+        if right[i].label is .Some(label) { keys[i].label = .Some(slots[label]); continue }
+        if right[i].ambiguous { keys[i].ambiguous = true }
+        if right[i].slot is .Some(slot) {
+            keys[i].source = right[i].source.clone()
+            record_set_slot(mut keys[i], slots[slot])
+        }
+    }
 }
 
 priv fn set_labels(mut keys: Vec<SetKey>, nodes: [Expr], batch: Batch, hidden: u64) {
@@ -24,25 +43,52 @@ priv fn set_labels(mut keys: Vec<SetKey>, nodes: [Expr], batch: Batch, hidden: u
     }
 }
 
+// A qualified sort key can match an unqualified source column in a
+// SELECT list. An output alias alone cannot establish a source qualifier.
+priv fn set_column_matches(term: Expr, name: str, source: str, input: Batch) -> bool {
+    if term.kind != .Column || !std.text.eq_ignore_ascii_case(term.name, name) { return false }
+    if term.qualifier.is_empty() { return true }
+    if !source.is_empty() { return std.text.eq_ignore_ascii_case(term.qualifier, source) }
+    let .Some(slot) = find_column(input, "", name) ?? .None else { return false }
+    std.text.eq_ignore_ascii_case(term.qualifier, input.columns[slot].qualifier)
+}
+
 // Called before aggregate and window binding replace expressions with slots.
 // The single-source vector paths can return a projection with stars already
 // expanded in the batch but still present in the original SELECT list.
-priv fn set_expressions(mut keys: Vec<SetKey>, nodes: [Expr], items: [Item], hidden: u64, columns: u64) {
+priv fn set_expressions(mut keys: Vec<SetKey>, nodes: [Expr], q: Query, hidden: u64, columns: u64, input: Batch) {
     if keys.is_empty() { return }
+    let items: [Item] = q.items
     let stars: u64 = 0
     for item in items { if nodes[item.id].kind == .Star { stars += 1 } }
     let span = if stars == 0 { 0 } else { (columns - (items.len() - stars)) / stars }
     for key in mut keys {
-        if key.label.is_some() || nodes[key.id].kind == .Literal { continue }
+        let term: view Expr = nodes[key.id]
+        if key.label.is_some() || term.kind == .Literal { continue }
+        // An unqualified expression binds to the first matching source.
+        // The same spelling over a different table references different data.
+        let source = if q.sources.len() == 1 && references_column(nodes, key.id) {
+            let table: view Source = q.sources[0]
+            if table.alias.is_empty() { table.name.clone() } else { table.alias.clone() }
+        } else { "" }
+        if !key.source.is_empty() && !source.is_empty() && !std.text.eq_ignore_ascii_case(key.source, source) { continue }
         let slot: u64 = 0
         for i in 0..items.len() - hidden {
-            if nodes[items[i].id].kind == .Star { slot += span; continue }
-            if same_expr(nodes, key.id, items[i].id) {
-                if key.slot is .Some(previous) && previous != slot { key.ambiguous = true }
-                key.slot = .Some(slot)
+            let expr: view Expr = nodes[items[i].id]
+            if expr.kind == .Star {
+                for j in slot..slot + span {
+                    if set_column_matches(term, input.columns[j].name, source, input) { record_set_slot(mut key, j) }
+                }
+                slot += span
+                continue
+            }
+            if same_expr(nodes, key.id, items[i].id) || (expr.kind == .Column &&
+                (expr.qualifier.is_empty() || term.qualifier.is_empty()) && set_column_matches(term, expr.name, source, input)) {
+                record_set_slot(mut key, slot)
             }
             slot += 1
         }
+        if key.slot.is_some() && key.source.is_empty() { key.source = move source }
     }
 }
 
