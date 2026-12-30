@@ -545,6 +545,8 @@ Native storage uses the `bduck.temporal` Arrow extension to preserve infinite da
 
 Subtracting two dates returns a `BIGINT` day count. For `DATE`, `TIMESTAMP_S` and `TIMESTAMP_MS`, `avg` and `mean` convert each input to `TIMESTAMP_NS` before applying the aggregate filter. Finite inputs must fit the nanosecond range. Other timestamps and clocks retain their input type. Averages use a 128-bit tick total and skip nulls. Like DuckDB 2.0.1, they divide toward zero and add one tick only when the signed remainder exceeds half the count. Either infinity dominates finite values. A frame or group containing both signs of infinity returns `NULL`.
 
+Use `strftime(timestamp_value, '%Y-%m')` to format dates and timestamps. `strptime` accepts a constant format or a list of formats to try in order. `try_strptime` returns NULL on a failed parse. Parsing zone names or offsets is unsupported. Formatted results have a 16 MiB limit.
+
 Use `time_bucket(INTERVAL '15 minutes', event_time)` to group dates and timestamps. Fixed intervals align to Monday, 3 January 2000. Month intervals align to 1 January 2000. A third argument can supply a typed origin or an interval offset. The width must be positive and cannot combine months with days or time. Timestamp results have microsecond precision.
 
 Use `make_timestamp`, `make_timestamp_ms` or `make_timestamp_ns` to construct unzoned timestamps from integer ticks. `epoch_ms`, `epoch_us` and `epoch_ns` extract integer ticks. The raw timestamp minimum of −2⁶³ is reserved. Unlike DuckDB 2.0.1, `epoch_ms` can read `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` and `TIME_NS` directly.

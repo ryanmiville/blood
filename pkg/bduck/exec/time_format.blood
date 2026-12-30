@@ -1,0 +1,174 @@
+namespace bduck
+
+priv fn time_format_call(name: str) -> bool {
+    name == "strftime" || name == "strptime" || name == "try_strptime"
+}
+
+// The caller keeps the original span. Code zero denotes a literal run.
+// Recognize only DuckDB directives, even when std.time accepts more.
+priv fn time_directive(fmt: str, mut pos: u64) -> u8 fails { Error } {
+    if fmt.byte(pos) != '%' {
+        while pos < fmt.len() && fmt.byte(pos) != '%' { pos += 1 }
+        return 0
+    }
+    pos += 1
+    let short = pos < fmt.len() && fmt.byte(pos) == '-'
+    if short { pos += 1 }
+    if pos == fmt.len() { fail .Invalid("Failed to parse format specifier at end of string") }
+    let code = fmt.byte(pos)
+    pos += 1
+    match code {
+        'y' | 'm' | 'd' | 'j' | 'H' | 'I' | 'M' | 'S' => code,
+        'Y' | 'a' | 'A' | 'b' | 'B' | 'h' | 'p' | 'u' | 'w' | 'U' | 'W' | 'G' | 'V' |
+        'g' | 'f' | 'n' | 'x' | 'X' | 'T' | 'c' | 'z' | 'Z' | '%' if !short => code,
+        _ => fail .Invalid("Failed to parse format specifier"),
+    }
+}
+
+priv fn check_time_format(fmt: str, parse: bool) -> TemporalUnit fails { Error } {
+    if fmt.is_empty() { fail .Invalid("Failed to parse format specifier: empty format") }
+    let pos = 0u64
+    let unit = TemporalUnit.Timestamp
+    while pos < fmt.len() {
+        let code = time_directive(fmt, mut pos)?
+        if parse && (code == 'z' || code == 'Z') { fail .Unsupported("strptime with time zone") }
+        if code == 'n' { unit = .TimestampNs }
+    }
+    unit
+}
+
+// A list selects a single output unit, even when an earlier non-nanosecond
+// format matches. Validate every alternative before parsing any input.
+priv fn time_format_unit(value: Value, parse: bool) -> TemporalUnit fails { Error } {
+    if value is .Null { return .Timestamp }
+    if value is .Text(fmt) { return check_time_format(fmt, parse)? }
+    if parse && value is .List(list) {
+        if list.values().is_empty() { fail .Invalid("strptime format list must not be empty") }
+        let unit = TemporalUnit.Timestamp
+        for item in list.values() {
+            if check_time_format(item.format(), true)? == .TimestampNs { unit = .TimestampNs }
+        }
+        return unit
+    }
+    fail .Bind("Expected a string format")
+}
+
+priv fn time_format_type(nodes: [Expr], expr: Expr, args: [Type], input: Batch, params: [Value]) -> Type fails { Error } {
+    if args.len() != 2 { fail .Bind("Expected two arguments for '${expr.name}'") }
+    let parse = expr.name != "strftime"
+    let index = 1u64
+    if parse {
+        if !text_type(args[0]) && args[0] != .Null { fail .Bind("Expected a string to parse") }
+    } else {
+        if text_type(args[0]) || args[1] is .Temporal { index = 0 }
+        let data = args[1 - index]
+        if data is .Temporal(unit) {
+            if clock_unit(unit) { fail .Bind("strftime requires a DATE or TIMESTAMP") }
+        } else if data != .Null || args[index] == .Null {
+            fail .Bind("strftime requires a DATE or TIMESTAMP and a string format")
+        }
+    }
+    let fmt = args[index]
+    if parse && fmt is .List(list) {
+        if !text_type(list.element()) && list.element() != .Null { fail .Bind("Expected a list of string formats") }
+    } else if !text_type(fmt) && fmt != .Null {
+        fail .Bind("Expected a string format")
+    }
+    let id = expr.args[index]
+    if references_column(nodes, id) || aggregate_call(nodes, id) || has_window(nodes, id) {
+        fail .Bind("Time format must be a constant")
+    }
+    // DuckDB folds strftime on a literal NULL date before parsing the
+    // template. strptime still needs the template to determine its type.
+    if !parse {
+        let data = expr.args[1 - index]
+        while nodes[data].kind == .Cast { data = nodes[data].args[0] }
+        if nodes[data].kind == .Literal && nodes[data].value is .Null { return .Text }
+    }
+    let unit = time_format_unit(eval(nodes, id, input, 0, params)?, parse)?
+    if parse { .Temporal(unit) } else { .Text }
+}
+
+priv fn time_format_scalar(name: str, args: [Value]) -> Value fails { Error } {
+    if args.len() != 2 { fail .Bind("Expected two arguments for '$name'") }
+    if args[0] is .Null || args[1] is .Null { return .Null }
+    if name == "strftime" {
+        if args[0] is .Temporal(t) && args[1] is .Text(fmt) { return .Text(render_timestamp(t, fmt)?) }
+        if args[1] is .Temporal(t) && args[0] is .Text(fmt) { return .Text(render_timestamp(t, fmt)?) }
+        fail .Bind("Expected a DATE or TIMESTAMP and a format")
+    }
+    let .Text(text) = args[0] else { fail .Bind("Expected a string to parse") }
+    let unit = time_format_unit(args[1], true)?
+    if args[1] is .List(list) {
+        for item in list.values() {
+            if try_parse_timestamp(text, item.format(), unit)? is .Some(t) { return .Temporal(t) }
+        }
+    } else if args[1] is .Text(fmt) {
+        if try_parse_timestamp(text, fmt, unit)? is .Some(t) { return .Temporal(t) }
+    }
+    if name == "try_strptime" { return .Null }
+    fail .Invalid("Could not parse string with strptime")
+}
+
+priv fn push_time_number(mut out: str, number: i64, width: u64) {
+    let s = "$number"
+    if number >= 0 && s.len() < width { out.push("000000"[0..width - s.len()]) }
+    out.push(s)
+}
+
+priv fn render_timestamp(t: Temporal, fmt: str) -> str fails { Error } {
+    if t.is_infinite() { return t.format() }
+    let stamp = temporal_stamp(t)?
+    let date = stamp.date
+    let dt = std.time.DateTime { date, time: std.time.utc(std.time.Timestamp { ns: stamp.ns }).time }
+    let hour = dt.time.hour.to_i64()
+    let pos = 0u64
+    let out = ""
+    while pos < fmt.len() {
+        let start = pos
+        let code = time_directive(fmt, mut pos)?
+        let short = pos - start == 3
+        let width = if short { 1u64 } else { 2u64 }
+        match code {
+            0 => {
+                if pos - start > 16_777_216 - out.len() { fail .Limit("strftime exceeds 16 MiB") }
+                out.push(fmt[start..pos])
+            },
+            'Y' if date.year < 0 => push_time_number(mut out, date.year.to_i64(), 4),
+            'y' => push_time_number(mut out, date.year.to_i64().abs() % 100, width),
+            'm' if short => push_time_number(mut out, date.month.to_i64(), width),
+            'd' if short => push_time_number(mut out, date.day.to_i64(), width),
+            'H' if short => push_time_number(mut out, hour, width),
+            'M' if short => push_time_number(mut out, dt.time.minute.to_i64(), width),
+            'S' if short => push_time_number(mut out, dt.time.second.to_i64(), width),
+            'I' => push_time_number(mut out, (hour + 11) % 12 + 1, width),
+            'p' => out.push(if hour < 12 { "AM" } else { "PM" }),
+            'g' => push_time_number(mut out, dt.time.nano.to_i64() / 1_000_000, 3),
+            'f' => push_time_number(mut out, dt.time.nano.to_i64() / 1_000, 6),
+            'n' => std.time.push_civil(mut out, dt, "%N"),
+            'h' => std.time.push_civil(mut out, dt, "%b"),
+            'x' | 'c' => {
+                if date.year < 0 {
+                    push_time_number(mut out, date.year.to_i64(), 4)
+                    std.time.push_civil(mut out, dt, "-%m-%d")
+                } else { std.time.push_civil(mut out, dt, "%F") }
+                if code == 'c' { std.time.push_civil(mut out, dt, " %T") }
+            },
+            'X' => std.time.push_civil(mut out, dt, "%T"),
+            'j' => push_time_number(mut out, date_part("doy", date)?, if short { 1 } else { 3 }),
+            'w' => push_time_number(mut out, date_part("dow", date)?, 1),
+            'u' => push_time_number(mut out, date_part("isodow", date)?, 1),
+            'V' => push_time_number(mut out, date_part("week", date)?, 2),
+            'G' => push_time_number(mut out, date_part("isoyear", date)?, 4),
+            'U' | 'W' => {
+                let offset = if code == 'U' { date_part("dow", date)? } else { date_part("isodow", date)? - 1 }
+                push_time_number(mut out, (date_part("doy", date)? + 6 - offset) / 7, 2)
+            },
+            'z' => out.push("+00"),
+            'Z' => (),
+            _ => std.time.push_civil(mut out, dt, fmt[start..pos]),
+        }
+        if out.len() > 16_777_216 { fail .Limit("strftime exceeds 16 MiB") }
+    }
+    out
+}

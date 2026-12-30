@@ -1,0 +1,187 @@
+namespace bduck
+
+// Gregorian dates, ordinal dates and week dates have different defaults.
+// Distinguish an omitted year from %Y=1900 when combining week fields.
+priv struct ParsedTime {
+    priv year: Option<i64> = .None,
+    priv month: i64 = 0,
+    priv day: i64 = 0,
+    priv ordinal: i64 = 0,
+    priv week_kind: u8 = 0,
+    priv week: i64 = 1,
+    priv dow: i64 = -1,
+    priv iso_year: Option<i64> = .None,
+    priv iso_day: i64 = 1,
+    priv hour: i64 = 0,
+    priv minute: i64 = 0,
+    priv second: i64 = 0,
+    priv fraction: i64 = 0,
+    priv pm: Option<bool> = .None,
+}
+
+priv fn parsed_date(p: ParsedTime) -> std.time.Date fails { Error } {
+    let year = p.year ?? 1900
+    if p.month != 0 || p.day != 0 {
+        return checked_date(year, if p.month == 0 { 1 } else { p.month }, if p.day == 0 { 1 } else { p.day })?
+    }
+    let january = checked_date(year, 1, 1)?
+    if p.ordinal != 0 {
+        if p.week_kind != 0 || (p.iso_year.is_some() && p.year.is_none()) { fail .Invalid("Conflicting date fields") }
+        let date = std.time.add_days(january, p.ordinal - 1)
+        if date.year != january.year { fail .Invalid("Day outside year") }
+        return date
+    }
+    let weeks = 7 * (p.week - 1)
+    if p.week_kind == 'U' || p.week_kind == 'W' {
+        if p.iso_year.is_some() && p.year.is_none() { fail .Invalid("Expected a Gregorian year") }
+        let start = if p.week_kind == 'W' { 1i64 } else { 0i64 }
+        let first = (start - date_part("dow", january)?).rem_floor(7)
+        let offset = if p.dow < 0 { 0 } else { (p.dow - start).rem_floor(7) }
+        return std.time.add_days(january, first + weeks + offset)
+    }
+    if p.week_kind == 'V' || (p.iso_year.is_some() && p.year.is_none()) {
+        if p.year.is_some() { fail .Invalid("ISO week requires ISO year") }
+        let first = monday(checked_date(p.iso_year ?? 1900, 1, 4)?)
+        return std.time.add_days(first, weeks + p.iso_day - 1)
+    }
+    january
+}
+
+priv fn skip_time_spaces(text: str, mut offset: u64) {
+    while offset < text.len() && std.text.is_ascii_space(text.byte(offset)) { offset += 1 }
+}
+
+priv fn time_literal(text: str, mut offset: u64, literal: str) fails { Error } {
+    let i = 0u64
+    while i < literal.len() {
+        if offset == text.len() { fail .Invalid("Missing timestamp literal") }
+        if std.text.is_ascii_space(literal.byte(i)) && std.text.is_ascii_space(text.byte(offset)) {
+            skip_time_spaces(literal, mut i)
+            skip_time_spaces(text, mut offset)
+        } else {
+            if text.byte(offset) != literal.byte(i) { fail .Invalid("Timestamp literal mismatch") }
+            i += 1
+            offset += 1
+        }
+    }
+}
+
+// All calendar names are English, so successful matches end on a UTF-8
+// boundary. Avoid slicing the input by a guessed byte count on mismatch.
+priv fn take_time_word(text: str, mut offset: u64, word: str) -> bool {
+    if word.len() > text.len() - offset { return false }
+    for i in 0..word.len() {
+        if std.text.ascii_lower(text.byte(offset + i)) != std.text.ascii_lower(word.byte(i)) { return false }
+    }
+    offset += word.len()
+    true
+}
+
+priv fn parse_time_name(text: str, mut offset: u64, code: u8) -> i64 fails { Error } {
+    if code == 'a' || code == 'A' {
+        let days: [std.time.Weekday; 7] = [.Mon, .Tue, .Wed, .Thu, .Fri, .Sat, .Sun]
+        for day in days {
+            let word = if code == 'a' { std.time.weekday_short(day) } else { std.time.weekday_long(day) }
+            if take_time_word(text, mut offset, word) { return 0 }
+        }
+    } else {
+        for i in 1..13 {
+            let m = std.time.Month(i.to_u8())
+            let word = if code == 'B' { std.time.month_long(m) } else { std.time.month_short(m) }
+            if take_time_word(text, mut offset, word) { return i.to_i64() }
+        }
+    }
+    fail .Invalid("Expected a calendar name")
+}
+
+priv fn time_digits(text: str, mut offset: u64, width: u64, low: i64, high: i64) -> i64 fails { Error } {
+    let start = offset
+    let number = 0i64
+    while offset < text.len() && offset - start < width {
+        let digit = text.byte(offset)
+        if !std.text.is_ascii_digit(digit) { break }
+        number = number * 10 + (digit - '0').to_i64()
+        offset += 1
+    }
+    if offset == start || number < low || number > high { fail .Invalid("Invalid timestamp field") }
+    number
+}
+
+priv fn parse_time_fields(text: str, fmt: str, mut offset: u64, mut p: ParsedTime) fails { Error } {
+    let pos = 0u64
+    while pos < fmt.len() {
+        let start = pos
+        let code = time_directive(fmt, mut pos)?
+        match code {
+            0 => time_literal(text, mut offset, fmt[start..pos])?,
+            '%' => time_literal(text, mut offset, "%")?,
+            'x' => parse_time_fields(text, "%Y-%m-%d", mut offset, mut p)?,
+            'T' | 'X' => parse_time_fields(text, "%H:%M:%S", mut offset, mut p)?,
+            'c' => parse_time_fields(text, "%Y-%m-%d %H:%M:%S", mut offset, mut p)?,
+            'Y' => p.year = .Some(time_digits(text, mut offset, 4, 0, 9999)?),
+            'y' => {
+                let y = time_digits(text, mut offset, 2, 0, 99)?
+                p.year = .Some(if y < 69 { 2000 + y } else { 1900 + y })
+            },
+            'm' => p.month = time_digits(text, mut offset, 2, 1, 12)?,
+            'b' | 'h' | 'B' => p.month = parse_time_name(text, mut offset, code)?,
+            'a' | 'A' => { let _ = parse_time_name(text, mut offset, code)? },
+            'd' => p.day = time_digits(text, mut offset, 2, 1, 31)?,
+            'j' => p.ordinal = time_digits(text, mut offset, 3, 1, 366)?,
+            'G' => p.iso_year = .Some(time_digits(text, mut offset, 4, 0, 9999)?),
+            'V' | 'U' | 'W' => {
+                if p.week_kind != 0 && p.week_kind != code { fail .Invalid("Conflicting week fields") }
+                p.week_kind = code
+                p.week = time_digits(text, mut offset, 2, if code == 'V' { 1 } else { 0 }, 53)?
+            },
+            'w' => p.dow = time_digits(text, mut offset, 1, 0, 6)?,
+            'u' => p.iso_day = time_digits(text, mut offset, 1, 1, 7)?,
+            'H' => p.hour = time_digits(text, mut offset, 2, 0, 23)?,
+            'I' => p.hour = time_digits(text, mut offset, 2, 1, 12)?,
+            'M' => p.minute = time_digits(text, mut offset, 2, 0, 59)?,
+            'S' => p.second = time_digits(text, mut offset, 2, 0, 59)?,
+            'p' => {
+                if take_time_word(text, mut offset, "am") { p.pm = .Some(false) }
+                else if take_time_word(text, mut offset, "pm") { p.pm = .Some(true) }
+                else { fail .Invalid("Expected AM or PM") }
+            },
+            'g' | 'f' | 'n' => {
+                let width = if code == 'g' { 3u64 } else if code == 'f' { 6u64 } else { 9u64 }
+                let before = offset
+                let n = time_digits(text, mut offset, width, 0, 999_999_999)?
+                for i in (offset - before)..9 { n *= 10 }
+                p.fraction = n
+            },
+            _ => fail .Unsupported("strptime with time zone"),
+        }
+    }
+}
+
+// Invalid input rejects one candidate. Format and resource errors still
+// reach the caller, including in try_strptime.
+priv fn try_parse_timestamp(text: str, fmt: str, unit: TemporalUnit) -> Option<Temporal> fails { Error } {
+    let t = parse_timestamp(text, fmt, unit) catch { Error.Invalid => return .None, _ => ? }
+    .Some(t)
+}
+
+priv fn parse_timestamp(text: str, fmt: str, unit: TemporalUnit) -> Temporal fails { Error } {
+    let offset = 0u64
+    skip_time_spaces(text, mut offset)
+    if offset < text.len() && (std.text.is_ascii_alpha(text.byte(offset)) || text.byte(offset) == '-') {
+        let word = text.trim()
+        if std.text.eq_ignore_ascii_case(word, "epoch") || std.text.eq_ignore_ascii_case(word, "infinity") ||
+            std.text.eq_ignore_ascii_case(word, "-infinity") {
+            return Temporal.parse(unit, word)?
+        }
+    }
+    let p = ParsedTime {}
+    parse_time_fields(text, fmt, mut offset, mut p)?
+    skip_time_spaces(text, mut offset)
+    if offset != text.len() { fail .Invalid("Trailing timestamp input") }
+    if p.pm is .Some(pm) {
+        if p.hour > 12 { fail .Invalid("Invalid hour with AM or PM") }
+        p.hour = p.hour % 12 + if pm { 12 } else { 0 }
+    }
+    let ns = ((p.hour * 60 + p.minute) * 60 + p.second) * 1_000_000_000 + p.fraction
+    from_stamp(unit, CalendarStamp { date: parsed_date(p)?, ns })?
+}
