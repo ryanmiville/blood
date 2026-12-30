@@ -83,6 +83,24 @@ let result = db.query_params("SELECT ?[2]", [.List(move point)])?
 
 Native tables retain list types and dimensions through checkpoint and reopen. Arrow exports use List and FixedSizeList. Imports also accept LargeList. Nested tables decode Arrow buffers during validation and read. Flat tables keep their existing layout. Native list defaults use a checked, single-cell Arrow stream capped at 64 MiB. Older readers reject tables with nested fields. Nested columns cannot be exported to Parquet or DuckDB checkpoints.
 
+## Named structs
+
+A `STRUCT` combines named fields of different types in one value. The field order follows the declaration. SQL lookup ignores ASCII case. The field names retain their original spelling. A NULL struct and a struct whose fields are all NULL are distinct.
+
+```sql
+CREATE TABLE parcels(id INTEGER, destination STRUCT(city VARCHAR, stops INTEGER[]));
+INSERT INTO parcels VALUES
+    (1, {'city': 'Oslo', 'stops': [7, 9]}),
+    (2, struct_pack(city := 'Bergen', stops := [])),
+    (3, NULL);
+SELECT id, destination.city, destination['stops'][1]
+FROM parcels ORDER BY id;
+```
+
+Use `destination.*` to project the fields, or select a table alias to return the whole row as a struct. Bind a struct by passing `StructField` declarations to `StructType.new` and the corresponding values in order to `StructValue.new`. The typed SQL adapter uses [`sql.duckdb.Struct`](../sql/duckdb/README.md#structs).
+
+Native databases and Arrow preserve named fields, nested lists, decimal precision and NULL values. Parquet and DuckDB checkpoint export do not yet support nested columns.
+
 ## Opening databases
 
 For a writable database use `Database.open("sales.bduck")`. A path ending in `.duckdb` opens an existing upstream file read-only. All other paths open or create a **BDUCK v2** database. Each handle sees a stable snapshot. `BEGIN`, `COMMIT` and `ROLLBACK` group changes within a writable handle. Earlier autocommits survive an error in a script.

@@ -134,6 +134,7 @@ priv fn parse_window(mut p: Parser) -> (str, Window) fails { Error } {
 }
 
 priv fn parse_call(mut p: Parser, move name: str) -> u64 fails { Error } {
+    if name == "struct_pack" { return parse_struct_pack(mut p, false)? }
     let node = Expr { kind: .Call, name: move name }
     let null_treatment = false
     if !eat(mut p, ")") {
@@ -265,11 +266,12 @@ priv fn parse_type_name(mut p: Parser) -> str fails { Error } {
     name
 }
 
-// DDL and casts build the same type from the innermost scalar outward.
+// DDL and casts build the same type from the innermost fields outward.
 // Each suffix owns its element's precision, including DECIMAL inside a list.
 priv fn parse_declared_type(mut p: Parser) -> (str, Type, Option<u8>, bool) fails { Error } {
     let name = parse_type_name(mut p)?
-    let ty = parse_type(name)?
+    let ty: Type = if name == "struct" || name == "row" { .Struct(parse_struct_type(mut p)?) }
+        else { parse_type(name)? }
     let precision: Option<u8> = .None
     let explicit_width = false
     if ty is .Decimal {
@@ -300,7 +302,7 @@ priv fn parse_cast_target(mut p: Parser, arg: u64, mode: str) -> u64 fails { Err
     let (name, ty, precision, explicit_width) = parse_declared_type(mut p)?
     let node = Expr { kind: .Cast, name: move name, qualifier: mode.clone(), args: [arg], precision, explicit_width }
     if ty is .Decimal(scale) { node.scale = .Some(scale) }
-    if move ty is .List(list) { node.list_type = .Some(move list) }
+    if ty is .List | .Struct { node.nested_type = .Some(move ty) }
     append_expr(mut p, move node)?
 }
 
@@ -395,6 +397,7 @@ priv fn parse_atom(mut p: Parser) -> u64 fails { Error } {
     let kind = p.tokens[p.at].kind
     let word = peek(p)
     if eat(mut p, "default") { return append_expr(mut p, Expr { kind: .Default })? }
+    if eat(mut p, "{") { return parse_struct_pack(mut p, true)? }
     if word == "[" || (word == "array" && peek(p, 1) == "[") {
         // ARRAY[...] and [...] both construct LISTs. Only array_value()
         // and fixed-length casts produce ARRAYs.
@@ -521,12 +524,14 @@ priv fn parse_atom(mut p: Parser) -> u64 fails { Error } {
     }
     let name = identifier(mut p)?
     if eat(mut p, "(") { return parse_call(mut p, std.text.ascii_lower_str(name))? }
+    // A CHECK can name only local columns. In a path s.x, renaming s
+    // should leave the field name x untouched.
+    if p.track_columns { p.column_tokens.push(p.at - 1) }
     if eat(mut p, ".") {
         if eat(mut p, "*") { return parse_star(mut p, move name)? }
         let col = identifier(mut p)?
         return append_expr(mut p, Expr { kind: .Column, qualifier: move name, name: move col })?
     }
-    if p.track_columns { p.column_tokens.push(p.at - 1) }
     append_expr(mut p, Expr { kind: .Column, name: move name })?
 }
 
@@ -547,7 +552,7 @@ priv fn precedence(op: str) -> u64 {
         "+" | "-" => 9
         "*" | "/" | "//" | "%" => 10
         "^" => 11
-        "::" | "!" | "[" => 13
+        "::" | "!" | "[" | "." => 13
         _ => 0
     }
 }
@@ -639,6 +644,7 @@ priv fn parse_predicate(mut p: Parser, lhs: u64, op: str) -> u64 fails { Error }
 priv fn parse_precedence(mut p: Parser, minimum: u64) -> u64 fails { Error } {
     enter_parse(mut p)?
     defer p.depth -= 1
+    let parenthesized = peek(p) == "("
     let lhs = parse_atom(mut p)?
     loop {
         let op = peek(p)
@@ -652,6 +658,9 @@ priv fn parse_precedence(mut p: Parser, minimum: u64) -> u64 fails { Error } {
             lhs = parse_cast_target(mut p, lhs, "")?
         } else if op == "[" {
             lhs = parse_subscript(mut p, lhs)?
+        } else if op == "." {
+            let path = !parenthesized && (p.nodes[lhs].kind == .Column || p.nodes[lhs].qualifier == "path")
+            lhs = parse_field_access(mut p, lhs, path)?
         } else if op == "!" {
             lhs = append_expr(mut p, Expr { kind: .Call, name: "factorial", args: [lhs] })?
         } else if op == "not" {

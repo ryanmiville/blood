@@ -199,9 +199,9 @@ priv fn include_result(mut types: ResultTypes, nodes: [Expr], id: u64, ty: Type,
     if ty is .Null { return }
     let expr: view Expr = nodes[id]
     let literal = ty is .Text && (expr.kind is .Literal | .Param)
-    if types.ty is .List || ty is .List {
+    if types.ty is .List | .Struct || ty is .List | .Struct {
         if types.ty is .List && literal { return }
-        if !(types.ty is .Text && types.flexible) { check_list_pair(types.ty, ty)? }
+        if !(types.ty is .Text && types.flexible && ty is .List) { check_nested_mix(types.ty, ty)? }
         types.ty = common_type(types.ty, ty)
     } else if types.ty is .Bool || ty is .Bool {
         if types.ty is .Bool && literal { return }
@@ -358,7 +358,11 @@ priv fn infer_info(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> (Ty
         .Binary => binary_info(expr.name, nodes, expr.args[0], expr.args[1], input, params)?,
         .Cast => {
             let source = infer(nodes, expr.args[0], input, params)?
-            if expr.list_type is .Some(list) { return (.List(list.clone()), .None) }
+            if expr.nested_type is .Some(ty) {
+                if same_nested_type(source, ty) { return (move source, .None) }
+                check_nested_cast(source, ty)?
+                return (ty.clone(), .None)
+            }
             if expr.name == "interval" && interval_unit(expr.qualifier).is_some() &&
                 !(source is .Text | .Null) { let _ = numeric_type("INTERVAL", source)? }
             if expr.scale is .Some(scale) { return (.Decimal(scale), expr.precision) }
@@ -383,6 +387,7 @@ priv fn infer_info(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> (Ty
 
 priv fn call_info(nodes: [Expr], expr: Expr, input: Batch, params: [Value]) -> (Type, Option<u8>) fails { Error } {
     check_scalar_call(expr)?
+    if expr.name == "struct_pack" { return (.Struct(pack_type(nodes, expr, input, params)?), .None) }
     if concat_call(expr.name, expr.args.len()) {
         if expr.args.is_empty() { return (.Text, .None) }
         let result = Type.Null
@@ -451,6 +456,9 @@ priv fn call_info(nodes: [Expr], expr: Expr, input: Batch, params: [Value]) -> (
                 return (ty, .None)
             }
         }
+    }
+    if extracts_field(expr, !args.is_empty() && args[0] is .Struct) {
+        return extract_info(nodes, expr, args, params)?
     }
     if list_call(expr.name, args.len(), !args.is_empty() && args[0] is .List) is .Some(call) {
         return list_info(call, args, nodes, expr)?
@@ -686,9 +694,10 @@ priv fn bind_expr(mut nodes: Vec<Expr>, id: u64, input: Batch, capture: Option<O
     }
     if nodes[id].kind == .Column {
         if nodes[id].args.is_empty() {
-            let slot = if capture is .Some(scope) {
-                find_column(input, nodes[id].qualifier, nodes[id].name)? ?? capture_operand(mut nodes, id, input, scope)
-            } else { resolve_column(input, nodes[id])? }
+            let slot = if find_column(input, nodes[id].qualifier, nodes[id].name)? is .Some(i) { i }
+                else if bind_record_ref(mut nodes, id, input)? { return }
+                else if capture is .Some(scope) { capture_operand(mut nodes, id, input, scope) }
+                else { resolve_column(input, nodes[id])? }
             nodes[id].args.push(slot)
         }
         return
@@ -908,6 +917,7 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
     }
     match expr.name {
         "list_value" | "array_value" => construct_list(nodes, id, input, row, params)?,
+        "struct_pack" => construct_struct(nodes, expr, input, row, params)?,
         "like_escape" | "ilike_escape" => {
             let value = eval(nodes, expr.args[0], input, row, params)?
             let pattern = eval(nodes, expr.args[1], input, row, params)?
@@ -956,6 +966,9 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
                     args.push(.Text(format_operand(value, nodes, arg, input, params)?))
                 } else { args.push(move value) }
             }
+            if extracts_field(expr, !args.is_empty() && args[0] is .Struct) {
+                return extract_value(args)?
+            }
             if list_call(expr.name, args.len(), !args.is_empty() && args[0] is .List | .Null) is .Some(call) {
                 return list_scalar(call, args, nodes, expr)?
             }
@@ -963,7 +976,7 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
             // also contributes to the result type of an extremum.
             if expr.name == "greatest" || expr.name == "least" {
                 let (ty, precision) = infer_info(nodes, id, input, params)?
-                if ty is .Temporal | .Interval | .Decimal | .Float | .Real | .Blob || integral_type(ty) {
+                if ty is .Temporal | .Interval | .Decimal | .Float | .Real | .Blob | .Struct | .List || integral_type(ty) {
                     for i in 0..args.len() { args[i] = cast_result(args[i], ty, precision)? }
                 }
                 return cast(scalar(expr.name, args)?, ty)?
@@ -1067,7 +1080,10 @@ priv fn eval(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value]) ->
         .Cast => {
             if !(expr.value is .Null) { return expr.value.clone() }
             let value = eval(nodes, expr.args[0], input, row, params)?
-            if expr.list_type is .Some(ty) { return cast_list(value, ty, expr.qualifier == "try")? }
+            if expr.nested_type is .Some(ty) {
+                if same_nested_type(type_of(value), ty) { return move value }
+                return cast_child(value, ty, .None, .Null, expr.qualifier == "try")?
+            }
             if expr.scale is .Some(scale) && expr.precision is .Some(precision) {
                 if expr.qualifier == "try" { return cast_fixed_decimal(value, scale, precision) ?? .Null }
                 return cast_fixed_decimal(value, scale, precision)?

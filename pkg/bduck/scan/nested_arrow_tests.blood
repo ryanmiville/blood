@@ -1,7 +1,7 @@
 namespace bduck
 
-test "Arrow ARRAY ignores reserved timestamp ticks only under a null parent" {
-    for masked in [true, false] {
+test "Arrow ARRAY and STRUCT ignore reserved timestamp ticks only under a null parent" {
+    for (record_parent, masked) in [(false, true), (false, false), (true, true), (true, false)] {
         let ty = arrow.DataType.Timestamp { unit: .Microsecond, timezone: .None }
         let bytes = std.bytes.Bytes.new()
         bytes.push_u64_le(std.i64.MAX.to_u64())
@@ -12,9 +12,11 @@ test "Arrow ARRAY ignores reserved timestamp ticks only under a null parent" {
         if masked { mask.append_null() } else { mask.append_valid() }
         mask.append_valid()
         let item = arrow.Field.new("item", move ty, false)
-        let array = arrow.Array.FixedSizeList(arrow.FixedSizeListArray.from_parts(
-            move item, 1, .Primitive(move child), mask.finish(), 0, 2,
-        )?)
+        let array: arrow.Array = if record_parent {
+            .Struct(arrow.StructArray.from_parts([move item], [.Primitive(move child)], mask.finish(), 2)?)
+        } else {
+            .FixedSizeList(arrow.FixedSizeListArray.from_parts(move item, 1, .Primitive(move child), mask.finish(), 0, 2)?)
+        }
         let schema = arrow.Schema.new([arrow.Field.new("ts", array.data_type(), true)])
         let record = arrow.RecordBatch.new(schema.clone(), [move array])?
         let file = arrow.write_file(schema, [record.clone()])?
@@ -27,9 +29,14 @@ test "Arrow ARRAY ignores reserved timestamp ticks only under a null parent" {
         for batch in [Batch.from_arrow(record)?, load_stored(file, layout, [])?] {
             assert validate_batch(batch)? == used
             assert batch.columns[0].values[0] is .Null
-            let .List(row) = batch.columns[0].values[1] else { assert false }
-            assert row.ty().length() == .Some(1)
-            assert row.values()[0] is .Temporal(t) && t.raw() == 7
+            if record_parent {
+                let .Struct(row) = batch.columns[0].values[1] else { assert false }
+                assert row.values()[0] is .Temporal(t) && t.raw() == 7
+            } else {
+                let .List(row) = batch.columns[0].values[1] else { assert false }
+                assert row.ty().length() == .Some(1)
+                assert row.values()[0] is .Temporal(t) && t.raw() == 7
+            }
         }
     }
 }

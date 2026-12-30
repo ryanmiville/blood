@@ -18,21 +18,43 @@ priv struct ListType.Data {
 /// A missing length means LIST. ARRAY bounds are 1 through 100,000.
 pub fn ListType.new(element: Type, precision: Option<u8> = .None, length: Option<u64> = .None) -> ListType fails { Error } {
     if length is .Some(n) && (n == 0 || n > 100_000) { fail .Bind("ARRAY size must be between 1 and 100000") }
+    validate_nested_type(element, precision)?
+    list_type(element.clone(), precision, length)
+}
+
+priv fn validate_nested_type(element: Type, precision: Option<u8>) fails { Error } {
     if element is .Decimal(scale) {
         let width = precision ?? decimal.Decimal128.MAX_PRECISION
         if width == 0 || width > decimal.Decimal128.MAX_PRECISION || scale > width {
             fail .Bind("Invalid DECIMAL($width,$scale) element")
         }
     } else if precision.is_some() { fail .Bind("Only DECIMAL elements have a precision") }
-    if element is .List(child) && child.data.view().depth >= arrow.MAX_NESTING_DEPTH {
-        fail .Limit("LIST nesting exceeds the Arrow depth limit")
+    if nested_depth(element) >= arrow.MAX_NESTING_DEPTH {
+        fail .Limit("Nested type exceeds the Arrow depth limit")
     }
-    list_type(element.clone(), precision, length)
+}
+
+priv fn nested_depth(ty: Type) -> u64 {
+    if ty is .List(child) { return child.data.view().depth }
+    if ty is .Struct(child) { return child.data.view().depth }
+    0
+}
+
+// Each nested value owns its schema, including descendants underneath
+// empty and NULL containers.
+priv fn nested_type_bytes(ty: Type) -> u64 {
+    if ty is .List(list) { return list_type_bytes(list) }
+    if ty is .Struct(record) { return record.data.view().bytes }
+    0
+}
+
+priv fn list_type_bytes(ty: ListType) -> u64 {
+    std.mem.size_of<ListType.Data>() + nested_type_bytes(ty.element())
 }
 
 // Combination casts preserve the greater of two validated nesting depths.
 priv fn list_type(move element: Type, precision: Option<u8>, length: Option<u64>) -> ListType {
-    let depth = if element is .List(child) { 1 + child.data.view().depth } else { 1u64 }
+    let depth = 1 + nested_depth(element)
     let width: Option<u8> = if element is .Decimal { .Some(precision ?? decimal.Decimal128.MAX_PRECISION) } else { precision }
     ListType { data: Box.new(ListType.Data { element: move element, precision: width, length, depth }) }
 }
@@ -66,7 +88,7 @@ pub fn ListValue.ty(value: ListValue) -> view ListType from { value } { value.da
 pub fn ListValue.values(value: ListValue) -> [Value] from { value } { value.data.view().values.view_of() }
 
 priv fn list_overhead(ty: ListType) -> u64 {
-    std.mem.size_of<ListValue.Data>() + ty.data.view().depth * std.mem.size_of<ListType.Data>()
+    std.mem.size_of<ListValue.Data>() + list_type_bytes(ty)
 }
 
 priv fn validate_value(value: Value, ty: Type, precision: Option<u8>, name: str) fails { Error } {
@@ -107,7 +129,7 @@ priv fn list_budget(ty: ListType, count: u64) -> u64 fails { Error } {
 
 priv fn charge_element(mut remaining: u64, value: Value) fails { Error } {
     let bytes = payload_bytes(value)
-    if bytes > remaining { fail .Limit("List exceeds the materialization limit") }
+    if bytes > remaining { fail .Limit("Nested value exceeds the materialization limit") }
     remaining -= bytes
 }
 
@@ -147,19 +169,11 @@ priv fn cast_list(value: Value, ty: ListType, tolerant: bool) -> Value fails { E
     for v in source {
         let item = if ty.element() == .Text && v is .Decimal {
             Value.Text(v.format(list.ty().precision()))
-        } else { cast_item(v, ty, list.ty().element(), tolerant)? }
+        } else { cast_child(v, ty.element(), ty.precision(), list.ty().element(), tolerant)? }
         charge_element(mut remaining, item)?
         values.push(move item)
     }
     .List(ListValue.new(ty, move values)?)
-}
-
-priv fn cast_item(value: Value, ty: ListType, source: Type, tolerant: bool) -> Value fails { Error } {
-    if ty.element() is .List(child) { return cast_list(value, child, tolerant)? }
-    cast_result(value, ty.element(), ty.precision(), source) catch {
-        Error.Invalid if tolerant => Value.Null,
-        _ => ?,
-    }
 }
 
 priv fn compare_lists(a: Value, b: Value, ty: ListType) -> Ordering fails { Error } {
@@ -181,8 +195,8 @@ priv fn compare_lists(a: Value, b: Value, ty: ListType) -> Ordering fails { Erro
 
 // Nested strings, temporal values and binary data use the same quoting
 // rules. Plain scalar output, including SQL NULL, retains its spelling.
-priv fn append_list_item(mut out: str, item: Value, ty: ListType) {
-    let text = item.format(ty.precision(), ty.element())
+priv fn append_nested_item(mut out: str, item: Value, ty: Type, precision: Option<u8>) {
+    let text = item.format(precision, ty)
     if !(item is .Text | .Blob | .Temporal | .Interval) {
         out.push(text)
         return
@@ -196,6 +210,10 @@ priv fn append_list_item(mut out: str, item: Value, ty: ListType) {
         }
     }
     if !quote { out.push(text); return }
+    append_nested_string(mut out, text)
+}
+
+priv fn append_nested_string(mut out: str, text: str) {
     out.push("'")
     let at: u64 = 0
     for i in 0..text.len() {
@@ -259,7 +277,7 @@ priv fn parse_list(raw: str, ty: ListType, tolerant: bool) -> Value fails { Erro
         } else if depth == 0 && byte is ',' | ']' {
             if byte == ']' && i != text.len() - 1 { fail .Invalid("Unexpected closing bracket in list") }
             remaining = remaining.checked_sub(std.mem.size_of<Value>()) ?? fail .Limit("Too many list elements")
-            let item = cast_item(parse_list_item(text[first..i])?, ty, .Text, tolerant)?
+            let item = cast_child(parse_list_item(text[first..i])?, ty.element(), ty.precision(), .Text, tolerant)?
             charge_element(mut remaining, item)?
             values.push(move item)
             first = i + 1

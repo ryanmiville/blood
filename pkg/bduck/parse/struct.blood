@@ -1,0 +1,68 @@
+namespace bduck
+
+// Type fields and literal keys follow the column-name grammar. Named
+// function arguments also accept type/function keywords such as LEFT.
+priv fn field_identifier(mut p: Parser, named_argument: bool = false) -> str fails { Error } {
+    if p.at < p.tokens.len() && p.tokens[p.at].kind == .Word {
+        let keyword = sql_keyword(peek(p))
+        if keyword is .Reserved || (!named_argument && keyword is .Function) {
+            fail .Syntax("Expected a quoted field name at token ${p.at + 1}")
+        }
+    }
+    identifier(mut p)?
+}
+
+priv fn parse_struct_type(mut p: Parser) -> StructType fails { Error } {
+    let fields: Vec<StructField> = []
+    if !eat(mut p, "(") { return StructType.new(move fields)? }
+    enter_parse(mut p)?
+    defer p.depth -= 1
+    loop {
+        let name = field_identifier(mut p)?
+        let (_, ty, precision, _) = parse_declared_type(mut p)?
+        fields.push(StructField { name: move name, ty: move ty, precision })
+        if !eat(mut p, ",") || peek(p) == ")" { break }
+    }
+    expect(mut p, ")")?
+    StructType.new(move fields)?
+}
+
+// The alternating key/value arguments let ordinary expression walkers
+// visit every value without treating field names as column references.
+priv fn parse_struct_pack(mut p: Parser, literal: bool) -> u64 fails { Error } {
+    let close = if literal { "}" } else { ")" }
+    let args: Vec<u64> = []
+    while !eat(mut p, close) {
+        let implicit = !literal && peek(p, 1) != ":=" && peek(p, 1) != "=>"
+        let name = ""
+        if literal {
+            if peek(p) == "<string>" {
+                name = p.tokens[p.at].text.clone()
+                p.at += 1
+            } else { name = field_identifier(mut p)? }
+            expect(mut p, ":")?
+        } else if !implicit {
+            name = field_identifier(mut p, true)?
+            p.at += 1
+        }
+        let value = parse_expr(mut p)?
+        if implicit {
+            if p.nodes[value].kind != .Column { fail .Bind("struct_pack requires named arguments or columns") }
+            name = p.nodes[value].name.clone()
+        }
+        if name.is_empty() { fail .Bind("A STRUCT field name cannot be empty") }
+        let qualifier = if implicit { "implicit" } else { "" }
+        args.push(append_expr(mut p, Expr { kind: .Literal, value: .Text(move name), qualifier: move qualifier })?)
+        args.push(value)
+        if eat(mut p, close) { break }
+        expect(mut p, ",")?
+    }
+    append_expr(mut p, Expr { kind: .Call, name: "struct_pack", args: move args })?
+}
+
+priv fn parse_field_access(mut p: Parser, base: u64, path: bool) -> u64 fails { Error } {
+    let name = identifier(mut p)?
+    let key = append_expr(mut p, Expr { kind: .Literal, value: .Text(move name) })?
+    let qualifier = if path { "path" } else { "." }
+    append_expr(mut p, Expr { kind: .Call, name: "struct_extract", qualifier: move qualifier, args: [base, key] })?
+}

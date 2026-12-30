@@ -12,22 +12,22 @@ priv fn bind_default(p: Parser, id: u64, ty: Type, precision: Option<u8>) -> Opt
     if value is .Null { return .None }
     // Preserve nested types and exact cell contents independently of
     // display formatting with the same one-cell IPC used for parameters.
-    if value is .List(list) { return .Some(std.enc.base64_str(list.to_ipc()?, .Standard)) }
+    if value is .List | .Struct { return .Some(std.enc.base64_str(nested_cell_ipc(move value)?, .Standard)) }
     .Some(value.format(.None, ty))
 }
 
 priv fn default_value(column: Column, literal: Option<str>) -> Value fails { Error } {
     let .Some(text) = literal else { return .Null }
-    if column.ty is .List(expected) {
+    if column.ty is .List | .Struct {
         if text.len() > std.enc.base64_encoded_len(arrow.DEFAULT_MAX_MESSAGE_BYTES, .Standard) {
-            fail .Limit("List DEFAULT exceeds the IPC cell limit")
+            fail .Limit("Nested DEFAULT exceeds the IPC cell limit")
         }
         let bytes = std.enc.base64_decode_vec(text, .Standard) catch {
             std.Malformed => fail .Invalid("Invalid DEFAULT for '${column.name}'"),
         }
-        let list = ListValue.from_ipc(bytes)?
-        if list.ty() != expected { fail .Invalid("List DEFAULT type does not match '${column.name}'") }
-        return .List(move list)
+        let value = read_nested_cell(bytes)?
+        if type_of(value) != column.ty { fail .Invalid("Nested DEFAULT type does not match '${column.name}'") }
+        return move value
     }
     if column.ty == .Text { return .Text(text.clone()) }
     let value = cast_result(.Text(text.clone()), column.ty, column.precision)?

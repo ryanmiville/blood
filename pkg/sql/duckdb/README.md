@@ -120,11 +120,28 @@ provide { sql.duckdb.Memory } {
 }
 ```
 
-Each non-null cell uses a binary `sql.Val.Ext` containing one native Arrow IPC stream with a single row and column. The adapter checks the dialect, tag, shape and canonical encoding. Cells above 64 MiB exceed the encoding limit. Invalid extensions return `sql.Error.Usage` on binding or `sql.Error.Decode` on decoding.
+## Structs
+
+Use `sql.duckdb.Struct` to bind or read a SQL `STRUCT`. Its `value` holds a `bduck.StructValue`. The schema returned by `value.ty().fields()` and the cells returned by `value.values()` share the same order. A null field is a `bduck.Value.Null`. Use `Option<sql.duckdb.Struct>` for a nullable struct column.
+
+```blood
+provide { sql.duckdb.Memory } {
+    let ty = bduck.StructType.new([
+        bduck.StructField { name: "id", ty: .Integer },
+        bduck.StructField { name: "label", ty: .Text },
+    ])?
+    let item = sql.duckdb.Struct { value: bduck.StructValue.new(ty, [.Int(7), .Null])? }
+    let result = sql"SELECT $item".scalar<sql.duckdb.Struct>()?
+    assert result.value.ty().fields()[1].name == "label"
+    assert result.value.values()[1] is .Null
+}
+```
+
+Lists, arrays and structs use a binary `sql.Val.Ext` for each non-null cell. The payload contains one native Arrow IPC stream with a single row and column. The adapter checks the dialect, tag, shape and canonical encoding. Cells above 64 MiB exceed the encoding limit. Invalid extensions return `sql.Error.Usage` on binding or `sql.Error.Decode` on decoding.
 
 ## Statements and transactions
 
-- Bind `NULL`, boolean, integer, `sql.duckdb.HugeInt`, the unsigned wrappers above, `sql.duckdb.Decimal`, `sql.duckdb.Temporal`, `sql.duckdb.Interval`, `sql.duckdb.List`, double, UTF-8 text and binary values through `sql"…"`, `?`, `?1` or `$1`. Unrecognized extension values fail with `sql.Error.Usage`. Reusable `sql.Stmt` handles bind fresh values on each call. The engine parses each execution and keeps no plan cache.
+- Bind `NULL`, boolean, integer, `sql.duckdb.HugeInt`, the unsigned wrappers above, `sql.duckdb.Decimal`, `sql.duckdb.Temporal`, `sql.duckdb.Interval`, `sql.duckdb.List`, `sql.duckdb.Struct`, double, UTF-8 text and binary values through `sql"…"`, `?`, `?1` or `$1`. Unrecognized extension values fail with `sql.Error.Usage`. Reusable `sql.Stmt` handles bind fresh values on each call. The engine parses each execution and keeps no plan cache.
 - Use `Vec<u8>` for a `BLOB` parameter or result. The adapter stores raw bytes in `sql.Val.Bytes`. An empty vector stays distinct from SQL NULL, which decodes to `.None` in `Option<Vec<u8>>`.
 - Signed integer results through `BIGINT` decode into `i8`, `i16`, `i32` and `i64` with range checks. Plain integer parameters bind as `BIGINT`. Use `?::INTEGER` to enforce a signed 32-bit parameter or supply a day offset.
 - `FLOAT` results decode into `f32` or an exactly widened `f64`. Floating-point parameters bind as `DOUBLE`. Use `?::FLOAT` for 32-bit arithmetic.

@@ -70,7 +70,16 @@ priv fn collect_projection_calls(nodes: [Expr], id: u64, stage: ProjectionCall, 
 
 priv fn modified_stars(nodes: [Expr], q: Query) -> bool {
     for item in q.items {
-        if nodes[item.id].kind == .Star && (!nodes[item.id].edits.is_empty() || !item.alias.is_empty()) { return true }
+        if nodes[item.id].kind == .Star {
+            let star: view Expr = nodes[item.id]
+            if !star.edits.is_empty() || !item.alias.is_empty() { return true }
+            // A STRUCT star introduces field labels, not new input columns.
+            // Resolve later ORDER BY expressions against the source schema.
+            if !star.qualifier.is_empty() && !q.sources.any({ source =>
+                if source.alias.is_empty() { std.text.eq_ignore_ascii_case(star.qualifier, source.name) }
+                else { std.text.eq_ignore_ascii_case(star.qualifier, source.alias) }
+            }) { return true }
+        }
         if column_selector(nodes, item.id).is_some() { return true }
     }
     if q.filter is .Some(id) && column_selector(nodes, id).is_some() { return true }
@@ -120,6 +129,14 @@ priv fn expand_projection(mut nodes: Vec<Expr>, items: [Item], input: Batch, par
 }
 
 priv fn expand_star(mut nodes: Vec<Expr>, star: Expr, input: Batch, mut out: Vec<Item>, selected: Map<str, str>) fails { Error } {
+    if !star.qualifier.is_empty() && !table_in_scope(input, star.qualifier) {
+        return expand_record_star(mut nodes, star, input, mut out, selected)?
+    }
+    expand_star_columns(mut nodes, star, input, mut out, selected)?
+}
+
+priv fn expand_star_columns(mut nodes: Vec<Expr>, star: Expr, input: Batch, mut out: Vec<Item>,
+    selected: Map<str, str>) fails { Error } {
     let matched = Vec.filled(star.edits.len(), false)
     let bare = star.qualifier.is_empty()
     let deferred: Map<str, u64> = Map.new()

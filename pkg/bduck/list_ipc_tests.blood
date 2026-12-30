@@ -32,3 +32,47 @@ test "native list IPC preserves temporal sentinels in nested children" {
     let decoded = ListValue.from_ipc(dates.to_ipc()?)?
     assert decoded.values()[0] is .Temporal(t) && t == infinity
 }
+
+test "STRUCT and LIST IPC enforce distinct canonical single cell streams" {
+    let item = ListType.new(.Blob)?
+    let ty = StructType.new([
+        StructField { name: "Codes", ty: .List(item.clone()) },
+        StructField { name: "When", ty: .Temporal(.TimeNs) },
+    ])?
+    let list = ListValue.new(item, [.Blob([0, 255]), .Null])?
+    let midnight = Temporal.from_raw(.TimeNs, 86_400_000_000_000)?
+    let record = StructValue.new(ty, [.List(list.clone()), .Temporal(midnight)])?
+    let stream = record.to_ipc()?
+    let restored = StructValue.from_ipc(stream)?
+    assert restored.ty() == ty
+    let .List(items) = restored.values()[0] else { assert false }
+    assert items.values()[0] is .Blob(bytes) && bytes == [0, 255]
+    assert items.values()[1] is .Null
+    assert restored.values()[1] is .Temporal(v) && v == midnight
+    assert (try ListValue.from_ipc(stream)) is .Err(.Invalid)
+    let other = list.to_ipc()?
+    assert (try StructValue.from_ipc(other)) is .Err(.Invalid)
+    assert (try StructValue.from_ipc(stream[0..stream.len() - 8])) is .Err(.Invalid)
+    stream.push(0)
+    assert (try StructValue.from_ipc(stream)) is .Err(.Invalid)
+}
+
+test "STRUCT IPC rejects null and noncanonical fields, extra columns and multiple rows" {
+    let ty = StructType.new([])?
+    let empty = StructValue.new(ty, [])?
+    assert StructValue.from_ipc(empty.to_ipc()?)?.values().is_empty()
+    let column = Column { name: "value", ty: .Struct(ty.clone()), values: [.Struct(empty.clone())] }
+    for batch in [
+        Batch { rows: 1, columns: [Column { name: "value", ty: .Struct(ty.clone()), values: [.Null] }] },
+        Batch { rows: 1, columns: [Column { name: "other", ty: .Struct(ty.clone()), values: [.Struct(empty.clone())] }] },
+        Batch { rows: 1, columns: [column.clone(), column.clone()] },
+        Batch { rows: 2, columns: [Column { name: "value", ty: .Struct(ty.clone()), values: [.Struct(empty.clone()), .Null] }] },
+    ] {
+        let record = batch.to_arrow()?
+        let bytes = arrow.write_stream(record.schema(), [record.clone()])?
+        assert (try StructValue.from_ipc(bytes)) is .Err(.Invalid)
+    }
+    let record = Batch { rows: 1, columns: [move column] }.to_arrow()?
+    let bytes = arrow.write_stream(record.schema(), [record.clone(), record.clone()])?
+    assert (try StructValue.from_ipc(bytes)) is .Err(.Invalid)
+}

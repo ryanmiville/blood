@@ -1,0 +1,194 @@
+namespace bduck
+
+/// One named STRUCT field. Precision applies only to DECIMAL.
+@derive(Eq, Show)
+pub struct StructField {
+    pub name: str,
+    pub ty: Type,
+    pub precision: Option<u8> = .None,
+}
+
+/// Ordered SQL STRUCT schema. Field lookup ignores ASCII case and
+/// preserves the spelling of each declared name.
+@derive(Eq, Show)
+pub struct StructType {
+    priv data: Box<StructType.Data>,
+}
+
+@derive(Eq, Show)
+priv struct StructType.Data {
+    priv fields: Vec<StructField>,
+    priv depth: u64,
+    priv bytes: u64,
+}
+
+/// Checks field names, decimal widths and the shared LIST/STRUCT depth
+/// limit. The empty field list represents the SQL literal `{}`.
+pub fn StructType.new(move fields: Vec<StructField>) -> StructType fails { Error } {
+    let names: Set<str> = Set.new()
+    for field in fields {
+        if field.name.is_empty() || field.name.contains("\0") { fail .Bind("Expected a nonempty STRUCT field name") }
+        if !names.insert(std.text.ascii_lower_str(field.name)) { fail .Bind("Duplicate STRUCT field '${field.name}'") }
+        validate_nested_type(field.ty, field.precision)?
+    }
+    let ty = struct_type(move fields)
+    if ty.data.view().bytes > MAX_MATERIALIZED_BYTES { fail .Limit("STRUCT schema exceeds the materialization limit") }
+    ty
+}
+
+// Combining two validated schemas cannot increase the maximum depth.
+priv fn struct_type(move fields: Vec<StructField>) -> StructType {
+    let depth: u64 = 1
+    let bytes = std.mem.size_of<StructType.Data>() + fields.len() * std.mem.size_of<StructField>()
+    for field in mut fields {
+        if field.ty is .Decimal && field.precision.is_none() { field.precision = .Some(decimal.Decimal128.MAX_PRECISION) }
+        depth = std.num.max(depth, 1 + nested_depth(field.ty))
+        bytes += field.name.len() + nested_type_bytes(field.ty)
+    }
+    StructType { data: Box.new(StructType.Data { fields: move fields, depth, bytes }) }
+}
+
+pub fn StructType.fields(ty: StructType) -> [StructField] from { ty } { ty.data.view().fields.view_of() }
+
+priv fn find_field(ty: StructType, name: str) -> Option<u64> {
+    for i in 0..ty.fields().len() {
+        if std.text.eq_ignore_ascii_case(ty.fields()[i].name, name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn struct_index(ty: StructType, name: str) -> u64 fails { Error } {
+    find_field(ty, name) ?? fail .Bind("STRUCT has no field '$name'")
+}
+
+priv fn struct_type_name(ty: StructType) -> str {
+    if ty.fields().is_empty() { return "STRUCT" }
+    let out = "STRUCT("
+    for i in 0..ty.fields().len() {
+        if i > 0 { out.push(", ") }
+        let field: view StructField = ty.fields()[i]
+        out.push(sql_identifier(field.name))
+        out.push(" ")
+        out.push(sql_type_name(field.ty, field.precision))
+    }
+    out.push(")")
+    out
+}
+
+// Preserve left-hand order and spelling, then append right-only fields.
+// Field types combine recursively, including precision inside nested lists.
+priv fn common_struct(a: StructType, b: StructType) -> StructType {
+    if a == b { return a.clone() }
+    let fields = a.fields().to_vec()
+    let slots: Map<str, u64> = Map.new()
+    for i in 0..fields.len() { slots.insert(std.text.ascii_lower_str(fields[i].name), i) }
+    for other in b.fields() {
+        if slots.lookup(std.text.ascii_lower_str(other.name)) is .Some(i) {
+            let (ty, precision) = combined_type(fields[i].ty, fields[i].precision, other.ty, other.precision)
+            fields[i].ty = move ty
+            fields[i].precision = precision
+        } else { fields.push(other.clone()) }
+    }
+    struct_type(move fields)
+}
+
+/// An owned STRUCT parameter or result. A NULL structure is Value.Null,
+/// distinct from a present structure whose fields are all NULL.
+@derive(Show)
+pub struct StructValue {
+    priv data: Box<StructValue.Data>,
+}
+
+@derive(Show)
+priv struct StructValue.Data {
+    priv ty: StructType,
+    priv values: Vec<Value>,
+    priv bytes: u64,
+}
+
+pub fn StructValue.ty(value: StructValue) -> view StructType from { value } { value.data.view().ty }
+
+pub fn StructValue.values(value: StructValue) -> [Value] from { value } { value.data.view().values.view_of() }
+
+priv fn struct_overhead(ty: StructType) -> u64 {
+    std.mem.size_of<StructValue.Data>() + ty.data.view().bytes
+}
+
+priv fn struct_budget(ty: StructType) -> u64 fails { Error } {
+    let remaining = check_batch_size(ty.fields().len(), 1)?
+    let overhead = struct_overhead(ty)
+    if overhead > remaining { fail .Limit("STRUCT exceeds the materialization limit") }
+    remaining - overhead
+}
+
+/// Validate the physical values in declaration order without converting them.
+pub fn StructValue.new(ty: StructType, move values: Vec<Value>) -> StructValue fails { Error } {
+    if values.len() != ty.fields().len() { fail .Invalid("Wrong number of STRUCT fields") }
+    let remaining = struct_budget(ty)?
+    for i in 0..values.len() {
+        let field: view StructField = ty.fields()[i]
+        validate_value(values[i], field.ty, field.precision, field.name)?
+        charge_element(mut remaining, values[i])?
+    }
+    StructValue { data: Box.new(StructValue.Data {
+        ty: ty.clone(), values: move values, bytes: MAX_MATERIALIZED_BYTES - remaining,
+    }) }
+}
+
+priv fn format_struct(record: StructValue) -> str {
+    let out = "{"
+    for i in 0..record.values().len() {
+        if i > 0 { out.push(", ") }
+        let field: view StructField = record.ty().fields()[i]
+        append_nested_string(mut out, field.name)
+        out.push(": ")
+        append_nested_item(mut out, record.values()[i], field.ty, field.precision)
+    }
+    out.push("}")
+    out
+}
+
+priv fn cast_child(value: Value, ty: Type, precision: Option<u8>, source: Type, tolerant: bool) -> Value fails { Error } {
+    if ty is .List(child) { return cast_list(value, child, tolerant)? }
+    if ty is .Struct(child) { return cast_struct(value, child, tolerant)? }
+    cast_result(value, ty, precision, source) catch {
+        Error.Invalid if tolerant => Value.Null,
+        _ => ?,
+    }
+}
+
+priv fn cast_struct(value: Value, ty: StructType, tolerant: bool) -> Value fails { Error } {
+    if value is .Null { return .Null }
+    let .Struct(record) = value else {
+        if tolerant { return .Null }
+        fail .Invalid("Expected a STRUCT for ${struct_type_name(ty)}")
+    }
+    if record.ty() == ty { return value.clone() }
+    let remaining = struct_budget(ty)?
+    let fields: Vec<Value> = Vec.with_capacity(ty.fields().len())
+    let matched = false
+    for field in ty.fields() {
+        let .Some(i) = find_field(record.ty(), field.name) else { fields.push(.Null); continue }
+        matched = true
+        let item = cast_child(record.values()[i], field.ty, field.precision, record.ty().fields()[i].ty, tolerant)?
+        charge_element(mut remaining, item)?
+        fields.push(move item)
+    }
+    if !matched { fail .Bind("A STRUCT cast must have at least one matching field") }
+    .Struct(StructValue.new(ty, move fields)?)
+}
+
+priv fn compare_structs(a: Value, b: Value, ty: StructType) -> Ordering fails { Error } {
+    let .Struct(left) = a else { fail .Invalid("Expected a STRUCT operand") }
+    let .Struct(right) = b else { fail .Invalid("Expected a STRUCT operand") }
+    if left.ty() != ty || right.ty() != ty {
+        let x = cast_struct(a, ty, false)?
+        let y = cast_struct(b, ty, false)?
+        return compare_structs(x, y, ty)?
+    }
+    for i in 0..ty.fields().len() {
+        let order = compare_as(left.values()[i], right.values()[i], ty.fields()[i].ty)?
+        if order != .Equal { return order }
+    }
+    .Equal
+}

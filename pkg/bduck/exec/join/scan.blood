@@ -45,7 +45,12 @@ priv fn reduce_join_file(
     let .Input(right) = move scanned else { return .None }
     qualify(mut right, if dim.alias.is_empty() { name } else { dim.alias }, dim.columns)?
     let joined = join_schema(file.schema, right)
-    let condition = join_condition(nodes, dim, file.schema, right, joined, params)?
+    // The general binder may turn an unresolved column into a STRUCT
+    // field expression, which cannot serve as a direct hash key here.
+    let condition = join_condition(nodes, dim, file.schema, right, joined, params) catch {
+        Error.Bind(_) => return .None
+        error => fail move error
+    }
     if condition.keys.is_empty() { return .None }
     let join = ParquetJoin { right: move right, keys: move condition.keys, residual: move condition.residual }
     // A single dimension key can match many rows. File cardinality alone

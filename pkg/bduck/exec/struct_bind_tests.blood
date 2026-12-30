@@ -1,0 +1,91 @@
+namespace bduck
+
+test "a qualified column takes priority over a STRUCT field and a bare column beats the table name" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE data AS SELECT {'a': 42, 'Label': 'ok'} AS x, 99 AS a, 8 AS spare
+            """)?
+        let fields = db.query("SELECT x.A, x.label FROM data WHERE x.a = 42")?
+        assert fields.rows == 1 && fields.columns[0].name == "A"
+        assert fields.columns[0].values[0] is .Int(42)
+        assert fields.columns[1].values[0] is .Text("ok")
+        let qualified = db.query("SELECT x.a, x, x.Label, x.* FROM data x")?
+        assert qualified.columns.len() == 6 && qualified.columns[0].values[0] is .Int(99)
+        assert qualified.columns[1].values[0] is .Struct(s) && s.values().len() == 2
+        assert qualified.columns[2].values[0] is .Text("ok")
+        assert qualified.columns[3].name == "x" && qualified.columns[5].name == "spare"
+        let fallback = db.query("SELECT x.a FROM data, (VALUES (7)) x(b)")?
+        assert fallback.columns[0].values[0] is .Int(42)
+        assert (try db.query("SELECT x.unknown FROM data WHERE false")) is .Err(.Bind)
+        assert (try db.query("SELECT x.a FROM data p, data q")) is .Err(.Bind)
+        assert (try db.query("SELECT spare.* FROM data")) is .Err(.Bind)
+    }
+}
+
+test "a STRUCT star preserves field names, precision, edits and nulls" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let source = "FROM (VALUES ({'a':1,'Balance':2.50}), (NULL)) t(x)"
+        let fields = db.query("SELECT x.* $source ORDER BY x.a")?
+        assert fields.rows == 2 && fields.columns.len() == 2
+        assert fields.columns[1].name == "Balance" && fields.columns[1].ty == .Decimal(2)
+        assert fields.columns[1].precision == .Some(3)
+        assert fields.columns[0].values[1] is .Null && fields.columns[1].values[1] is .Null
+        let edits = db.query("SELECT x.* EXCLUDE (Balance) REPLACE (x.a + 4 AS a) $source WHERE x.a IS NOT NULL")?
+        assert edits.columns.len() == 1 && edits.columns[0].values[0] is .Int(5)
+        let renamed = db.query("SELECT x.* RENAME Balance AS balance_due $source")?
+        assert renamed.columns[1].name == "balance_due"
+        assert (try db.query("SELECT x.* $source ORDER BY a")) is .Err(.Bind)
+        assert db.query("SELECT x.a FROM (VALUES (NULL)) t(x)")?.columns[0].values[0] is .Null
+    }
+}
+
+test "STRUCT fields participate in grouping, hidden sort keys, filters and join conditions" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE d AS SELECT {'k': i%2, 'v': i} AS x, 9 AS k FROM range(5)t(i)
+            """)?
+        let grouped = db.query("SELECT x.k, sum(x.v) FROM d GROUP BY x.k HAVING x.k>=0 ORDER BY x.k")?
+        assert grouped.rows == 2 && grouped.columns[1].values[0].format() == "6"
+        assert grouped.columns[1].values[1].format() == "4"
+        let whole = db.query("SELECT x.v FROM d GROUP BY x ORDER BY x.v DESC LIMIT 1")?
+        assert whole.columns[0].values[0] is .Int(4)
+        let ordered = db.query("SELECT x.* FROM d ORDER BY k, x.v")?
+        assert ordered.columns[1].values[1] is .Int(1)
+        for join in ["JOIN range(3) r(i) ON x.v=i", ",range(3) r(i) WHERE x.v=i"] {
+            let rows = db.query("SELECT x.v FROM d $join ORDER BY x.k, i")?
+            assert rows.rows == 3
+            assert rows.columns[0].values[0] is .Int(0)
+            assert rows.columns[0].values[1] is .Int(2)
+            assert rows.columns[0].values[2] is .Int(1)
+        }
+    }
+}
+
+test "whole table aliases retain physical USING keys and omit hidden rowids" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE d AS SELECT 1 AS i, 2 AS value")?
+        let rows = db.query("SELECT a, b, a.rowid FROM d a LEFT JOIN (VALUES (3,4)) b(i,v) USING(i)")?
+        assert rows.columns[0].name == "a" && rows.columns[2].values[0] is .Int(0)
+        let .Struct(left) = rows.columns[0].values[0] else { fail Error.Invalid("Expected a left row") }
+        assert left.values().len() == 2 && left.values()[0] is .Int(1) && left.values()[1] is .Int(2)
+        let .Struct(right) = rows.columns[1].values[0] else { fail Error.Invalid("Expected a right row") }
+        assert right.values().len() == 2 && right.values()[0] is .Null && right.values()[1] is .Null
+        let grouped = db.query("SELECT t AS t, count(*) FROM (VALUES (1),(1),(2)) t(i) GROUP BY t ORDER BY 1")?
+        assert grouped.rows == 2 && grouped.columns[1].values[0] is .Int(2)
+    }
+}
+
+test "a packed Parquet alias retains columns omitted from scalar references" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/scores.parquet", topk_file()?)?
+        let db = Database.memory()
+        let batch = db.query("SELECT s FROM '/scores.parquet' s WHERE id >= 2050 ORDER BY id LIMIT 1")?
+        let .Struct(row) = batch.columns[0].values[0] else { fail Error.Invalid("Expected a packed row") }
+        assert row.values().len() == 3 && row.values()[2] is .Text("end")
+        assert row.ty().fields()[1].name == "score"
+    }
+}

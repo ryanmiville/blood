@@ -1,0 +1,89 @@
+namespace sql.duckdb
+
+@derive(sql.Row)
+priv struct StructRow {
+    priv item: Struct,
+    priv missing: Option<Struct>,
+}
+
+test "struct parameters preserve field names, order and nulls through prepared statements" {
+    provide { Memory } {
+        let ty = bduck.StructType.new([
+            bduck.StructField { name: "id", ty: .Integer },
+            bduck.StructField { name: "label", ty: .Text },
+        ])?
+        let item = Struct { value: bduck.StructValue.new(ty, [.Int(7), .Null])? }
+        let result = sql"SELECT $item".scalar<Struct>()?
+        assert result.value.ty().fields()[0].name == "id"
+        assert result.value.ty().fields()[1].name == "label"
+        assert result.value.values()[0] is .Int(7)
+        assert result.value.values()[1] is .Null
+        let stmt = sql.frag("SELECT ?").prepare()?
+        let cell = sql.ToVal.to_val(item)?
+        let decoded = stmt.scalar<Struct>([cell.clone()])?
+        assert decoded.value.ty() == ty
+        assert decoded.value.values()[0] is .Int(7)
+        assert stmt.scalar_opt<Struct>([sql.null()])?.is_none()
+        assert (try stmt.scalar<str>([move cell])) is .Err(.Decode)
+        let empty = Struct { value: bduck.StructValue.new(bduck.StructType.new([])?, [])? }
+        let blank = sql"SELECT $empty".scalar<Struct>()?
+        assert blank.value.ty().fields().is_empty()
+        assert blank.value.values().is_empty()
+    }
+}
+
+test "struct rows retain nested arrays and decimal precision after reopen" {
+    provide { std.sys.MemFs } {
+        let path = "/structs.bduck"
+        let coordinates = bduck.ListType.new(.Integer, .None, .Some(2))?
+        let point = bduck.ListValue.new(coordinates, [.Int(-4), .Null])?
+        let ty = bduck.StructType.new([
+            bduck.StructField { name: "amount", ty: .Decimal(2), precision: .Some(6) },
+            bduck.StructField { name: "point", ty: .List(move coordinates) },
+            bduck.StructField { name: "payload", ty: .Blob },
+        ])?
+        let amount = decimal.Decimal128.parse_exact("-12.30")?
+        let item = Struct { value: bduck.StructValue.new(ty, [.Decimal(amount), .List(move point), .Blob([0, 255])])? }
+        let missing: Option<Struct> = .None
+        provide { Open(path) } {
+            sql.exec_script("CREATE TABLE t(item STRUCT(amount DECIMAL(6,2), point INT[2], payload BLOB), missing STRUCT(id INT))")?
+            assert sql"INSERT INTO t VALUES ($item, $missing)".exec()? == 1
+        }
+        provide { Open(path) } {
+            let row = sql"SELECT missing, item FROM t".query_one<StructRow>()?
+            assert row.missing.is_none()
+            assert row.item.value.ty() == ty
+            assert row.item.value.values()[0] is .Decimal(d) && d.exact_eq(amount)
+            let .List(child) = row.item.value.values()[1] else { assert false; return }
+            assert child.ty().length() == .Some(2)
+            assert child.values()[0] is .Int(-4)
+            assert child.values()[1] is .Null
+            assert row.item.value.values()[2] is .Blob(bytes) && bytes == [0u8, 255]
+        }
+    }
+}
+
+test "struct extensions reject wrong tags, retagged lists and malformed IPC streams" {
+    let ty = bduck.StructType.new([bduck.StructField { name: "Count", ty: .Integer }])?
+    let value = bduck.StructValue.new(ty, [.Int(2)])?
+    let cell = sql.ToVal.to_val(Struct { value: value.clone() })?
+    let .Some((dialect, tag, binary, bytes)) = cell.as_ext() else { assert false; return }
+    assert dialect == .Duckdb && tag == STRUCT && binary
+    assert into_val(.Struct(move value))? == cell
+    assert bind(cell)? is .Struct(item) && item.ty().fields()[0].name == "Count"
+    let list = bduck.ListValue.new(bduck.ListType.new(.Integer)?, [.Int(2)])?
+    let extra = bytes.to_vec()
+    extra.push(0)
+    for bad in [
+        sql.ext(.Postgres, STRUCT, true, bytes.to_vec()),
+        sql.ext(.Duckdb, STRUCT, false, bytes.to_vec()),
+        sql.ext(.Duckdb, LIST, true, bytes.to_vec()),
+        sql.ext(.Duckdb, STRUCT, true, list.to_ipc()?),
+        sql.ext(.Duckdb, STRUCT, true, bytes[0..bytes.len() - 8].to_vec()),
+        sql.ext(.Duckdb, STRUCT, true, move extra),
+    ] {
+        assert (try sql.FromVal.from_val<Struct>(bad)) is .Err(.Decode)
+        assert (try bind(bad)) is .Err(.Usage)
+    }
+    assert (try sql.FromVal.from_val<Struct>(sql.bytes(bytes))) is .Err(.Decode)
+}

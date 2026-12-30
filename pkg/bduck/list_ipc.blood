@@ -1,31 +1,53 @@
 namespace bduck
 
-/// Encode one non-null LIST or ARRAY as a single native Arrow IPC stream.
-/// The native encoding retains child precision, SQL infinities and 24:00:00.
-pub fn ListValue.to_ipc(value: ListValue) -> Vec<u8> fails { Error } {
-    let batch = Batch { rows: 1, columns: [
-        Column { name: "value", ty: .List(value.ty().to_owned()), values: [.List(value.clone())] },
-    ] }
+priv fn nested_cell_ipc(move cell: Value) -> Vec<u8> fails { Error } {
+    let ty = type_of(cell)
+    let batch = Batch { rows: 1, columns: [Column { name: "value", ty: move ty, values: [move cell] }] }
     let record = arrow_record(batch, .Native)?
     let writer = arrow.StreamWriter.new(record.schema().to_owned()) catch { e => fail arrow_error(e) }
     writer.write_batch(record) catch { e => fail arrow_error(e) }
     let bytes = writer.finish()
-    if bytes.len() > arrow.DEFAULT_MAX_MESSAGE_BYTES { fail .Limit("List IPC cell too large") }
+    if bytes.len() > arrow.DEFAULT_MAX_MESSAGE_BYTES { fail .Limit("Nested IPC cell too large") }
     bytes.into_vec()
+}
+
+priv fn read_nested_cell(bytes: [u8]) -> Value fails { Error } {
+    if bytes.len() > arrow.DEFAULT_MAX_MESSAGE_BYTES { fail .Limit("Nested IPC cell too large") }
+    let (_, records) = arrow.read_stream(bytes) catch { e => fail arrow_error(e) }
+    if records.len() != 1 || records[0].num_rows() != 1 || records[0].num_columns() != 1 {
+        fail .Invalid("Expected one nested IPC cell")
+    }
+    let batch = Batch.from_arrow(records[0])?
+    let cell = std.mem.replace(mut batch.columns[0].values[0], .Null)
+    if !(cell is .List | .Struct) { fail .Invalid("Expected a non-null nested IPC cell") }
+    // The general Arrow reader accepts EOF in place of EOS and ignores
+    // trailing bytes. Require the complete, exact native encoding here.
+    if !nested_cell_ipc(cell.clone())?.view_of().eq(bytes) { fail .Invalid("Noncanonical nested IPC cell") }
+    move cell
+}
+
+/// Encode one non-null LIST or ARRAY as a single native Arrow IPC stream.
+/// The native encoding retains child precision, SQL infinities and 24:00:00.
+pub fn ListValue.to_ipc(value: ListValue) -> Vec<u8> fails { Error } {
+    nested_cell_ipc(.List(value.clone()))?
 }
 
 /// Accept only the canonical one-cell representation emitted by to_ipc.
 pub fn ListValue.from_ipc(bytes: [u8]) -> ListValue fails { Error } {
-    if bytes.len() > arrow.DEFAULT_MAX_MESSAGE_BYTES { fail .Limit("List IPC cell too large") }
-    let (_, records) = arrow.read_stream(bytes) catch { e => fail arrow_error(e) }
-    if records.len() != 1 || records[0].num_rows() != 1 || records[0].num_columns() != 1 {
-        fail .Invalid("Expected one list IPC cell")
-    }
-    let batch = Batch.from_arrow(records[0])?
-    let cell = std.mem.replace(mut batch.columns[0].values[0], .Null)
-    let .List(value) = move cell else { fail .Invalid("Expected a non-null list IPC cell") }
-    // The general Arrow reader accepts EOF in place of EOS and ignores
-    // trailing bytes. Require the complete, exact native encoding here.
-    if !value.to_ipc()?.view_of().eq(bytes) { fail .Invalid("Noncanonical list IPC cell") }
+    let cell = read_nested_cell(bytes)?
+    let .List(value) = move cell else { fail .Invalid("Expected a list IPC cell") }
+    move value
+}
+
+/// Encode one non-null STRUCT as a native Arrow IPC stream. Retains the
+/// declared fields in order, including types of NULL and empty children.
+pub fn StructValue.to_ipc(value: StructValue) -> Vec<u8> fails { Error } {
+    nested_cell_ipc(.Struct(value.clone()))?
+}
+
+/// Accept only the canonical one-cell representation emitted by to_ipc.
+pub fn StructValue.from_ipc(bytes: [u8]) -> StructValue fails { Error } {
+    let cell = read_nested_cell(bytes)?
+    let .Struct(value) = move cell else { fail .Invalid("Expected a struct IPC cell") }
     move value
 }

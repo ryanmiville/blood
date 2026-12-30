@@ -1,0 +1,94 @@
+namespace bduck
+
+test "native STRUCT retains named children, null masks and compact decimals inside arrays" {
+    let inner = StructType.new([
+        StructField { name: "Amount", ty: .Decimal(2), precision: .Some(6) },
+        StructField { name: "bin", ty: .Blob },
+    ])?
+    let pair = ListType.new(.Struct(inner.clone()), .None, .Some(2))?
+    let outer = StructType.new([
+        StructField { name: "Items", ty: .List(pair.clone()) },
+        StructField { name: "label", ty: .Text },
+    ])?
+    let d = decimal.Decimal128.parse_exact("-17.04")?
+    let item = StructValue.new(inner, [.Decimal(d), .Blob([0, 255])])?
+    let items = ListValue.new(pair, [.Null, .Struct(move item)])?
+    let present = StructValue.new(outer, [.List(move items), .Text("λ")])?
+    let absent_fields = StructValue.new(outer, [.Null, .Null])?
+    let input = Batch { rows: 3, columns: [
+        Column { name: "i", ty: .Int, values: [.Int(1), .Int(2), .Int(3)] },
+        Column { name: "details", ty: .Struct(outer.clone()), values: [.Struct(move present), .Null, .Struct(move absent_fields)] },
+    ] }
+    let record = input.to_arrow()?
+    let .Struct(values) = record.column(1) else { assert false }
+    assert values.fields()[0].name == "Items" && values.fields()[1].name == "label"
+    assert values.is_valid(0) && !values.is_valid(1) && values.is_valid(2)
+    assert values.column(0) is .FixedSizeList(v) && v.list_size() == 2
+    let native = encode_arrow(input, .Native)?
+    let (layout, used) = inspect_arrow(native)?
+    assert used == validate_batch(input)?
+    let projected = load_stored(native, layout, ["DETAILS"], .Some([2, 1, 0]))?
+    assert projected.columns.len() == 1
+    assert projected.columns[0].values[0] is .Struct(v) && v.values()[0] is .Null && v.values()[1] is .Null
+    assert projected.columns[0].values[1] is .Null
+    let stream = arrow.write_stream(record.schema(), [record.clone()])?
+    for result in [load_stored(native, layout, [])?, read_arrow(stream)?, Batch.from_arrow(record)?] {
+        assert result.columns[1].ty == .Struct(outer.clone())
+        let .Struct(row) = result.columns[1].values[0] else { assert false }
+        assert row.values()[1] is .Text("λ")
+        let .List(children) = row.values()[0] else { assert false }
+        assert children.values()[0] is .Null
+        let .Struct(child) = children.values()[1] else { assert false }
+        assert child.ty().fields()[0].precision == .Some(6)
+        assert child.values()[0] is .Decimal(n) && n.exact_eq(d)
+        assert child.values()[1] is .Blob(bytes) && bytes == [0, 255]
+        assert result.columns[1].values[1] is .Null
+        assert result.columns[1].values[2] is .Struct(v) && v.values()[0] is .Null
+    }
+    provide { std.sys.MemFs } {
+        let db = Database.open("/orders")?
+        db.register("orders", record)?
+        let reader = Database.open("/orders")?
+        let _ = db.query_params("UPDATE orders SET details=? WHERE i=2", [input.columns[1].values[0].clone()])?
+        reader.refresh()?
+        reader.checkpoint()?
+        let saved = Database.open("/orders")?
+        let result = saved.query("SELECT details FROM orders WHERE i=2")?
+        assert result.columns[0].ty == .Struct(outer.clone())
+        assert result.columns[0].values[0] is .Struct(v) && v.values()[1] is .Text("λ")
+        assert (try saved.query("COPY orders TO '/orders.parquet'")) is .Err(.Unsupported)
+        assert (try saved.query("COPY orders TO '/orders.duckdb'")) is .Err(.Unsupported)
+        assert !std.sys.Fs.exists("/orders.parquet")? && !std.sys.Fs.exists("/orders.duckdb")?
+    }
+}
+
+test "Arrow STRUCT rejects ambiguous names and invalid child metadata before reading any rows" {
+    for other in ["x", "X", "", "bad\0name"] {
+        let ty = arrow.DataType.Struct { fields: [arrow.Field.new("x", .Int64, true), arrow.Field.new(other, .Utf8, true)] }
+        let field = arrow.Field.new("r", move ty, true)
+        assert (try arrow_field_type(field)) is .Err(.Invalid)
+    }
+    let child = arrow.Field.new("payload", .Int64, true)
+    child.metadata.push(INTERVAL_EXTENSION.clone())
+    let field = arrow.Field.new("r", .Struct { fields: [move child] }, true)
+    let record = arrow.RecordBatch.new_empty(arrow.Schema.new([move field]))?
+    let file = arrow.write_file(record.schema(), [record.clone()])?
+    assert (try Batch.from_arrow(record)) is .Err(.Invalid)
+    assert (try inspect_arrow(file)) is .Err(.Invalid)
+}
+
+test "Arrow STRUCT budgets include type descriptors, field slots and masked fixed descendants" {
+    let ty = StructType.new([StructField { name: "text", ty: .Text }])?
+    let record = StructValue.new(ty, [.Text("abc")])?
+    let input = Batch { rows: 1, columns: [
+        Column { name: "s", ty: .Struct(ty.clone()), values: [.Struct(move record)] },
+    ] }
+    let batch = input.to_arrow()?
+    let remaining = struct_overhead(ty) + std.mem.size_of<Value>() + 2
+    assert (try arrow_value(input.columns[0].ty, .None, batch.column(0), 0, .Interchange, mut remaining)) is .Err(.Limit)
+    let large = ListType.new(.Int, .None, .Some(100000))?
+    let inner = StructType.new([StructField { name: "data", ty: .List(move large) }])?
+    let fixed = ListType.new(.Struct(move inner), .None, .Some(100000))?
+    let oversized = Batch { rows: 1, columns: [Column { name: "x", ty: .List(move fixed), values: [.Null] }] }
+    assert (try oversized.to_arrow()) is .Err(.Limit)
+}

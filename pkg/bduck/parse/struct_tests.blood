@@ -1,0 +1,87 @@
+namespace bduck
+
+test "struct syntax shares field and value arguments across literals and named calls" {
+    for sql in ["{'a': 1, \"x y\": ?, 'from': NULL,}", "struct_pack(a := 1, \"x y\" => ?, \"from\" := NULL,)"] {
+        let p = parsed_expr(sql)?
+        let id = p.nodes.len() - 1
+        let e: view Expr = p.nodes[id]
+        assert e.kind == .Call && e.name == "struct_pack" && e.args.len() == 6
+        assert p.nodes[e.args[0]].value is .Text(name) && name == "a"
+        assert p.nodes[e.args[1]].value is .Int(1)
+        assert p.nodes[e.args[2]].value is .Text(name) && name == "x y"
+        assert p.nodes[e.args[3]].kind == .Param && p.params == 1
+        assert expr_name(p.nodes, id) == "struct_pack(a := 1, \"x y\" := ?, \"from\" := NULL)"
+    }
+    let p = parsed_expr("struct_pack(t.a, b, c := [1])")?
+    assert expr_name(p.nodes, p.nodes.len() - 1) == "struct_pack(t.a, b, c := list_value(1))"
+    for sql in ["{}", "struct_pack()"] {
+        let empty = parsed_expr(sql)?
+        assert empty.nodes[0].name == "struct_pack" && empty.nodes[0].args.is_empty()
+    }
+}
+
+test "struct syntax leaves the first dotted name available for column binding" {
+    let p = parsed_expr("t.s.a.b")?
+    assert p.nodes[0].kind == .Column && p.nodes[0].qualifier == "t" && p.nodes[0].name == "s"
+    assert p.nodes[2].name == "struct_extract" && p.nodes[2].args[0] == 0
+    assert p.nodes[4].name == "struct_extract" && p.nodes[4].args[0] == 2
+    assert expr_name(p.nodes, 4) == "b"
+    for (sql, label) in [
+        ("(s).a", "(s).a"), ("s['x']", "s['x']"),
+        ("{a:{b:1}}.a.b", "((struct_pack(a := struct_pack(b := 1))).a).b"),
+        ("[{'a b':?}][1].\"a b\"", "(list_value(struct_pack(\"a b\" := ?))[1]).\"a b\""),
+        ("{'a\"b': 1}.\"a\"\"b\"", "(struct_pack(\"a\"\"b\" := 1)).\"a\"\"b\""),
+    ] {
+        let access = parsed_expr(sql)?
+        assert expr_name(access.nodes, access.nodes.len() - 1) == label
+    }
+}
+
+test "struct casts and declarations preserve nested precision, dimensions and quoted names" {
+    for (spelling, expected) in [
+        ("struct", "STRUCT"), ("row(a int)", "STRUCT(a INTEGER)"),
+        ("struct(a DECIMAL(9,2), b SMALLINT[],)", "STRUCT(a DECIMAL(9,2), b SMALLINT[])"),
+        ("struct(\"key\" int, \"x y\" struct(\"from\" text)[2])[]", "STRUCT(\"key\" INTEGER, \"x y\" STRUCT(\"from\" VARCHAR)[2])[]"),
+    ] {
+        let p = Parser { tokens: tokenize("c $spelling NOT NULL")? }
+        let definition = parse_column_definition(mut p)?
+        assert p.at == p.tokens.len() && definition.kinds[0] == .NotNull
+        assert sql_type_name(definition.column.ty, .None) == expected
+        let casted = parsed_expr("TRY_CAST(? AS $spelling)")?
+        let id = casted.nodes.len() - 1
+        assert casted.nodes[id].nested_type is .Some(ty) && ty == definition.column.ty
+        assert expr_name(casted.nodes, id) == "TRY_CAST(? AS $expected)"
+    }
+    let types = parameter_types(r"SELECT $1::STRUCT(a DECIMAL(9,2)), $2::STRUCT(a INT), $2::STRUCT(b INT)")?
+    assert types[0] is .Some(.Struct(ty)) && ty.fields()[0].precision == .Some(9)
+    assert types[1].is_none()
+}
+
+test "struct syntax rejects malformed keys and excessive nesting" {
+    for sql in [
+        "{", "{:1}", "{a:}", "{a:=1}", "{a:1,,}", "{select:1}", "{'':1}", "{1:2}",
+        "struct_pack('a',1)", "struct_pack(1)", "struct_pack('a':=1)", "struct_pack(a=1)",
+        "struct_pack(a:1)", "struct_pack(a:=)", "struct_pack(a:=1,2)", "({a:1}).", "({a:1}).'a'",
+        "NULL::STRUCT()", "NULL::STRUCT(a INT, A VARCHAR)", "NULL::STRUCT('x' INT)", "NULL::STRUCT(from INT)",
+    ] {
+        assert (try parsed_expr(sql)).is_err()
+    }
+    let depth = arrow.MAX_NESTING_DEPTH + 1
+    let opens = "STRUCT(a ".repeat(depth)
+    let closes = ")".repeat(depth)
+    assert (try parsed_expr("NULL::$opens INT$closes")) is .Err(.Limit)
+}
+
+test "struct CHECK paths track local columns independently of field names" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE t(s STRUCT(s INT, b INT), CHECK(s.s < s['b']), CHECK(({s:(s).s}).s > 0));
+            INSERT INTO t VALUES ({s:1, b:2}), (NULL);
+            ALTER TABLE t RENAME COLUMN s TO record
+            """)?
+        assert (try db.query("INSERT INTO t VALUES ({s:2, b:1})")) is .Err(.CheckViolation)
+        assert (try db.query("UPDATE t SET record = {s:-1, b:1}")) is .Err(.CheckViolation)
+        assert db.query("SELECT count(*) FROM t")?.columns[0].values[0] is .Int(2)
+    }
+}

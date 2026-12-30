@@ -1,0 +1,67 @@
+namespace bduck
+
+priv fn table_in_scope(input: Batch, name: str) -> bool {
+    if name.is_empty() { return false }
+    for col in input.columns {
+        if !col.hidden && std.text.eq_ignore_ascii_case(col.qualifier, name) { return true }
+    }
+    false
+}
+
+priv fn field_access(mut nodes: Vec<Expr>, slot: u64, name: str, input: Batch) -> Expr {
+    let column: view Column = input.columns[slot]
+    let root = nodes.len()
+    nodes.push(Expr { kind: .Column, name: column.name.clone(), qualifier: column.qualifier.clone(), args: [slot] })
+    nodes.push(Expr { kind: .Literal, value: .Text(name.clone()) })
+    Expr { kind: .Call, name: "struct_extract", qualifier: ".", args: [root, root + 1], height: 2 }
+}
+
+// The ordinary column namespace wins. Only an unresolved x.a can select a
+// field of x, and only an unresolved bare name can stand for a whole row.
+priv fn bind_record_ref(mut nodes: Vec<Expr>, id: u64, input: Batch) -> bool fails { Error } {
+    if !nodes[id].qualifier.is_empty() {
+        let .Some(slot) = find_column(input, "", nodes[id].qualifier)? else { return false }
+        if !(input.columns[slot].ty is .Struct | .Null) { return false }
+        let name = nodes[id].name.clone()
+        let access = field_access(mut nodes, slot, name, input)
+        nodes[id] = move access
+        return true
+    }
+    if !table_in_scope(input, nodes[id].name) { return false }
+    // A qualified star includes both sides' original USING keys, excludes
+    // virtual rowids and preserves the source's physical column order.
+    let star = Expr { kind: .Star, qualifier: nodes[id].name.clone() }
+    let items: Vec<Item> = []
+    expand_star_columns(mut nodes, star, input, mut items, Map.new())?
+    let fields: Vec<Column> = []
+    for item in items { fields.push(Column { name: item.alias.clone(), ty: .Null }) }
+    deduplicate_names(mut fields)
+    let pack = Expr { kind: .Call, name: "struct_pack", height: 2 }
+    for i in 0..items.len() {
+        pack.args.push(nodes.len())
+        nodes.push(Expr { kind: .Literal, value: .Text(std.mem.take(mut fields[i].name)) })
+        pack.args.push(items[i].id)
+    }
+    nodes[id] = move pack
+    true
+}
+
+// Run ordinary star edits on a schema of field names. Only the synthetic
+// slots need translation. REPLACE expressions already refer to input rows.
+priv fn expand_record_star(mut nodes: Vec<Expr>, star: Expr, input: Batch, mut out: Vec<Item>,
+    selected: Map<str, str>) fails { Error } {
+    let slot = column_index(input, "", star.qualifier)?
+    let .Struct(record) = input.columns[slot].ty else { fail .Bind("'${star.qualifier}' is not a STRUCT") }
+    let fields = Batch {}
+    for field in record.fields() {
+        fields.columns.push(Column { qualifier: star.qualifier.clone(), name: field.name.clone(), ty: .Null })
+    }
+    let first = nodes.len()
+    expand_star_columns(mut nodes, star, fields, mut out, selected)?
+    let last = nodes.len()
+    for id in first..last {
+        let name = nodes[id].name.clone()
+        let access = field_access(mut nodes, slot, name, input)
+        nodes[id] = move access
+    }
+}

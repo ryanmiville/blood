@@ -59,9 +59,6 @@ priv fn bind_check(table: Batch, sql: str) -> BoundCheck fails { Error } {
     if check_sql(p.tokens)? != sql { fail .Invalid("Noncanonical CHECK expression") }
     for node in p.nodes {
         match node.kind {
-            .Column => {
-                if !node.qualifier.is_empty() { fail .Unsupported("CHECK requires unqualified columns") }
-            },
             .Call => {
                 if node.window.is_some() || node.filtered || !node.argument_order.is_empty() || node.distinct {
                     fail .Bind("CHECK requires a scalar expression")
@@ -70,6 +67,7 @@ priv fn bind_check(table: Batch, sql: str) -> BoundCheck fails { Error } {
                     "between" | "in" | "coalesce" | "if" | "ifnull" | "nullif" | "abs" | "round" | "mod" |
                     "add" | "subtract" | "multiply" | "divide" |
                     "list_value" | "array_value" | "list_extract" | "array_extract" | "list_slice" | "array_slice" |
+                    "struct_pack" | "struct_extract" |
                     "length" | "len" | "lower" | "upper" | "trim" | "starts_with" | "ends_with" | "contains" => (),
                     _ => fail .Unsupported("Unsupported function '${node.name}' in CHECK"),
                 }
@@ -77,7 +75,7 @@ priv fn bind_check(table: Batch, sql: str) -> BoundCheck fails { Error } {
             .Binary => {
                 if node.name == "||" { fail .Unsupported("Concatenation in CHECK") }
             },
-            .Literal | .Unary | .Cast | .Case => (),
+            .Column | .Literal | .Unary | .Cast | .Case => (),
             .Param | .Default | .Star => fail .Bind("CHECK requires a row-local expression"),
         }
     }
@@ -85,7 +83,12 @@ priv fn bind_check(table: Batch, sql: str) -> BoundCheck fails { Error } {
     let _ = infer(p.nodes, root, table, [])?
     let columns: Set<u64> = Set.new()
     for node in p.nodes {
-        if node.kind == .Column { let _ = columns.insert(resolve_column(table, node)?) }
+        // A field path s.x has resolved to struct_extract on the local s
+        // by now. A remaining qualified column would need another scope.
+        if node.kind == .Column {
+            if !node.qualifier.is_empty() { fail .Unsupported("CHECK requires unqualified columns") }
+            let _ = columns.insert(resolve_column(table, node)?)
+        }
     }
     BoundCheck { nodes: move p.nodes, root, slots: columns.items_view().to_vec() }
 }

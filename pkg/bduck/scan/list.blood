@@ -1,82 +1,126 @@
 namespace bduck
 
-// A LIST of ARRAYs (or vice versa) has one offsets/validity pair per
-// level and a single leaf column. Walk the values once to avoid cloning
-// every descendant at each level of nesting.
-priv struct ListBuffers {
-    priv length: Option<u64>,
-    priv nulls: arrow.NullBuilder,
+// Build one validity mask per container and one value column per leaf.
+// Row traversal visits each child once, without repeatedly cloning whole
+// subtrees as lists and structures alternate.
+@derive(Copy)
+priv enum NestedShape { Leaf, List(Option<u64>), Struct }
+
+priv struct NestedBuffers {
+    priv shape: NestedShape = .Leaf,
+    priv column: Column = Column { name: "", ty: .Null },
+    priv children: Vec<u64> = [],
+    priv nulls: arrow.NullBuilder = arrow.NullBuilder.new(),
     priv offsets: Vec<u8> = [],
-    priv rows: u64 = 0,
-    priv children: u64 = 0,
+    priv count: u64 = 0,
     priv null_bytes: u64 = 0,
 }
 
-priv fn append_list_slot(mut levels: [ListBuffers], depth: u64, mut leaf: Column, value: Value, mut padding: u64)
-    fails { Error } {
-    if depth == levels.len() {
-        leaf.values.push(value.clone())
+// A null STRUCT still needs one slot per field and a null ARRAY its full
+// length. Bound the complete product before expanding a masked subtree.
+priv fn nested_buffers(mut nodes: Vec<NestedBuffers>, name: str, ty: Type, precision: Option<u8>) -> u64 {
+    let node = NestedBuffers {}
+    node.column.name = name.clone()
+    let limit = MAX_MATERIALIZED_BYTES + 1
+    let slot = std.mem.size_of<Value>()
+    if ty is .List(list) {
+        let child = nested_buffers(mut nodes, "item", list.element(), list.precision())
+        node.shape = .List(list.length())
+        node.children.push(child)
+        if list.length() is .Some(n) {
+            node.null_bytes = std.num.min(limit, n * (slot + nodes[child].null_bytes))
+        } else { node.offsets.push_u32_le(0) }
+    } else if ty is .Struct(record) {
+        node.shape = .Struct
+        for field in record.fields() {
+            let child = nested_buffers(mut nodes, field.name, field.ty, field.precision)
+            node.children.push(child)
+            node.null_bytes = std.num.min(limit, node.null_bytes + slot + nodes[child].null_bytes)
+        }
+    } else {
+        node.column.ty = ty.clone()
+        node.column.precision = precision
+    }
+    let index = nodes.len()
+    nodes.push(move node)
+    index
+}
+
+priv fn append_nested(mut nodes: [NestedBuffers], index: u64, value: Value, mut padding: u64) fails { Error } {
+    if nodes[index].shape is .Leaf {
+        nodes[index].column.values.push(value.clone())
         return
     }
-    levels[depth].rows += 1
-    if value is .List(list) {
-        levels[depth].nulls.append_valid()
-        levels[depth].children += list.values().len()
-        for child in list.values() { append_list_slot(mut levels, depth + 1, mut leaf, child, mut padding)? }
-    } else {
-        levels[depth].nulls.append_null()
-        // Unlike LIST, an ARRAY still has child slots under a null row.
-        // Charge all such slots before expanding the missing subtree.
-        if levels[depth].length is .Some(n) {
-            if levels[depth].null_bytes > padding { fail .Limit("Arrow ARRAY padding exceeds the batch limit") }
+    if value is .Null {
+        if nodes[index].null_bytes > padding { fail .Limit("Arrow padding exceeds the batch limit") }
+        nodes[index].nulls.append_null()
+    } else { nodes[index].nulls.append_valid() }
+    if nodes[index].shape is .List(length) {
+        let child = nodes[index].children[0]
+        if value is .List(list) {
+            nodes[index].count += list.values().len()
+            for item in list.values() { append_nested(mut nodes, child, item, mut padding)? }
+        } else if length is .Some(n) {
             padding -= n * std.mem.size_of<Value>()
-            levels[depth].children += n
-            for _ in 0..n { append_list_slot(mut levels, depth + 1, mut leaf, .Null, mut padding)? }
+            for _ in 0..n { append_nested(mut nodes, child, .Null, mut padding)? }
         }
-    }
-    if levels[depth].length.is_none() {
-        let end = levels[depth].children
-        levels[depth].offsets.push_u32_le(end.to_u32())
+        if length.is_none() {
+            let end = nodes[index].count
+            nodes[index].offsets.push_u32_le(end.to_u32())
+        }
+    } else {
+        let n = nodes[index].children.len()
+        if value is .Null { padding -= n * std.mem.size_of<Value>() }
+        for i in 0..n {
+            let child = nodes[index].children[i]
+            if value is .Struct(record) { append_nested(mut nodes, child, record.values()[i], mut padding)? }
+            else { append_nested(mut nodes, child, .Null, mut padding)? }
+        }
     }
 }
 
-priv fn arrow_list_array(list: ListType, values: [Value], encoding: ArrowEncoding, mut padding: u64)
-    -> arrow.Array fails { Error } {
-    let levels: Vec<ListBuffers> = []
-    let leaf = Column { name: "item", ty: .List(list.clone()) }
-    while leaf.ty is .List(ty) {
-        let level = ListBuffers { length: ty.length(), nulls: arrow.NullBuilder.new() }
-        if level.length.is_none() { level.offsets.push_u32_le(0) }
-        levels.push(move level)
-        leaf.precision = ty.precision()
-        leaf.ty = ty.element().to_owned()
-    }
-    // Even a single null nested ARRAY can expand to billions of child
-    // slots. Bound that product before allocating any of its descendants.
-    let descendants: u64 = 0
-    for i in 0..levels.len() {
-        let idx = levels.len() - i - 1
-        let n = levels[idx].length ?? 0
-        descendants = std.num.min(MAX_MATERIALIZED_BYTES + 1, n * (std.mem.size_of<Value>() + descendants))
-        levels[idx].null_bytes = descendants
-    }
-    for value in values { append_list_slot(mut levels, 0, mut leaf, value, mut padding)? }
-    let (field, array) = arrow_column(leaf, encoding, mut padding)?
-    while !levels.is_empty() {
-        let level = levels.pop() ?? fail .Invalid("Missing Arrow list level")
-        if level.length is .Some(n) {
+// Children precede their parent in the arena. Each finished column is
+// moved into its sole parent, preserving child field metadata at every level.
+priv fn finish_nested(mut nodes: [NestedBuffers], index: u64, encoding: ArrowEncoding, mut padding: u64)
+    -> (arrow.Field, arrow.Array) fails { Error } {
+    let node = std.mem.replace(mut nodes[index], NestedBuffers {})
+    if node.shape is .Leaf { return arrow_column(node.column, encoding, mut padding)? }
+    let rows = node.nulls.len()
+    let array: arrow.Array = if node.shape is .List(length) {
+        let (field, values) = finish_nested(mut nodes, node.children[0], encoding, mut padding)?
+        if length is .Some(n) {
             let fixed = arrow.FixedSizeListArray.from_parts(
-                move field, n.to_i32(), move array, level.nulls.finish(), 0, level.rows,
+                move field, n.to_i32(), move values, node.nulls.finish(), 0, rows,
             ) catch { e => fail arrow_error(e) }
-            array = .FixedSizeList(move fixed)
+            .FixedSizeList(move fixed)
         } else {
-            let offsets = arrow.Buffer.from_bytes(std.bytes.Bytes.from_vec(move level.offsets))
+            let offsets = arrow.Buffer.from_bytes(std.bytes.Bytes.from_vec(move node.offsets))
             let lists = arrow.ListArray.from_parts(
-                move field, false, move offsets, move array, level.nulls.finish(), 0, level.rows,
+                move field, false, move offsets, move values, node.nulls.finish(), 0, rows,
             ) catch { e => fail arrow_error(e) }
-            array = .List(move lists)
+            .List(move lists)
         }
-        field = arrow.Field.new("item", array.data_type(), true)
+    } else {
+        let fields: Vec<arrow.Field> = []
+        let columns: Vec<arrow.Array> = []
+        for child in node.children {
+            let (field, values) = finish_nested(mut nodes, child, encoding, mut padding)?
+            fields.push(move field)
+            columns.push(move values)
+        }
+        let record = arrow.StructArray.from_parts(
+            move fields, move columns, node.nulls.finish(), rows,
+        ) catch { e => fail arrow_error(e) }
+        .Struct(move record)
     }
+    (arrow.Field.new(node.column.name, array.data_type(), true), move array)
+}
+
+priv fn nested_arrow_array(ty: Type, values: [Value], encoding: ArrowEncoding, mut padding: u64)
+    -> arrow.Array fails { Error } {
+    let nodes: Vec<NestedBuffers> = []
+    let root = nested_buffers(mut nodes, "", ty, .None)
+    for value in values { append_nested(mut nodes, root, value, mut padding)? }
+    let (_, array) = finish_nested(mut nodes, root, encoding, mut padding)?
     move array
 }

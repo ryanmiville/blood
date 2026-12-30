@@ -35,6 +35,31 @@ priv fn push_row_bound(mut out: str, nodes: [Expr], bound: RowBound) {
 }
 
 priv fn push_call(mut out: str, nodes: [Expr], e: Expr) {
+    if e.name == "struct_pack" {
+        out.push("struct_pack(")
+        let i: u64 = 0
+        while i + 1 < e.args.len() {
+            if i > 0 { out.push(", ") }
+            let key = e.args[i]
+            if nodes[key].qualifier != "implicit" && nodes[key].value is .Text(name) {
+                out.push(sql_identifier(name))
+                out.push(" := ")
+            }
+            push_expr(mut out, nodes, e.args[i + 1])
+            i += 2
+        }
+        out.push(")")
+        return
+    }
+    if e.name == "struct_extract" && (e.qualifier == "." || e.qualifier == "path") &&
+        e.args.len() == 2 && nodes[e.args[1]].value is .Text(name) {
+        if e.qualifier == "." { out.push("(") }
+        push_expr(mut out, nodes, e.args[0])
+        if e.qualifier == "." { out.push(")") }
+        out.push(".")
+        out.push(sql_identifier(name))
+        return
+    }
     if e.qualifier == "array" && e.name == "list_value" {
         out.push("(ARRAY[")
         push_expr_list(mut out, nodes, e.args)
@@ -179,8 +204,8 @@ priv fn push_expr(mut out: str, nodes: [Expr], id: u64) {
             if e.qualifier == "try" { out.push("TRY_") }
             out.push("CAST(")
             push_expr(mut out, nodes, e.args[0])
-            if e.list_type is .Some(list) {
-                out.push(" AS ${list_type_name(list)})")
+            if e.nested_type is .Some(ty) {
+                out.push(" AS ${sql_type_name(ty, .None)})")
                 return
             }
             out.push(" AS ${std.text.ascii_upper_str(e.name)}")
@@ -233,6 +258,8 @@ priv fn push_expr(mut out: str, nodes: [Expr], id: u64) {
 
 priv fn expr_name(nodes: [Expr], id: u64) -> str {
     if nodes[id].kind == .Column { return nodes[id].name.clone() }
+    if nodes[id].name == "struct_extract" && nodes[id].qualifier == "path" &&
+        nodes[id].args.len() == 2 && nodes[nodes[id].args[1]].value is .Text(name) { return name.clone() }
     let out = ""
     push_expr(mut out, nodes, id)
     out

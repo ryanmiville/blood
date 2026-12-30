@@ -1,0 +1,130 @@
+namespace bduck
+
+test "STRUCT public constructors validate names, physical cells, precision and depth" {
+    let ty = StructType.new([
+        StructField { name: "A", ty: .TinyInt },
+        StructField { name: "cost", ty: .Decimal(2) },
+    ])?
+    assert ty.fields()[1].precision == .Some(38)
+    assert struct_index(ty, "a")? == 0
+    assert (try StructType.new([StructField { name: "", ty: .Real }])) is .Err(.Bind)
+    assert (try StructType.new([StructField { name: "x\0y", ty: .Real }])) is .Err(.Bind)
+    assert (try StructType.new([
+        StructField { name: "a", ty: .Int }, StructField { name: "A", ty: .Real },
+    ])) is .Err(.Bind)
+    assert (try StructType.new([StructField { name: "d", ty: .Decimal(5), precision: .Some(3) }])) is .Err(.Bind)
+    assert (try StructType.new([StructField { name: "x", ty: .Int, precision: .Some(4) }])) is .Err(.Bind)
+    assert (try StructValue.new(ty, [.Null])) is .Err(.Invalid)
+    assert (try StructValue.new(ty, [.Int(128), .Null])) is .Err(.Invalid)
+    assert (try StructValue.new(ty, [.Int(1), .Text("2.00")])) is .Err(.Invalid)
+    let record = StructValue.new(ty, [.Int(127), .Null])?
+    assert record.ty() == ty && record.values().len() == 2
+    assert payload_bytes(.Struct(record.clone())) == struct_overhead(ty) + 2 * std.mem.size_of<Value>()
+    let nested = Type.Int
+    for i in 0..arrow.MAX_NESTING_DEPTH {
+        if i % 2 == 0 { nested = .Struct(StructType.new([StructField { name: "f", ty: move nested }])?) }
+        else { nested = .List(ListType.new(nested)?) }
+    }
+    assert (try ListType.new(nested)) is .Err(.Limit)
+    assert (try StructType.new([StructField { name: "outer", ty: move nested }])) is .Err(.Limit)
+}
+
+test "STRUCT merges names and recursive field types in UNION ALL BY NAME and list literals" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let same = db.query("SELECT {'a':'0'} AS c UNION ALL BY NAME SELECT {'a':0} AS c")?
+        assert sql_type_name(same.columns[0].ty, .None) == "STRUCT(a VARCHAR)"
+        for cell in same.columns[0].values {
+            assert cell is .Struct(record) && record.values()[0] is .Text(zero) && zero == "0"
+        }
+        let apart = db.query("SELECT {'a':'hello'} AS c UNION ALL BY NAME SELECT {'b':'hello'} AS c")?
+        assert apart.columns[0].values[0].format() == "{'a': hello, 'b': NULL}"
+        assert apart.columns[0].values[1].format() == "{'a': NULL, 'b': hello}"
+        let extra = db.query("SELECT {'a':'hello'} AS c UNION ALL BY NAME SELECT {'a':'hello', 'b':'world'} AS c")?
+        assert extra.columns[0].values[0].format() == "{'a': hello, 'b': NULL}"
+        assert extra.columns[0].values[1].format() == "{'a': hello, 'b': world}"
+        let merged = db.query("SELECT [{'a':42}, {'b':84}]")?
+        assert merged.columns[0].values[0].format() == "[{'a': 42, 'b': NULL}, {'a': NULL, 'b': 84}]"
+        let deep = db.query("""
+            SELECT {'X':[{'v':1::DECIMAL(4,1)}]} AS s
+            UNION ALL BY NAME SELECT {'x':[{'w':true,'V':22::DECIMAL(6,2)}]} AS s
+        """)?
+        assert sql_type_name(deep.columns[0].ty, .None) == "STRUCT(X STRUCT(v DECIMAL(6,2), w BOOLEAN)[])"
+        assert deep.columns[0].values[0].format() == "{'X': [{'v': 1.00, 'w': NULL}]}"
+        assert deep.columns[0].values[1].format() == "{'X': [{'v': 22.00, 'w': true}]}"
+    }
+}
+
+test "STRUCT casts project by name, preserve typed NULL, and isolate failed TRY_CAST children" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let batch = db.query("""
+            SELECT CAST({'a':1,'b':2} AS STRUCT(c INTEGER,B DOUBLE)),
+                   TRY_CAST({'n':['1','bad'],'v':1.25} AS STRUCT(v DECIMAL(5,2),n INTEGER[])),
+                   TRY_CAST([{'i':'bad'},NULL,{'i':'2'}] AS STRUCT(i TINYINT)[]),
+                   NULL::STRUCT(a INTEGER), {'a':NULL}, {}, struct_pack(),
+                   [{'A':1}]::STRUCT(a INT)[], {'A':1}::STRUCT(a BIGINT)
+        """)?
+        assert batch.columns[0].values[0].format() == "{'c': NULL, 'B': 2.0}"
+        assert batch.columns[1].values[0].format() == "{'v': 1.25, 'n': [1, NULL]}"
+        assert batch.columns[2].values[0].format() == "[{'i': NULL}, NULL, {'i': 2}]"
+        assert batch.columns[3].ty is .Struct && batch.columns[3].values[0] is .Null
+        assert batch.columns[4].values[0].format() == "{'a': NULL}"
+        assert batch.columns[5].values[0].format() == "{}" && batch.columns[6].values[0].format() == "{}"
+        assert batch.columns[7].values[0].format() == "[{'A': 1}]"
+        assert batch.columns[8].values[0].format() == "{'a': 1}"
+        for sql in [
+            "SELECT {'a':1, 'A':2}", "SELECT struct_pack(a:=1,A:=NULL)",
+            "SELECT CAST({'a':1} AS STRUCT(b INTEGER)) WHERE FALSE",
+            "SELECT TRY_CAST(NULL::STRUCT(a INT) AS STRUCT(b INT))",
+            "SELECT [{'a':'0'}, {'a':0}]", "SELECT struct_extract({'a':1}, 1)",
+            "SELECT struct_extract(NULL::STRUCT(a INT), 'missing')",
+            "SELECT struct_pack(s.a) FROM (SELECT {'a':1} s)",
+        ] { assert (try db.query(sql)) is .Err(.Bind) }
+    }
+}
+
+test "STRUCT literals and parameters expose fields without losing nested column precision" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let value = db.query("""
+            SELECT struct_pack(i:=42, tags:=[{'a':3.14::DECIMAL(6,2)}]),
+                {'a''b':'a,b','n':'null','x':'x y'}
+        """)?
+        assert value.columns[1].values[0].format() == "{'a\\'b': 'a,b', 'n': 'null', 'x': x y}"
+        let batch = db.query_params("""
+            SELECT $1.i, $1.tags[1].A, $1['I'], struct_extract($1,$2),
+                (NULL::STRUCT(a INTEGER)).a, (SELECT {'n':5} WHERE FALSE).n,
+                struct_extract($1, 'i' || '')
+        """, [value.columns[0].values[0].clone(), .Text("I")])?
+        assert batch.columns[0].values[0] is .Int(42)
+        assert batch.columns[1].ty == .Decimal(2) && batch.columns[1].precision == .Some(6)
+        assert batch.columns[1].values[0].format() == "3.14"
+        assert batch.columns[2].values[0] is .Int(42) && batch.columns[3].values[0] is .Int(42)
+        assert batch.columns[4].values[0] is .Null && batch.columns[5].values[0] is .Null
+        assert batch.columns[6].values[0] is .Int(42)
+        assert (try db.query("SELECT struct_extract({'i':1}, k) FROM (VALUES ('i')) t(k)")) is .Err(.Bind)
+    }
+}
+
+test "STRUCT comparisons align names, sort NULL children last, and keep row keys separate" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let batch = db.query("""
+            SELECT {'a':1,'b':2} = {'B':2,'A':1}, {'a':NULL} = {'a':NULL},
+                {'a':1} < {'a':NULL}, {'a':NULL} = {'b':NULL}, {'a':2} = NULL
+        """)?
+        for i in 0..4 { assert batch.columns[i].values[0] is .Bool(true) }
+        assert batch.columns[4].values[0] is .Null
+        let grouped = db.query("""
+            SELECT s, count(*) FROM (VALUES ({'a':'x','b':'yz'}), ({'a':'xy','b':'z'}),
+                ({'a':'x','b':'yz'}), ({'a':NULL,'b':NULL}), (NULL)) t(s)
+            GROUP BY s ORDER BY s
+        """)?
+        assert grouped.rows == 4 && grouped.columns[1].values[0] is .Int(2)
+        assert grouped.columns[0].values[0].format() == "{'a': x, 'b': yz}"
+        assert grouped.columns[0].values[1].format() == "{'a': xy, 'b': z}"
+        assert grouped.columns[0].values[2].format() == "{'a': NULL, 'b': NULL}"
+        assert grouped.columns[0].values[3] is .Null
+    }
+}

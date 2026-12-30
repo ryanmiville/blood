@@ -1,0 +1,121 @@
+namespace bduck
+
+// Named arguments keep their names as text literals alongside their
+// expressions. The ordinary expression walkers see every child.
+priv fn pack_type(nodes: [Expr], expr: Expr, input: Batch, params: [Value]) -> StructType fails { Error } {
+    if expr.args.len() % 2 != 0 { fail .Bind("Expected named STRUCT fields") }
+    let fields: Vec<StructField> = []
+    for i in 0..expr.args.len() / 2 {
+        let key: view Expr = nodes[expr.args[2 * i]]
+        if key.kind != .Literal { fail .Bind("Expected a STRUCT field name") }
+        let .Text(name) = key.value else { fail .Bind("Expected a STRUCT field name") }
+        let arg = expr.args[2 * i + 1]
+        if key.qualifier == "implicit" && nodes[arg].kind != .Column {
+            fail .Bind("struct_pack requires a name for a field expression")
+        }
+        let (ty, precision) = infer_info(nodes, arg, input, params)?
+        fields.push(StructField { name: name.clone(), ty: move ty, precision })
+    }
+    StructType.new(move fields)?
+}
+
+priv fn construct_struct(nodes: [Expr], expr: Expr, input: Batch, row: u64, params: [Value]) -> Value fails { Error } {
+    let ty = pack_type(nodes, expr, input, params)?
+    let remaining = struct_budget(ty)?
+    let values: Vec<Value> = Vec.with_capacity(ty.fields().len())
+    for i in 0..ty.fields().len() {
+        let value = eval(nodes, expr.args[2 * i + 1], input, row, params)?
+        charge_element(mut remaining, value)?
+        values.push(move value)
+    }
+    .Struct(StructValue.new(ty, move values)?)
+}
+
+priv fn extracts_field(expr: Expr, record: bool) -> bool {
+    expr.name == "struct_extract" || (record && (expr.name == "array_extract" ||
+        (expr.name == "list_extract" && expr.qualifier == "[]")))
+}
+
+priv fn extract_info(nodes: [Expr], expr: Expr, args: [Type], params: [Value]) -> (Type, Option<u8>) fails { Error } {
+    if args.len() != 2 { fail .Bind("struct_extract requires a STRUCT and a field name") }
+    if args[0] is .Null { return (.Null, .None) }
+    let .Struct(ty) = args[0] else { fail .Bind("struct_extract requires a STRUCT") }
+    let key = expr.args[1]
+    if references_column(nodes, key) || aggregate_call(nodes, key) || has_window(nodes, key) {
+        fail .Bind("A STRUCT field name must be constant")
+    }
+    let .Text(text) = eval(nodes, key, Batch { rows: 1 }, 0, params)? else {
+        fail .Bind("Expected a string field name for a named STRUCT")
+    }
+    let i = struct_index(ty, text)?
+    let fields = ty.fields()
+    let field: view StructField = fields[i]
+    (field.ty.clone(), field.precision)
+}
+
+priv fn extract_value(args: [Value]) -> Value fails { Error } {
+    if args.len() != 2 { fail .Bind("struct_extract requires a STRUCT and a field name") }
+    if args[0] is .Null { return .Null }
+    let .Struct(record) = args[0] else { fail .Bind("struct_extract requires a STRUCT") }
+    let .Text(name) = args[1] else { fail .Bind("Expected a string field name for a named STRUCT") }
+    record.values()[struct_index(record.ty(), name)?].clone()
+}
+
+// UNION can promote a field to VARCHAR. A list constructor or CASE has
+// concrete child types and requires an explicit cast for this conversion.
+priv fn check_nested_mix(a: Type, b: Type) fails { Error } {
+    if a is .Null || b is .Null || a == b { return }
+    if a is .List(x) && b is .List(y) {
+        check_nested_mix(x.element(), y.element())?
+        return
+    }
+    if a is .Struct(x) && b is .Struct(y) {
+        if x.fields().is_empty() || y.fields().is_empty() { fail .Bind("Cannot combine empty and named STRUCTs") }
+        for field in x.fields() {
+            if find_field(y, field.name) is .Some(i) { check_nested_mix(field.ty, y.fields()[i].ty)? }
+        }
+        return
+    }
+    if a is .Temporal(x) && b is .Temporal(y) && temporal_common(x, y).is_some() { return }
+    if integral_type(a) && (integral_type(b) || b == .Bool) || integral_type(b) && a == .Bool { return }
+    if (a is .Decimal | .Float | .Real || integral_type(a)) &&
+        (b is .Decimal | .Float | .Real || integral_type(b)) { return }
+    fail .Bind("Incompatible nested values require an explicit cast")
+}
+
+// An explicit cast that changes only the spelling of a field keeps the
+// original type. Assignment to a declared column still uses its schema.
+priv fn same_nested_type(source: Type, target: Type) -> bool {
+    if source is .List(a) && target is .List(b) {
+        return a.length() == b.length() && a.precision() == b.precision() && same_nested_type(a.element(), b.element())
+    }
+    if source is .Struct(a) && target is .Struct(b) {
+        if a.fields().len() != b.fields().len() { return false }
+        for i in 0..a.fields().len() {
+            let x: view StructField = a.fields()[i]
+            let y: view StructField = b.fields()[i]
+            if !std.text.eq_ignore_ascii_case(x.name, y.name) || x.precision != y.precision ||
+                !same_nested_type(x.ty, y.ty) { return false }
+        }
+        return true
+    }
+    source == target
+}
+
+// Validate matching names at bind time, including typed NULLs and empty
+// relations. Missing destination fields receive NULL during conversion.
+priv fn check_nested_cast(source: Type, target: Type) fails { Error } {
+    if source == target || source is .Null { return }
+    if source is .List(a) && target is .List(b) {
+        check_nested_cast(a.element(), b.element())?
+    } else if source is .Struct(a) && target is .Struct(b) {
+        let matched = false
+        for field in b.fields() {
+            if find_field(a, field.name) is .Some(i) {
+                matched = true
+                check_nested_cast(a.fields()[i].ty, field.ty)?
+            }
+        }
+        if !matched { fail .Bind("A STRUCT cast must have at least one matching field") }
+    }
+}

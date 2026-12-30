@@ -220,3 +220,38 @@ test "LIST defaults reject damaged IPC and mismatched nested types on recovery" 
         }
     }
 }
+
+test "STRUCT defaults preserve nested NULLs through checkpoints and reject a renamed field on recovery" {
+    provide { std.sys.MemFs } {
+        let writer = Database.open("/db")?
+        let _ = writer.query("""
+            CREATE TABLE t(id INT, item STRUCT(code INTEGER, tags VARCHAR[]) DEFAULT {'code':1,'tags':['NULL', NULL, 'λ']});
+            INSERT INTO t(id) VALUES (1);
+            INSERT INTO t VALUES (2,NULL);
+            CHECKPOINT
+            """)?
+        let db = Database.open("/db")?
+        let _ = db.query("UPDATE t SET item=DEFAULT WHERE id=2; INSERT INTO t(id) VALUES (3)")?
+        let reopened = Database.open("/db")?
+        assert lookup_table(db, "t")?.used == lookup_table(reopened, "t")?.used
+        let result = reopened.query("SELECT item FROM t ORDER BY id")?
+        assert result.rows == 3
+        for value in result.columns[0].values {
+            let .Struct(item) = value else { assert false }
+            assert item.values()[0] is .Int(1)
+            let .List(tags) = item.values()[1] else { assert false }
+            assert tags.values()[0] is .Text("NULL")
+            assert tags.values()[1] is .Null
+            assert tags.values()[2] is .Text("λ")
+        }
+        let info = reopened.query("PRAGMA table_info('t')")?
+        assert info.columns[4].values[1] is .Text(text) && text == result.columns[0].values[0].format()
+        let _ = reopened.query("CREATE TABLE renamed(id INT, item STRUCT(n INTEGER, tags VARCHAR[]))")?
+        let table = lookup_table(reopened, "renamed")?.to_owned()
+        table.constraints = lookup_table(reopened, "t")?.constraints.clone()
+        let broken = Database.memory()
+        broken.tables.insert("renamed", move table)
+        let (image, _) = encode_record(broken, .Checkpoint, std.crypto.sha256(CATALOG_MAGIC))?
+        assert (try decode_catalog("/wrong", move image)) is .Err(.Invalid)
+    }
+}

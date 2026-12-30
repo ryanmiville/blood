@@ -27,7 +27,7 @@ priv fn list_info(call: ListCall, args: [Type], nodes: [Expr], expr: Expr) -> (T
             fail .Bind("${expr.name} requires a BIGINT index")
         }
         if (call == .Contains || call == .Position) && !literal && args[0] is .List(ty) {
-            check_list_pair(ty.element(), args[1])?
+            check_nested_mix(ty.element(), args[1])?
         }
     }
     match call {
@@ -125,23 +125,11 @@ priv fn slice_list(list: ListValue, first: i64, last: i64, step: i64) -> Value f
     .List(ListValue.new(ty, move out)?)
 }
 
-// A typed child (even a VARCHAR inside a literal list) cannot adopt an
-// unrelated element type in the way an untyped string literal can.
-priv fn check_list_pair(a: Type, b: Type) fails { Error } {
-    if a == .Null || b == .Null || a == b { return }
-    if a is .List(x) && b is .List(y) { return check_list_pair(x.element(), y.element())? }
-    if a is .Temporal(x) && b is .Temporal(y) && temporal_common(x, y).is_some() { return }
-    if integral_type(a) && (integral_type(b) || b == .Bool) || integral_type(b) && a == .Bool { return }
-    if (a is .Decimal | .Float | .Real || integral_type(a)) &&
-        (b is .Decimal | .Float | .Real || integral_type(b)) { return }
-    fail .Bind("Incompatible list elements require an explicit cast")
-}
-
 priv fn concat_list_type(left: Type, right: Type) -> Type fails { Error } {
     if !(left is .List | .Null) || !(right is .List | .Null) {
         fail .Bind("List concatenation requires list operands")
     }
-    check_list_pair(left, right)?
+    check_nested_mix(left, right)?
     let .List(ty) = common_type(left, right) else { return .Null }
     .List(list_type(ty.element().to_owned(), ty.precision(), .None))
 }

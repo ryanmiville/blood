@@ -156,7 +156,19 @@ priv fn arrow_type(ty: arrow.DataType, fixed: Option<Type>) -> (Type, Option<u8>
             }
             (.List(move list), .None)
         },
-        .FixedSizeBinary | .Duration | .Struct =>
+        .Struct { fields } => {
+            let members: Vec<StructField> = Vec.with_capacity(fields.len())
+            for field in fields {
+                let (child, precision) = arrow_field_type(field)?
+                members.push(StructField { name: field.name.clone(), ty: move child, precision })
+            }
+            let record = StructType.new(move members) catch {
+                Error.Bind(msg) => fail .Invalid(msg.clone()),
+                _ => ?,
+            }
+            (.Struct(move record), .None)
+        },
+        .FixedSizeBinary | .Duration =>
             fail .Unsupported("Arrow type $ty"),
     }
 }
@@ -347,7 +359,20 @@ priv fn arrow_value(ty: Type, precision: Option<u8>, array: arrow.Array, row: u6
             let start = (values.offset() + row) * values.list_size()
             arrow_list_value(ty, values.item_field(), values.values(), start, start + values.list_size(), mut remaining, mode)?
         },
-        .Struct => fail .Unsupported("Arrow struct column"),
+        .Struct(columns) => {
+            let .Struct(record) = ty else { fail .Invalid("Expected Arrow STRUCT storage") }
+            let fields = record.fields()
+            let charge = MAX_MATERIALIZED_BYTES - struct_budget(record)?
+            remaining = remaining.checked_sub(charge) ?? fail .Limit("Arrow STRUCT exceeds the materialization limit")
+            let values: Vec<Value> = if mode == .Materialize { Vec.with_capacity(fields.len()) } else { [] }
+            for i in 0..fields.len() {
+                let child = arrow_value(fields[i].ty, fields[i].precision, columns.column(i), row,
+                    temporal_encoding(columns.fields()[i]), mut remaining, mode)?
+                if mode == .Materialize { values.push(move child) }
+            }
+            if mode == .Inspect { return .Null }
+            .Struct(StructValue.new(record, move values)?)
+        },
     }
 }
 
@@ -380,6 +405,8 @@ priv fn append_arrow(mut out: Batch, batch: arrow.RecordBatch, mut remaining: u6
 
 /// Import Arrow columns, preserving numeric widths and signedness.
 /// List and LargeList become SQL LIST. FixedSizeList becomes SQL ARRAY.
+/// Struct preserves the order and spelling of its named fields. Duplicate
+/// field names ignoring ASCII case are invalid, even in empty batches.
 /// Child slots and nested type descriptors count toward the batch limit.
 /// Dictionaries are decoded. Float32 produces FLOAT and Float64 produces DOUBLE.
 /// Date64 must hold whole days. Time32 widens to microseconds, while Time64
@@ -583,7 +610,7 @@ priv fn arrow_array(column: Column, encoding: ArrowEncoding, mut padding: u64) -
         },
         .Decimal(scale) => decimal_array(column.values, scale, column.precision ?? decimal.Decimal128.MAX_PRECISION, encoding)?,
         .Temporal(unit) => temporal_array(column.values, unit, encoding)?,
-        .List(list) => arrow_list_array(list, column.values, encoding, mut padding)?,
+        .List | .Struct => nested_arrow_array(column.ty, column.values, encoding, mut padding)?,
         .Blob => {
             let builder = arrow.BinaryBuilder.with_capacity(n, 0)
             for value in column.values {
@@ -610,8 +637,9 @@ priv fn arrow_array(column: Column, encoding: ArrowEncoding, mut padding: u64) -
 }
 
 /// Export columns in order, preserving nulls and row counts even for zero columns.
-/// LIST uses List and ARRAY uses FixedSizeList. Child fields retain SQL
-/// type metadata. Null ARRAY rows require space for masked child slots.
+/// LIST uses List, ARRAY uses FixedSizeList and STRUCT uses Struct. Child
+/// fields retain SQL type metadata. Null ARRAY and STRUCT rows require
+/// space for masked child slots.
 /// BLOB maps to Binary, preserving arbitrary bytes.
 /// FLOAT uses Float32. Each non-NaN cell must already fit exactly in f32.
 /// All decimal columns use Decimal128 with their declared precision and scale.
