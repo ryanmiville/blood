@@ -93,6 +93,7 @@ priv struct Aggregate {
     priv avg_via_sum: bool = false,
     priv arg: Option<u64> = .None,
     priv by: Option<u64> = .None,
+    priv by_type: Type = .Null,
     priv filter: Option<u64> = .None,
     priv distinct: bool = false,
     priv order: Vec<Sort> = [],
@@ -151,7 +152,8 @@ priv fn bind_argument_order(nodes: [Expr], expr: Expr, input: Batch, params: [Va
 
 priv fn order_independent(kind: Reduction, source: Type) -> bool {
     match kind {
-        .Count | .CountIf | .Min | .Max | .BoolAnd | .BoolOr | .Quantile => true,
+        .Min | .Max => source != .NoCaseText,
+        .Count | .CountIf | .BoolAnd | .BoolOr | .Quantile => true,
         .Sum => !(source is .Float | .Real | .UHugeInt),
         .Avg => source is .Temporal,
         .First | .Last | .AnyValue | .ArgMin | .ArgMax | .StringAgg | .List |
@@ -231,6 +233,7 @@ priv fn plan_aggregate(nodes: [Expr], id: u64, input: Batch, params: [Value]) ->
         }
         if kind is .Pair | .ArgMin | .ArgMax {
             agg.by = .Some(second)
+            agg.by_type = move other
         } else {
             if references_column(nodes, second) { fail .Bind("Expected a constant second argument for '${expr.name}'") }
             let constant = eval(nodes, second, input, 0, params)?
@@ -258,13 +261,13 @@ priv fn aggregate_accepts(
     truth(eval(nodes, id, input, row, params)?)?
 }
 
-// MIN/MAX take the later representation on ties. ARG_MIN/ARG_MAX keep
-// the first associated value for an equal ordering key.
-priv fn replaces_extremum(kind: Reduction, value: Value, best: Value) -> bool fails { Error } {
-    match compare(value, best)? {
+// Collated MIN/MAX preserve the first spelling among equal keys, like
+// ARG_MIN/ARG_MAX. Numeric MIN/MAX take the later representation on ties.
+priv fn replaces_extremum(kind: Reduction, value: Value, best: Value, ty: Type) -> bool fails { Error } {
+    match compare_as(value, best, ty)? {
         .Less => kind is .Min | .ArgMin,
         .Greater => kind is .Max | .ArgMax,
-        .Equal => kind is .Min | .Max,
+        .Equal => ty != .NoCaseText && kind is .Min | .Max,
     }
 }
 
@@ -290,8 +293,8 @@ priv fn accumulate(
     if value is .Null && !(agg.kind is .First | .Last | .List) { return }
     if agg.by.is_some() && by is .Null { return }
     if agg.distinct {
-        let encoded = key(value)
-        if agg.by.is_some() { encoded.push(key(by)) }
+        let encoded = key(value, agg.source)
+        if agg.by.is_some() { encoded.push(key(by, agg.by_type)) }
         if !state.seen.insert(move encoded) { return }
     }
     state.count += 1
@@ -315,8 +318,8 @@ priv fn accumulate(
         },
         .Min | .Max | .ArgMin | .ArgMax => {
             let replace = if state.count == 1 { true }
-                else if agg.by.is_some() { replaces_extremum(agg.kind, by, state.best)? }
-                else { replaces_extremum(agg.kind, value, state.value)? }
+                else if agg.by.is_some() { replaces_extremum(agg.kind, by, state.best, agg.by_type)? }
+                else { replaces_extremum(agg.kind, value, state.value, agg.source)? }
             if replace {
                 state.value = move value
                 state.best = move by
@@ -363,7 +366,7 @@ priv fn accumulate(
                 } else if t.raw() < 0 { state.negative_infinity = true }
                 else { state.positive_infinity = true }
             },
-            .Text | .Blob | .List | .Struct | .Null => fail .Invalid("Unexpected aggregate argument type"),
+            .Text | .NoCaseText | .Blob | .List | .Struct | .Null => fail .Invalid("Unexpected aggregate argument type"),
         },
         .Quantile => {
             if agg.ty is .Decimal(scale) { state.decimals.push(cast_decimal(value, scale)?) }
@@ -698,8 +701,9 @@ priv fn hash_groups(
         let encoded = ""
         for id in keys {
             let value = eval(nodes, id, input, row, params)?
-            if value is .Text(s) { append_text_key(mut encoded, s) }
-            else { encoded.push(key(value)) }
+            let ty: view Type = grouped.columns[values.len()].ty
+            if ty == .Text && value is .Text(s) { append_text_key(mut encoded, s) }
+            else { encoded.push(key(value, ty)) }
             values.push(move value)
         }
         if index.lookup(encoded) is .Some(group) {

@@ -18,7 +18,8 @@ priv struct GroupFold {
 priv fn GroupFold.matches(fold: GroupFold, input: Batch, row: u64) -> bool fails { Error } {
     if fold.current.is_empty() { return false }
     for i in 0..fold.keys.len() {
-        if compare(fold.current[i], input.columns[fold.keys[i]].values[row])? != .Equal { return false }
+        let col: view Column = input.columns[fold.keys[i]]
+        if compare_as(fold.current[i], col.values[row], col.ty)? != .Equal { return false }
     }
     true
 }
@@ -44,7 +45,7 @@ priv fn GroupFold.complete(mut fold: GroupFold, plan: GroupPlan, emit: (Batch, [
         left = left.checked_sub(payload_bytes(key)) ?? fail .Limit("GROUP BY values exceed the materialization limit")
     }
     for i in 0..fold.states.len() {
-        if plan.aggregates[i].ty is .Text | .Blob {
+        if plan.aggregates[i].ty is .Text | .NoCaseText | .Blob {
             left = left.checked_sub(payload_bytes(fold.states[i].value)) ?? fail .Limit("GROUP BY values exceed the materialization limit")
         }
     }
@@ -102,7 +103,7 @@ priv fn fold_group_rows(
             let value: view Value = input.columns[slot].values[row]
             if !aggregate_accepts(agg.filter, nodes, input, row, params)? || value is .Null { continue }
             // COUNT only needs the last accepted value in this group.
-            if compare(fold.states[i].value, value)? == .Equal { continue }
+            if compare_as(fold.states[i].value, value, agg.source)? == .Equal { continue }
             fold.states[i].value = value.to_owned()
             fold.states[i].count += 1
         }

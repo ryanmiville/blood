@@ -72,6 +72,12 @@ priv const TEMPORAL_EXTENSION: arrow.MetadataEntry = arrow.MetadataEntry {
     key: "ARROW:extension:name", value: "bduck.temporal",
 }
 
+// Native tables reserve LargeUtf8 for NOCASE. Earlier native readers
+// reject that carrier even when they ignore unfamiliar field metadata.
+priv const NOCASE_EXTENSION: arrow.MetadataEntry = arrow.MetadataEntry {
+    key: "ARROW:extension:name", value: "bduck.nocase",
+}
+
 @derive(Copy, Eq)
 priv enum ArrowEncoding { Interchange, Native }
 
@@ -80,6 +86,12 @@ priv fn temporal_encoding(field: arrow.Field) -> ArrowEncoding {
 }
 
 priv fn arrow_field_type(field: arrow.Field) -> (Type, Option<u8>) fails { Error } {
+    if field.metadata.contains(NOCASE_EXTENSION) {
+        if !(field.data_type is .LargeUtf8) || field.metadata.len() != 1 {
+            fail .Invalid("Invalid Arrow bduck.nocase storage for ${field.name}")
+        }
+        return (.NoCaseText, .None)
+    }
     let fixed: Option<Type> = if field.metadata.contains(HUGEINT_EXTENSION) { .Some(.HugeInt) }
         else if field.metadata.contains(UHUGEINT_EXTENSION) { .Some(.UHugeInt) }
         else if field.metadata.contains(INTERVAL_EXTENSION) { .Some(.Interval) } else { .None }
@@ -418,6 +430,7 @@ priv fn append_arrow(mut out: Batch, batch: arrow.RecordBatch, mut remaining: u6
 /// in 1, 2, 4 or 8 bytes and decimal(p,s) as extension metadata.
 /// A bduck.interval extension carries signed little-endian months, days
 /// and microseconds in FixedSizeBinary(16).
+/// Native bduck.nocase fields use LargeUtf8 and preserve VARCHAR COLLATE NOCASE.
 /// Binary and LargeBinary become BLOB without UTF-8 conversion. Value slots
 /// and expanded text and binary payloads together must fit within 512 MiB.
 pub fn Batch.from_arrow(batch: arrow.RecordBatch) -> Batch fails { Error } {
@@ -622,6 +635,14 @@ priv fn arrow_array(column: Column, encoding: ArrowEncoding, mut padding: u64) -
             }
             builder.finish()
         },
+        .NoCaseText => {
+            if encoding != .Native { fail .Unsupported("Arrow export cannot preserve COLLATE NOCASE") }
+            let builder = arrow.LargeStringBuilder.with_capacity(n, 0)
+            for value in column.values {
+                if value is .Text(s) { builder.append(s) } else { builder.append_null() }
+            }
+            builder.finish()
+        },
         .Text => {
             let builder = arrow.StringBuilder.with_capacity(n, 0)
             for value in column.values {
@@ -649,7 +670,7 @@ priv fn arrow_array(column: Column, encoding: ArrowEncoding, mut padding: u64) -
 /// INTERVAL uses `bduck.interval` on FixedSizeBinary(16) without parameters.
 /// Its three signed little-endian fields are months (i32), days (i32)
 /// and microseconds (i64).
-/// Standard Arrow export rejects SQL 24:00:00 and infinite dates or timestamps.
+/// Standard Arrow export rejects COLLATE NOCASE, SQL 24:00:00 and infinite dates or timestamps.
 pub fn Batch.to_arrow(batch: Batch) -> arrow.RecordBatch fails { Error } {
     arrow_record(batch, .Interchange)?
 }
@@ -660,6 +681,7 @@ priv fn arrow_column(column: Column, encoding: ArrowEncoding, mut padding: u64) 
     if column.ty == .HugeInt { field.metadata.push(HUGEINT_EXTENSION.clone()) }
     if column.ty == .UHugeInt { field.metadata.push(UHUGEINT_EXTENSION.clone()) }
     if column.ty == .Interval { field.metadata.push(INTERVAL_EXTENSION.clone()) }
+    if column.ty == .NoCaseText { field.metadata.push(NOCASE_EXTENSION.clone()) }
     if column.ty is .Decimal && field.data_type is .FixedSizeBinary {
         field.metadata.push(DECIMAL_EXTENSION.clone())
         field.metadata.push(arrow.MetadataEntry {

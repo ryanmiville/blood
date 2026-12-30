@@ -65,22 +65,24 @@ priv fn replacement_change(mut p: Parser, table: Batch, key: Constraint, slots: 
     .Some(Change { assignments: move assignments, filter: .None, with_id: false })
 }
 
-@derive(Copy)
-priv enum Candidate { Insert, Match(u64), Duplicate }
+priv enum Candidate { Insert, Match(Vec<u32>), Duplicate }
 
 // Resolve against the statement snapshot. Duplicates within the source
 // participate only once, even if the first candidate matches a stored row.
 priv fn classify_candidates(table: Batch, start: u64, constraints: [Constraint], keys: [u64]) -> Vec<Candidate> fails { Error } {
     let candidates = Vec.filled<Candidate>(table.rows - start, .Insert)
     for key in keys {
-        visit_duplicate_keys(table, constraints[key].slots) { group =>
-            let first = group[0].to_u64()
+        visit_duplicate_keys(table, constraints[key].slots, .Sql) { group =>
+            // One collated key may match several stored spellings. Keep
+            // all of them for DO UPDATE, in the table's original order.
+            let stored: u64 = 0
+            while stored < group.len() && group[stored].to_u64() < start { stored += 1 }
             let seen = false
-            for index in group {
+            for index in group[stored..group.len()] {
                 let row = index.to_u64()
-                if row < start || candidates[row - start] is .Duplicate { continue }
+                if candidates[row - start] is .Duplicate { continue }
                 if seen { candidates[row - start] = .Duplicate }
-                else if first < start { candidates[row - start] = .Match(first) }
+                else if stored > 0 { candidates[row - start] = .Match(group[0..stored].to_vec()) }
                 seen = true
             }
         }?
@@ -120,9 +122,12 @@ priv fn resolve_conflicts(nodes: [Expr], move action: Conflict, constraints: [Co
     for i in 0..candidates.len() {
         match candidates[i] {
             .Insert => inserts.push(start + i),
-            .Match(row) => {
-                targets.push(row)
-                sources.push(start + i)
+            .Match(rows) => {
+                if action.update.is_none() { continue }
+                for row in rows {
+                    targets.push(row.to_u64())
+                    sources.push(start + i)
+                }
             },
             .Duplicate => (),
         }
@@ -132,7 +137,11 @@ priv fn resolve_conflicts(nodes: [Expr], move action: Conflict, constraints: [Co
     if move action.update is .Some(change) {
         let original = take_rows(table, targets)
         if change.with_id { append_rowid(mut original, ids, targets)? }
-        let excluded = take_rows(table, sources)
+        // The same excluded payload can be repeated for multiple matches.
+        let excluded = empty_like(table)
+        let bytes: u64 = 0
+        let limit = check_batch_size(sources.len(), table.columns.len())?
+        for row in sources { append_side(mut excluded, 0, table, .Some(row), mut bytes, limit)? }
         let slot: u64 = 0
         for column in move excluded.columns {
             let supplied = action.by_name.is_empty() || action.by_name[slot].is_some()

@@ -14,7 +14,10 @@ priv fn beats_root(plan: SortPlan, input: Batch, row: u64, ordinal: u64, root: R
     for i in 0..plan.order.len() {
         let slot = plan.columns[i] ?? fail .Bind("Expected a column sort key")
         let values: [Value] = input.columns[slot].values
-        let c = compare_order(plan.order[i..i + 1], values[row..row + 1], root.keys[i..i + 1])?
+        let c = if input.columns[slot].ty == .NoCaseText {
+            let key = sort_value(values[row].clone(), input.columns[slot].ty)
+            compare_order(plan.order[i..i + 1], [move key], root.keys[i..i + 1])?
+        } else { compare_order(plan.order[i..i + 1], values[row..row + 1], root.keys[i..i + 1])? }
         if c != .Equal { return c == .Less }
     }
     ordinal < root.row
@@ -32,7 +35,9 @@ priv fn top_row_bytes(plan: SortPlan, input: Batch, row: u64) -> u64 fails { Err
     }
     for column in plan.columns {
         if column is .Some(slot) {
-            let size = payload_bytes(input.columns[slot].values[row])
+            let size = if input.columns[slot].ty == .NoCaseText {
+                payload_bytes(sort_value(input.columns[slot].values[row].clone(), input.columns[slot].ty))
+            } else { payload_bytes(input.columns[slot].values[row]) }
             left = left.checked_sub(size) ?? fail .Limit("ORDER BY values exceed the materialization limit")
         }
     }

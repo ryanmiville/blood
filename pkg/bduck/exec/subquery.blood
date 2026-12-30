@@ -64,11 +64,11 @@ priv fn matches_member(members: Membership, op: str, value: Value, ty: Type) -> 
     let state = ComparisonSet { kind: members.kind }
     if value is .Null { return .Null }
     let column: view Column = members.table.columns[0]
-    if equality_index(members.kind, op) && same_key_type(value, column.ty) {
-        if members.keys.contains(key(value)) { return .Bool(members.kind != .All) }
+    let target = comparison_type(ty, column.ty)
+    if equality_index(members.kind, op) && target == column.ty && same_key_type(value, column.ty) {
+        if members.keys.contains(key(value, target)) { return .Bool(members.kind != .All) }
         state.unknown = members.has_null
     } else {
-        let target = comparison_type(ty, column.ty)
         for candidate in column.values {
             if decisive(mut state, op, value, candidate, target)? { return .Bool(members.kind != .All) }
         }
@@ -105,12 +105,13 @@ priv fn matches_member_row(members: Membership, nodes: [Expr], expr: Expr, input
         let (value, source) = comparison_input(nodes, expr.args[i], input, row, params, ty)?
         // A row constructor evaluates every field before matching, even
         // when the subquery is empty or an earlier field already differs.
-        if value is .Text && ty != .Null && ty != .Text {
+        if value is .Text && ty != .Null && !text_type(ty) {
             value = cast_result(value, ty, column.precision, source)?
         }
-        if value is .Null || !same_key_type(value, ty) { indexed = false }
-        if indexed { encoded.push(key(value)) }
-        left.push((move value, comparison_type(source, ty)))
+        let target = comparison_type(source, ty)
+        if value is .Null || target != ty || !same_key_type(value, ty) { indexed = false }
+        if indexed { encoded.push(key(value, target)) }
+        left.push((move value, move target))
     }
     if indexed {
         if members.keys.contains(encoded) { return .Bool(members.kind != .All) }
@@ -148,6 +149,10 @@ priv fn scalar_result(mut p: Parser, column: Column) -> Expr fails { Error } {
         .Float => "float"
         .Real => "double"
         .Text => "varchar"
+        .NoCaseText => {
+            let arg = append_expr(mut p, move literal)?
+            return Expr { kind: .Cast, name: "varchar", qualifier: "scalar nocase", args: [arg], height: 2 }
+        }
         .Blob => "blob"
         .Temporal(unit) => temporal_name(unit)
         .Interval => "interval"

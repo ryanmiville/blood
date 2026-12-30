@@ -32,9 +32,18 @@ priv fn parse_copy_format(mut p: Parser, path: str, mut table: str) -> FileForma
     format
 }
 
-priv fn encode_csv(batch: Batch) -> Vec<u8> {
+priv fn check_csv_type(ty: Type) fails { Error } {
+    if ty is .NoCaseText { fail .Unsupported("CSV export cannot preserve COLLATE NOCASE") }
+    if ty is .List(list) { check_csv_type(list.element())? }
+    if ty is .Struct(record) {
+        for field in record.fields() { check_csv_type(field.ty)? }
+    }
+}
+
+priv fn encode_csv(batch: Batch) -> Vec<u8> fails { Error } {
     let out = std.bytes.Bytes.new()
     for i in 0..batch.columns.len() {
+        check_csv_type(batch.columns[i].ty)?
         if i != 0 { out.push_byte(',') }
         csv.write_field(mut out, batch.columns[i].name, csv.Options {})
     }
@@ -134,6 +143,7 @@ priv fn encode_parquet(batch: Batch) -> Vec<u8> fails { Error } {
             .Temporal(unit) => parquet_temporal_storage(col, unit)?,
             .Blob => (.Binary, .Binary(col.values.map { v => if v is .Blob(data) { data.clone() } else { [] } })),
             .Interval => fail .Unsupported("Cannot export INTERVAL to Parquet. Use Arrow to retain signed fields and microseconds."),
+            .NoCaseText => fail .Unsupported("Parquet export cannot preserve COLLATE NOCASE"),
             .List | .Struct => fail .Unsupported("Cannot export nested columns to Parquet. Use Arrow to retain nested values."),
             .Text | .Null => (.String, .String(col.values.map { v => if v is .Text(s) { s.clone() } else { "" } })),
         }
@@ -194,7 +204,7 @@ priv fn copy_to(db: Database, mut p: Parser, params: [Value]) -> Batch needs { s
     let batch = run_query(db, mut p, id, params)?
     if format != .Duckdb { let _ = check_table(batch)? }
     let bytes = match format {
-        .Csv => encode_csv(batch),
+        .Csv => encode_csv(batch)?,
         .Parquet => encode_parquet(batch)?,
         .Arrow => encode_arrow(batch)?.into_vec(),
         .Duckdb => encode_duckdb(batch, table)?,

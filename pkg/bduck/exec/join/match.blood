@@ -65,7 +65,7 @@ priv fn split_condition(nodes: [Expr], id: u64, schema: Batch, width: u64, mut c
         if !direct {
             let a = schema.columns[part.left].ty
             let b = schema.columns[width + part.right].ty
-            if a != b && (a is .Text || b is .Text || part.ty is .Decimal) { continue }
+            if a != b && (text_type(a) || text_type(b) || part.ty is .Decimal) { continue }
             // A signed comparison can narrow UHUGEINT, even to SMALLINT.
             if (a == .UHugeInt || b == .UHugeInt) && (signed_integer(part.ty) || part.ty == .HugeInt) { continue }
         }
@@ -105,6 +105,7 @@ priv enum JoinValue { Integer(i64), Unsigned(u64), Huge(uint.I128), UHuge(uint.U
 // outside the column's range is a miss and needs no narrowing conversion.
 priv fn same_key_type(value: Value, ty: Type) -> bool {
     if value is .Int { return integer_cell(ty) }
+    if value is .Text { return text_type(ty) }
     type_of(value) == ty
 }
 
@@ -129,9 +130,9 @@ priv fn join_key(keys: [JoinKey], input: Batch, side: Join.Side, row: u64) -> Op
             return .Some(integer_join_key(cast(value, part.ty)?)?)
         }
         if same_key_type(value, part.ty) || value is .Null {
-            encoded.push(key(value))
+            encoded.push(key(value, part.ty))
         } else {
-            encoded.push(key(cast(value, part.ty)?))
+            encoded.push(key(cast(value, part.ty)?, part.ty))
         }
     }
     .Some(.Encoded(move encoded))

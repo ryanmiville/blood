@@ -23,8 +23,10 @@ priv struct WindowRow {
 
 /// Stable sorting retains input order within ties. Source indexes scatter results back.
 priv fn window_rows(spec: Window, nodes: [Expr], input: Batch, params: [Value]) -> Vec<WindowRow> fails { Error } {
-    for id in spec.partition { let _ = infer(nodes, id, input, params)? }
-    for sort in spec.order { let _ = infer(nodes, sort.id, input, params)? }
+    let partitions: Vec<Type> = []
+    let ordering: Vec<Type> = []
+    for id in spec.partition { partitions.push(infer(nodes, id, input, params)?) }
+    for sort in spec.order { ordering.push(infer(nodes, sort.id, input, params)?) }
     for offset in frame_offsets(spec) {
         let ty = infer(nodes, offset, input, params)?
         if spec.frame is .Some(frame) && frame.unit == .Range {
@@ -45,9 +47,13 @@ priv fn window_rows(spec: Window, nodes: [Expr], input: Batch, params: [Value]) 
     let rows: Vec<WindowRow> = Vec.with_capacity(input.rows)
     for source in 0..input.rows {
         let partition = ""
-        for id in spec.partition { partition.push(key(eval(nodes, id, input, source, params)?)) }
+        for i in 0..spec.partition.len() {
+            partition.push(key(eval(nodes, spec.partition[i], input, source, params)?, partitions[i]))
+        }
         let keys: Vec<Value> = Vec.with_capacity(spec.order.len())
-        for sort in spec.order { keys.push(eval(nodes, sort.id, input, source, params)?) }
+        for i in 0..spec.order.len() {
+            keys.push(sort_value(eval(nodes, spec.order[i].id, input, source, params)?, ordering[i]))
+        }
         rows.push(WindowRow { source, partition: move partition, keys: move keys })
     }
     if !spec.partition.is_empty() || !spec.order.is_empty() {
@@ -397,7 +403,7 @@ priv fn moving_extremum(
         let row = rows[i].source
         let value = eval(nodes, arg, input, row, params)?
         if !aggregate_accepts(agg.filter, nodes, input, row, params)? || value is .Null { continue }
-        while candidates.back() is .Some(last) && replaces_extremum(agg.kind, value, last.value)? {
+        while candidates.back() is .Some(last) && replaces_extremum(agg.kind, value, last.value, agg.source)? {
             let _ = candidates.pop_back()
         }
         candidates.push_back(FrameCandidate { position: i, value: move value })

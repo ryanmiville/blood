@@ -1,0 +1,145 @@
+namespace bduck
+
+test "NOCASE compares Unicode lowercase keys and preserves original VARCHAR cells" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query_params("""
+            SELECT 'Æ' COLLATE NOCASE, typeof('Æ' COLLATE NOCASE), 'Æ' COLLATE NOCASE = ?,
+                   'İ' COLLATE nocase = 'i', 'Σ' COLLATE nocase <> 'ς', 'ß' COLLATE nocase <> 'SS',
+                   'É' COLLATE NOCASE <> 'e', 'О' COLLATE NOCASE = 'о', 'A' <> 'a',
+                   CAST(NULL AS VARCHAR) COLLATE NOCASE IS NOT DISTINCT FROM NULL
+            """, [.Text("æ")])?
+        assert b.columns[0].ty == .NoCaseText
+        assert b.columns[0].values[0] is .Text("Æ")
+        assert b.columns[1].values[0] is .Text("VARCHAR")
+        for i in 2..b.columns.len() { assert b.columns[i].values[0] is .Bool(true) }
+        assert (try db.query("SELECT 'x' COLLATE noaccent")).is_err()
+        assert (try db.query("SELECT 'x' COLLATE nocase.noaccent")) is .Err(.Unsupported)
+        assert (try db.query("CREATE TABLE bad(i INT COLLATE NOCASE)")) is .Err(.Bind)
+        assert (try db.query("SELECT 1 COLLATE NOCASE WHERE false")) is .Err(.Bind)
+    }
+}
+
+test "NOCASE propagates through projections and compares both operands of predicates" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            CREATE TABLE t(k VARCHAR COLLATE NOCASE);
+            INSERT INTO t VALUES ('Ab'),(NULL);
+            SELECT k='aB', 'aB'=k, k IN ('ab','Z'), k BETWEEN 'ab' AND 'AB',
+                   k LIKE 'a%', k LIKE 'a%' ESCAPE '!', k IS NOT DISTINCT FROM 'aB',
+                   (k||'c')='ABC', upper(k)='ab', coalesce(k,'x')='aB', k::VARCHAR='aB',
+                   contains(k,'B'), starts_with(k,'a'), strpos(k,'B')=2, nullif(k,'ab') IS NULL,
+                   list_contains(['ab'],k), list_contains([k],'ab'), [k]=['ab'],
+                   CASE k WHEN 'ab' THEN true ELSE false END
+            FROM t WHERE k IS NOT NULL
+            """)?
+        assert b.rows == 1
+        for col in b.columns { assert col.values[0] is .Bool(true) }
+    }
+}
+
+test "NOCASE partitions, ranks and spills order keys without changing text" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        db.options = Options { sort_rows: 1, scratch: "/" }
+        let b = db.query("""
+            CREATE TABLE cities(name VARCHAR, city VARCHAR COLLATE NOCASE);
+            INSERT INTO cities VALUES ('DuckDB','Amsterdam'),('MonetDB','amsterdam'),('VectorWise','Amstërdam');
+            SELECT name, city, row_number() OVER (PARTITION BY city),
+                   row_number() OVER (PARTITION BY city COLLATE NOCASE), rank() OVER (ORDER BY city)
+            FROM cities ORDER BY city, name
+            """)?
+        assert b.rows == 3
+        assert b.columns[1].values[0] is .Text("Amsterdam")
+        assert b.columns[1].values[1] is .Text("amsterdam")
+        assert b.columns[1].values[2] is .Text("Amstërdam")
+        for i in 2..4 {
+            assert b.columns[i].values[0] is .Int(1)
+            assert b.columns[i].values[1] is .Int(2)
+            assert b.columns[i].values[2] is .Int(1)
+        }
+        assert b.columns[4].values[1] is .Int(1) && b.columns[4].values[2] is .Int(3)
+        assert std.sys.Fs.list("/")?.is_empty()
+    }
+}
+
+test "NOCASE preserves first spellings in groups, distinct and extrema" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            CREATE TABLE t(k VARCHAR COLLATE NOCASE,i INT);
+            INSERT INTO t VALUES ('b',1),('A',2),('B',3),('a',4);
+            SELECT k,count(*) FROM t GROUP BY k ORDER BY k
+            """)?
+        assert b.rows == 2
+        assert b.columns[0].values[0] is .Text("A") && b.columns[0].values[1] is .Text("b")
+        for n in b.columns[1].values { assert n is .Int(2) }
+        let d = db.query("SELECT DISTINCT k FROM t ORDER BY k")?
+        assert d.rows == 2 && d.columns[0].values[0] is .Text("A")
+        let top = db.query("SELECT DISTINCT ON(k) k FROM t ORDER BY k,i DESC LIMIT 1")?
+        assert top.rows == 1 && top.columns[0].values[0] is .Text("a")
+        let a = db.query("SELECT count(distinct k),min(k),max(k),arg_max(i,k),arg_min(i,k) FROM t")?
+        assert a.columns[0].values[0] is .Int(2)
+        assert a.columns[1].values[0] is .Text("A") && a.columns[2].values[0] is .Text("b")
+        assert a.columns[3].values[0] is .Int(1) && a.columns[4].values[0] is .Int(2)
+    }
+}
+
+test "NOCASE joins, membership and correlations accept plain text on either side" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            CREATE TABLE t(k VARCHAR COLLATE NOCASE);
+            INSERT INTO t VALUES ('A'),('b');
+            CREATE TABLE src(k VARCHAR);
+            INSERT INTO src VALUES ('a'),('B');
+            SELECT t.k IN (SELECT k FROM src), s.k IN (SELECT k FROM t),
+                   (SELECT k FROM t WHERE k='a')='a', EXISTS(SELECT 1 FROM src WHERE src.k=t.k),
+                   (t.k,1) IN (SELECT k,1 FROM src)
+            FROM t JOIN src s ON t.k=s.k
+            """)?
+        assert b.rows == 2
+        for col in b.columns {
+            for v in col.values { assert v is .Bool(true) }
+        }
+        let count = db.query("""
+            INSERT INTO src VALUES ('A');
+            SELECT (SELECT count(*) FROM src WHERE src.k=t.k) FROM t ORDER BY k
+            """)?
+        assert count.columns[0].values[0] is .Int(2) && count.columns[0].values[1] is .Int(1)
+    }
+}
+
+test "NOCASE CHECK uses SQL comparison while ordinary unique indexes retain both spellings" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            CREATE TABLE t(k VARCHAR COLLATE NOCASE PRIMARY KEY CHECK(k='a'), i INT);
+            INSERT INTO t VALUES ('A',1),('a',2);
+            SELECT * FROM t ORDER BY i
+            """)?
+        assert b.rows == 2
+        assert (try db.query("INSERT INTO t VALUES ('A',3)")) is .Err(.UniqueViolation)
+        assert (try db.query("INSERT INTO t VALUES ('B',3)")) is .Err(.CheckViolation)
+        let updated = db.query("INSERT INTO t VALUES ('a',3) ON CONFLICT(k) DO UPDATE SET i=excluded.i RETURNING *")?
+        assert updated.rows == 2 && updated.changed == 2
+        for value in updated.columns[1].values { assert value is .Int(3) }
+    }
+}
+
+test "NOCASE conflict clauses match existing and candidate rows by collation" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            CREATE TABLE t(k VARCHAR COLLATE NOCASE UNIQUE, i INT);
+            INSERT INTO t VALUES ('A',1),('a',2) ON CONFLICT DO NOTHING;
+            INSERT OR IGNORE INTO t VALUES ('a',3);
+            SELECT * FROM t
+            """)?
+        assert b.rows == 1 && b.columns[0].values[0] is .Text("A") && b.columns[1].values[0] is .Int(1)
+        let updated = db.query("INSERT OR REPLACE INTO t VALUES ('a',4); SELECT * FROM t")?
+        assert updated.rows == 1 && updated.columns[0].values[0] is .Text("A")
+        assert updated.columns[1].values[0] is .Int(4)
+    }
+}

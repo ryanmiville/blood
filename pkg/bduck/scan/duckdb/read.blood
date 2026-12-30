@@ -23,6 +23,7 @@ priv struct StoredColumn {
     priv name: str,
     priv kind: u64,
     priv sql_type: str,
+    priv nocase: bool = false,
     priv precision: Option<u8> = .None,
     priv scale: u8 = 0,
     priv flags: ColumnFlags = ColumnFlags {},
@@ -247,6 +248,19 @@ priv fn duckdb_decimal_kind(width: u64) -> u64 {
 
 pub fn Metadata.column_type(mut r: Metadata, move name: str) -> StoredColumn fails { Error } {
     let kind = r.property(100)?
+    // DuckDB v2.0.1 StringTypeInfo stores the collation in field 200.
+    // Keep the SQL name VARCHAR while retaining its comparison semantics.
+    if kind == 25 && r.optional(101)? {
+        r.present()?
+        if r.property(100)? != 3 { fail .Unsupported("Unknown DuckDB VARCHAR type information") }
+        r.field(200)?
+        let collation = r.text()?
+        if !std.text.eq_ignore_ascii_case(collation, "nocase") {
+            fail .Unsupported("Unsupported DuckDB collation '$collation'")
+        }
+        r.end()?
+        return StoredColumn { name: move name, kind, sql_type: "VARCHAR", nocase: true }
+    }
     if kind != 21 { return StoredColumn { name: move name, kind, sql_type: stored_type_name(kind)? } }
     r.field(101)?
     r.present()?
@@ -1118,7 +1132,7 @@ priv fn scan_checkpoint_with_limit(
             18 => .Temporal(.TimestampMs),
             19 => .Temporal(.Timestamp),
             20 => .Temporal(.TimestampNs),
-            25 => .Text,
+            25 => if column.nocase { .NoCaseText } else { .Text },
             26 => .Blob,
             27 => .Interval,
             35 => .Temporal(.TimeNs),
@@ -1187,6 +1201,7 @@ priv fn finish_duckdb_values(column: StoredColumn, ty: Type, mut values: Vec<Val
 /// data, FLOAT and DOUBLE including ALP and ALPRD, DECIMAL through precision
 /// 38, uncompressed INTERVAL, dates, times and timestamps without time zones,
 /// and plain (including overflow), dictionary, FSST or ZSTD VARCHAR and BLOB.
+/// Retains VARCHAR COLLATE NOCASE. Other collations are unsupported.
 /// File size, cumulative metadata and cumulative ZSTD input are each
 /// limited to 256 MiB, expanded data to 512 MiB.
 /// Applies storage 69 deletion vectors in contiguous row groups. Does not

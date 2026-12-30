@@ -33,9 +33,16 @@ priv fn group_row_bytes(input: Batch, row: u64) -> u64 fails { Error } {
     bytes
 }
 
-priv fn compare_group_rows(order: [u64], a: Batch, i: u64, b: Batch, j: u64) -> Ordering fails { Error } {
+// Physical unique indexes compare the original spelling. SQL grouping
+// and ON CONFLICT compare keys under the declared collation.
+@derive(Copy, Eq)
+priv enum KeyOrder { Physical, Sql }
+
+priv fn compare_group_rows(order: [u64], a: Batch, i: u64, b: Batch, j: u64, mode: KeyOrder = .Sql) -> Ordering fails { Error } {
     for slot in order {
-        let result = compare(a.columns[slot].values[i], b.columns[slot].values[j])?
+        let result = if mode == .Sql && a.columns[slot].ty == .NoCaseText {
+            compare_as(a.columns[slot].values[i], b.columns[slot].values[j], .NoCaseText)?
+        } else { compare(a.columns[slot].values[i], b.columns[slot].values[j])? }
         if result != .Equal { return result }
     }
     .Equal
@@ -70,8 +77,9 @@ priv fn write_group_page(fd: std.os.Fd, at: u64, page: Batch) -> u64
 // A group only needs to be contiguous. Order groups by a scalar prefix,
 // falling back to the full SQL order on ties (including hash collisions).
 // The final ranking uses the original ordinal, never the prefix.
-priv fn group_prefix(value: Value) -> u32 {
-    let tag = if value is .Text(s) { std.Hash.hash(s) }
+priv fn group_prefix(value: Value, ty: Type = .Null) -> u32 {
+    let tag = if value is .Text(s) && ty == .NoCaseText { std.Hash.hash(std.text.lower(s)) }
+        else if value is .Text(s) { std.Hash.hash(s) }
         else if value is .Int(i) { i.to_u64() }
         else if value is .UInt(i) { i }
         else { 0u64 }
@@ -79,15 +87,15 @@ priv fn group_prefix(value: Value) -> u32 {
 }
 
 // Every run is bounded by GROUP_RUN_BYTES, so a local row index fits u32.
-priv fn sort_group_run(order: [u64], prefix: Option<u64>, input: Batch) -> Vec<u32> fails { Error } {
+priv fn sort_group_run(order: [u64], prefix: Option<u64>, input: Batch, mode: KeyOrder = .Sql) -> Vec<u32> fails { Error } {
     let ids: Vec<u32> = Vec.with_capacity(input.rows)
     for i in 0..input.rows { ids.push(i.to_u32()) }
     let .Some(slot) = prefix else {
-        ids.sort_by({ a, b => compare_group_rows(order, input, a.to_u64(), input, b.to_u64())? })?
+        ids.sort_by({ a, b => compare_group_rows(order, input, a.to_u64(), input, b.to_u64(), mode)? })?
         return ids
     }
     let tags: Vec<u32> = Vec.with_capacity(input.rows)
-    for value in input.columns[slot].values { tags.push(group_prefix(value)) }
+    for value in input.columns[slot].values { tags.push(group_prefix(value, input.columns[slot].ty)) }
     ids.sort_by_key { row => tags[row.to_u64()] }
     let start: u64 = 0
     while start < ids.len() {
@@ -210,7 +218,10 @@ priv struct GroupCursor {
 }
 
 priv fn GroupCursor.update_tag(mut cursor: GroupCursor, prefix: Option<u64>) {
-    if prefix is .Some(slot) { cursor.tag = group_prefix(cursor.page.columns[slot].values[cursor.row]) }
+    if prefix is .Some(slot) {
+        let col: view Column = cursor.page.columns[slot]
+        cursor.tag = group_prefix(col.values[cursor.row], col.ty)
+    }
 }
 
 priv fn read_group_extent(fd: std.os.Fd, at: u64, end: u64) -> GroupCursor

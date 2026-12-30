@@ -129,7 +129,7 @@ priv fn sql_type_name(ty: Type, precision: Option<u8>) -> str {
     match ty {
         .Null => "\"NULL\""
         .Bool => "BOOLEAN"
-        .Text => "VARCHAR"
+        .Text | .NoCaseText => "VARCHAR"
         .Blob => "BLOB"
         .List(list) => list_type_name(list)
         .Struct(record) => struct_type_name(record)
@@ -197,6 +197,8 @@ priv fn unsigned_common(u: Type, other: Type) -> Type requires unsigned_integer(
     .SmallInt
 }
 
+priv fn text_type(ty: Type) -> bool { ty is .Text | .NoCaseText }
+
 priv fn common_type(a: Type, b: Type) -> Type {
     if a is .List(x) && b is .List(y) {
         let length = if x.length() is .Some(n) && y.length() is .Some(m) { Option.Some(std.num.max(n, m)) }
@@ -210,6 +212,7 @@ priv fn common_type(a: Type, b: Type) -> Type {
     if a is .Struct { return a.clone() }
     if b is .Struct { return b.clone() }
     if a is .Blob || b is .Blob { return .Blob }
+    if a is .NoCaseText || b is .NoCaseText { return .NoCaseText }
     if a is .Text || b is .Text { return .Text }
     if a == .Interval || b == .Interval { return .Interval }
     if a is .Temporal(x) && b is .Temporal(y) {
@@ -240,8 +243,8 @@ priv fn common_type(a: Type, b: Type) -> Type {
 // Comparisons coerce text to the other operand's type. Result columns
 // combining text with a numeric type promote both operands to text.
 priv fn comparison_type(a: Type, b: Type) -> Type {
-    if a is .Text && !(b is .Null) { return b.clone() }
-    if b is .Text && !(a is .Null) { return a.clone() }
+    if text_type(a) && !text_type(b) && !(b is .Null) { return b.clone() }
+    if text_type(b) && !text_type(a) && !(a is .Null) { return a.clone() }
     common_type(a, b)
 }
 
@@ -441,7 +444,7 @@ pub fn cast(v: Value, ty: Type) -> Value fails { Error } {
     if ty is .Null { fail .Invalid("cannot cast a non-NULL value to NULL") }
     if ty is .Bool { return .Bool(truth(v)?) }
     if ty is .Float { return .Real(cast_float(v)?.to_f64()) }
-    if ty is .Text { return .Text(v.format()) }
+    if text_type(ty) { return .Text(v.format()) }
     if ty is .List(list) { return cast_list(v, list, false)? }
     if ty is .Struct(record) { return cast_struct(v, record, false)? }
     if ty is .Blob {
@@ -514,7 +517,10 @@ priv fn compare_as(a: Value, b: Value, ty: Type) -> Ordering fails { Error } {
     if b is .Null { return .Less }
     if ty is .List(list) { return compare_lists(a, b, list)? }
     if ty is .Struct(record) { return compare_structs(a, b, record)? }
-    if ty == .Text && a is .Text(x) && b is .Text(y) { return x.cmp(y) }
+    if text_type(ty) && a is .Text(x) && b is .Text(y) {
+        if ty == .NoCaseText { return std.text.lower(x).cmp(std.text.lower(y)) }
+        return x.cmp(y)
+    }
     if ty == .Blob && a is .Blob(x) && b is .Blob(y) { return std.bytes.cmp(x, y) }
     if ty == .Int && a is .Int(x) && b is .Int(y) { return x.cmp(y) }
     if ty is .Decimal(scale) {
@@ -548,17 +554,19 @@ priv fn append_text_key(mut encoded: str, s: str) {
 
 // Each key is self-delimiting, including text with embedded separators.
 // Integral doubles share the integer encoding, including both signed zeros.
-priv fn key(v: Value) -> str {
+priv fn key(v: Value, ty: Type = .Null) -> str {
     match v {
         .Blob(bytes) => "b${std.enc.hex_str(bytes)}:"
         .Struct(record) => {
             let out = "o${record.values().len()}:"
-            for item in record.values() { out.push(key(item)) }
+            for i in 0..record.values().len() {
+                out.push(key(record.values()[i], record.ty().fields()[i].ty))
+            }
             move out
         }
         .List(list) => {
             let out = "l${list.values().len()}:"
-            for item in list.values() { out.push(key(item)) }
+            for item in list.values() { out.push(key(item, list.ty().element())) }
             move out
         }
         .Null => "n"
@@ -588,7 +596,8 @@ priv fn key(v: Value) -> str {
         }
         .Text(s) => {
             let encoded = ""
-            append_text_key(mut encoded, s)
+            if ty == .NoCaseText { append_text_key(mut encoded, std.text.lower(s)) }
+            else { append_text_key(mut encoded, s) }
             encoded
         }
     }

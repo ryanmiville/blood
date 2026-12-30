@@ -168,7 +168,13 @@ priv fn prepare_correlation(mut nodes: Vec<Expr>, mut q: Query, receiver: Subque
     }
     q.filter = if local.is_empty() { .None } else { .Some(conjunction(mut nodes, local)) }
     let sliced = !q.order.is_empty() || q.limit.is_some() || q.offset != 0
-    if receiver.relation || captures > 0 || sliced || (grouped && (residual || receiver.kind == .Exists)) {
+    // A plain inner key may be compared with a collated outer expression.
+    // Grouping the inner table before binding that expression can split
+    // one outer match across multiple aggregate or DISTINCT results.
+    let defer_text = (grouped || q.distinct) && for term in probe.conditions {
+        if input.columns[term.column].ty is .Text | .List | .Struct { break true }
+    } else { false }
+    if receiver.relation || captures > 0 || sliced || defer_text || (grouped && (residual || receiver.kind == .Exists)) {
         if has_unnest(nodes, q.items) { fail .Unsupported("UNNEST in a deferred correlated projection") }
         let filter: Option<u64> = if pending.is_empty() { .None } else { .Some(conjunction(mut nodes, pending)) }
         if sliced {
@@ -292,9 +298,11 @@ priv fn evaluate_probe(probe: Probe, nodes: [Expr], expr: Expr, input: Batch, ro
             // A mixed-type comparison may coerce either operand. Only probe
             // raw keys when the encodings agree.
             let column = probe.conditions[i].column
-            if !(value is .Null) && !same_key_type(value, probe.table.columns[column].ty) { indexed = false }
+            let ty: view Type = probe.table.columns[column].ty
+            if ty == .Text && value is .Text && infer(nodes, outer.args[i], input, params)? == .NoCaseText { indexed = false }
+            if !(value is .Null) && !same_key_type(value, ty) { indexed = false }
             if indexed && probe.integer_key == .Some(i) && !(value is .Null) { typed = .Some(integer_join_key(value)?) }
-            else { encoded.push(key(value)) }
+            else { encoded.push(key(value, ty)) }
         }
     }
     let next: Option<u64> = if indexed { probe.index.heads.lookup(typed ?? .Encoded(move encoded)) }
@@ -365,7 +373,7 @@ priv fn evaluate_probe(probe: Probe, nodes: [Expr], expr: Expr, input: Batch, ro
             else { probe.table.columns[0].values[candidate] }
         if probe.kind == .Scalar {
             if found is .Some(previous) {
-                if probe.projection is .Some(plan) && plan.distinct && key(previous) == key(right) { continue }
+                if probe.projection is .Some(plan) && plan.distinct && key(previous, bound.ty) == key(right, bound.ty) { continue }
                 fail .Invalid("Scalar subquery returned more than one row")
             }
             found = .Some(right.to_owned())

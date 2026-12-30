@@ -54,15 +54,28 @@ priv fn rank_row(plan: SortPlan, input: Batch, row: u64) -> RankedRow fails { Er
     rank_row_with_budget(plan, input, row, mut remaining)?
 }
 
+// Keys can be retained, merged or spilled independently of the projected
+// row. Normalize only these copies so the selected text keeps its spelling.
+priv fn sort_value(move value: Value, ty: Type) -> Value {
+    if ty == .NoCaseText && value is .Text(s) { return .Text(std.text.lower(s)) }
+    move value
+}
+
 priv fn rank_row_with_budget(plan: SortPlan, input: Batch, row: u64, mut remaining: u64) -> RankedRow fails { Error } {
     let keys = Vec.with_capacity<Value>(plan.order.len())
     for i in 0..plan.order.len() {
-        if plan.columns[i] is .Some(slot) {
+        if plan.columns[i] is .Some(slot) && input.columns[slot].ty != .NoCaseText {
             let size = payload_bytes(input.columns[slot].values[row])
             remaining = remaining.checked_sub(size) ?? fail .Limit("ORDER BY values exceed the materialization limit")
             keys.push(input.columns[slot].values[row].clone())
         } else {
-            let value = eval(plan.nodes, plan.order[i].id, input, row, plan.params)?
+            let value = if plan.columns[i] is .Some(slot) {
+                sort_value(input.columns[slot].values[row].clone(), input.columns[slot].ty)
+            } else {
+                let id = plan.order[i].id
+                let cell = eval(plan.nodes, id, input, row, plan.params)?
+                if cell is .Text { sort_value(move cell, infer(plan.nodes, id, input, plan.params)?) } else { move cell }
+            }
             remaining = remaining.checked_sub(payload_bytes(value)) ?? fail .Limit("ORDER BY values exceed the materialization limit")
             keys.push(move value)
         }

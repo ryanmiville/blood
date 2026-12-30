@@ -56,7 +56,7 @@ priv fn check_constraints(batch: Batch, constraints: [Constraint]) fails { Error
             }
         }
         if rule.kind == .NotNull || batch.rows < 2 { continue }
-        visit_duplicate_keys(batch, rule.slots) { _ =>
+        visit_duplicate_keys(batch, rule.slots, .Physical) { _ =>
             let names: Vec<str> = []
             for slot in rule.slots { names.push(batch.columns[slot].name.clone()) }
             let kind = if rule.kind == .Unique { "UNIQUE" } else { "PRIMARY KEY" }
@@ -67,13 +67,13 @@ priv fn check_constraints(batch: Batch, constraints: [Constraint]) fails { Error
 
 // Stable SQL order keeps stored rows ahead of candidates and preserves
 // source order within a key. A nullable tuple requires every part present.
-priv fn visit_duplicate_keys(batch: Batch, slots: [u64], visit: ([u32]) -> () fails E) fails { Error, E } {
-    let rows = sort_group_run(slots, .None, batch)?
+priv fn visit_duplicate_keys(batch: Batch, slots: [u64], mode: KeyOrder, visit: ([u32]) -> () fails E) fails { Error, E } {
+    let rows = sort_group_run(slots, .None, batch, mode)?
     let start: u64 = 0
     while start < rows.len() {
         let first = rows[start].to_u64()
         let end = start + 1
-        while end < rows.len() && compare_group_rows(slots, batch, first, batch, rows[end].to_u64())? == .Equal {
+        while end < rows.len() && compare_group_rows(slots, batch, first, batch, rows[end].to_u64(), mode)? == .Equal {
             end += 1
         }
         if end > start + 1 {
@@ -132,6 +132,11 @@ priv struct ColumnDefinition {
 priv fn parse_column_definition(mut p: Parser) -> ColumnDefinition fails { Error } {
     let name = identifier(mut p)?
     let (_, ty, precision, _) = parse_declared_type(mut p)?
+    if eat(mut p, "collate") {
+        parse_collation(mut p)?
+        if ty != .Text { fail .Bind("COLLATE requires a VARCHAR column") }
+        ty = .NoCaseText
+    }
     let kinds: Vec<Constraint.Kind> = []
     let has_default = false
     loop {

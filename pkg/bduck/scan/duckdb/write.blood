@@ -203,6 +203,14 @@ pub fn MetadataWriter.logical_type(mut w: MetadataWriter, column: Column) fails 
         .Float => w.property(100, 22),
         .Real => w.property(100, 23),
         .Text | .Null => w.property(100, 25),
+        .NoCaseText => {
+            w.property(100, 25)
+            w.property(101, 1)
+            w.property(100, 3)
+            w.field(200)
+            w.text("nocase")
+            w.end()
+        },
         .Blob => w.property(100, 26),
         .List | .Struct => fail .Unsupported("DuckDB checkpoint export does not support LIST, ARRAY or STRUCT"),
         .Interval => w.property(100, 27),
@@ -293,7 +301,7 @@ priv fn MetadataWriter.statistics(mut w: MetadataWriter, ty: Type, values: [Valu
     w.property(102, 0)
     w.field(103)
     if !validity {
-        if ty is .Text | .Blob | .Null {
+        if text_type(ty) || ty is .Blob | .Null {
             w.property(206, 0)
         } else {
             for field in [200u16, 201u16] {
@@ -484,7 +492,7 @@ priv fn MetadataWriter.column_data(mut w: MetadataWriter, mut db: CheckpointWrit
     while at < values.len() {
         let remaining = values[at..values.len()]
         let overflow = OverflowWriter {}
-        let (data, n) = if column.ty is .Text | .Blob | .Null {
+        let (data, n) = if text_type(column.ty) || column.ty is .Blob | .Null {
             db.text_segment(remaining, mut overflow)?
         } else {
             duckdb_fixed_segment(column, remaining)?
@@ -546,8 +554,8 @@ priv fn CheckpointWriter.table(mut db: CheckpointWriter, batch: Batch) -> u64 fa
 /// table and uncompressed data. Untyped NULL columns become nullable VARCHAR.
 /// Preserves FLOAT, DOUBLE and signed and unsigned integer widths through
 /// 128 bits. Supports INTERVAL, dates, times and timestamps at their original precision,
-/// explicit DECIMAL precision through 38, up to 256 columns, overflow VARCHAR and BLOB
-/// and 4096-byte names. LIST, ARRAY and STRUCT are unsupported.
+/// explicit DECIMAL precision through 38, up to 256 columns, overflow VARCHAR
+/// and BLOB, VARCHAR COLLATE NOCASE and 4096-byte names. LIST, ARRAY and STRUCT are unsupported.
 /// The 256 MiB file limit includes headers, metadata
 /// and table data. Identical checkpoints carry
 /// the same database ID. Only publish to a new path without WAL files.

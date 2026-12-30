@@ -26,6 +26,7 @@ priv fn stored_rows(layout: StoredLayout) -> u64 {
 priv fn native_field(field: arrow.Field) fails { Error } {
     match field.data_type {
         .List { item } | .FixedSizeList { item, .. } => native_field(item.view())?,
+        .LargeUtf8 if field.metadata.contains(NOCASE_EXTENSION) => (),
         .Struct { fields } => for child in fields { native_field(child)? },
         .LargeList | .Dictionary | .Date64 | .Time32 | .LargeUtf8 | .LargeBinary =>
             fail .Invalid("Unexpected Arrow encoding in bduck table"),
@@ -65,6 +66,7 @@ priv fn inspect_arrow(bytes: [u8]) -> (StoredLayout, u64) fails { Error } {
     for i in 0..layout.num_columns() {
         match layout.schema().fields[i].data_type {
             // arrow_columns verified the 128-bit extensions and slot width.
+            .LargeUtf8 => native_field(layout.schema().fields[i])?,
             .Null | .Boolean | .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 |
                 .UInt32 | .UInt64 | .Float32 | .Float64 | .Utf8 | .Binary => (),
             .FixedSizeBinary => {
@@ -133,7 +135,7 @@ priv fn load_stored(bytes: [u8], stored: StoredLayout, names: [str], selection: 
                     values.push(if bits.is_valid(row) { Value.Bool(bits.value(row)) } else { Value.Null })
                 }
             },
-            .Text | .Blob => {
+            .Text | .NoCaseText | .Blob => {
                 let data = layout.binary_view(bytes, i) catch { e => fail arrow_error(e) }
                 for pos in 0..out.rows {
                     let row = if selection is .Some(rows) { rows[pos] } else { pos }

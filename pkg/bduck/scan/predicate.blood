@@ -48,10 +48,15 @@ priv fn prune_stored(
     if left.kind != .Column || !left.args.is_empty() { return false }
     let column = resolve_column(fields, left) ?? return false
     let ty = fields.columns[column].ty
+    // Bytewise pruning cannot discard rows under NOCASE. Leave those
+    // comparisons to the executor, which has the bound collation.
     if !(ty is .Text | .Temporal) { return false }
     let right: view Expr = nodes[expr.args[1]]
     if !(right.kind is .Literal | .Param) &&
         !(right.kind == .Cast && (nodes[right.args[0]].kind is .Literal | .Param)) { return false }
+    if ty == .Text && right.kind == .Cast && (infer(nodes, expr.args[1], fields, params) ?? Type.Null) == .NoCaseText {
+        return false
+    }
     let value = eval(nodes, expr.args[1], Batch { rows: 1 }, 0, params) ?? Value.Null
     if ty is .Temporal(unit) {
         // Inspection validated the raw slots. Compare only identical units

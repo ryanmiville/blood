@@ -64,7 +64,7 @@ priv fn cast_fixed_decimal(value: Value, scale: u8, precision: u8) -> Value fail
 }
 
 priv fn cast_result(value: Value, ty: Type, precision: Option<u8>, source: Type = .Real) -> Value fails { Error } {
-    if ty == .Text && source == .Float && value is .Real { return .Text(value.format(.None, source)) }
+    if text_type(ty) && source == .Float && value is .Real { return .Text(value.format(.None, source)) }
     if ty is .Decimal(scale) && precision is .Some(width) { return cast_fixed_decimal(value, scale, width)? }
     cast(value, ty)?
 }
@@ -166,10 +166,11 @@ priv fn binary_type(op: str, left: Type, right: Type) -> Type fails { Error } {
         "||" => {
             if left is .Null || right is .Null { return .Null }
             if left is .List || right is .List { return concat_list_type(left, right)? }
+            if left is .NoCaseText || right is .NoCaseText { return .NoCaseText }
             if left is .Blob && right is .Blob { .Blob } else { .Text }
         },
         "like" | "ilike" => {
-            if !(left is .Null | .Text) || !(right is .Null | .Text) { fail .Bind("LIKE requires text arguments") }
+            if !(left is .Null | .Text | .NoCaseText) || !(right is .Null | .Text | .NoCaseText) { fail .Bind("LIKE requires text arguments") }
             .Bool
         },
         "=" | "<>" | "<" | "<=" | ">" | ">=" | "and" | "or" |
@@ -234,7 +235,7 @@ priv fn include_result(mut types: ResultTypes, nodes: [Expr], id: u64, ty: Type,
             types.ty = ty.clone()
             types.precision = precision
         } else {
-            if types.ty is .Text || ty is .Text { fail .Bind("Combining VARCHAR and DECIMAL results requires an explicit cast") }
+            if text_type(types.ty) || text_type(ty) { fail .Bind("Combining VARCHAR and DECIMAL results requires an explicit cast") }
             let (result, digits) = combined_type(types.ty, types.precision, ty, precision)
             types.ty = result
             types.precision = digits
@@ -248,9 +249,9 @@ priv fn include_result(mut types: ResultTypes, nodes: [Expr], id: u64, ty: Type,
         return
     } else if (integral_type(ty) || ty is .Float | .Real) && types.ty is .Text && types.flexible {
         types.ty = ty.clone()
-    } else if (types.ty is .Text && ty is .Float | .Real) || (ty is .Text && types.ty is .Float | .Real) {
+    } else if (text_type(types.ty) && ty is .Float | .Real) || (text_type(ty) && types.ty is .Float | .Real) {
         fail .Bind("Combining VARCHAR and floating-point results requires an explicit cast")
-    } else if (types.ty is .Text && integral_type(ty)) || (ty is .Text && integral_type(types.ty)) {
+    } else if (text_type(types.ty) && integral_type(ty)) || (text_type(ty) && integral_type(types.ty)) {
         fail .Bind("Combining VARCHAR and integer results requires an explicit cast")
     } else {
         types.ty = common_type(types.ty, ty)
@@ -330,6 +331,10 @@ priv fn unary_info(op: str, nodes: [Expr], arg: u64, input: Batch, params: [Valu
     let (ty, precision) = infer_info(nodes, arg, input, params)?
     if ty is .Null && (op == "+" || op == "-") { return (.Int, .None) }
     match op {
+        "collate nocase" => {
+            if !text_type(ty) { fail .Bind("COLLATE requires a VARCHAR expression") }
+            (.NoCaseText, .None)
+        },
         "+" => (numeric_type(op, ty)?, precision),
         "~" => (bitwise_type("~", ty, .Null)?, .None),
         "-" if ty == .Interval => (.Interval, .None),
@@ -366,7 +371,9 @@ priv fn infer_info(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> (Ty
             if expr.name == "interval" && interval_unit(expr.qualifier).is_some() &&
                 !(source is .Text | .Null) { let _ = numeric_type("INTERVAL", source)? }
             if expr.scale is .Some(scale) { return (.Decimal(scale), expr.precision) }
-            (parse_type(expr.name)?, .None)
+            let ty = parse_type(expr.name)?
+            if ty == .Text && (source == .NoCaseText || expr.qualifier == "scalar nocase") { return (.NoCaseText, .None) }
+            (ty, .None)
         },
         .Case => {
             let types = ResultTypes {}
@@ -441,7 +448,7 @@ priv fn call_info(nodes: [Expr], expr: Expr, input: Batch, params: [Value]) -> (
     if expr.name == "in" || expr.name == "between" { return (.Bool, .None) }
     if (expr.name == "typeof" || expr.name == "pg_typeof") && args.len() == 1 { return (.Text, .None) }
     if expr.name == "like_escape" || expr.name == "ilike_escape" {
-        if !(args[2] is .Null | .Text) { fail .Bind("LIKE ESCAPE requires a text escape character") }
+        if !(args[2] is .Null | .Text | .NoCaseText) { fail .Bind("LIKE ESCAPE requires a text escape character") }
         return (binary_type("like", args[0], args[1])?, .None)
     }
     if construct {
@@ -467,7 +474,14 @@ priv fn call_info(nodes: [Expr], expr: Expr, input: Batch, params: [Value]) -> (
         let _ = scalar_signature(expr.name, args.len())?
         return (result.ty, result.precision)
     }
+    let collated = false
+    for i in 0..args.len() {
+        if args[i] != .NoCaseText { continue }
+        if expr.name != "nullif" || i == 0 { collated = true }
+        args[i] = .Text
+    }
     let ty = scalar_call_type(nodes, expr, args, input, params)?
+    if ty == .Text && collated && expr.name != "split_part" { return (.NoCaseText, .None) }
     if ty is .Decimal { return (ty, scalar_precision(nodes, expr, args[0], first, input, params)?) }
     (ty, .None)
 }
@@ -778,6 +792,13 @@ priv fn typed_binary(op: str, nodes: [Expr], a: u64, b: u64, left: Value, right:
         return .Text(move text)
     }
     if op != "and" && op != "or" {
+        if left is .Text && right is .Text {
+            let ty = comparison_type(infer(nodes, a, input, params)?, infer(nodes, b, input, params)?)
+            if op == "like" || op == "ilike" {
+                return like_value(if ty == .NoCaseText { "ilike" } else { op }, left, right, "")?
+            }
+            if !is_arithmetic(op) { return typed_compare(op, left, right, ty)? }
+        }
         if is_arithmetic(op) && (left is .Decimal || right is .Decimal) &&
             (op == "%" || left is .Text || right is .Text) {
             let (ty, _) = binary_info(op, nodes, a, b, input, params)?
@@ -786,8 +807,8 @@ priv fn typed_binary(op: str, nodes: [Expr], a: u64, b: u64, left: Value, right:
         if left is .UInt | .UHugeInt | .Real || right is .UInt | .UHugeInt | .Real {
             let l = infer(nodes, a, input, params)?
             let r = infer(nodes, b, input, params)?
-            if l == .Text || (!literal_number(nodes, b) && adopts_width(nodes, a, r)) { l = r.clone() }
-            if r == .Text || (!literal_number(nodes, a) && adopts_width(nodes, b, l)) { r = l.clone() }
+            if text_type(l) || (!literal_number(nodes, b) && adopts_width(nodes, a, r)) { l = r.clone() }
+            if text_type(r) || (!literal_number(nodes, a) && adopts_width(nodes, b, l)) { r = l.clone() }
             let ty = binary_type(op, l, r)?
             if ty == .Bool { return typed_compare(op, left, right, comparison_type(l, r))? }
             return typed_arithmetic(op, left, right, ty)?
@@ -821,19 +842,22 @@ priv fn case_value(nodes: [Expr], expr: Expr, input: Batch, row: u64, params: [V
 // For example, a wider third operand can make a text bound representable.
 priv fn comparison_width(nodes: [Expr], expr: Expr, input: Batch, params: [Value]) -> Type fails { Error } {
     let types = ResultTypes {}
+    let text = Type.Null
     for i in 0..expr.args.len() {
         let id = expr.args[i]
         let ty = infer(nodes, id, input, params)?
-        if ty != .Text { include_result(mut types, nodes, id, ty, i == 0)? }
+        if text_type(ty) { text = common_type(text, ty) }
+        else { include_result(mut types, nodes, id, ty, i == 0)? }
     }
+    if types.ty == .Null { return text }
     types.ty
 }
 
 priv fn check_member_types(left: Expr, ty: Type, right: Type) fails { Error } {
-    if ty == .Null || right == .Null || ty == right { return }
+    if ty == .Null || right == .Null || ty == right || (text_type(ty) && text_type(right)) { return }
     if ty == .Text && left.kind is .Literal | .Param { return }
     if ty is .Temporal(a) && right is .Temporal(b) && clock_unit(a) == clock_unit(b) { return }
-    if right is .Text | .Temporal | .Interval | .Blob || ty is .Text | .Temporal | .Interval | .Blob {
+    if right is .Text | .NoCaseText | .Temporal | .Interval | .Blob || ty is .Text | .NoCaseText | .Temporal | .Interval | .Blob {
         fail .Bind("Comparing these subquery types requires an explicit cast")
     }
 }
@@ -880,7 +904,7 @@ priv fn membership_item(nodes: [Expr], expr: Expr, index: u64, input: Batch, row
     let candidate = eval(nodes, expr.args[index], input, row, params)?
     if candidate is .Null { return .Null }
     if target.is_none() && (value is .UInt | .UHugeInt | .Real || candidate is .UInt | .UHugeInt | .Real ||
-        (value is .Int | .HugeInt && candidate is .Text) || (value is .Text && candidate is .Int | .HugeInt)) {
+        (value is .Int | .HugeInt && candidate is .Text) || (value is .Text && candidate is .Int | .HugeInt | .Text)) {
         target = .Some(comparison_width(nodes, expr, input, params)?)
     }
     if target is .Some(ty) { return .Bool(compare_as(value, candidate, ty)? is .Equal) }
@@ -924,7 +948,8 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
             let escape = eval(nodes, expr.args[2], input, row, params)?
             if escape is .Null { return .Null }
             let .Text(marker) = escape else { fail .Bind("LIKE ESCAPE requires a text escape character") }
-            like_value(expr.name, value, pattern, marker)?
+            let ty = comparison_width(nodes, expr, input, params)?
+            like_value(if ty == .NoCaseText { "ilike_escape" } else { expr.name }, value, pattern, marker)?
         },
         "typeof" | "pg_typeof" => {
             if expr.args.len() != 1 { fail .Bind("${expr.name} requires one expression") }
@@ -937,8 +962,7 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
             let value = eval(nodes, expr.args[0], input, row, params)?
             let lo = eval(nodes, expr.args[1], input, row, params)?
             let hi = eval(nodes, expr.args[2], input, row, params)?
-            if value is .UInt | .UHugeInt | .Real || lo is .UInt | .UHugeInt | .Real || hi is .UInt | .UHugeInt | .Real ||
-                ((value is .Text || lo is .Text || hi is .Text) && (value is .Int | .HugeInt || lo is .Int | .HugeInt || hi is .Int | .HugeInt)) {
+            if value is .UInt | .UHugeInt | .Real | .Text || lo is .UInt | .UHugeInt | .Real | .Text || hi is .UInt | .UHugeInt | .Real | .Text {
                 let ty = comparison_width(nodes, expr, input, params)?
                 return binary_value("and", typed_compare(">=", value, lo, ty)?, typed_compare("<=", value, hi, ty)?)?
             }
@@ -970,7 +994,15 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
                 return extract_value(args)?
             }
             if list_call(expr.name, args.len(), !args.is_empty() && args[0] is .List | .Null) is .Some(call) {
-                return list_scalar(call, args, nodes, expr)?
+                return list_scalar(call, args, nodes, expr, input, params)?
+            }
+            if expr.name is "position" | "strpos" | "instr" | "starts_with" | "prefix" | "ends_with" | "suffix" | "contains" {
+                let ty = comparison_width(nodes, expr, input, params)?
+                if ty == .NoCaseText {
+                    for i in 0..args.len() {
+                        if args[i] is .Text(s) { args[i] = .Text(std.text.lower(s)) }
+                    }
+                }
             }
             // Resolve temporal literals before comparing. A typed NULL
             // also contributes to the result type of an extremum.
@@ -988,7 +1020,7 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
             if expr.name == "xor" && args.len() == 2 {
                 return typed_binary("xor", nodes, expr.args[0], expr.args[1], args[0], args[1], input, params)?
             }
-            if expr.name == "nullif" && (args[0] is .Real || args[1] is .Real) {
+            if expr.name == "nullif" && (args[0] is .Real | .Text || args[1] is .Real | .Text) {
                 if typed_binary("=", nodes, expr.args[0], expr.args[1], args[0], args[1], input, params)? is .Bool(true) {
                     return .Null
                 }
@@ -1038,6 +1070,7 @@ priv fn row_column(input: Batch, expr: Expr, row: u64) -> u64 fails { Error } {
 priv fn eval_unary(op: str, nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value]) -> Value fails { Error } {
     let arg = nodes[id].args[0]
     let value = eval(nodes, arg, input, row, params)?
+    if op == "collate nocase" { return move value }
     if op == "~" { return bitwise_value("~", value, .Null, infer(nodes, id, input, params)?)? }
     if op == "-" && value is .Int(n) && n == std.i64.MIN && negation_type(nodes, arg, .Int, params)? == .HugeInt {
         return .HugeInt(uint.I128.from_u64(n.unsigned_abs()))
@@ -1052,7 +1085,8 @@ priv fn eval_binary(op: str, nodes: [Expr], id: u64, input: Batch, row: u64, par
     // Borrow the row and literal directly for repeated text filters.
     if (op == "like" || op == "ilike") && nodes[a].kind == .Column && nodes[b].kind == .Literal {
         let index = row_column(input, nodes[a], row)?
-        return like_value(op, input.columns[index].values[row], nodes[b].value, "")?
+        let col: view Column = input.columns[index]
+        return like_value(if col.ty == .NoCaseText { "ilike" } else { op }, col.values[row], nodes[b].value, "")?
     }
     let left = eval(nodes, a, input, row, params)?
     if !(left is .Null) {

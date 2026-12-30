@@ -1,0 +1,91 @@
+namespace bduck
+
+test "NOCASE survives native journal writes, projection, refresh and checkpoint" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/names")?
+        let watch = Database.open("/names")?
+        let _ = db.query("CREATE TABLE t(v VARCHAR COLLATE NOCASE, plain VARCHAR)")?
+        let _ = db.query("INSERT INTO t VALUES ('AdA','AdA'),('ada','ada'),(NULL,NULL),('Æ','Æ'),('æ','æ')")?
+        watch.refresh()?
+        assert watch.query("SELECT v FROM t WHERE v='ADA'")?.rows == 2
+        let reopened = Database.open("/names")?
+        assert reopened.query("SELECT v FROM t WHERE v='æ'")?.rows == 2
+        assert reopened.query("SELECT plain FROM t WHERE plain='ADA'")?.rows == 0
+        assert reopened.query("SELECT plain FROM t WHERE plain='ADA' COLLATE NOCASE")?.rows == 2
+        assert reopened.query("SELECT plain FROM t WHERE plain=(SELECT 'ADA' COLLATE NOCASE)")?.rows == 2
+        let _ = reopened.query("UPDATE t SET v='aDA' WHERE rowid=0")?
+        reopened.checkpoint()?
+        let final_db = Database.open("/names")?
+        let rows = final_db.query("SELECT v,typeof(v) FROM t WHERE v='ada' ORDER BY rowid")?
+        assert rows.rows == 2 && rows.columns[0].ty == .NoCaseText
+        assert rows.columns[0].values[0] is .Text("aDA")
+        assert rows.columns[1].values[0] is .Text("VARCHAR")
+        assert final_db.query("SELECT DISTINCT v FROM t")?.rows == 3
+    }
+}
+
+test "collated native fields have a distinct carrier and require exactly one matching extension" {
+    let input = Batch { rows: 2, columns: [
+        Column { name: "v", ty: .NoCaseText, values: [.Text("AdA"),.Null] },
+    ] }
+    let native = encode_arrow(input, .Native)?
+    let (schema, records) = arrow.read_file(native)?
+    assert schema.fields[0].data_type == .LargeUtf8
+    assert schema.fields[0].metadata == [NOCASE_EXTENSION.clone()]
+    assert Batch.from_arrow(records[0])?.columns[0].ty == .NoCaseText
+    let wrong = arrow.Field.new("v", .Utf8, true)
+    wrong.metadata.push(NOCASE_EXTENSION.clone())
+    assert (try arrow_field_type(wrong)) is .Err(.Invalid)
+    let params = arrow.MetadataEntry { key: "ARROW:extension:metadata", value: "unknown" }
+    let malformed: Vec<Vec<arrow.MetadataEntry>> = [
+        [], [NOCASE_EXTENSION.clone(), NOCASE_EXTENSION.clone()],
+        [NOCASE_EXTENSION.clone(), move params], [TEMPORAL_EXTENSION.clone()],
+    ]
+    for metadata in malformed {
+        let field = arrow.Field { name: "v", data_type: .LargeUtf8, metadata: metadata.clone() }
+        let builder = arrow.LargeStringBuilder.with_capacity(1, 3)
+        builder.append("AdA")
+        let record = arrow.RecordBatch.new(arrow.Schema.new([move field]), [builder.finish()])?
+        let bytes = arrow.write_file(record.schema(), [record.clone()])?
+        assert (try inspect_arrow(bytes)) is .Err(.Invalid)
+    }
+}
+
+test "native lists keep NOCASE leaves and lossy interchange fails even for empty tables" {
+    let ty = ListType.new(.NoCaseText)?
+    let value = ListValue.new(ty, [.Text("AdA"), .Null])?
+    let list = ListValue.from_ipc(value.to_ipc()?)?
+    assert list.ty().element() == .NoCaseText
+    let input = Batch { rows: 1, columns: [
+        Column { name: "v", ty: .List(ty.clone()), values: [.List(move value)] },
+    ] }
+    let bytes = encode_arrow(input, .Native)?
+    let (layout, _) = inspect_arrow(bytes)?
+    let rows = load_stored(bytes, layout, [])?
+    assert rows.columns[0].ty == .List(ty.clone())
+    let record = StructType.new([StructField { name: "names", ty: .List(ty.clone()) }])?
+    for column_type in [Type.NoCaseText, .List(ty.clone()), .Struct(move record)] {
+        let batch = Batch { columns: [Column { name: "v", ty: column_type.clone() }] }
+        assert (try batch.to_arrow()) is .Err(.Unsupported)
+        assert (try encode_csv(batch)) is .Err(.Unsupported)
+        assert (try encode_parquet(batch)) is .Err(.Unsupported)
+    }
+}
+
+test "NOCASE fields in stored structs share comparison and grouping rules" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/nested")?
+        let _ = db.query("""
+            CREATE TABLE t AS SELECT {'k': x COLLATE NOCASE} AS s
+            FROM (VALUES ('Æ'), ('æ'), ('B')) names(x)
+            """)?
+        db.checkpoint()?
+        let saved = Database.open("/nested")?
+        let b = saved.query("SELECT count(DISTINCT s), count(DISTINCT [s]) FROM t")?
+        assert b.columns[0].values[0] is .Int(2)
+        assert b.columns[1].values[0] is .Int(2)
+        assert saved.query("SELECT s.k FROM t WHERE s = {'k':'æ'}")?.rows == 2
+        let item = saved.query("SELECT [{'k': 'A' COLLATE NOCASE}, {'k': 'B'}][1].k = 'a'")?
+        assert item.columns[0].values[0] is .Bool(true)
+    }
+}

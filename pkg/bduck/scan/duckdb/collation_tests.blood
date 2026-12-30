@@ -1,0 +1,65 @@
+namespace bduck
+
+// DuckDB v2.0.1 CLI, checkpoint and two WAL commits.
+// ATTACH 'sample.duckdb' AS sample (BLOCK_SIZE 16384);
+// USE sample;
+// CREATE TABLE names(v VARCHAR COLLATE NOCASE);
+// INSERT INTO names VALUES ('AdA'),('ada'),(NULL),('Æ'),('æ');
+// CHECKPOINT;
+// PRAGMA disable_checkpoint_on_shutdown;
+// INSERT INTO names VALUES ('Ada'),(NULL);
+// UPDATE names SET v='Ada' WHERE rowid=0;
+priv fn nocase_snapshot() -> Vec<u8> fails { std.Malformed, std.compress.gzip.Error } {
+    let encoded = ""
+    encoded.push("H4sIAAAAAAACA+3dT0gUURzA8d/bcWXzYEYH07p1rExFyg5RiylBoYiUdBFGZ3Zd210r0bpk5sEOeuoURSEhgnTxENXBS22HzcqO")
+    encoded.push("disS9FIQ3nWbN3/8lysKCQnfD8vO2/dvfvObvexjlvdxpvln+aPXSxeu1F1aMGRb+qorKiuq8rfXWqdrq6pq7DOVW88zMdgwPDk2")
+    encoded.push("2zw/OjXX2986IgAAAAAAYFccvPZtUY1nXqjNm41QUDrvHyPeoZ7UAQAAAACwZ3y9vTj7qvtYNPic20D4/Q8AAAAAwJ53+Mnc9MNT")
+    encoded.push("z9uC3/uWhDokZIlyCgmRbnGOBSkzkfZXBjp0i345jSlxi06PmLh9cjlbCnvM1I2krfvqwYb/2W0Pp82U3ZPLZcUrffAmUH22Uyiz")
+    encoded.push("ddnISmFjU120pV7PEBfpDNYkdJ8Bn7LlvsrlYhL2eiQkvG6xYsf0FdsSjumA9Gn3d4pbo2Iicfkkxmc5FLVWVkkkM746dkaeVX+R")
+    encoded.push("Ih1Al6gaL9Jgtnt6tuJ1s/kdJUi4cnPoNRs7OJmbr7B7Hn237JUlGof3OEco/wX/tb6zdmSQcOWGtTrEqcnKQIluDJ4XsUSCCNbc")
+    encoded.push("nIh/61SXTuf/9H3Pd90bn3/5nS8/AAAAAAAAAAAAAAAAAAAAAAAAAAAAALBL3hS1P35//MdykVMO64qQtwlg1IqalpkZCv57PuX/")
+    encoded.push("l/xAAzkDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOBfs6TdllBMSibUoGoYVpNqTM2q5nk1qqbUnOrtbx1Rcb2Je6k/IPqydN+0efOo")
+    encoded.push("JWVxZ3SoIGUm0uG0mbJ79H7pl/1ubcnxE8m3mQeWlNvi7k6vnBHuu5GVwsamumhLvR4Q83eZjyz5O65fFyMpEcOfJyVG1DK9lrBf")
+    encoded.push("t7B899bJX2fbLLG2HddVv9u7O9/PDTy9OGTJEScYiYl78tDmsVlSrAN0WsWNqsBYE5FTGZNIkMctIvwDqsBKVWOxAAA=")
+    std.compress.gzip.decompress(std.enc.base64_decode_vec(encoded, .Standard)?, 45411)?
+}
+
+test "DuckDB NOCASE checkpoints and WAL vectors preserve spelling and comparison type" {
+    let pair = nocase_snapshot()?
+    let db = pair[0..45056]
+    let prior = pair[45056..45411]
+    let base = read_duckdb(db, "names")?
+    assert base.columns[0].ty == .NoCaseText
+    assert base.columns[0].values[0] is .Text("AdA")
+    assert duckdb_file_columns(db)?.columns[3].values[0] is .Text("VARCHAR")
+    let rows = read_duckdb_snapshot(db, prior, "names")?
+    assert rows.rows == 7 && rows.columns[0].ty == .NoCaseText
+    assert rows.columns[0].values[0] is .Text("Ada")
+    assert rows.columns[0].values[5] is .Text("Ada")
+    assert rows.columns[0].values[6] is .Null
+    let exported = encode_duckdb(rows, "names")?
+    let tx = DuckdbTransaction.from_checkpoint(exported)?
+    provide { std.sys.Fs.Empty } {
+        assert tx.query("SELECT v FROM names WHERE v='ADA'")?.rows == 3
+        assert tx.query("SELECT v FROM names WHERE v='æ'")?.rows == 2
+        let _ = tx.query("UPDATE names SET v='aDA' WHERE rowid=0")?
+    }
+    let .Some(wal) = tx.wal()? else { fail Error.Invalid("Expected case-only update") }
+    let changed = read_duckdb_snapshot(exported, wal, "names")?
+    assert changed.columns[0].ty == .NoCaseText
+    assert changed.columns[0].values[0] is .Text("aDA")
+}
+
+test "DuckDB rejects other collations and cannot mix binary and NOCASE WAL vectors" {
+    let pair = nocase_snapshot()?
+    let db = pair[0..45056].to_vec()
+    db[12436] = 'X'
+    seal_duckdb_block(mut db, 12288, 16384)
+    assert (try read_duckdb(db, "names")) is .Err(.Unsupported)
+    let plain = Metadata { data: [100,0,25,255,255] }
+    assert (try wal_type(mut plain, "VARCHAR", true)) is .Err(.Invalid)
+    let nocase = Metadata { data: pair[12424..12446] }
+    assert (try wal_type(mut nocase, "VARCHAR")) is .Err(.Invalid)
+    let insert = Batch { rows: 1, columns: [Column { name: "v", ty: .Text, values: [.Text("case")] }] }
+    assert (try encode_duckdb_wal(pair[0..45056], [.Insert { table: "names", values: move insert }])) is .Err(.Bind)
+}
