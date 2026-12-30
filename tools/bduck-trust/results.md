@@ -320,6 +320,43 @@ The [updated spill merge](https://github.com/ryanmiville/blood/commit/7cfbe9663)
 
 The same executable also includes [earlier filtering of native join inputs](https://github.com/ryanmiville/blood/commit/3a3648bb0). All 22 TPC-H queries at scale factor 0.1 on the writable database kept the previous output. In six alternating pairs after warmup, median peak RSS fell from 185.3 to 95.6 MiB on query 12 and from 160.2 to 92.1 MiB on query 14. Host load made the timing comparison inconclusive.
 
+## Native key probes and file scans on 30 December 2026 UTC
+
+### Native primary keys
+
+A Blood driver opened 50,000 shuffled BIGINT keys and looked up the payload with a bound equality predicate. The loaded case first ran an update in a transaction. The reopen case used a separate handle for each lookup. These eight alternating pairs compared the [primary key changes](https://github.com/ryanmiville/blood/commit/08a31674f) with the previous lookup algorithm on the same file. All checksums matched. The new lookup won each pair, but host load made the timing ratios inconclusive. Retaining sorted row IDs costs four bytes per row plus a vector header.
+
+| Workload | Before ms | After ms | Before MiB | After MiB |
+| --- | ---: | ---: | ---: | ---: |
+| 100 probes after open | 17.20 | 2.85 | 8.5 | 9.6 |
+| 100 probes after update | 171.93 | 5.74 | 11.0 | 10.0 |
+| Four opens and probes | 32.89 | 10.82 | 9.8 | 11.2 |
+
+### Two Parquet files
+
+Each file held one million rows. A query with `union_by_name` and `filename` filtered on `k % 4 = 1`, grouped by file and key, sorted by total descending with file and key tie breakers, and skipped seven groups. Blood used a private scratch directory with `group_rows = 8192` and `sort_rows = 2048`. Both ordered outputs matched DuckDB. The [grouped scan](https://github.com/ryanmiville/blood/commit/287d05900) and DuckDB columns show medians of three runs after warmup with a single thread. Before the change, one warmed run with the limit took 719.21 ms and 629.5 MiB. Loads varied between runs.
+
+| Output rows | Blood ms | DuckDB ms | Blood MiB | DuckDB MiB |
+| --- | ---: | ---: | ---: | ---: |
+| 30 | 387.63 | 46.72 | 29.6 | 35.9 |
+| 4,997 | 469.12 | 53.30 | 31.6 | 36.2 |
+
+### DuckDB row groups
+
+The [streaming checkpoint reader](https://github.com/ryanmiville/blood/commit/047a85b0b) queried the same closed storage 69 file as DuckDB 2.0.1. The file contained 12,000,123 generated rows in groups of 32,768, followed by five deletes and a checkpoint. The remaining 12,000,118 rows occupied 22,818,816 bytes on disk. The former materializing reader exceeded its decoded batch limit on a filtered three-column aggregate.
+
+Blood used `read_duckdb('big.duckdb','facts',immutable=true)` in place of `facts`. Both commands ran in fresh processes with one thread. Six alternating pairs after warmup produced identical output. The table gives median time and peak RSS.
+
+```sql
+SELECT sum(id), min(id), max(id), sum(k), count(*) FROM facts WHERE id % 5 <> 4;
+SELECT k, count(*), sum(id) FROM facts GROUP BY k ORDER BY k;
+```
+
+| Query | Blood ms | DuckDB ms | Blood MiB | DuckDB MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Filtered | 1,828.95 | 58.50 | 31.7 | 51.5 |
+| Grouped | 665.37 | 64.08 | 29.4 | 52.1 |
+
 ## Moving windows on 30 December 2026 UTC
 
 Two queries over `range(8192) t(i)` used the same frame for every expression, `ORDER BY i ROWS BETWEEN 1024 PRECEDING AND 1024 FOLLOWING`. An outer query summed each output column. Both sums of extrema and all three totals for the second query matched DuckDB 2.0.1. The measurements compare release builds of bduck before and after the window changes, on the same machine as above. Each `blood profile --bin` result is the median of three runs after one warmup. The profile checksums matched across builds.
