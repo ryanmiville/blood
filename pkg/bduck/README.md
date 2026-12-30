@@ -291,6 +291,25 @@ The writer stores VARCHAR and BLOB values of 4,096 bytes or more in linked overf
 
 The engine handles CTEs, joins, scalar and correlated subqueries, grouped reductions, aggregate `FILTER`, window functions and set operations. Windows support `ROWS`, `GROUPS` and `RANGE` frames with `EXCLUDE CURRENT ROW`, `EXCLUDE GROUP`, `EXCLUDE TIES` and `EXCLUDE NO OTHERS`. `QUALIFY` filters window results before `DISTINCT`, sorting and limiting. It supports select aliases and grouped queries. Correlated `QUALIFY` and `QUALIFY` with `GROUP BY ALL` are rejected.
 
+Use `ASOF JOIN` to match each left row to the nearest qualifying right row.
+For example, this query finds the most recent quote at or before each trade.
+`ASOF LEFT JOIN` keeps trades with no matching quote.
+
+```sql
+SELECT t.symbol, t.traded_at, q.quoted_at, q.price
+FROM trades t ASOF LEFT JOIN quotes q
+ON t.symbol = q.symbol AND t.traded_at >= q.quoted_at
+ORDER BY t.symbol, t.traded_at;
+```
+
+Use one direct column comparison with `>`, `>=`, `<` or `<=`. Optional equality
+conditions, including `IS NOT DISTINCT FROM`, partition the candidates.
+With `USING (symbol, ts)` the last name supplies the ordering key and the
+comparison is `left.ts >= right.ts`. Qualify the right key to see its value.
+NULL ordering keys never match. The right index stays in memory and a positive
+`join_rows` limit caps its entries. Extra residual predicates, lateral
+`UNNEST` and other ASOF join kinds are unsupported.
+
 Finite `RANGE` offsets require one ordering key. Numeric keys use numeric distances. Dates and timestamps accept calendar intervals, as in `sum(amount) OVER (ORDER BY paid_at RANGE INTERVAL 1 MONTH PRECEDING)`. Dates also accept integer day offsets. A month shift clamps to the last valid day of the destination month. With descending order, `PRECEDING` moves toward later dates. A NULL date or timestamp, or a typed NULL interval, uses the corresponding edge of the current peer group.
 
 Declare `city VARCHAR COLLATE NOCASE` or apply `city COLLATE NOCASE` in a query. `Type.NoCaseText` keeps the original `Value.Text` spelling. SQL comparisons, grouping, joins, ordering and window partitions use Unicode lowercase keys. Accents remain significant. Plain `UNIQUE` and `PRIMARY KEY` checks compare stored spellings, so `'A'` and `'a'` can coexist. `ON CONFLICT` matches by collation. Other collations and combinations of collations are unsupported.
