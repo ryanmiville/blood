@@ -78,12 +78,66 @@ test "a UNION scopes each subquery to its own branch" {
     }
 }
 
+test "bare scalar projections bind to outer join columns and preserve subquery labels" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            WITH test(a,b) AS (VALUES (11,1),(12,2),(13,3)), test2(b,c) AS (VALUES (1,10),(1,20),(2,30))
+            SELECT a, (SELECT test.a), c FROM test, test2 WHERE test.b=test2.b ORDER BY c
+            """)?
+        assert b.rows == 3
+        assert b.columns[1].name.contains("QUERY")
+        assert b.columns[1].values[0] is .Int(11)
+        assert b.columns[1].values[1] is .Int(11)
+        assert b.columns[1].values[2] is .Int(12)
+        let ambiguous = try db.query("SELECT (SELECT x) FROM (VALUES (1)) a(x), (VALUES (2)) b(x)")
+        assert ambiguous is .Err(.Bind(message)) && message.contains("Ambiguous")
+    }
+}
+
+test "bare scalar projections see table aliases, earlier output aliases and rowids" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE t(x SMALLINT)")?
+        let _ = db.query("INSERT INTO t VALUES (7), (NULL)")?
+        let b = db.query("""
+            SELECT (SELECT s.rowid) AS rid, s.x AS v, (SELECT v) AS repeated
+            FROM t s ORDER BY rid
+            """)?
+        assert b.columns[0].name == "rid"
+        assert b.columns[0].values[0] is .Int(0)
+        assert b.columns[0].values[1] is .Int(1)
+        assert b.columns[2].ty == .SmallInt
+        assert b.columns[2].values[0] is .Int(7)
+        assert b.columns[2].values[1] is .Null
+    }
+}
+
+test "a bare scalar projection binds only in its own UNION branch" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            SELECT (SELECT t.x) AS k FROM (VALUES (2)) t(x)
+            UNION ALL SELECT (SELECT t.y) FROM (VALUES (1)) t(y) ORDER BY k
+            """)?
+        assert b.columns[0].values[0] is .Int(1)
+        assert b.columns[0].values[1] is .Int(2)
+        let sibling = try db.query("""
+            SELECT (SELECT t.x) FROM (VALUES (2)) t(x)
+            UNION ALL SELECT (SELECT t.x) FROM (VALUES (1)) t(y)
+            """)
+        assert sibling is .Err(.Bind)
+        let multiple = try db.query("SELECT (SELECT t.x UNION ALL SELECT 2) FROM (VALUES (1)) t(x)")
+        assert multiple.is_err()
+    }
+}
+
 test "invalid subquery shapes, unbound outer references and forged calls fail" {
     provide { std.sys.MemFs } {
         let db = Database.memory()
         let cases: Vec<str> = [
             "SELECT (SELECT 1,2)", "SELECT (VALUES (1), (2))", "SELECT 2 IN (SELECT 1,2)",
-            "SELECT (SELECT t.x) FROM (VALUES (1)) t(x)", "SELECT \"scalar_subquery\"()",
+            "SELECT (SELECT t.missing) FROM (VALUES (1)) t(x)", "SELECT \"scalar_subquery\"()",
             "SELECT \"exists\"()", "SELECT \"in\"(1)", "SELECT EXISTS (1)",
         ]
         for sql in cases {

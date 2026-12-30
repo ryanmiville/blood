@@ -1,5 +1,21 @@
 namespace bduck
 
+test "derived relations disambiguate labels after aliases but top-level SELECT keeps duplicates" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let direct = db.query("SELECT 1 AS a, 2 AS a")?
+        assert direct.columns[0].name == "a" && direct.columns[1].name == "a"
+        let nested = db.query("SELECT t.a, t.a_1 FROM (SELECT 1 AS a, 2 AS a) t")?
+        assert nested.columns[0].values[0] is .Int(x) && x == 1
+        assert nested.columns[1].values[0] is .Int(y) && y == 2
+        let cte = db.query("WITH t AS (SELECT 1 AS a_2, 2 AS a, 3 AS a, 4 AS a) SELECT * FROM t")?
+        assert cte.columns[2].name == "a_1" && cte.columns[3].name == "a_3"
+        let renamed = db.query("SELECT * FROM (SELECT 1 AS a, 2 AS a, 3 AS a_1, 4 AS a) t(a_1)")?
+        let names = ["a_1", "a", "a_1_1", "a_2"]
+        for i in 0..names.len() { assert renamed.columns[i].name == names[i] }
+    }
+}
+
 test "intersection and difference count duplicate rows including NULLs" {
     provide { std.sys.MemFs } {
         let db = Database.memory()

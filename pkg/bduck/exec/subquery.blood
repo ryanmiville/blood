@@ -64,6 +64,18 @@ priv fn scalar_result(mut p: Parser, column: Column) -> Expr fails { Error } {
     Expr { kind: .Cast, name: move name, qualifier: "scalar", args: [arg], height: 2 }
 }
 
+// A bare SELECT of one column has no local bindings and always returns one
+// row. Leave that column for the enclosing SELECT to resolve in its own scope.
+priv fn outer_projection(nodes: [Expr], query: Query) -> Option<u64> {
+    if query.items.len() != 1 || !query.sources.is_empty() || !query.ctes.is_empty() || !query.subqueries.is_empty()
+        || query.filter.is_some() || query.group_all || !query.groups.is_empty() || query.having.is_some()
+        || query.qualify.is_some() || query.compound.is_some() || !query.order.is_empty()
+        || query.limit.is_some() || query.offset != 0 { return .None }
+    let id = query.items[0].id
+    if nodes[id].kind == .Column && nodes[id].args.is_empty() { return .Some(id) }
+    .None
+}
+
 priv fn lower_subqueries(db: Database, mut p: Parser, mut q: Query, params: [Value], mut scope: Vec<Relation>, depth: u64)
     needs { std.sys.Fs } fails { Error } {
     if q.subqueries.is_empty() { return }
@@ -75,6 +87,11 @@ priv fn lower_subqueries(db: Database, mut p: Parser, mut q: Query, params: [Val
         }
     }
     for subquery in q.subqueries {
+        if subquery.kind == .Scalar && outer_projection(p.nodes, p.queries[subquery.query]) is .Some(id) {
+            let column = p.nodes[id].clone()
+            p.nodes[subquery.node] = move column
+            continue
+        }
         p.queries[subquery.query].receiver = .Some(subquery)
         let result = execute_query(db, mut p, subquery.query, params, mut scope, depth + 1)?
         let pending = std.mem.take(mut p.nodes[subquery.node].probe)

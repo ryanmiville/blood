@@ -1,0 +1,63 @@
+namespace bduck
+
+// Resolve a set-level ORDER BY against the visible output of every arm.
+// A label wins over an expression match. Expressions mapping to different
+// positions are ambiguous. Nested sets may have their own order terms.
+@derive(Copy)
+priv struct SetKey {
+    priv id: u64,
+    priv label: Option<u64> = .None,
+    priv slot: Option<u64> = .None,
+    priv ambiguous: bool = false,
+}
+
+priv fn set_labels(mut keys: Vec<SetKey>, nodes: [Expr], batch: Batch, hidden: u64) {
+    for key in mut keys {
+        let term: view Expr = nodes[key.id]
+        if key.label.is_some() || term.kind != .Column || !term.qualifier.is_empty() { continue }
+        for i in 0..batch.columns.len() - hidden {
+            if std.text.eq_ignore_ascii_case(term.name, batch.columns[i].name) {
+                key.label = .Some(i)
+                break
+            }
+        }
+    }
+}
+
+// Called before aggregate and window binding replace expressions with slots.
+// The single-source vector paths can return a projection with stars already
+// expanded in the batch but still present in the original SELECT list.
+priv fn set_expressions(mut keys: Vec<SetKey>, nodes: [Expr], items: [Item], hidden: u64, columns: u64) {
+    if keys.is_empty() { return }
+    let stars: u64 = 0
+    for item in items { if nodes[item.id].kind == .Star { stars += 1 } }
+    let span = if stars == 0 { 0 } else { (columns - (items.len() - stars)) / stars }
+    for key in mut keys {
+        if key.label.is_some() || nodes[key.id].kind == .Literal { continue }
+        let slot: u64 = 0
+        for i in 0..items.len() - hidden {
+            if nodes[items[i].id].kind == .Star { slot += span; continue }
+            if same_expr(nodes, key.id, items[i].id) {
+                if key.slot is .Some(previous) && previous != slot { key.ambiguous = true }
+                key.slot = .Some(slot)
+            }
+            slot += 1
+        }
+    }
+}
+
+priv fn bind_set_keys(mut nodes: Vec<Expr>, mut order: Vec<Sort>, keys: [SetKey]) fails { Error } {
+    for i in 0..keys.len() {
+        let key: view SetKey = keys[i]
+        let slot = key.label
+        if slot.is_none() {
+            if key.ambiguous { fail .Bind("Ambiguous ORDER BY expression across set operands") }
+            slot = key.slot
+        }
+        if slot is .Some(index) {
+            order[i].id = nodes.len()
+            nodes.push(Expr { kind: .Column, args: [index] })
+        }
+        // Positions and expressions on the final output use order_batch.
+    }
+}

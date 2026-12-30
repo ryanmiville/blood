@@ -523,9 +523,10 @@ priv fn scan_partitions(move plan: IntPlan, seq: Sequence, workers: u64) -> IntP
 priv fn plan_sequence(nodes: [Expr], q: Query, params: [Value]) -> Option<(IntPlan, Sequence)> fails { Error } {
     if q.sources.len() != 1 { return .None }
     let source: view Source = q.sources[0]
-    if !source.function || !(source.name == "range" || source.name == "generate_series") { return .None }
+    if !is_sequence(source) { return .None }
     let seq = sequence(nodes, source, params)?
-    let schema = Batch { columns: [Column { name: seq.name.clone(), qualifier: seq.qualifier.clone(), ty: .Int }] }
+    if seq.constant.is_some() { return .None }
+    let schema = Batch { columns: [seq.column.clone()] }
     let .Some(plan) = plan_vectors(nodes, q, schema, params)? else { return .None }
     .Some((move plan, move seq))
 }
@@ -540,7 +541,7 @@ priv fn vector_query(nodes: [Expr], q: Query, params: [Value]) -> Option<Batch> 
     .Some(finish_partition(scan_partition(move plan, seq.start, seq.step, seq.count)?)?)
 }
 
-/// Execute one integer SELECT over range or generate_series, without a database.
+/// Execute one integer SELECT over range, generate_series or repeat without a database.
 /// Supports projections, comparisons joined by AND, a single group key and
 /// COUNT, SUM, MIN, MAX or AVG. Other plans fail with Unsupported.
 /// At most `threads` workers reduce disjoint partitions. Integer totals
@@ -550,7 +551,7 @@ pub fn query_parallel(sql: str, params: [Value], threads: u64) -> Batch needs { 
     let p = Parser { tokens: tokenize(sql)? }
     let expected = parameter_count(p.tokens)?
     if expected != params.len() { fail .Bind("Expected $expected parameters, received ${params.len()}") }
-    if peek(p) != "select" && peek(p) != "from" { fail .Unsupported("Expected one SELECT over range or generate_series") }
+    if peek(p) != "select" && peek(p) != "from" { fail .Unsupported("Expected one SELECT over an integer sequence") }
     let id = parse_query(mut p)?
     end_statement(p)?
     while eat(mut p, ";") {}
@@ -561,7 +562,7 @@ pub fn query_parallel(sql: str, params: [Value], threads: u64) -> Batch needs { 
     }
     let hidden = add_sort_keys(p.nodes, mut q)?
     let .Some((plan, seq)) = plan_sequence(p.nodes, q, params)? else {
-        fail .Unsupported("Expected an integer projection or reduction over range or generate_series")
+        fail .Unsupported("Expected an integer projection or reduction over a sequence")
     }
     let workers = partition_count(plan, seq, threads)
     let out = if workers > 1 { scan_partitions(move plan, seq, workers)? }

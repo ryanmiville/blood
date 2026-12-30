@@ -1,0 +1,86 @@
+namespace bduck
+
+test "repeat table derives the column label and schema from its value even with no rows" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let empty = db.query("FROM repeat(1 + 2, 0)")?
+        assert empty.rows == 0 && empty.columns.len() == 1
+        assert empty.columns[0].name == "3" && empty.columns[0].ty == .Integer
+        let text = db.query("SELECT repeat.\"C0\" FROM repeat('', 2)")?
+        assert text.rows == 2 && text.columns[0].name == "C0"
+        assert text.columns[0].values[1] is .Text(s) && s.is_empty()
+        let fixed = db.query("FROM repeat(12.30::DECIMAL(6,2), 1)")?
+        assert fixed.columns[0].name == "12.30" && fixed.columns[0].ty == .Decimal(2)
+        assert fixed.columns[0].precision == .Some(6)
+        let typed = db.query("FROM repeat(NULL::SMALLINT, 2)")?
+        assert typed.rows == 2 && typed.columns[0].ty == .SmallInt
+        assert typed.columns[0].name == "NULL" && typed.columns[0].values[1] is .Null
+        let untyped = db.query("FROM repeat(NULL, 1)")?
+        assert untyped.columns[0].ty == .Null && untyped.columns[0].values[0] is .Null
+        let date = db.query("FROM repeat(DATE '2001-02-03', 1)")?
+        assert date.columns[0].ty == .Temporal(.Date) && date.columns[0].name == "2001-02-03"
+    }
+}
+
+test "repeat accepts parameters, expressions and aliases and keeps the scalar function distinct" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let result = db.query_params("SELECT repeat(t.x, 2) FROM repeat(?, ? * 2) t(x)", [.Text("🦆"), .Int(3)])?
+        assert result.rows == 6 && result.columns[0].values[5].format() == "🦆🦆"
+        let text = db.query_params("FROM repeat(?, ?)", [.Bool(true), .Text("2")])?
+        assert text.rows == 2 && text.columns[0].name == "true" && text.columns[0].ty == .Bool
+        assert db.query("FROM repeat('x', '2.5')")?.rows == 3
+        assert db.query("SELECT count(x) FROM repeat(NULL::INTEGER, 4) t(x)")?.columns[0].values[0] is .Int(0)
+        assert (try db.query_params("FROM repeat(?, ?)", [.Int(3), .Null])) is .Err(.Bind)
+        assert (try db.query_params("FROM repeat(?, ?)", [.Int(3)])) is .Err(.Bind)
+    }
+}
+
+test "repeat rejects invalid counts before scanning or allocating expanded rows" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        for args in ["", "1", "1,2,3", "1,NULL", "1,-1", "1,TRUE", "1,1.5", "1,1::DOUBLE",
+            "1,1::HUGEINT", "1,'2'::VARCHAR", "1,9223372036854775808", "missing,0"] {
+            assert (try db.query("FROM repeat($args) LIMIT 0")) is .Err(.Bind)
+        }
+        assert (try db.query("FROM repeat(1, 'bad')")) is .Err(.Invalid)
+        assert (try db.query("FROM range(1) t(i), repeat(i, 2)")) is .Err(.Bind)
+        assert (try db.query("FROM repeat('x', 9223372036854775807)")) is .Err(.Limit)
+        assert (try db.query("FROM repeat(repeat('x', 1024), 1000000)")) is .Err(.Limit)
+        assert db.query("FROM repeat('x', 9223372036854775807) LIMIT 2")?.rows == 2
+        assert db.query("FROM repeat(3, 9223372036854775807) LIMIT 0")?.rows == 0
+    }
+}
+
+test "repeat joins preserve duplicate keys across vectors" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let result = db.query("""
+            CREATE TABLE test (a INTEGER, b INTEGER);
+            INSERT INTO test VALUES (11, 1), (12, 2), (13, 3);
+            CREATE TABLE test2 AS SELECT * FROM repeat(1, 10*1024) t1(b), (SELECT 10) t2(c);
+            SELECT COUNT(*) FROM test INNER JOIN test2 ON test.b = test2.b
+            """)?
+        assert result.columns[0].values[0] is .Int(10240)
+        assert db.query("SELECT COUNT(*) FROM test2")?.columns[0].values[0] is .Int(10240)
+    }
+}
+
+test "repeat integer vectors and streaming constants observe counts, limits and offsets" {
+    let sql = "SELECT x, count(*), sum(x) FROM repeat(7, 9000) t(x) GROUP BY x"
+    check_vector_result(sql, [])?
+    check_vector_result("SELECT * FROM repeat(?::TINYINT, ?)", [.Int(-9), .Int(4100)])?
+    provide { std.tasks.PoolTasks } {
+        check_vector_batch(query_parallel(sql, [], 3)?, query_parallel(sql, [], 1)?)?
+    }
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let count = db.query_batches("FROM repeat('ab', 10000000000) t(x) LIMIT 2049 OFFSET 9999997951", []) { batch =>
+            let input = Batch.from_arrow(batch)?
+            assert input.columns[0].name == "x" && input.rows <= VECTOR_ROWS
+            assert input.columns[0].values[0].format() == "ab"
+            true
+        }?
+        assert count == 2049
+    }
+}

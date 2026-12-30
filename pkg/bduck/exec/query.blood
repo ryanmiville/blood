@@ -10,16 +10,26 @@ priv fn run_query(db: Database, mut p: Parser, id: u64, params: [Value]) -> Batc
     execute_query(db, mut p, id, params, mut scope, 0)?
 }
 
-priv fn read_source(db: Database, mut p: Parser, q: Query, source: Source, params: [Value], mut scope: Vec<Relation>, depth: u64)
+priv fn read_source(db: Database, mut p: Parser, q: Query, source: Source, params: [Value], mut scope: Vec<Relation>,
+    depth: u64, mut keys: Vec<SetKey>)
     -> Scanned needs { std.sys.Fs } fails { Error } {
     let name = std.text.ascii_lower_str(source.name)
     let batch = if source.query is .Some(id) {
-        execute_query(db, mut p, id, params, mut scope, depth + 1)?
+        if q.wrapped { execute_branch(db, mut p, id, params, mut scope, depth + 1, mut keys)? }
+        else { execute_query(db, mut p, id, params, mut scope, depth + 1)? }
     } else if !source.values.is_empty() {
         values_batch(p.nodes, source.values, params)?
+    } else if is_sequence(source) {
+        let seq = sequence(p.nodes, source, params)?
+        // The enclosing query still applies OFFSET and LIMIT. Avoid cloning
+        // discarded copies of a constant in a plain, unordered projection.
+        if seq.step == 0 && q.receiver.is_none() && q.filter.is_none() &&
+            q.limit is .Some(limit) && stream_projection(p.nodes, q) {
+            seq.count = std.num.min(seq.count, if limit == 0 { 0 } else { q.offset.saturating_add(limit) })
+        }
+        return .Input(sequence_batch(seq)?)
     } else if source.function {
         match name {
-            "range" | "generate_series" => sequence_batch(sequence(p.nodes, source, params)?)?,
             "read_csv" | "read_csv_auto" | "read_arrow" | "read_parquet" | "parquet_scan" |
             "duckdb_file_columns" | "read_duckdb" | "delta_scan" | "iceberg_scan" =>
                 match move scan_file(p.nodes, q, source, params, db.options)? {
@@ -46,6 +56,7 @@ priv fn read_source(db: Database, mut p: Parser, q: Query, source: Source, param
     }
     let qualifier = if source.alias.is_empty() { name.clone() } else { source.alias.clone() }
     qualify(mut batch, qualifier, source.columns)?
+    if source.query.is_some() && !q.wrapped { deduplicate_names(mut batch.columns) }
     .Input(move batch)
 }
 
@@ -131,7 +142,8 @@ priv fn allow_vectors(q: Query, options: Options) -> bool {
     options.group_rows == 0 || (q.groups.is_empty() && !q.group_all)
 }
 
-priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value], mut scope: Vec<Relation>, depth: u64)
+priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value], mut scope: Vec<Relation>,
+    depth: u64, mut keys: Vec<SetKey>, hidden: u64)
     -> Batch needs { std.sys.Fs } fails { Error } {
     // A bare star contributes no values to EXISTS. Drop it before scan
     // planning so only filter, join and correlation columns are loaded.
@@ -143,6 +155,7 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
         q.items.clear()
     }
     if allow_vectors(q, db.options) && vector_query(p.nodes, q, params)? is .Some(batch) {
+        set_expressions(mut keys, p.nodes, q.items, hidden, batch.columns.len())
         resolve_order(mut p.nodes, mut q)
         return move batch
     }
@@ -153,10 +166,11 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
     }
     let inputs: Vec<Batch> = []
     for i in 0..q.sources.len() {
-        let scanned = read_source(db, mut p, q, q.sources[i], params, mut scope, depth)?
+        let scanned = read_source(db, mut p, q, q.sources[i], params, mut scope, depth, mut keys)?
         let batch = match move scanned {
             .Input(data) => move data,
             .Projected(result) => {
+                set_expressions(mut keys, p.nodes, q.items, hidden, result.columns.len())
                 resolve_order(mut p.nodes, mut q)
                 return move result
             },
@@ -184,6 +198,7 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
         return move input
     }
     q.items = expand_stars(mut p.nodes, q.items, input)?
+    if !q.wrapped { set_expressions(mut keys, p.nodes, q.items, hidden, q.items.len()) }
     if q.qualify.is_some() {
         for term in q.order {
             if has_window(p.nodes, term.id) { bind_clause(mut p.nodes, term.id, q.items, input)? }
@@ -216,26 +231,43 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
 
 priv fn execute_query(db: Database, mut p: Parser, id: u64, params: [Value], mut scope: Vec<Relation>, depth: u64)
     -> Batch needs { std.sys.Fs } fails { Error } {
+    let keys: Vec<SetKey> = []
+    execute_branch(db, mut p, id, params, mut scope, depth, mut keys)?
+}
+
+priv fn execute_branch(db: Database, mut p: Parser, id: u64, params: [Value], mut scope: Vec<Relation>,
+    depth: u64, mut keys: Vec<SetKey>) -> Batch needs { std.sys.Fs } fails { Error } {
     if depth >= MAX_EXPR_DEPTH { fail .Limit("Query nesting depth exceeded") }
     let q = p.queries[id].clone()
     let before = scope.len()
     for cte in q.ctes {
         let table = execute_query(db, mut p, cte.query, params, mut scope, depth + 1)?
         qualify(mut table, cte.name, cte.columns)?
+        deduplicate_names(mut table.columns)
         scope.push(Relation { name: std.text.ascii_lower_str(cte.name), table: move table })
     }
     lower_subqueries(db, mut p, mut q, params, mut scope, depth)?
+    let first = keys.len()
+    let order: Vec<Sort> = []
+    if q.compound.is_some() {
+        order = std.mem.take(mut q.order)
+        for term in order { keys.push(SetKey { id: term.id }) }
+    }
     let hidden = add_sort_keys(p.nodes, mut q)?
     // ORDER BY windows participate in the same stage as visible expressions.
     if q.qualify.is_some() {
         if q.group_all { fail .Bind("QUALIFY cannot be combined with GROUP BY ALL") }
         if !query_has_window(p.nodes, q) { fail .Bind("QUALIFY requires a window function") }
     }
-    let result = execute_select(db, mut p, mut q, params, mut scope, depth)?
+    let result = execute_select(db, mut p, mut q, params, mut scope, depth, mut keys, hidden)?
+    if !keys.is_empty() && !q.wrapped { set_labels(mut keys, p.nodes, result, hidden) }
     if q.distinct { result = distinct_rows(result, hidden) }
     if q.compound is .Some(op) {
-        let other = execute_query(db, mut p, op.right, params, mut scope, depth + 1)?
+        let other = execute_branch(db, mut p, op.right, params, mut scope, depth + 1, mut keys)?
         result = combine_batches(move result, move other, op)?
+        bind_set_keys(mut p.nodes, mut order, keys.view_of()[first..keys.len()])?
+        keys.truncate(first)
+        q.order = move order
     }
     while scope.len() > before { let _ = scope.pop() ?? fail .Invalid("Missing CTE") }
     if q.order.is_empty() && q.limit.is_none() && q.offset == 0 { return move result }

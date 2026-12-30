@@ -1,0 +1,60 @@
+namespace bduck
+
+test "set operations sort on right labels and expressions while retaining left labels" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let outer = "SELECT a-10 AS k FROM (VALUES (13),(11)) t(a) UNION SELECT a-11 AS l FROM (VALUES (12),(11)) t(a)"
+        for term in ["k", "l", "a-10", "a-11", "1"] {
+            let result = db.query("$outer ORDER BY $term")?
+            assert result.columns[0].name == "k" && result.rows == 3
+            assert result.columns[0].values[0] is .Int(0)
+            assert result.columns[0].values[1] is .Int(1)
+            assert result.columns[0].values[2] is .Int(3)
+        }
+        assert db.query("$outer ORDER BY 1-k LIMIT 1")?.columns[0].values[0] is .Int(3)
+        assert (try db.query("$outer ORDER BY 1-l")) is .Err(.Bind)
+        assert (try db.query("$outer ORDER BY 2")) is .Err(.Bind)
+        for op in ["INTERSECT", "EXCEPT"] {
+            let sql = "SELECT i AS x FROM range(5) t(i) $op SELECT i AS y FROM range(2,4) t(i) ORDER BY y DESC"
+            let result = db.query(sql)?
+            let first: i64 = if op == "INTERSECT" { 3 } else { 4 }
+            assert result.columns[0].values[0] is .Int(n) && n == first
+        }
+    }
+}
+
+test "a nested set keeps independent ordering and a derived relation hides internal aliases" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let chain = db.query("SELECT 10 AS k UNION ALL SELECT 5 AS middle UNION ALL SELECT 1 AS z ORDER BY middle")?
+        assert chain.columns[0].values[0] is .Int(1)
+        let nested = db.query("""
+            SELECT 10 AS l UNION ALL
+            (SELECT 3 AS t UNION ALL SELECT 2 AS y ORDER BY y DESC LIMIT 1) ORDER BY t
+            """)?
+        assert nested.rows == 2 && nested.columns[0].values[0] is .Int(3)
+        let derived = "SELECT * FROM (SELECT 5 AS x UNION ALL SELECT 1 AS y) t UNION ALL SELECT 2 AS z ORDER BY y"
+        assert (try db.query(derived)) is .Err(.Bind)
+        let labels = db.query("SELECT 3 AS a, 1 AS b UNION ALL SELECT 2 AS b,3 AS a ORDER BY b")?
+        assert labels.columns[0].values[0] is .Int(3)
+        let empty = db.query("SELECT 3 AS a UNION ALL SELECT 2 AS b WHERE false ORDER BY b")?
+        assert empty.rows == 1
+    }
+}
+
+test "set sort keys detect ambiguity before aggregate rewriting and after star expansion" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        for sql in [
+            "SELECT x+1 AS a,x+2 AS b FROM range(2) t(x) UNION ALL SELECT x+2,x+1 FROM range(2) t(x) ORDER BY x+1",
+            "SELECT x+1 AS a,x+1 AS b FROM range(2) t(x) UNION ALL SELECT 1,2 ORDER BY x+1",
+        ] { assert (try db.query(sql)) is .Err(.Bind) }
+        let by_sum = db.query("SELECT 9 AS n UNION ALL SELECT sum(i) AS s FROM range(3) t(i) ORDER BY sum(i)")?
+        assert by_sum.columns[0].values[0].format() == "3"
+        let starred = db.query("""
+            SELECT 0,0,10 AS n UNION ALL SELECT *, a+b AS x FROM (VALUES(4,1),(2,1)) t(a,b)
+            ORDER BY a+b
+            """)?
+        assert starred.columns[2].values[0] is .Int(3) && starred.columns[2].values[2] is .Int(10)
+    }
+}

@@ -4,11 +4,47 @@ priv struct Sequence {
     priv start: i64,
     priv step: i64,
     priv count: u64,
-    priv name: str,
-    priv qualifier: str,
+    priv column: Column,
+    // A repeated integer is an ordinary sequence with step zero. Other
+    // values, including typed NULLs, bypass the integer vector engine.
+    priv constant: Option<Value> = .None,
+}
+
+priv fn is_sequence(source: Source) -> bool {
+    source.function && (std.text.eq_ignore_ascii_case(source.name, "range") ||
+        std.text.eq_ignore_ascii_case(source.name, "generate_series") ||
+        std.text.eq_ignore_ascii_case(source.name, "repeat"))
+}
+
+priv fn repeat_sequence(nodes: [Expr], source: Source, params: [Value]) -> Sequence fails { Error } {
+    if source.args.len() != 2 { fail .Bind("Expected repeat(value, count)") }
+    let unit = Batch { rows: 1 }
+    let id = source.args[0]
+    let n = source.args[1]
+    let ty = infer(nodes, id, unit, params)?
+    let precision = expr_precision(nodes, id, unit, params)?
+    let count_type = infer(nodes, n, unit, params)?
+    if !signed_integer(count_type) && count_type != .Null &&
+        !(count_type == .Text && (nodes[n].kind is .Literal | .Param)) {
+        fail .Bind("Expected an integer count for repeat")
+    }
+    let value = eval(nodes, id, unit, 0, params)?
+    let .Int(count) = cast(eval(nodes, n, unit, 0, params)?, .Int)? else {
+        fail .Bind("Repeat count cannot be NULL")
+    }
+    if count < 0 { fail .Bind("Repeat count cannot be negative") }
+    let name = if source.columns.is_empty() { value.format() } else { source.columns[0].clone() }
+    if name.is_empty() { name = "C0" }
+    let qualifier = if source.alias.is_empty() { "repeat" } else { source.alias.clone() }
+    let column = Column { name: move name, qualifier: move qualifier, ty, precision }
+    let seq = Sequence { start: 0, step: 0, count: count.to_u64(), column: move column }
+    if value is .Int(x) { seq.start = x }
+    else { seq.constant = .Some(move value) }
+    move seq
 }
 
 priv fn sequence(nodes: [Expr], source: Source, params: [Value]) -> Sequence fails { Error } {
+    if std.text.eq_ignore_ascii_case(source.name, "repeat") { return repeat_sequence(nodes, source, params)? }
     if source.args.is_empty() || source.args.len() > 3 || source.columns.len() > 1 {
         fail .Bind("Expected one to three arguments and one output column for ${source.name}")
     }
@@ -32,25 +68,32 @@ priv fn sequence(nodes: [Expr], source: Source, params: [Value]) -> Sequence fai
         let distance = if lo < 0 && hi >= 0 { lo.unsigned_abs() + hi.to_u64() } else { (hi - lo).to_u64() }
         let stride = step.unsigned_abs()
         count = distance / stride
-        if source.name == "generate_series" || distance % stride != 0 {
+        if std.text.eq_ignore_ascii_case(source.name, "generate_series") || distance % stride != 0 {
             count = count.checked_add(1) ?? fail .Limit("Range too large")
         }
     }
     if count > std.i64.MAX.to_u64() { fail .Limit("Range too large") }
     let name = if source.columns.is_empty() { source.name.clone() } else { source.columns[0].clone() }
     let qualifier = if source.alias.is_empty() { source.name.clone() } else { source.alias.clone() }
-    Sequence { start, step, count, name: move name, qualifier: move qualifier }
+    Sequence { start, step, count, column: Column { name: move name, qualifier: move qualifier, ty: .Int } }
 }
 
 priv fn sequence_batch(seq: Sequence) -> Batch fails { Error } {
-    let _ = check_batch_size(seq.count, 1)?
-    let values: Vec<Value> = Vec.with_capacity(seq.count)
-    let n = seq.start
-    for i in 0..seq.count {
-        if i > 0 { n += seq.step }
-        values.push(.Int(n))
+    let budget = check_batch_size(seq.count, 1)?
+    let column = seq.column.clone()
+    if seq.constant is .Some(value) {
+        if value is .Text(text) && seq.count != 0 && text.len() > budget / seq.count {
+            fail .Limit("Repeated strings exceed the materialization limit")
+        }
+        column.values = Vec.from_fn(seq.count) { _ => value.clone() }
+    } else {
+        column.values = Vec.with_capacity(seq.count)
+        let n = seq.start
+        for i in 0..seq.count {
+            if i > 0 { n += seq.step }
+            column.values.push(.Int(n))
+        }
     }
-    let column = Column { name: seq.name.clone(), qualifier: seq.qualifier.clone(), ty: .Int, values: move values }
     Batch { rows: seq.count, columns: [move column] }
 }
 
