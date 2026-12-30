@@ -5,6 +5,7 @@ namespace bduckcli
 priv struct Cli {
     @cli.Command(help: "print column names as the first row") priv header: bool,
     @cli.Command(help: "write comma-separated records with CSV quoting") priv csv: bool,
+    @cli.Command(value_name: "N", help: "run one supported SELECT with up to N workers") priv threads: Option<u64>,
     @cli.Command(value_name: "DIR", help: "existing directory for temporary operator files") priv scratch: Option<str>,
     @cli.Command(value_name: "N", default: "0", help: "rows per external sort run (0 keeps keys in memory)") priv sort_rows: u64,
     @cli.Command(value_name: "N", default: "0", help: "rows per hash join index or match vector (0 keeps state in memory)") priv join_rows: u64,
@@ -46,7 +47,7 @@ priv fn write_result(result: bduck.Batch, options: Cli) needs { std.sys.Stdio } 
     if !out.is_empty() { let _ = std.sys.Stdio.write_out_or_broken_pipe(out)? }
 }
 
-priv fn run(options: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, bduck.Error, std.Malformed } {
+priv fn run(options: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, bduck.Error, std.Malformed } {
     let sql = if options.sql is .Some(text) {
         text.clone()
     } else {
@@ -62,13 +63,15 @@ priv fn run(options: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.
         group_rows: options.group_rows,
         scratch: (options.scratch ?? "").clone(),
     }
-    let result = db.query(sql)?
+    let result = if options.threads is .Some(workers) {
+        db.query_parallel(sql, [], workers)?
+    } else { db.query(sql)? }
     write_result(result, options)?
     0
 }
 
 /// Reject invalid UTF-8 before a path can be confused with a name containing U+FFFD.
-priv fn exec_raw(raw: [std.bytes.Bytes]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn exec_raw(raw: [std.bytes.Bytes]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let options = cli.parse_versioned_bytes<Cli>("bduck", "bduck 0.1.0", raw) catch {
         u => {
             if u.code != 0 { return cli.report(move u) }
@@ -76,6 +79,7 @@ priv fn exec_raw(raw: [std.bytes.Bytes]) -> u8 needs { std.sys.Fs, std.sys.Stdio
             return 0
         }
     }
+    if options.threads == .Some(0) { return cli.report(cli.refuse("error: --threads must be positive")) }
     if (options.sort_rows > 0 || options.join_rows > 0 || options.group_rows > 0) && (options.scratch ?? "").is_empty() {
         return cli.report(cli.refuse("error: supply --scratch DIR when limiting sort, join or group rows"))
     }
@@ -93,7 +97,7 @@ priv fn exec_raw(raw: [std.bytes.Bytes]) -> u8 needs { std.sys.Fs, std.sys.Stdio
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess } {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess } {
         std.sys.Process.ignore_sigpipe()
         exec_raw(std.os.args_bytes().view_of())
     }

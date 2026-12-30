@@ -1,13 +1,13 @@
 namespace bduckcli
 
-priv fn exec_words(words: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn exec_words(words: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let raw: Vec<std.bytes.Bytes> = []
     for word in words { raw.push(std.bytes.Bytes.from_vec(std.bytes.of_str(word))) }
     exec_raw(raw.view_of())
 }
 
 test "the last result uses tabs, literal NULL and a newline per row" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Stdio.Capture } {
         let sql = "SELECT 0; SELECT * FROM (VALUES (1, 'a'), (2, NULL)) AS t(id, name) ORDER BY id"
         assert exec_words([":memory:", sql]) == 0u8
         assert std.sys.Stdio.Capture.stdout_text()? == "1\ta\n2\tNULL\n"
@@ -16,7 +16,7 @@ test "the last result uses tabs, literal NULL and a newline per row" {
 }
 
 test "BLOB output escapes binary bytes and keeps empty values separate from NULL" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Stdio.Capture } {
         let sql = "SELECT BLOB '\\x00a\\xff\\x09\\x22\\x27\\x5c', BLOB '', NULL::BLOB"
         assert exec_words([":memory:", sql]) == 0u8
         assert std.sys.Stdio.Capture.stdout_text()? == "\\x00a\\xFF\\x09\\x22\\x27\\x5C\t\tNULL\n"
@@ -24,7 +24,7 @@ test "BLOB output escapes binary bytes and keeps empty values separate from NULL
 }
 
 test "stdin supplies the script when the SQL operand is absent" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text("SELECT 42 AS answer;\n")
         assert exec_words(["--header", ":memory:"]) == 0u8
         assert std.sys.Stdio.Capture.stdout_text()? == "answer\n42\n"
@@ -32,14 +32,14 @@ test "stdin supplies the script when the SQL operand is absent" {
 }
 
 test "a header survives an empty result" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Stdio.Capture } {
         assert exec_words(["--header", ":memory:", "SELECT 1 AS id WHERE false"]) == 0u8
         assert std.sys.Stdio.Capture.stdout_text()? == "id\n"
     }
 }
 
 test "CSV quotes fields and column names containing commas or quotes" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Stdio.Capture } {
         let sql = "SELECT 'a,b' AS \"a,b\", 'say \"hi\"' AS words"
         assert exec_words(["--csv", "--header", ":memory:", sql]) == 0u8
         assert std.sys.Stdio.Capture.stdout_text()? == "\"a,b\",words\n\"a,b\",\"say \"\"hi\"\"\"\n"
@@ -47,7 +47,7 @@ test "CSV quotes fields and column names containing commas or quotes" {
 }
 
 test "a file database persists between invocations" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Stdio.Capture } {
         assert exec_words(["/test.db", "CREATE TABLE t(x INTEGER); INSERT INTO t VALUES (37)"]) == 0u8
         assert exec_words(["/test.db", "SELECT x FROM t"]) == 0u8
         assert std.sys.Stdio.Capture.stdout_text()? == "37\n"
@@ -55,7 +55,7 @@ test "a file database persists between invocations" {
 }
 
 test "a DuckDB checkpoint opens directly for queries and refuses updates" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Stdio.Capture } {
         assert exec_words([":memory:", "COPY (SELECT 7 AS v) TO '/demo.duckdb'"]) == 0u8
         assert exec_words(["/demo.duckdb", "SELECT v FROM data"]) == 0u8
         assert exec_words(["/demo.duckdb", "UPDATE data SET v=8"]) == 1u8
@@ -65,7 +65,7 @@ test "a DuckDB checkpoint opens directly for queries and refuses updates" {
 }
 
 test "failed scripts print only a diagnostic on stderr" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Stdio.Capture } {
         assert exec_words([":memory:", "SELECT 1; SELECT * FROM missing"]) == 1u8
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         assert std.sys.Stdio.Capture.stderr_text()?.starts_with("bduck: ")
@@ -73,7 +73,7 @@ test "failed scripts print only a diagnostic on stderr" {
 }
 
 test "bad arguments and invalid SQL bytes are usage errors" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Stdio.Capture } {
         assert exec_words(["--header"]) == 2u8
         assert exec_words(["--unknown", ":memory:"]) == 2u8
         assert exec_words([":memory:", "SELECT 1", "extra"]) == 2u8
@@ -86,7 +86,7 @@ test "bad arguments and invalid SQL bytes are usage errors" {
 }
 
 test "an invalid path cannot create a file named with a replacement character" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Stdio.Capture } {
         let path = std.bytes.Bytes.new()
         path.push_bytes(b"/db-\xff")
         assert exec_raw([path]) == 2u8
@@ -95,7 +95,7 @@ test "an invalid path cannot create a file named with a replacement character" {
 }
 
 test "spill limits require an explicit directory and preserve sort order" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Stdio.Capture } {
         let sql = "SELECT i FROM range(5) t(i) ORDER BY i DESC"
         assert exec_words(["--sort-rows", "2", ":memory:", sql.clone()]) == 2u8
         assert exec_words(["--join-rows", "1", ":memory:", sql.clone()]) == 2u8
@@ -105,18 +105,28 @@ test "spill limits require an explicit directory and preserve sort order" {
     }
 }
 
+test "parallel mode runs a single reduction and refuses zero workers or a script" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let select = "SELECT count(*), sum(i) FROM range(10000) t(i)"
+        assert exec_words(["--threads", "2", ":memory:", select.clone()]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "10000\t49995000\n"
+        assert exec_words(["--threads", "0", ":memory:", select]) == 2u8
+        assert exec_words(["--threads", "2", ":memory:", "SELECT 1; SELECT 2"]) == 1u8
+    }
+}
+
 test "help shows the command shape" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Stdio.Capture } {
         assert exec_words(["--help"]) == 0u8
         assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage: bduck [OPTIONS] <DB> [SQL]")
     }
 }
 
 test "a closed pipe ends quietly and a full output fails" {
-    provide { std.sys.MemFs, std.sys.Stdio.BrokenPipe } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Stdio.BrokenPipe } {
         assert exec_words([":memory:", "SELECT 1"]) == 0u8
     }
-    provide { std.sys.MemFs, std.sys.Stdio.Full } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Stdio.Full } {
         assert exec_words([":memory:", "SELECT 1"]) == 1u8
     }
 }
