@@ -11,9 +11,10 @@ priv const GROUP_MERGE_BYTES: u64 = 64 * 1024 * 1024
 
 priv struct GroupRuns {
     priv rows_per_run: u64,
-    // Physical sort slots, ascending NULLS LAST. The last slot is the
-    // unique source ordinal, preserving ties through every merge pass.
+    // Group inputs use ascending slots. Results use the query's directions
+    // and null placement. Both end in an ascending, unique source ordinal.
     priv order: Vec<u64>,
+    priv terms: Vec<Sort> = [],
     priv prefix: Option<u64> = .None,
     priv pending: Batch = Batch {},
     priv bytes: u64 = 0,
@@ -38,9 +39,12 @@ priv fn group_row_bytes(input: Batch, row: u64) -> u64 fails { Error } {
 @derive(Copy, Eq)
 priv enum KeyOrder { Physical, Sql }
 
-priv fn compare_group_rows(order: [u64], a: Batch, i: u64, b: Batch, j: u64, mode: KeyOrder = .Sql) -> Ordering fails { Error } {
-    for slot in order {
-        let result = if mode == .Sql && a.columns[slot].ty == .NoCaseText {
+priv fn compare_group_rows(order: [u64], a: Batch, i: u64, b: Batch, j: u64, mode: KeyOrder = .Sql, terms: [Sort] = []) -> Ordering fails { Error } {
+    for k in 0..order.len() {
+        let slot = order[k]
+        let result = if k < terms.len() {
+            compare_sort_value(terms[k], a.columns[slot].values[i], b.columns[slot].values[j], a.columns[slot].ty)?
+        } else if mode == .Sql && a.columns[slot].ty == .NoCaseText {
             compare_as(a.columns[slot].values[i], b.columns[slot].values[j], .NoCaseText)?
         } else { compare(a.columns[slot].values[i], b.columns[slot].values[j])? }
         if result != .Equal { return result }
@@ -87,11 +91,11 @@ priv fn group_prefix(value: Value, ty: Type = .Null) -> u32 {
 }
 
 // Every run is bounded by GROUP_RUN_BYTES, so a local row index fits u32.
-priv fn sort_group_run(order: [u64], prefix: Option<u64>, input: Batch, mode: KeyOrder = .Sql) -> Vec<u32> fails { Error } {
+priv fn sort_group_run(order: [u64], prefix: Option<u64>, input: Batch, mode: KeyOrder = .Sql, terms: [Sort] = []) -> Vec<u32> fails { Error } {
     let ids: Vec<u32> = Vec.with_capacity(input.rows)
     for i in 0..input.rows { ids.push(i.to_u32()) }
     let .Some(slot) = prefix else {
-        ids.sort_by({ a, b => compare_group_rows(order, input, a.to_u64(), input, b.to_u64(), mode)? })?
+        ids.sort_by({ a, b => compare_group_rows(order, input, a.to_u64(), input, b.to_u64(), mode, terms)? })?
         return ids
     }
     let tags: Vec<u32> = Vec.with_capacity(input.rows)
@@ -129,9 +133,9 @@ priv fn clear_group_page(mut page: Batch) {
     page.rows = 0
 }
 
-priv fn visit_sorted_group_run(order: [u64], prefix: Option<u64>, mut input: Batch, visit: (Batch) -> () fails E)
+priv fn visit_sorted_group_run(order: [u64], terms: [Sort], prefix: Option<u64>, mut input: Batch, visit: (Batch) -> () fails E)
     fails { Error, E } {
-    let ids = sort_group_run(order, prefix, input)?
+    let ids = sort_group_run(order, prefix, input, .Sql, terms)?
     let page = empty_like(input)
     let bytes: u64 = 0
     for id in ids {
@@ -151,7 +155,7 @@ priv fn visit_sorted_group_run(order: [u64], prefix: Option<u64>, mut input: Bat
 priv fn flush_group_run(mut runs: GroupRuns, fd: std.os.Fd) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let start = runs.end
     let at = group_extent(start, GROUP_HEADER)?
-    visit_sorted_group_run(runs.order, runs.prefix, mut runs.pending) { page =>
+    visit_sorted_group_run(runs.order, runs.terms, runs.prefix, mut runs.pending) { page =>
         at = write_group_page(fd, at, page)?
     }?
     write_group_header(fd, start, at - start - GROUP_HEADER, runs.pending.rows)?
@@ -260,19 +264,19 @@ priv fn next_group_page(mut cursor: GroupCursor, fd: std.os.Fd, schema: Batch, l
     true
 }
 
-priv fn cursor_before(a: GroupCursor, b: GroupCursor, order: [u64]) -> bool fails { Error } {
+priv fn cursor_before(a: GroupCursor, b: GroupCursor, runs: GroupRuns) -> bool fails { Error } {
     if a.tag != b.tag { return a.tag < b.tag }
-    compare_group_rows(order, a.page, a.row, b.page, b.row)? == .Less
+    compare_group_rows(runs.order, a.page, a.row, b.page, b.row, .Sql, runs.terms)? == .Less
 }
 
 // The root is the next row to emit. Replacing just this head preserves all
 // sibling subheaps and needs logarithmically many fallible SQL comparisons.
-priv fn sift_group_runs(mut heap: Vec<GroupCursor>, order: [u64], start: u64) fails { Error } {
+priv fn sift_group_runs(mut heap: Vec<GroupCursor>, runs: GroupRuns, start: u64) fails { Error } {
     let i = start
     while i < heap.len() / 2 {
         let child = i * 2 + 1
-        if child + 1 < heap.len() && cursor_before(heap[child + 1], heap[child], order)? { child += 1 }
-        if !cursor_before(heap[child], heap[i], order)? { break }
+        if child + 1 < heap.len() && cursor_before(heap[child + 1], heap[child], runs)? { child += 1 }
+        if !cursor_before(heap[child], heap[i], runs)? { break }
         heap.swap(i, child)
         i = child
     }
@@ -300,7 +304,7 @@ priv fn merge_group_pass(
         let i = heap.len() / 2
         while i != 0 {
             i -= 1
-            sift_group_runs(mut heap, runs.order, i)?
+            sift_group_runs(mut heap, runs, i)?
         }
         let start = dest
         if !final_pass { dest = group_extent(start, GROUP_HEADER)? }
@@ -323,7 +327,7 @@ priv fn merge_group_pass(
             if heap[0].row == heap[0].page.rows && !next_group_page(mut heap[0], fd, runs.pending, runs.page_limit)? {
                 let _ = heap.swap_remove(0) ?? fail Error.Io("Missing GROUP BY run")
             } else { heap[0].update_tag(runs.prefix) }
-            sift_group_runs(mut heap, runs.order, 0)?
+            sift_group_runs(mut heap, runs, 0)?
         }
         if final_pass { visit(out)? }
         else {
@@ -355,7 +359,7 @@ priv fn visit_group_runs(move runs: GroupRuns, fd: std.os.Fd, visit: (Batch) -> 
     needs { std.sys.Fs } fails { Error, std.sys.IoError, E } {
     if runs.pending.rows == 0 { return }
     if runs.count == 0 {
-        visit_sorted_group_run(runs.order, runs.prefix, mut runs.pending, visit)?
+        visit_sorted_group_run(runs.order, runs.terms, runs.prefix, mut runs.pending, visit)?
         return
     }
     flush_group_run(mut runs, fd)?

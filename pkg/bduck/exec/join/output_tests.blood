@@ -1,0 +1,106 @@
+namespace bduck
+
+test "ordered unbounded Parquet join output preserves labels, stable ties, OFFSET and hidden keys" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            COPY (SELECT i, i%7 AS k, CASE WHEN i%3=0 THEN NULL ELSE i%5 END AS x
+                  FROM range(4321) t(i)) TO '/orders.parquet';
+            CREATE TEMP VIEW orders AS SELECT * FROM '/orders.parquet';
+            CREATE TABLE dim AS SELECT i%7 AS id, i AS rate FROM range(14) t(i)
+            """)?
+        let source = "FROM orders f JOIN dim d ON f.k=d.id WHERE f.i >= ? GROUP BY f.i"
+        for (items, order) in [
+            ("f.i, count(*) AS n", ""),
+            ("f.i, sum(rate) AS total", "ORDER BY total DESC OFFSET 9"),
+            ("f.i, max(x) AS peak, last(rate)", "ORDER BY peak DESC NULLS FIRST, f.i OFFSET 2099"),
+            ("f.i, min(x) AS lo, first(rate)", "ORDER BY 2 ASC NULLS LAST, 1 DESC"),
+            ("f.i, count(DISTINCT d.rate) AS n", "HAVING n=2 ORDER BY min(x) NULLS FIRST, f.i DESC"),
+            ("f.i, count(*) AS n", "ORDER BY ALL DESC OFFSET 4321"),
+        ] {
+            let sql = "SELECT $items $source $order"
+            let params: Vec<Value> = [.Int(1)]
+            db.options = Options {}
+            let expected = db.query_params(sql, params)?
+            db.options = Options { group_rows: 131, sort_rows: 67, scratch: "/" }
+            check_vector_batch(db.query_params(sql, params)?, expected)?
+            let seen: u64 = 0
+            let calls: u64 = 0
+            let count = db.query_batches(sql, params) { page =>
+                calls += 1
+                assert page.num_rows() <= VECTOR_ROWS
+                let actual = Batch.from_arrow(page)?
+                check_vector_batch(actual, slice_batch(expected, seen, actual.rows))?
+                seen += actual.rows
+                true
+            }?
+            assert seen == expected.rows && count == seen
+            if seen == 0 { assert calls == 1 }
+            if seen > VECTOR_ROWS { assert calls > 1 }
+            assert std.sys.Fs.list("/")?.len() == 1
+        }
+        let aliases = db.query_params("SELECT f.i AS k, min(rate) AS k $source ORDER BY 1 DESC", [.Int(0)])?
+        assert aliases.rows == 4321
+        assert aliases.columns[0].name == "k" && aliases.columns[1].name == "k"
+    }
+}
+
+test "joined result delivery stops early and propagates consumer failures with both scratch files removed" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            COPY (SELECT i, i%3 AS k FROM range(5000) t(i)) TO '/orders.parquet';
+            CREATE TABLE dim AS SELECT i AS id FROM range(3) t(i)
+            """)?
+        db.options = Options { group_rows: 255, scratch: "/" }
+        let sql = "SELECT i, count(*) FROM '/orders.parquet' JOIN dim ON k=id GROUP BY i ORDER BY i DESC"
+        let calls: u64 = 0
+        let count = db.query_batches(sql, []) { page =>
+            calls += 1
+            assert page.num_rows() == VECTOR_ROWS
+            false
+        }?
+        assert count == VECTOR_ROWS && calls == 1
+        assert std.sys.Fs.list("/")?.len() == 1
+        let failed = db.query_batches(sql, []) { _ =>
+            calls += 1
+            if calls == 3 { fail SinkFailure {} }
+            true
+        } catch {
+            SinkFailure => 0u64,
+            _ => ?,
+        }
+        assert failed == 0 && calls == 3
+        assert std.sys.Fs.list("/")?.len() == 1
+        let none = db.query_batches("$sql OFFSET 10000", []) { page =>
+            assert page.num_rows() == 0 && page.num_columns() == 2
+            true
+        }?
+        assert none == 0
+        assert std.sys.Fs.list("/")?.len() == 1
+    }
+}
+
+test "ordered joined output delivers query and consumer I/O errors separately" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        std.sys.Fs.write("/events.parquet", view_fixture()?)?
+        let _ = db.query("CREATE TABLE dim AS SELECT i AS id FROM range(4) t(i)")?
+        db.options = Options { group_rows: 2, scratch: "/" }
+        let sql = "SELECT k, count(*) FROM '/events.parquet' JOIN dim ON k=id GROUP BY k ORDER BY 2,1"
+        let stopped = db.query_batches(sql, []) { _ =>
+            fail std.sys.io(.Denied, "consumer")
+        } catch {
+            std.sys.IoError { kind: .Denied, path } => {
+                assert path == "consumer"
+                0u64
+            },
+            _ => ?,
+        }
+        assert stopped == 0 && std.sys.Fs.list("/")?.len() == 1
+        db.options.scratch = "/missing"
+        assert (try db.query(sql)) is .Err(.Io)
+        db.options.group_rows = 4
+        assert db.query("$sql OFFSET 0")?.rows == 3
+    }
+}

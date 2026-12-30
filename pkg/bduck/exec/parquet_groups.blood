@@ -100,10 +100,20 @@ priv fn spill_group_inputs(
     read_group: (u64, [parquet.Projection]) -> Vec<parquet.Column> fails E,
 ) -> Option<Batch> needs { std.sys.Fs } fails { Error, E } {
     if !can_spill_groups(q, options) { return .None }
+    let .Some(output) = build_group_output(nodes, q, params, file, input, join, options, .None, read_group)? else { return .None }
+    .Some(finish_group_output(move output))
+}
+
+priv fn build_group_output(
+    nodes: [Expr], q: Query, params: [Value], file: ParquetPlan, input: Batch, join: Option<ParquetJoin>, options: Options,
+    target: Option<view std.os.Fd>, read_group: (u64, [parquet.Projection]) -> Vec<parquet.Column> fails E,
+) -> Option<GroupOutput> needs { std.sys.Fs } fails { Error, E } {
     let .Some(ParquetReduction { bound, query, plan }) = prepare_reduction(nodes, q, params, input)? else { return .None }
     if plan.keys.is_empty() || !sorted_aggregates(plan.aggregates) { return .None }
     let schema = group_schema(bound, plan, input, params)?
-    let .Some(output) = group_output(bound, query, plan, schema, params)? else { return .None }
+    let run_rows = if target.is_none() { 0u64 } else if options.sort_rows == 0 { options.group_rows }
+        else { std.num.min(options.group_rows, options.sort_rows) }
+    let .Some(output) = group_output(bound, query, plan, schema, params, run_rows)? else { return .None }
     let base: Option<u64> = .None
     let derived: Vec<DerivedKey> = []
     if derived_keys(bound, plan.keys, input, params)? is .Some((slot, programs)) {
@@ -141,11 +151,11 @@ priv fn spill_group_inputs(
         }
         visit_group_runs(move runs, fd) { input =>
             fold_group_rows(mut fold, bound, plan, params, input) { grouped, ordinals =>
-                emit_group_rows(mut output, grouped, ordinals, params)?
+                write_group_output(mut output, grouped, ordinals, params, target)?
             }?
         }?
         finish_group_rows(mut fold, plan) { grouped, ordinals =>
-            emit_group_rows(mut output, grouped, ordinals, params)?
+            write_group_output(mut output, grouped, ordinals, params, target)?
         }?
     } catch {
         std.sys.IoError { kind, .. } => {
@@ -156,5 +166,5 @@ priv fn spill_group_inputs(
         },
         _ => ?,
     }
-    .Some(finish_group_output(move output))
+    .Some(move output)
 }

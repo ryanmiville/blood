@@ -8,31 +8,34 @@ priv struct ParquetJoin {
 
 // The caller has ruled out CTE shadowing. Keep the dimension in memory and
 // use the normal source planner for both projections, including join keys.
-priv fn reduce_parquet_join(db: Database, nodes: [Expr], q: Query, params: [Value])
-    -> Option<Batch> needs { std.sys.Fs } fails { Error } {
+priv fn with_join_file(
+    db: Database, nodes: [Expr], q: Query, params: [Value],
+    run: (std.os.Fd, u64, ParquetPlan, Batch, move ParquetJoin) -> () fails E,
+) needs { std.sys.Fs } fails { Error, E } {
     let fact: view Source = q.sources[0]
     let dim: view Source = q.sources[1]
     if dim.join != .Inner || dim.on.is_none() || dim.function || dim.query.is_some() || !dim.values.is_empty() ||
-        (!allow_vectors(q, db.options) && !can_spill_groups(q, db.options)) || q.receiver.is_some() || !q.subqueries.is_empty() ||
-        !q.outer_keys.is_empty() || !needs_grouping(nodes, q) { return .None }
+        q.receiver.is_some() || !q.subqueries.is_empty() ||
+        !q.outer_keys.is_empty() || !needs_grouping(nodes, q) { return }
     let name = std.text.ascii_lower_str(dim.name)
-    let .Some(table) = db.tables.get_view(name) else { return .None }
+    let .Some(table) = db.tables.get_view(name) else { return }
     let count = match table.data {
         .Loaded(data) => data.rows,
         .Stored { layout, .. } => stored_rows(layout),
-        .Duckdb(_) => return .None,
+        .Duckdb(_) => return,
     }
-    if db.options.join_rows != 0 && count > db.options.join_rows { return .None }
-    let .Some((path, expected, strings)) = parquet_source(db, nodes, fact, params)? else { return .None }
-    with_parquet_file<Option<Batch>>(path, expected) { fd =>
+    if db.options.join_rows != 0 && count > db.options.join_rows { return }
+    let .Some((path, expected, strings)) = parquet_source(db, nodes, fact, params)? else { return }
+    with_parquet_file<()>(path, expected) { fd =>
         let (file, size) = local_parquet(fd, path, fact, strings) { _ => scan_plan(nodes, q, fact, params)? }?
-        reduce_join_file(db, nodes, q, params, name, count, fd, size, file)?
+        let .Some((joined, join)) = prepare_join_file(db, nodes, q, params, name, count, file)? else { return }
+        run(fd, size, file, joined, move join)?
     }?
 }
 
-priv fn reduce_join_file(
-    db: Database, nodes: [Expr], q: Query, params: [Value], name: str, count: u64, fd: std.os.Fd, size: u64, file: ParquetPlan,
-) -> Option<Batch> needs { std.sys.Fs } fails { Error } {
+priv fn prepare_join_file(
+    db: Database, nodes: [Expr], q: Query, params: [Value], name: str, count: u64, file: ParquetPlan,
+) -> Option<(Batch, ParquetJoin)> fails { Error } {
     let dim: view Source = q.sources[1]
     // FIRST, LAST and floating sums observe the ordinary hash join's probe
     // order. If that join would index the file, use it unchanged.
@@ -53,6 +56,23 @@ priv fn reduce_join_file(
     }
     if condition.keys.is_empty() { return .None }
     let join = ParquetJoin { right: move right, keys: move condition.keys, residual: move condition.residual }
+    .Some((move joined, move join))
+}
+
+priv fn reduce_parquet_join(db: Database, nodes: [Expr], q: Query, params: [Value])
+    -> Option<Batch> needs { std.sys.Fs } fails { Error } {
+    if !allow_vectors(q, db.options) && !can_spill_groups(q, db.options) { return .None }
+    let result: Option<Batch> = .None
+    with_join_file(db, nodes, q, params) { fd, size, file, joined, move join =>
+        result = reduce_join_file(db, nodes, q, params, fd, size, file, joined, move join)?
+    }?
+    result
+}
+
+priv fn reduce_join_file(
+    db: Database, nodes: [Expr], q: Query, params: [Value], fd: std.os.Fd, size: u64,
+    file: ParquetPlan, joined: Batch, move join: ParquetJoin,
+) -> Option<Batch> needs { std.sys.Fs } fails { Error } {
     // A single dimension key can match many rows. File cardinality alone
     // cannot bound the number of rows sent to the external grouping runs.
     if !allow_vectors(q, db.options) {

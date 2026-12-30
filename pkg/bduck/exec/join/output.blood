@@ -1,0 +1,86 @@
+namespace bduck
+
+@derive(Copy)
+priv enum GroupDelivery { Stop }
+
+priv fn build_join_output(db: Database, nodes: [Expr], q: Query, params: [Value], target: std.os.Fd)
+    -> Option<GroupOutput> needs { std.sys.Fs } fails { Error } {
+    let output: Option<GroupOutput> = .None
+    with_join_file(db, nodes, q, params) { fd, size, file, joined, move join =>
+        output = build_group_output(nodes, q, params, file, joined, .Some(move join), db.options, .Some(target)) { rg, columns =>
+            read_local_group(file, fd, size, rg, columns)?
+        }?
+    }?
+    output
+}
+
+// Unlike a bounded top-N, an unbounded result needs a second merge. Keep
+// its file separate from the input runs until the final group has folded.
+// Finish reading and validating the Parquet view before the first callback.
+priv fn visit_join_results(
+    db: Database, nodes: [Expr], query: Query, params: [Value], consume: (move Batch) -> bool fails E,
+) -> bool needs { std.sys.Fs } fails { Error, E } {
+    if query.sources.len() != 2 || query.limit.is_some() || query.distinct || query.compound.is_some() ||
+        !query.ctes.is_empty() || !query.subqueries.is_empty() || query.qualify.is_some() ||
+        allow_vectors(query, db.options) || db.options.scratch.is_empty() { return false }
+    let q = query.clone()
+    let hidden = add_sort_keys(nodes, mut q)?
+    let handled = false
+    let started = false
+    with_scratch(db.options.scratch) { target =>
+        started = true
+        let output = build_join_output(db, nodes, q, params, target)?
+        let .Some(plan) = move output else { return }
+        handled = true
+        deliver_join_groups(move plan, target, hidden, q.offset, consume)?
+    } catch {
+        GroupDelivery.Stop => return true,
+        std.sys.IoError { kind, .. } => {
+            if !started { return false }
+            fail Error.Io("GROUP BY scratch directory '${db.options.scratch}': $kind")
+        },
+        _ => ?,
+    }
+    handled
+}
+
+priv fn deliver_join_groups(
+    move plan: GroupOutput, target: std.os.Fd, hidden: u64, offset: u64, consume: (move Batch) -> bool fails E,
+) needs { std.sys.Fs } fails { Error, std.sys.IoError, GroupDelivery, E } {
+    let schema = empty_like(plan.top.saved)
+    let width = schema.columns.len() - hidden
+    schema.columns.truncate(width)
+    let skip = offset
+    let emitted = false
+    visit_group_runs(move plan.runs, target) { page =>
+        let from = std.num.min(skip, page.rows)
+        skip -= from
+        if from < page.rows {
+            let batch = empty_like(schema)
+            batch.rows = page.rows - from
+            for i in 0..width { batch.columns[i].values = page.columns[i].values.slice(from, page.rows) }
+            emitted = true
+            if !consume(move batch)? { fail GroupDelivery.Stop }
+        }
+    }?
+    if !emitted { let _ = consume(empty_like(schema))? }
+}
+
+// The ordinary SQL API returns a single resident batch. Charge every value
+// and variable-width payload, even though the merged inputs arrive in pages.
+priv fn collect_join_results(db: Database, nodes: [Expr], query: Query, params: [Value])
+    -> Option<Batch> needs { std.sys.Fs } fails { Error } {
+    let out = Batch {}
+    let remaining = MAX_MATERIALIZED_BYTES
+    let handled = visit_join_results(db, nodes, query, params) { move page =>
+        let size = validate_batch(page)?
+        remaining = remaining.checked_sub(size) ?? fail Error.Limit("batch exceeds the materialization limit")
+        if out.columns.is_empty() { out = empty_like(page) }
+        out.rows += page.rows
+        for i in 0..out.columns.len() {
+            out.columns[i].values.append_move(std.mem.take(mut page.columns[i].values))
+        }
+        true
+    }?
+    if handled { .Some(move out) } else { .None }
+}

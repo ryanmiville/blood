@@ -10,11 +10,13 @@ priv struct GroupOutput {
     priv order: Vec<Sort>,
     priv columns: Vec<Option<u64>>,
     priv top: TopRows,
+    priv runs: GroupRuns,
 }
 
-priv fn group_output(nodes: [Expr], q: Query, plan: GroupPlan, schema: Batch, params: [Value])
+priv fn group_output(nodes: [Expr], q: Query, plan: GroupPlan, schema: Batch, params: [Value], run_rows: u64 = 0)
     -> Option<GroupOutput> fails { Error } {
-    let .Some(limit) = q.limit else { return .None }
+    if q.limit.is_none() && run_rows == 0 { return .None }
+    let limit = q.limit ?? 0
     if q.distinct || q.compound.is_some() || q.qualify.is_some() || query_has_window(nodes, q)
         || has_unnest(nodes, plan.items) { return .None }
     let keep = if limit == 0 { 0 } else { limit.checked_add(q.offset) catch { std.Overflow => return .None } }
@@ -40,9 +42,15 @@ priv fn group_output(nodes: [Expr], q: Query, plan: GroupPlan, schema: Batch, pa
         let .Some(slot) = sort_column(bound, term.id, saved, params)? else { return .None }
         columns.push(.Some(slot))
     }
+    let runs = GroupRuns { rows_per_run: run_rows, order: [] }
+    if run_rows != 0 {
+        for slot in columns { if slot is .Some(index) { runs.order.push(index) } }
+        runs.terms = query.order.clone()
+        runs.order.push(saved.columns.len())
+    }
     .Some(GroupOutput {
         nodes: move bound, items: plan.items.clone(), identity, having: q.having,
-        order: move query.order, columns: move columns, top: TopRows { keep, saved: move saved },
+        order: move query.order, columns: move columns, top: TopRows { keep, saved: move saved }, runs: move runs,
     })
 }
 
@@ -57,16 +65,41 @@ priv fn emit_group_rows(mut output: GroupOutput, grouped: Batch, ordinals: [u64]
         return
     }
     let selected: Vec<u64> = []
-    let projected = if output.having is .Some(id) {
+    let projected = project_group_page(output, grouped, ordinals, params, mut selected)?
+    let ids: [u64] = if output.having.is_some() { selected.view_of() } else { ordinals }
+    keep_top_rows(mut output.top, sort, projected, .None, .Some(ids))?
+    output.columns = move sort.columns
+}
+
+priv fn project_group_page(output: GroupOutput, grouped: Batch, ordinals: [u64], params: [Value], mut selected: Vec<u64>)
+    -> Batch fails { Error } {
+    if output.having is .Some(id) {
         let rows = select_rows(output.nodes, id, grouped, params)?
         for row in rows { selected.push(ordinals[row]) }
         project(output.nodes, output.items, take_rows(grouped, rows), params)?
     } else {
         project(output.nodes, output.items, grouped, params)?
     }
+}
+
+// Physical names must be unique even when the SELECT repeats labels.
+// The public schema stays in top.saved until the final merge.
+priv fn write_group_output(
+    mut output: GroupOutput, grouped: Batch, ordinals: [u64], params: [Value], target: Option<view std.os.Fd>,
+) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let .Some(fd) = target else {
+        emit_group_rows(mut output, grouped, ordinals, params)?
+        return
+    }
+    if ordinals.len() != grouped.rows { fail .Invalid("Missing group ordinals") }
+    let selected: Vec<u64> = []
+    let page = project_group_page(output, grouped, ordinals, params, mut selected)?
+    for i in 0..page.columns.len() { page.columns[i].name = "c$i" }
     let ids: [u64] = if output.having.is_some() { selected.view_of() } else { ordinals }
-    keep_top_rows(mut output.top, sort, projected, .None, .Some(ids))?
-    output.columns = move sort.columns
+    let position = Column { name: "ordinal", ty: .Int, values: Vec.with_capacity(ids.len()) }
+    for id in ids { position.values.push(.Int(id.to_i64())) }
+    page.columns.push(move position)
+    push_group_rows(mut output.runs, fd, move page)?
 }
 
 priv fn finish_group_output(move output: GroupOutput) -> Batch {
