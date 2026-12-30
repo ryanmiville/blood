@@ -1,5 +1,15 @@
 namespace bduck
 
+// DuckDB LogicalTypeId to LogicalTypeInfo mapping.
+priv fn duckdb_nested_info(kind: u64) -> Option<u64> {
+    match kind {
+        100 => .Some(5),
+        101 | 102 => .Some(4),
+        108 => .Some(9),
+        _ => .None,
+    }
+}
+
 priv fn duckdb_type(column: StoredColumn) -> Type fails { Error } {
     if column.precision.is_some() { return .Decimal(column.scale) }
     match column.kind {
@@ -10,7 +20,16 @@ priv fn duckdb_type(column: StoredColumn) -> Type fails { Error } {
             }
             .Struct(StructType.new(move fields)?)
         },
-        101 => .List(ListType.new(duckdb_type(column.children[0])?, column.children[0].precision)?),
+        101 | 108 => .List(ListType.new(duckdb_type(column.children[0])?, column.children[0].precision, column.array_length)?),
+        102 => {
+            let entry: view StoredColumn = column.children[0]
+            if entry.kind != 100 || entry.children.len() != 2 ||
+                entry.children[0].name != "key" || entry.children[1].name != "value" {
+                fail .Invalid("Expected DuckDB MAP entries with key and value fields")
+            }
+            .Map(MapType.new(duckdb_type(entry.children[0])?, duckdb_type(entry.children[1])?,
+                entry.children[0].precision, entry.children[1].precision)?)
+        },
         10 => .Bool,
         11 => .TinyInt,
         12 => .SmallInt,
@@ -60,13 +79,31 @@ priv fn list_child_count(offsets: [Value], parents: [Value], start: u64) -> u64 
 priv fn assemble_lists(ty: ListType, offsets: [Value], move values: Vec<Value>, start: u64,
     mut remaining: u64, mut out: Vec<Value>) fails { Error } {
     let previous: u64 = 0
-    for i in 0..offsets.len() {
-        if out[start + i] is .Null { continue }
-        let .UInt(end) = offsets[i] else { fail .Invalid("Invalid DuckDB LIST offset") }
+    for i in 0..out.len() - start {
+        let end = if ty.length() is .Some(width) { previous + width }
+            else if offsets[i] is .UInt(n) { n }
+            else { fail .Invalid("Invalid DuckDB LIST offset") }
+        if out[start + i] is .Null { previous = end; continue }
         charge_catalog(mut remaining, list_overhead(ty))?
         let items: Vec<Value> = Vec.with_capacity(end - previous)
         for row in previous..end { items.push(std.mem.replace(mut values[row], .Null)) }
         out[start + i] = .List(ListValue.new(ty, move items)?)
+        previous = end
+    }
+}
+
+priv fn assemble_maps(ty: MapType, offsets: [Value], move keys: Vec<Value>, move values: Vec<Value>, start: u64,
+    mut remaining: u64, mut out: Vec<Value>) fails { Error } {
+    let previous: u64 = 0
+    for i in 0..offsets.len() {
+        if out[start + i] is .Null { continue }
+        let .UInt(end) = offsets[i] else { fail .Invalid("Invalid DuckDB MAP offset") }
+        charge_catalog(mut remaining, map_overhead(ty))?
+        let entries: Vec<(Value, Value)> = Vec.with_capacity(end - previous)
+        for row in previous..end {
+            entries.push((std.mem.replace(mut keys[row], .Null), std.mem.replace(mut values[row], .Null)))
+        }
+        out[start + i] = .Map(MapValue.new(ty, move entries)?)
         previous = end
     }
 }

@@ -181,7 +181,7 @@ priv fn MetadataWriter.column(mut w: MetadataWriter, column: Column, checkpoint:
     w.field(100)
     w.text(column.name)
     w.field(101)
-    if checkpoint && column.ty is .List | .Struct {
+    if checkpoint && column.ty is .List | .Struct | .Map {
         let remaining: u64 = 65536
         w.checkpoint_type(column.ty, column.precision, mut remaining)?
     } else { w.logical_type(column)? }
@@ -322,6 +322,9 @@ priv fn MetadataWriter.statistics(mut w: MetadataWriter, ty: Type, has_null: boo
         if ty is .List(list) {
             w.field(200)
             w.statistics(list.element(), true, true, false)
+        } else if ty is .Map(map) {
+            w.field(200)
+            w.statistics(duckdb_map_entry(map), true, true, false)
         } else if ty is .Struct(record) {
             w.property(200, record.fields().len())
             for field in record.fields() { w.statistics(field.ty, true, true, false) }
@@ -558,28 +561,34 @@ priv fn MetadataWriter.column_data(mut w: MetadataWriter, mut db: CheckpointWrit
     w.end()
 }
 
-// DuckDB 2.0.1 serialize_types.cpp. The extra type info owns a single
-// logical type for LIST and an ordered list of (name, type) for STRUCT.
-// Only a checkpoint can describe these types. WAL vectors stay scalar.
+// DuckDB stores MAP as a LIST of non-null key/value structs.
+priv fn duckdb_map_entry(map: MapType) -> Type {
+    .Struct(struct_type([
+        StructField { name: "key", ty: map.key_type().to_owned(), precision: map.key_precision() },
+        StructField { name: "value", ty: map.value_type().to_owned(), precision: map.value_precision() },
+    ]))
+}
+
+// DuckDB 2.0.1 serialize_types.cpp. WAL vectors stay scalar.
 priv fn MetadataWriter.checkpoint_type(mut w: MetadataWriter, ty: Type, precision: Option<u8>,
     mut remaining: u64) fails { Error } {
-    if ty is .List(list) {
-        if list.length().is_some() { fail .Unsupported("DuckDB export cannot preserve fixed ARRAY length") }
-        if remaining == 0 { fail .Limit("DuckDB nested column exceeds 65536 descendants") }
-        remaining -= 1
-        w.property(100, 101)
-        w.property(101, 1)
-        w.property(100, 4)
-        w.field(200)
-        w.checkpoint_type(list.element(), list.precision(), mut remaining)?
-    } else if ty is .Struct(record) {
+    let kind: u64 = match ty {
+        .List(list) => if list.length().is_some() { 108 } else { 101 },
+        .Map => 102,
+        .Struct => 100,
+        _ => {
+            w.logical_type(Column { name: "", ty: ty.clone(), precision })?
+            return
+        },
+    }
+    w.property(100, kind)
+    w.property(101, 1)
+    w.property(100, duckdb_nested_info(kind) ?? fail .Invalid("Missing DuckDB nested type info"))
+    if ty is .Struct(record) {
         let fields = record.fields()
         if fields.is_empty() { fail .Unsupported("DuckDB export requires nonempty STRUCT fields") }
         if fields.len() > remaining { fail .Limit("DuckDB nested column exceeds 65536 descendants") }
         remaining -= fields.len()
-        w.property(100, 100)
-        w.property(101, 1)
-        w.property(100, 5)
         w.property(200, fields.len())
         for field in fields {
             if field.name.len() > 4096 { fail .Limit("DuckDB STRUCT field name exceeds 4096 bytes") }
@@ -591,8 +600,15 @@ priv fn MetadataWriter.checkpoint_type(mut w: MetadataWriter, ty: Type, precisio
             if w.bytes.len() > MAX_CATALOG_BYTES { fail .Limit("DuckDB schema exceeds $MAX_CATALOG_BYTES bytes") }
         }
     } else {
-        w.logical_type(Column { name: "", ty: ty.clone(), precision })?
-        return
+        if remaining == 0 { fail .Limit("DuckDB nested column exceeds 65536 descendants") }
+        remaining -= 1
+        w.field(200)
+        if ty is .List(list) {
+            w.checkpoint_type(list.element(), list.precision(), mut remaining)?
+            if list.length() is .Some(n) { w.property(201, n) }
+        } else if ty is .Map(map) {
+            w.checkpoint_type(duckdb_map_entry(map), .None, mut remaining)?
+        }
     }
     w.end()
     w.end()
@@ -609,7 +625,7 @@ priv fn MetadataWriter.nested_data(mut w: MetadataWriter, mut db: CheckpointWrit
     }
     let mask = node.nulls.finish()
     let rows = mask.len()
-    if ty is .List && rows > 0 {
+    if !node.offsets.is_empty() && rows > 0 {
         // The reader materializes one offset slot per parent, including
         // nulls. Offsets are cumulative within this group, across segments.
         charge_child_slots(mut padding, rows, 1)?
@@ -632,6 +648,13 @@ priv fn MetadataWriter.nested_data(mut w: MetadataWriter, mut db: CheckpointWrit
     if ty is .List(list) {
         w.field(102)
         w.nested_data(mut db, mut nodes, node.children[0], list.element(), mut padding)?
+    } else if ty is .Map(map) {
+        w.field(102)
+        w.checkpoint_validity(mut db, ty, node.count) { _ => false }?
+        w.property(102, 2)
+        w.nested_data(mut db, mut nodes, node.children[0], map.key_type(), mut padding)?
+        w.nested_data(mut db, mut nodes, node.children[1], map.value_type(), mut padding)?
+        w.end()
     } else if ty is .Struct(record) {
         w.property(102, node.children.len())
         for i in 0..node.children.len() {
@@ -651,7 +674,7 @@ priv fn MetadataWriter.row_group(mut w: MetadataWriter, mut db: CheckpointWriter
     for column in batch.columns {
         offsets.push(columns.bytes.len())
         let values: [Value] = column.values[start..start + count]
-        if column.ty is .List | .Struct {
+        if column.ty is .List | .Struct | .Map {
             let nodes: Vec<NestedBuffers> = []
             let root = nested_buffers(mut nodes, column.name, column.ty, column.precision)
             for value in values { append_nested(mut nodes, root, value, mut padding)? }
@@ -694,9 +717,9 @@ priv fn CheckpointWriter.table(mut db: CheckpointWriter, batch: Batch, available
 /// Preserves FLOAT, DOUBLE and signed and unsigned integer widths through
 /// 128 bits. Supports INTERVAL, dates, times and timestamps at their original precision,
 /// explicit DECIMAL precision through 38, up to 256 columns, overflow VARCHAR
-/// and BLOB, VARCHAR COLLATE NOCASE and 4096-byte names. LIST and named
-/// STRUCT columns support up to 64 levels and 65536 descendants per column.
-/// JSON, ARRAY, MAP and empty STRUCT are unsupported.
+/// and BLOB, VARCHAR COLLATE NOCASE and 4096-byte names. LIST, fixed ARRAY,
+/// MAP and named STRUCT support up to 64 levels and 65536 descendants per
+/// column. JSON and empty STRUCT are unsupported.
 /// The 256 MiB file limit includes headers, metadata
 /// and table data. Identical checkpoints carry
 /// the same database ID. Only publish to a new path without WAL files.

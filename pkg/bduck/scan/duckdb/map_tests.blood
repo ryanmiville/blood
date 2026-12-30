@@ -1,0 +1,123 @@
+namespace bduck
+
+// DuckDB v2.0.1 (8d78114e90).
+// ATTACH 'maps.duckdb' AS sample (BLOCK_SIZE 16384);
+// USE sample;
+// CREATE TABLE pairs(k INTEGER, m MAP(VARCHAR, DECIMAL(5,2)), a INTEGER[2],
+//   t MAP(INTEGER, VARCHAR[2])[], b MAP(VARCHAR, INTEGER)[2]);
+// INSERT INTO pairs VALUES
+//   (1, MAP {'x':1.25,'y':NULL}, [1,NULL], [MAP {1:['cat','dog']},NULL], [MAP {'hi':12},NULL]),
+//   (2, MAP {}, [NULL,NULL], [], [NULL,MAP {}]), (3,NULL,NULL,NULL,NULL);
+// CHECKPOINT;
+priv fn duckdb_map_sample() -> Vec<u8> fails { std.Malformed, std.compress.gzip.Error } {
+    let data = ""
+    data.push("H4sIAAAAAAACA+2dz28bRRTH3+x6N05qY0MEaqVekHqohChNVYkiIQFqe4Fboagc3XiduIlJaUNJxKHmh4AeUI+VuPRQifYvqBBS")
+    data.push("qyIuTlWS3kDigHqCAxIoVxSW+e3ZH47XFTmk/n4UaWd23rx57+2bt2s7ToLnTr1z//srf504ffyt330qxKUjhw4fmhk8fqz58rGZ")
+    data.push("maPRK4e319P84quPWzdv/PnddPhS53L8KwEAAAAAAAAAAGBHmH7vt0327Y91lj9c90zrdX0sq8NJhA4AAAAAAAAAANg1/PLR5s+3")
+    data.push("l154w/TjFITX/wAAAAAAAAAAwK7nzd65/Y/evjunu6xJ3ix5TdloEy0RP5Y6jfb7+p2BWTEifvhgh2STS7RIysRxROHFRuf8YiRk")
+    data.push("xWRf9+V4cL7RvnAxjnukWmtcIOA6FiLeqMYxt2JevAXBT3XEqVYk9Jd6vNmUzaBHHpG/EK0yfm6feoMiuNRY/DASJ56VQh5Xv0Ze")
+    data.push("8n0MR3VDqF6UopM97XdNGaCnOcLLQjjq2zHEpGraJLuONDdjVmq1s1FyyqgBqLp6U84IhPquRPvt80Uj8lviSgpRNs9bxJdqEc2R")
+    data.push("WJcPM6FLCSo154hVlDIz+bKY7CUma8Gu9thZKKK6EPe1ONm1nI7n9B4QrdOXf8dxbUM5kprGFV7/OrRGPtpcTQaYW/GMNVdRsqYc")
+    data.push("tG6zXMtbpCd6Rfxsyb2jhfnxlicm1BITHhD7ifauOJtw1Wmv09XnN9SV41oPWruHLE9OlFOi2i9J4MRsi2zItignUsaHh96QEPVz")
+    data.push("y7nED0tDAytHwlxjc3KP5ZgYmsXCQYtpQsfUpJnloak4MC+1iULnhDVTbK4Vs1C+lkw+p0n4aCz9o1wsoOqyab8n+LypkTbbjjiV")
+    data.push("m1fdPUW3Hiu+9bTf5cGTtkmskrWRFStqo9mX9L6aVxl8XhlmG8u2GjSX5pzKcP34BoX5lUEzObRCDNiut6ojbFchX/u/S/jAjMtN")
+    data.push("ImOHZupebQeSSQvz472n866Wx6/WfLtfu932Ol070q/jB4rmilvHt8tgzR4uVrFBqzx+JptlA/lAp6T8wU8A8mHEl+kjnrgi8/FQ")
+    data.push("/9dIGbGRHkSVXrl64h7geO1Zt6ky8s00e2vJuf/1yRoy9M5UaGLKnWE6rYimmtJSuGJkeTxDCyd91rlMnqYLEnN3NMkz5vn8KerW")
+    data.push("pdHGS6GdJ19gnme7XZ6EZbGs0//A7ZciOuv2g4im3T6/Zczop2X+4qZsTvt2vp1oGqFpTFgdpjFpGlN8jy1Q5RPTZ1m9n2bGgs+6")
+    data.push("JirpoZw1P8/M76/ufIC7O+j7PRXRu6IQ++oFTFuVnif1dXj683aWOtYTxdXwb/wkxwQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    data.push("AAAAAIo7Z745cLL82oviuwXib/2bfwFY10fz9//N+X/i8cbGiKnIrOivm4U6PpP6uDXmcRr3PPlhzP1H/dg+LiwVn3GvF6HJEU9F")
+    data.push("ZLaxLL/J+mqqriJ/kvlj7jtruC+rveSpyJhvJZdT8QIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB2A/8B0ehDBgCw")
+    data.push("AAA=")
+    std.compress.gzip.decompress(std.enc.base64_decode_vec(data, .Standard)?, 45056)?
+}
+
+test "DuckDB MAP and ARRAY preserve widths, order, nulls and nested children" {
+    let bytes = duckdb_map_sample()?
+    let source = read_duckdb(bytes, "pairs")?
+    assert source.rows == 3 && source.columns.len() == 5
+    let maps: view Column = source.columns[1]
+    assert maps.ty is .Map(m) && m.key_type() == .Text && m.value_type() == .Decimal(2) && m.value_precision() == .Some(5)
+    assert maps.values[0].format() == "{x=1.25, y=NULL}"
+    assert maps.values[1] is .Map(m) && m.entries().is_empty()
+    let arrays: view Column = source.columns[2]
+    assert arrays.ty is .List(a) && a.element() == .Integer && a.length() == .Some(2)
+    assert arrays.values[0].format() == "[1, NULL]" && arrays.values[1].format() == "[NULL, NULL]"
+    assert source.columns[3].values[0].format() == "[{1=[cat, dog]}, NULL]"
+    assert source.columns[4].values[0].format() == "[{hi=12}, NULL]"
+    assert source.columns[4].values[1].format() == "[NULL, {}]"
+    for column in source.columns[1..] { assert column.values[2] is .Null }
+    let encoded = encode_duckdb(source, "pairs")?
+    check_vector_batch(read_duckdb(encoded, "pairs")?, source)?
+    assert (try encode_duckdb_wal(bytes, [.Delete { table: "pairs", row_ids: [0] }])) is .Err(.Unsupported)
+    provide { std.sys.Fs.Empty } {
+        let tx = DuckdbTransaction.from_checkpoint(bytes)?
+        assert tx.query("SELECT m['x'] FROM pairs WHERE k=1")?.columns[0].values[0].format() == "1.25"
+        assert (try tx.query("UPDATE pairs SET k = 4")) is .Err(.Unsupported)
+        assert (try tx.query("CREATE TABLE nested(items MAP(INT,INT))")) is .Err(.Unsupported)
+        assert (try tx.query("CREATE TABLE nested(items INT[2])")) is .Err(.Unsupported)
+        assert tx.wal()? is .None
+    }
+}
+
+test "DuckDB MAP and ARRAY restart correctly across row groups and segments" {
+    let mt = MapType.new(.Text, .Integer)?
+    let at = ListType.new(.Integer, .None, .Some(2))?
+    let maps = Vec.filled<Value>(DUCK_GROUP_ROWS + 2, .Null)
+    let arrays = Vec.filled<Value>(maps.len(), .Null)
+    for i in [32767u64, DUCK_GROUP_ROWS - 1, DUCK_GROUP_ROWS, DUCK_GROUP_ROWS + 1] {
+        maps[i] = .Map(MapValue.new(mt, [(.Text("index"), .Int(i.to_i64())), (.Text("missing"), .Null)])?)
+        arrays[i] = .List(ListValue.new(at, [.Null, .Int(i.to_i64())])?)
+    }
+    maps[0] = .Map(MapValue.new(mt, [])?)
+    let source = Batch { rows: maps.len(), columns: [
+        Column { name: "m", ty: .Map(move mt), values: move maps },
+        Column { name: "a", ty: .List(move at), values: move arrays },
+    ] }
+    let bytes = encode_duckdb(source, "pairs")?
+    check_vector_batch(read_duckdb(bytes, "pairs")?, source)?
+}
+
+test "DuckDB MAP and ARRAY reject wrong logical metadata and mismatched child lengths" {
+    // A masked parent still has all of its ARRAY child slots.
+    let wide = ListType.new(.Integer, .None, .Some(100000))?
+    let matrix = ListType.new(.List(move wide), .None, .Some(100000))?
+    let huge = Batch { rows: 1, columns: [Column { name: "a", ty: .List(move matrix), values: [.Null] }] }
+    assert (try encode_duckdb(huge, "matrix")) is .Err(.Limit)
+    let original = duckdb_map_sample()?
+    // MAP type info, entry field names, ARRAY width.
+    for (at, byte) in [(12451u64, 9u8), (12469, 'K'), (12484, 'b'), (12560, 0)] {
+        let data = original.clone()
+        data[at] = byte
+        seal_duckdb_block(mut data, 12288, 16384)
+        assert (try duckdb_file_columns(data)) is .Err
+    }
+    for n in [1u8, 3] {
+        let data = original.clone()
+        data[12560] = n
+        seal_duckdb_block(mut data, 12288, 16384)
+        assert (try read_duckdb(data, "pairs")) is .Err(.Invalid)
+        let projected = scan_duckdb(data, "pairs", Scan { names: ["m"] })?
+        assert projected.columns[0].values[0].format() == "{x=1.25, y=NULL}"
+    }
+}
+
+test "DuckDB MAP rejects null entries, null keys, duplicate keys and excessive offsets" {
+    let ty = MapType.new(.Integer, .Integer)?
+    let value = MapValue.new(ty, [(.Int(1), .Null), (.Int(2), .Int(3))])?
+    let source = Batch { rows: 1, columns: [Column { name: "m", ty: .Map(move ty), values: [.Map(move value)] }] }
+    let bytes = encode_duckdb(source, "m")?
+    // One 8-byte offset followed by parent and entry masks, two 4-byte keys and a key mask.
+    let block = 12288 + DUCK_BLOCK
+    let offsets = block + 8
+    let entries = offsets + 8 + 256
+    let keys = entries + 256
+    for (at, byte) in [(entries, 254u8), (keys + 8, 254), (keys + 4, 1)] {
+        let data = bytes.clone()
+        data[at] = byte
+        seal_duckdb_block(mut data, block, DUCK_BLOCK)
+        assert (try read_duckdb(data, "m")) is .Err(.Invalid)
+    }
+    bytes.put_u64_le(offsets, std.u64.MAX)
+    seal_duckdb_block(mut bytes, block, DUCK_BLOCK)
+    assert (try read_duckdb(bytes, "m")) is .Err(.Limit)
+}

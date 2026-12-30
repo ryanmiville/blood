@@ -28,6 +28,7 @@ priv struct StoredColumn {
     priv kind: u64,
     priv sql_type: str,
     priv children: Vec<StoredColumn> = [],
+    priv array_length: Option<u64> = .None,
     priv nocase: bool = false,
     priv precision: Option<u8> = .None,
     priv scale: u8 = 0,
@@ -269,17 +270,16 @@ pub fn Metadata.column_type(mut r: Metadata, move name: str, nested: bool = fals
     move column
 }
 
-// DuckDB 2.0.1 serialize_types.cpp. LIST owns a logical type. STRUCT
-// owns an ordered list of (field name, logical type) pairs.
+// DuckDB 2.0.1 serialize_types.cpp. A MAP stores a LIST of key/value
+// structs. ARRAY stores the fixed width after the child logical type.
 priv fn Metadata.read_type(mut r: Metadata, move name: str, depth: u64, mut remaining: u64) -> StoredColumn fails { Error } {
     let kind = r.property(100)?
-    if kind == 100 || kind == 101 {
+    if duckdb_nested_info(kind) is .Some(expected) {
         if depth == 0 && remaining == 0 { fail .Unsupported("Nested types require a storage 69 checkpoint") }
         if depth >= arrow.MAX_NESTING_DEPTH { fail .Limit("DuckDB nested type depth exceeded") }
         r.field(101)?
         r.present()?
-        let info = r.property(100)?
-        if (kind == 100 && info != 5) || (kind == 101 && info != 4) { fail .Invalid("Wrong DuckDB nested type information") }
+        if r.property(100)? != expected { fail .Invalid("Wrong DuckDB nested type information") }
         r.field(200)?
         let count = if kind == 100 { r.number()? } else { 1u64 }
         if count == 0 { fail .Invalid("Empty DuckDB STRUCT") }
@@ -297,8 +297,9 @@ priv fn Metadata.read_type(mut r: Metadata, move name: str, depth: u64, mut rema
             r.end()?
             if kind == 100 { r.end()? }
         }
+        let array_length: Option<u64> = if kind == 108 { .Some(r.property(201)?) } else { .None }
         r.end()?
-        return StoredColumn { name: move name, kind, sql_type: "", children: move children }
+        return StoredColumn { name: move name, kind, sql_type: "", children: move children, array_length }
     }
     // DuckDB v2.0.1 StringTypeInfo stores the collation in field 200.
     // Keep the SQL name VARCHAR while retaining its comparison semantics.
@@ -540,7 +541,7 @@ priv fn Checkpoint.tables(mut db: Checkpoint, bytes: [u8]) -> Vec<StoredTable> f
 }
 
 /// Reads column definitions from a closed, checkpointed DuckDB database
-/// using storage versions 64–69. Storage 69 includes LIST and named STRUCT
+/// using storage versions 64–69. Storage 69 includes LIST, ARRAY, MAP and named STRUCT
 /// columns with supported scalar leaves. Only ordinary tables and schemas
 /// are supported. estimated_size counts physical rows, including deletions
 /// pending compaction. Files and materialized results are each limited to
@@ -698,7 +699,7 @@ priv fn Metadata.statistics(mut r: Metadata, kind: u64, children: [StoredColumn]
     let stats = SegmentStats { has_null: r.property(100)? == 1, has_value: r.property(101)? == 1 }
     let _ = r.property(102)?
     r.field(103)?
-    if kind == 100 || kind == 101 {
+    if duckdb_nested_info(kind).is_some() {
         r.field(200)?
         if kind == 100 && r.number()? != children.len() { fail .Invalid("Wrong DuckDB STRUCT statistics width") }
         for child in children { let _ = r.statistics(physical_kind(child.kind), child.children)? }
@@ -1163,10 +1164,10 @@ priv fn Checkpoint.read_values(mut db: Checkpoint, bytes: [u8], mut r: Metadata,
         return
     }
     let offsets: Vec<Value> = []
-    if column.kind == 101 && count != 0 {
+    if (column.kind == 101 || column.kind == 102) && count != 0 {
         charge_child_slots(mut remaining, count, 1)?
         for _ in 0..r.property(100)? {
-            let segment = db.segment(bytes, mut r, 101, count - offsets.len(), column.children)?
+            let segment = db.segment(bytes, mut r, column.kind, count - offsets.len(), column.children)?
             if segment.encoding != 1 && segment.encoding != 3 && segment.encoding != 6 {
                 fail .Unsupported("DuckDB LIST offset compression ${segment.encoding}")
             }
@@ -1178,11 +1179,32 @@ priv fn Checkpoint.read_values(mut db: Checkpoint, bytes: [u8], mut r: Metadata,
     db.validity(bytes, mut r, start, column.kind, mut out)?
     r.field(102)?
     if ty is .List(list) {
-        let size = list_child_count(offsets, out, start)?
-        charge_child_slots(mut remaining, size, 1)?
+        let size = if list.length() is .Some(width) {
+            // Even a NULL fixed array owns its full complement of slots.
+            charge_child_slots(mut remaining, count, width)?
+            count * width
+        } else {
+            let end = list_child_count(offsets, out, start)?
+            charge_child_slots(mut remaining, end, 1)?
+            end
+        }
         let values: Vec<Value> = []
         db.read_values(bytes, mut r, column.children[0], list.element(), size, mut remaining, mut values)?
         assemble_lists(list, offsets, move values, start, mut remaining, mut out)?
+    } else if ty is .Map(map) {
+        let size = list_child_count(offsets, out, start)?
+        charge_child_slots(mut remaining, size, 2)?
+        // A MAP entry is a non-null STRUCT. Reuse the key slots for its
+        // mask before decoding the actual keys and nullable values.
+        let keys = Vec.filled<Value>(size, .Bool(true))
+        db.validity(bytes, mut r, 0, 100, mut keys)?
+        if keys.any({ k => k is .Null }) || r.property(102)? != 2 { fail .Invalid("Invalid DuckDB MAP entries") }
+        keys.clear()
+        let values: Vec<Value> = []
+        db.read_values(bytes, mut r, column.children[0].children[0], map.key_type(), size, mut remaining, mut keys)?
+        db.read_values(bytes, mut r, column.children[0].children[1], map.value_type(), size, mut remaining, mut values)?
+        r.end()?
+        assemble_maps(map, offsets, move keys, move values, start, mut remaining, mut out)?
     } else if ty is .Struct(record) {
         let width = r.number()?
         if width != column.children.len() { fail .Invalid("Wrong DuckDB STRUCT field count") }
@@ -1359,8 +1381,8 @@ priv fn finish_duckdb_values(column: StoredColumn, ty: Type, mut values: Vec<Val
 /// 38, uncompressed INTERVAL, dates, times and timestamps without time zones,
 /// and plain (including overflow), dictionary, FSST or ZSTD VARCHAR and BLOB.
 /// Retains VARCHAR COLLATE NOCASE. Other collations are unsupported.
-/// Storage 69 also reads LIST and named STRUCT columns recursively, with
-/// up to 64 levels and 65536 descendants per column. LIST offsets may be
+/// Storage 69 reads LIST, fixed ARRAY, MAP and named STRUCT recursively,
+/// up to 64 levels and 65536 descendants per column. LIST and MAP offsets may be
 /// plain, RLE or bit-packed. Only projected columns are materialized.
 /// Nested tables can be exported to a fresh checkpoint. DuckDB WAL edits
 /// to nested tables remain unsupported.
