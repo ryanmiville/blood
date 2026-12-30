@@ -1,7 +1,7 @@
 namespace bduck
 
 @derive(Copy, Eq)
-priv enum InsertMode { Plain, Ignore }
+priv enum InsertMode { Plain, Ignore, Replace }
 
 priv struct Conflict {
     priv keys: Vec<u64>,
@@ -16,7 +16,7 @@ priv fn parse_conflict(mut p: Parser, table: Batch, constraints: [Constraint], m
     let target: Set<u64> = Set.new()
     let update: Option<Change> = .None
     if eat(mut p, "on") {
-        if mode == .Ignore { fail .Syntax("OR IGNORE conflicts with ON CONFLICT") }
+        if mode != .Plain { fail .Syntax("INSERT OR IGNORE and OR REPLACE cannot be combined with ON CONFLICT") }
         expect(mut p, "conflict")?
         if eat(mut p, "(") {
             for name in parse_names(mut p)? { let _ = target.insert(column_index(table, "", name)?) }
@@ -40,11 +40,29 @@ priv fn parse_conflict(mut p: Parser, table: Batch, constraints: [Constraint], m
         }
         keys.push(i)
     }
+    if mode == .Replace && keys.len() != 1 {
+        fail .Bind("INSERT OR REPLACE requires exactly one PRIMARY KEY or UNIQUE constraint")
+    }
     if keys.is_empty() { fail .Bind("ON CONFLICT requires a matching PRIMARY KEY or UNIQUE constraint") }
     if update.is_some() && target.is_empty() && keys.len() != 1 {
         fail .Bind("ON CONFLICT DO UPDATE requires a target when the table has multiple keys")
     }
     .Some(Conflict { keys: move keys, update: move update })
+}
+
+// Lower OR REPLACE to the same assignments as SET col=excluded.col.
+// Only supplied non-key columns change. DEFAULT VALUES supplies every slot.
+priv fn replacement_change(mut p: Parser, table: Batch, key: Constraint, slots: [Option<u64>]) -> Option<Change> fails { Error } {
+    // DuckDB treats a single-column key-only table as DO NOTHING. Wider
+    // tables still count and return a match even when no payload was given.
+    if slots.len() == 1 { return .None }
+    let assignments = Vec.filled<Option<u64>>(slots.len(), .None)
+    for slot in 0..slots.len() {
+        if slots[slot].is_none() || key.slots.contains(slot) { continue }
+        let id = append_expr(mut p, Expr { kind: .Column, qualifier: "excluded", name: table.columns[slot].name.clone() })?
+        assignments[slot] = .Some(id)
+    }
+    .Some(Change { assignments: move assignments, filter: .None, with_id: false })
 }
 
 @derive(Copy)

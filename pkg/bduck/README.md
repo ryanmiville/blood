@@ -82,7 +82,9 @@ ON CONFLICT (tenant, id) DO UPDATE SET label = excluded.label
 WHERE items.label = 'new' RETURNING id, label;
 ```
 
-With `BY NAME`, supply every target key column. Only supplied columns are visible through `excluded`. The first candidate for each matching key participates. Updates with `RETURNING` or a key assignment receive fresh row IDs. Partial index predicates, `ON CONSTRAINT` and `INSERT OR REPLACE` are unsupported.
+`INSERT OR REPLACE` requires exactly one primary or unique key. On a match it updates only the supplied non-key columns. Omitted columns keep their stored values. Explicit `DEFAULT` resets a column, and `DEFAULT VALUES` supplies every column. A table consisting of a single key column skips matching rows.
+
+With `BY NAME`, supply every target key column. Only supplied columns are visible through `excluded`. The first candidate for each matching key participates. Updates with `RETURNING` or a key assignment receive fresh row IDs. Partial index predicates and `ON CONSTRAINT` are unsupported.
 
 Each write checks the entire proposed table before publication. A violation rejects the statement and leaves earlier changes in place. Duplicate keys raise `Error.UniqueViolation` and missing required values raise `Error.NotNullViolation`. Open and refresh validate stored rows in new or changed constrained tables. Each key check sorts a temporary row permutation. There is no persistent index. `CREATE TABLE AS` copies data without constraints.
 

@@ -26,8 +26,9 @@ priv fn mutate(mut db: Database, mut p: Parser, params: [Value]) -> Batch
     let command = peek(p)
     p.at += 1
     let mode = if command == "insert" && eat(mut p, "or") {
-        expect(mut p, "ignore")?
-        InsertMode.Ignore
+        if eat(mut p, "ignore") { InsertMode.Ignore }
+        else if eat(mut p, "replace") { InsertMode.Replace }
+        else { fail .Syntax("Expected IGNORE or REPLACE after INSERT OR") }
     } else { InsertMode.Plain }
     match command {
         "insert" => expect(mut p, "into")?,
@@ -222,6 +223,9 @@ priv fn insert_rows(db: Database, mut p: Parser, mut table: Batch, mut ids: RowI
     let before = table.rows
     table.rows += source.rows
     let (start, changed) = if move conflict is .Some(action) {
+        if mode == .Replace {
+            action.update = replacement_change(mut p, table, constraints[action.keys[0]], slots)?
+        }
         action.returning = !items.is_empty()
         if by_name { action.by_name = move slots }
         resolve_conflicts(p.nodes, move action, constraints, before, mut table, mut ids, params, defaults)?
