@@ -138,8 +138,8 @@ SELECT * FROM read_json('events.json');
 ```
 
 Native snapshots and Arrow IPC preserve the JSON tag and original text.
-Parquet uses the JSON annotation. DuckDB checkpoint export rejects JSON
-columns. The [Blood adapter](../sql/duckdb/README.md) can bind and decode
+Parquet uses the JSON annotation. DuckDB checkpoints preserve JSON
+columns, including nested values. Scalar JSON edits also round-trip through the DuckDB WAL. The [Blood adapter](../sql/duckdb/README.md) can bind and decode
 a `std.json.Value` with `sql.duckdb.Json`.
 
 ## Lists and fixed arrays
@@ -433,7 +433,7 @@ COPY (SELECT id, amount FROM orders WHERE amount > 0)
 EXPORT DATABASE 'snapshot.duckdb' (FORMAT DUCKDB);
 ```
 
-`encode_duckdb(batch, table)` and `db.encode_duckdb()` produce the corresponding bytes in memory. Identical snapshots share a deterministic database ID. The writer supports BOOLEAN, signed and unsigned integers through 128 bits, FLOAT, DOUBLE, VARCHAR, BLOB, INTERVAL, the seven unzoned temporal types below and fixed decimals with explicit precision through 38. The writer also supports LIST, named STRUCT, MAP and fixed ARRAY up to 64 levels with at most 65,536 descendants per column. JSON, empty STRUCT and nested WAL edits remain unsupported. Untyped NULL columns become nullable VARCHAR. Identifiers may be up to 4,096 bytes. Each table is limited to 256 columns. Catalog metadata and table data share a 256 MiB file limit.
+`encode_duckdb(batch, table)` and `db.encode_duckdb()` produce the corresponding bytes in memory. Identical snapshots share a deterministic database ID. The writer supports BOOLEAN, signed and unsigned integers through 128 bits, FLOAT, DOUBLE, VARCHAR, BLOB, INTERVAL, the seven unzoned temporal types below and fixed decimals with explicit precision through 38. The writer also supports LIST, named STRUCT, MAP and fixed ARRAY up to 64 levels with at most 65,536 descendants per column. JSON columns use DuckDB’s VARCHAR alias and require strict JSON. Empty STRUCT and nested WAL edits remain unsupported. Untyped NULL columns become nullable VARCHAR. Identifiers may be up to 4,096 bytes. Each table is limited to 256 columns. Catalog metadata and table data share a 256 MiB file limit.
 
 The writer stores VARCHAR and BLOB values of 4,096 bytes or more in linked overflow blocks. The reader supports uncompressed VARCHAR and BLOB values and ZSTD frames spanning multiple blocks. It limits cumulative ZSTD input to 256 MiB. Decoded text and binary payloads share the 512 MiB materialization budget with the other columns.
 
@@ -472,7 +472,7 @@ Use `fill(reading ORDER BY observed_at) OVER (PARTITION BY device)` to interpola
 
 Moving `MIN` and `MAX` without exclusions visit each input at most once while both frame boundaries move forward. They keep the first spelling on `NOCASE` ties and the later value on numeric ties, which matters for signed zero. Moving `COUNT`, `COUNT_IF`, and integer or boolean `SUM` and `AVG` can use prefix totals, including with exclusions. This requires one total per partition row and excludes `DISTINCT`, order-sensitive reductions and integers wider than 64 bits. Other wide frames can still take quadratic time.
 
-An aggregate can order its own inputs, as in `string_agg(name, ', ' ORDER BY score DESC, name) FILTER (WHERE active)`. For a window aggregate, the window determines which rows survive the frame and exclusions, then the aggregate processes those rows in its own order. Ordered reductions can sort runs on disk with `group_rows` and `scratch`. They can require materializing the source, even on local Parquet. Orders that affect a result cannot yet run in parallel or with a residual correlated predicate. `WITHIN GROUP` and aggregate `ORDER BY ALL` are unsupported.
+An aggregate can order its own inputs, as in `string_agg(name, ', ' ORDER BY score DESC, name) FILTER (WHERE active)`. For a window aggregate, the window determines which rows survive the frame and exclusions, then the aggregate processes those rows in its own order. Ordered reductions can sort runs on disk with `group_rows` and `scratch`. They can require materializing the source, even on local Parquet. For a correlated aggregate with a residual predicate, each matching row contributes sort keys and a source position. Each aggregate follows its own order. These sorts run in memory and return `Limit` if the matching row count exceeds a positive `sort_rows` or `group_rows`. Parallel reductions still exclude orders that affect the result. `WITHIN GROUP` and aggregate `ORDER BY ALL` are unsupported.
 
 Declare a named window before `QUALIFY`, as in `SELECT sum(x) OVER w FROM t WINDOW w AS (PARTITION BY g ORDER BY x)`. Within that `SELECT`, `OVER w` reuses the whole definition. A later declaration or an expression such as `OVER (w ROWS 2 PRECEDING)` can add missing clauses to a window with the default frame.
 
@@ -494,7 +494,7 @@ Grouping sets accept up to 64 key expressions and expand to at most 65,535 sets.
 
 `DISTINCT ON (key, ...)` keeps the first row per key under the query's `ORDER BY`, then applies `OFFSET` and `LIMIT`. Without ordering, the first row encountered wins. Keys can reference output aliases, positions or expressions outside the select list. Ordered selection sorts the full input and can spill with `sort_rows` and `scratch`. Correlated `DISTINCT ON` with an inner data source is unsupported.
 
-Use `ANY` (or `SOME`) and `ALL` with a comparison operator and a single-column subquery, as in `price > ALL (SELECT cost FROM parts)`. An empty result gives false for `ANY` and true for `ALL`, including when the left operand is NULL. For other results, a true comparison settles `ANY` and a false comparison settles `ALL`. Otherwise an unknown comparison makes the result NULL. Correlated comparisons support outer columns in the projection, filter and sort keys. Aggregation, explicit grouping, set operations and window functions are unsupported in a correlated comparison subquery.
+Use `ANY` (or `SOME`) and `ALL` with a comparison operator and a single-column subquery, as in `price > ALL (SELECT cost FROM parts)`. An empty result gives false for `ANY` and true for `ALL`, including when the left operand is NULL. For other results, a true comparison settles `ANY` and a false comparison settles `ALL`. Otherwise an unknown comparison makes the result NULL. Correlated comparisons support outer columns in the projection, filter and sort keys. A correlated comparison can also use a global aggregate or group by an outer column. For example, `i > ALL (SELECT avg(j) FROM readings WHERE j < i)` returns NULL when no readings match because the aggregate returns a single NULL. An explicit outer group produces no row in that case, so `ALL` returns true. Inner grouping keys, `HAVING`, set operations and window functions are unsupported in correlated comparisons.
 
 For an uncorrelated subquery with multiple columns, use a row on the left of `IN`, `NOT IN`, `ANY`, `SOME` or `ALL`, as in `(sku, region) IN (SELECT sku, region FROM offers)`. The field counts must match. Equality compares each field by position. A mismatch rules out a candidate even when another field is NULL. Ordered comparisons use the first differing field and sort NULL last. This syntax also accepts `ROW(sku, region)`. It does not support standalone row values or lists of rows on the right of `IN`.
 

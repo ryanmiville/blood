@@ -570,6 +570,8 @@ The [December 30 follow-up](https://github.com/ryanmiville/blood/commit/52d15cf2
 
 Among matching nonempty results, Blood was faster on 60/72 at 0.01 and 14/84 at 0.1. At 0.1, Q39 still differs at the last bit of three ratios and is excluded from the timing totals. The release CLI was 5,807,418 bytes and the installed DuckDB CLI was 59,709,960 bytes. Their feature sets differ.
 
+The [spill merge build](https://github.com/ryanmiville/blood/commit/7574528c1) reproduced the three Q39 differences at scale 0.1. Recording the quantities passed to `stddev_samp` showed opposite input orders in each affected group. For item 65 in January, Blood saw `[47, 963, 158, 149]` and DuckDB saw `[149, 158, 963, 47]`. Ordering the aggregate by `inv_date_sk` made the engines agree byte for byte in both ascending and descending tests. Descending order also reproduced DuckDB’s original five rows. These diagnostic variants leave the original unordered Q39 mismatch open.
+
 ### Embedded Blood and Arrow IPC
 
 * [Statement reuse](https://github.com/ryanmiville/blood/commit/8b258a7b7) cut median elapsed time from 151.89 to 116.08 ms for 50,000 executions of a two-parameter sum over a three-row in-memory table. The same Blood program ran against the old and new adapters in ten paired trials after two warmups. Both used 4.3 MiB peak RSS. The new executable grew by 16,543 bytes.

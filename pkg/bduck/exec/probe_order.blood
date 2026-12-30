@@ -1,5 +1,27 @@
 namespace bduck
 
+priv fn load_probe_row(mut context: Batch, input: Batch, row: u64, remaining: u64) fails { Error } {
+    for i in 0..input.columns.len() { context.columns[i].values.clear() }
+    let text: u64 = 0
+    append_side(mut context, 0, input, .Some(row), mut text, remaining)?
+}
+
+// Keep only keys and the source position. Outer captures stay in the
+// one-row context while each aggregate replays its own stable order.
+priv fn rank_probe_argument(mut rows: Vec<RankedRow>, probe: Probe, plan: SortPlan, context: Batch,
+    candidate: u64, mut remaining: u64) fails { Error } {
+    if (probe.sort_rows > 0 && rows.len() >= probe.sort_rows) ||
+        (probe.group_rows > 0 && rows.len() >= probe.group_rows) {
+        fail .Limit("Correlated aggregate ORDER BY exceeds the row budget and cannot spill during expression evaluation")
+    }
+    let bytes = std.mem.size_of<RankedRow>() + plan.order.len() * std.mem.size_of<Value>()
+    remaining = remaining.checked_sub(bytes) ?? fail .Limit("Argument ORDER BY exceeds the materialization limit")
+    let ranked = rank_row_with_budget(plan, context, 0, mut remaining)?
+    ranked.row = rows.len()
+    ranked.slot = candidate
+    rows.push(move ranked)
+}
+
 priv struct Probe.Selection {
     priv top: TopRows,
     priv seen: Set<str> = Set.new(),

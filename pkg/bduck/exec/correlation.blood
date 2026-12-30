@@ -54,6 +54,7 @@ priv struct Probe {
     priv endpoints: Map<i64, IntegerEndpoints> = Map.new(),
     priv projection: Option<CorrelatedProjection> = .None,
     priv sort_rows: u64 = 0,
+    priv group_rows: u64 = 0,
     priv sources: Vec<DerivedSource> = [],
 }
 
@@ -161,9 +162,6 @@ priv fn prepare_correlation(mut nodes: Vec<Expr>, mut q: Query, receiver: Subque
         fail .Unsupported("Correlated subquery with inner grouping, HAVING or set operations")
     }
     let grouped = needs_grouping(nodes, q)
-    if grouped && comparison_subquery(receiver.kind) {
-        fail .Unsupported("Correlated aggregates in comparison subqueries")
-    }
     for item in q.items {
         if has_window(nodes, item.id) { fail .Unsupported("Correlated window expression") }
     }
@@ -182,7 +180,7 @@ priv fn prepare_correlation(mut nodes: Vec<Expr>, mut q: Query, receiver: Subque
     let defer_text = (grouped || q.distinct) && for term in probe.conditions {
         if input.columns[term.column].ty is .Text | .Json | .List | .Struct | .Map { break true }
     } else { false }
-    if receiver.relation || captures > 0 || sliced || defer_text || (grouped && (residual || receiver.kind == .Exists)) {
+    if receiver.relation || captures > 0 || sliced || defer_text || (grouped && (residual || receiver.kind != .Scalar)) {
         if has_unnest(nodes, q.items) { fail .Unsupported("UNNEST in a deferred correlated projection") }
         let filter: Option<u64> = if pending.is_empty() { .None } else { .Some(conjunction(mut nodes, pending)) }
         if sliced {
@@ -395,23 +393,31 @@ priv fn evaluate_probe(probe: Probe, nodes: [Expr], expr: Expr, input: Batch, ro
     let found: Option<Value> = .None
     let state = ComparisonSet { kind: probe.kind }
     let states = Vec.filled(bound.aggregates.len(), Accumulator {})
+    let ordered: Vec<Vec<RankedRow>> = []
+    if bound.aggregates.any({ agg => !agg.order.is_empty() }) {
+        ordered = Vec.filled(bound.aggregates.len(), [])
+    }
     let matched = false
     let projected_text: u64 = 0
     while next is .Some(candidate) {
         next = if indexed { probe.index.next[candidate] }
             else if candidate + 1 < end { .Some(candidate + 1) } else { .None }
         if !row_matches(probe, outer, input, candidate, indexed)? { continue }
-        let projected: Option<Value> = .None
+        let projected = Value.Null
         if probe.projection is .Some(plan) {
-            for i in 0..probe.table.columns.len() { context.columns[i].values.clear() }
-            let text: u64 = 0
-            append_side(mut context, 0, probe.table, .Some(candidate), mut text, remaining)?
+            load_probe_row(mut context, probe.table, candidate, remaining)?
             if plan.filter is .Some(id) && !truth(eval(nodes, id, context, 0, params)?)? { continue }
             if plan.group != .Rows {
                 if probe.kind == .Exists { return .Bool(true) }
                 matched = true
                 for i in 0..states.len() {
-                    accumulate_group(mut states[i], bound.aggregates[i], nodes, context, 0, params, mut remaining)?
+                    let agg: view Aggregate = bound.aggregates[i]
+                    if agg.order.is_empty() {
+                        accumulate_group(mut states[i], agg, nodes, context, 0, params, mut remaining)?
+                    } else {
+                        let sort = SortPlan { nodes, params, order: agg.order.view_of() }
+                        rank_probe_argument(mut ordered[i], probe, sort, context, candidate, mut remaining)?
+                    }
                 }
                 continue
             }
@@ -425,10 +431,10 @@ priv fn evaluate_probe(probe: Probe, nodes: [Expr], expr: Expr, input: Batch, ro
                 append_pair(mut rows, mut projected_text, result, Batch {}, .Some(0), .None)?
                 continue
             }
-            projected = .Some(eval(nodes, plan.items[0].id, context, 0, params)?)
+            projected = eval(nodes, plan.items[0].id, context, 0, params)?
         }
         if probe.kind == .Exists { return .Bool(true) }
-        let right: view Value = if projected is .Some(value) { value }
+        let right: view Value = if probe.projection.is_some() { projected }
             else { probe.table.columns[0].values[candidate] }
         if probe.kind == .Scalar {
             if found is .Some(previous) {
@@ -451,16 +457,32 @@ priv fn evaluate_probe(probe: Probe, nodes: [Expr], expr: Expr, input: Batch, ro
     if probe.projection is .Some(plan) && plan.group != .Rows {
         let present = matched || plan.group == .Global
         if probe.kind == .Exists { return .Bool(present) }
-        if !present { return .Null }
+        if !present { return if comparison { comparison_result(state) } else { .Null } }
         let start = context.columns.len() - states.len()
         for i in 0..states.len() {
+            if !bound.aggregates[i].order.is_empty() {
+                let agg: view Aggregate = bound.aggregates[i]
+                ordered[i].sort_by({ a, b => compare_rank(agg.order, a, b)? })?
+                for ranked in ordered[i] {
+                    load_probe_row(mut context, probe.table, ranked.slot, remaining)?
+                    accumulate_group(mut states[i], agg, nodes, context, 0, params, mut remaining)?
+                }
+            }
             context.columns[start + i].values[0] = finish_aggregate(states[i], bound.aggregates[i])?
         }
         if plan.relation {
             rows = project(nodes, plan.items, context, params)?
             return .Null
         }
-        return eval(nodes, plan.items[0].id, context, 0, params)?
+        let result = eval(nodes, plan.items[0].id, context, 0, params)?
+        if !comparison { return move result }
+        // A global aggregate supplies exactly one comparison, even when
+        // its input is empty. An explicit outer group can be absent.
+        let (operand, left) = comparison_input(nodes, args[0], input, row, params, bound.ty)?
+        if decisive(mut state, expr.name, operand, result, comparison_type(left, bound.ty))? {
+            return .Bool(probe.kind != .All)
+        }
+        return comparison_result(state)
     }
     if probe.projection is .Some(plan) && sliced_projection(plan) {
         return finish_selection(move selection, probe.kind, plan, nodes, expr, input, row, params, mut rows)?

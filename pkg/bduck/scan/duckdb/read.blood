@@ -307,11 +307,19 @@ priv fn Metadata.read_type(mut r: Metadata, move name: str, depth: u64, mut rema
         r.end()?
         return StoredColumn { name: move name, kind, sql_type: "", children: move children, array_length }
     }
-    // DuckDB v2.0.1 StringTypeInfo stores the collation in field 200.
-    // Keep the SQL name VARCHAR while retaining its comparison semantics.
+    // DuckDB stores JSON as a VARCHAR alias (ExtraTypeInfo field 101).
+    // StringTypeInfo instead carries a collation in field 200.
     if kind == 25 && r.optional(101)? {
         r.present()?
-        if r.property(100)? != 3 { fail .Unsupported("Unknown DuckDB VARCHAR type information") }
+        let info = r.property(100)?
+        if info == 1 {
+            r.field(101)?
+            let alias = r.text()?
+            if alias != "JSON" { fail .Unsupported("Unsupported DuckDB VARCHAR alias '$alias'") }
+            r.end()?
+            return StoredColumn { name: move name, kind, sql_type: move alias }
+        }
+        if info != 3 { fail .Unsupported("Unknown DuckDB VARCHAR type information") }
         r.field(200)?
         let collation = r.text()?
         if !std.text.eq_ignore_ascii_case(collation, "nocase") {
@@ -1454,6 +1462,11 @@ priv fn read_checkpoint_range(
 // A NULL slot may hold arbitrary bits. Validate logical types immediately
 // after validity, before any subsequent WAL update or delete can hide them.
 priv fn finish_duckdb_values(column: StoredColumn, ty: Type, mut values: Vec<Value>, start: u64) fails { Error } {
+    if ty == .Json {
+        for row in start..values.len() {
+            if values[row] is .Text(text) { validate_json(text)? }
+        }
+    }
     if ty is .Temporal(unit) {
         for row in start..values.len() {
             if values[row] is .Int(raw) { values[row] = .Temporal(Temporal.from_raw(unit, raw)?) }
@@ -1479,7 +1492,7 @@ priv fn finish_duckdb_values(column: StoredColumn, ty: Type, mut values: Vec<Val
 /// data, FLOAT and DOUBLE including ALP and ALPRD, DECIMAL through precision
 /// 38, uncompressed INTERVAL, dates, times and timestamps without time zones,
 /// and plain (including overflow), dictionary, FSST or ZSTD VARCHAR and BLOB.
-/// Retains VARCHAR COLLATE NOCASE. Other collations are unsupported.
+/// Retains JSON and VARCHAR COLLATE NOCASE. Other collations are unsupported.
 /// Storage 69 reads LIST, fixed ARRAY, MAP and named STRUCT recursively,
 /// up to 64 levels and 65536 descendants per column. LIST and MAP offsets may be
 /// plain, RLE or bit-packed. Only projected columns are materialized.

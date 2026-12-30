@@ -1,0 +1,72 @@
+namespace bduck
+
+// DuckDB v2.0.1 CLI
+// ATTACH 'json.duckdb' AS docs (BLOCK_SIZE 16384);
+// USE docs;
+// CREATE TABLE events(payload JSON);
+// INSERT INTO events VALUES ('{"x":1}'),('null'),(NULL);
+// CHECKPOINT;
+priv fn json_checkpoint() -> Vec<u8> fails { std.Malformed, std.compress.gzip.Error } {
+    let encoded = ""
+    encoded.push("H4sIAAAAAAACA+3cT2sTQRjH8d/uFlspqOBFr6meiqGRglEvkdqLgiJFihchZDdtSpoo1qpIsb4E8eqxVVAE8eAL0EsV/xz1ppfi")
+    encoded.push("VXLxuM7M7qQ2ttSCBQvfD4Gd2efZmd2ZXHbI5KeWHy0dub509vLY+e+R/sr88eJIsbR5vByfKJdKo8nJkS3aOXapUrgajp5enXw9")
+    encoded.push("/GKoKAAAAAAAsCMOXvnaCR6/eRZsHI5CX6rkx4HsMM7QAQAAAACwa3y51fn8qj18xtfTHuL9HwAAAACAXW/5QVD5Nvf8oX/fjxXW")
+    encoded.push("FMYKTKEhtWWOfbPVRitfGajZiP2Y4Kxc0WTU5XLSNFFf3K7dsJn20sjVXGxPMp+05kxkRXnxbXZ5/7XqnWa7GiemejhxbZtWzk1c")
+    encoded.push("vGBbmZKm/aqEzVjMmZz7QZrWFWUZDUXrliu2KXS9RnV7S7bT/dNyZ4K6NKX36v+gQ62bzabPv1u4XThVWnDlj3oy+UmDtvsZBeXs")
+    encoded.push("Pn1r92xr+9a1lifKD3jgxjALh9vozI1V5Pqxs5V0l2i2FumP9R1p7ScgfrizuVg7a86saPGADfrkWPJ38NvUDOQTF8zY4fyfvu8b")
+    encoded.push("PHfPw2d+bJIHAAAAAAAAAAAAAAAAAAAAAAAAAAAAADul2nk68fLou9VB2V3h6v7jf77nvLsNvdyzQXovQwcAAAAAAAAAAAAAAAAA")
+    encoded.push("AAAAAAAAAAAAwD/zCz+VOaoAsAAA")
+    std.compress.gzip.decompress(std.enc.base64_decode_vec(encoded, .Standard)?, 45056)?
+}
+
+test "DuckDB JSON checkpoints preserve objects, JSON null and SQL NULL across a round trip" {
+    let rows = read_duckdb(json_checkpoint()?, "events")?
+    assert rows.rows == 3
+    assert rows.columns[0].ty == .Json
+    assert rows.columns[0].values[0] is .Text("{\"x\":1}")
+    assert rows.columns[0].values[1] is .Text("null")
+    assert rows.columns[0].values[2] is .Null
+
+    let encoded = encode_duckdb(rows, "events")?
+    let restored = read_duckdb(encoded, "events")?
+    assert restored.rows == 3
+    assert restored.columns[0].ty == .Json
+    assert restored.columns[0].values[0] is .Text("{\"x\":1}")
+    assert restored.columns[0].values[1] is .Text("null")
+    assert restored.columns[0].values[2] is .Null
+}
+
+test "DuckDB rejects unknown VARCHAR aliases in a valid checkpoint block" {
+    let db = json_checkpoint()?
+    db[12440] = 'X'
+    seal_duckdb_block(mut db, 12288, 16384)
+    assert (try read_duckdb(db, "events")) is .Err(.Unsupported)
+}
+
+test "DuckDB JSON WAL edits retain their alias and reject malformed payloads" {
+    let db = json_checkpoint()?
+    // Reopen that checkpoint with DuckDB 2.0.1, disable checkpoint on
+    // shutdown, then run the INSERT and UPDATE below in separate commits.
+    let encoded = ""
+    encoded.push("ZABiZQACZgAQdi1RQCJeAjQ75QFXwgErsAEjLmcAAf//GAAAAAAAAABY7d4Bs3M632QAGWcAZAACBG1haW4GZXZlbnRz/////z0A")
+    encoded.push("AAAAAAAAgYW3SYDZbu9kABplAGQAAWUAAWQAGWUAAWQAAWUABEpTT07/////ZgABZAAAawAFbAAEBQAAAG0ABWZhbHNl////////")
+    encoded.push("BQAAAAAAAADn/n1yL+09XmQAZP//GAAAAAAAAABY7d4Bs3M632QAGWcAZAACBG1haW4GZXZlbnRz/////1kAAAAAAAAA633swTx6")
+    encoded.push("Q91kABxlAAEAZgBkAAFlAAJkABllAAFkAAFlAARKU09O/////2QADv//ZgACZAAAawAIbAAECAAAAG0ACFsxLG51bGxd//9kAABm")
+    encoded.push("AAgAAAAAAAAAAP///////wUAAAAAAAAA5/59ci/tPV5kAGT//w==")
+    let reference = read_duckdb_snapshot(db, std.enc.base64_decode_vec(encoded, .Standard)?, "events")?
+    let tx = DuckdbTransaction.from_checkpoint(db)?
+    provide { std.sys.Fs.Empty } {
+        let _ = tx.query("INSERT INTO events VALUES ('false'::JSON)")?
+        let _ = tx.query("UPDATE events SET payload='[1,null]'::JSON WHERE rowid=0")?
+    }
+    let .Some(wal) = tx.wal()? else { fail Error.Invalid("Missing JSON edits") }
+    let rows = read_duckdb_snapshot(db, wal, "events")?
+    check_vector_batch(rows, reference)?
+    assert rows.rows == 4 && rows.columns[0].ty == .Json
+    assert rows.columns[0].values[0] is .Text("[1,null]")
+    assert rows.columns[0].values[3] is .Text("false")
+    rows.columns[0].values[0] = .Text("{")
+    assert (try encode_duckdb(rows, "events")) is .Err(.Invalid)
+    let raw = Metadata { data: [100,0,25,255,255] }
+    assert (try wal_type(mut raw, "JSON")) is .Err(.Invalid)
+}
