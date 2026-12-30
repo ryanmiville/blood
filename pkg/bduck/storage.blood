@@ -72,7 +72,7 @@ pub fn Database.open(path: str) -> Database needs { std.sys.Fs } fails { Error }
     }
     if !missing { return move db }
     let (bytes, checksum) = encode_record(db, .Checkpoint, std.crypto.sha256(CATALOG_MAGIC))?
-    publish_file(path, bytes, .CreateCatalog) catch {
+    publish_file(path, bytes, .CreateSynced) catch {
         e => {
             if !(e.kind is .Exists) { fail .Io("$e") }
             // Another opener won the creation race. Read its snapshot.
@@ -108,17 +108,23 @@ priv fn same_prefix(fd: std.os.Fd, stat: std.sys.Stat, db: Database)
     // A commit on this handle can change the backing file while stored
     // columns still reference the older bytes.
     if file.end != n || !std.bytes.eq(db.snapshot[n - DIGEST_SIZE..n], file.checksum) { return false }
+    matches_file_prefix(fd, stat.len, db.snapshot)?
+}
+
+priv fn matches_file_prefix(fd: std.os.Fd, size: u64, expected: [u8])
+    -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = expected.len()
     let buffer = std.bytes.Bytes.with_capacity(std.num.min(n, std.sys.COPY_CHUNK))
     let at: u64 = 0
     while at < n {
         let want = std.num.min(n - at, std.sys.COPY_CHUNK)
         let got = std.sys.Fs.read_at(fd, at, want, mut buffer)?
         if got == 0 || got > want || got != buffer.len() { return false }
-        if !std.bytes.eq(buffer, db.snapshot[at..at + got]) { return false }
+        if !std.bytes.eq(buffer, expected[at..at + got]) { return false }
         at += got
         buffer.clear()
     }
-    std.sys.Fs.read_at(fd, stat.len, 1, mut buffer)? == 0 && buffer.is_empty()
+    std.sys.Fs.read_at(fd, size, 1, mut buffer)? == 0 && buffer.is_empty()
 }
 
 priv enum CatalogRead {
@@ -181,7 +187,7 @@ pub fn Database.refresh(mut db: Database) needs { std.sys.Fs } fails { Error } {
 }
 
 @derive(Copy)
-priv enum PublishMode { Create, CreateCatalog }
+priv enum PublishMode { Create, CreateSynced }
 
 priv fn stage_file(path: str, bytes: [u8]) -> std.sys.AtomicFile
     needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -195,13 +201,12 @@ priv fn stage_file(path: str, bytes: [u8]) -> std.sys.AtomicFile
     move staged
 }
 
-// A hard link claims an absent destination without a window in which to
-// overwrite a concurrent creation. COPY only needs no-clobber publication.
-priv fn publish_file(path: str, bytes: [u8], mode: PublishMode)
-    needs { std.sys.Fs } fails { std.sys.IoError } {
+// The caller owns the sibling name on success and removes it after linking.
+priv fn stage_publication(path: str, bytes: [u8], mode: PublishMode)
+    -> std.path.OsPath needs { std.sys.Fs } fails { std.sys.IoError } {
     let (temp, fd) = stage_file(path, bytes)?.into_parts()
-    defer { std.sys.Fs.remove_os(temp) ?? () }
-    if mode is .CreateCatalog {
+    errdefer { std.sys.Fs.remove_os(temp) ?? () }
+    if mode is .CreateSynced {
         std.sys.Fs.sync(fd, .Stable) catch {
             e => {
                 std.sys.Fs.close_quiet(move fd)
@@ -210,6 +215,15 @@ priv fn publish_file(path: str, bytes: [u8], mode: PublishMode)
         }
     }
     std.sys.Fs.close(move fd)?
+    move temp
+}
+
+// A hard link claims an absent destination without a window in which to
+// overwrite a concurrent creation. COPY only needs no-clobber publication.
+priv fn publish_file(path: str, bytes: [u8], mode: PublishMode)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let temp = stage_publication(path, bytes, mode)?
+    defer { std.sys.Fs.remove_os(temp) ?? () }
     std.sys.Fs.link_os(temp, std.path.OsPath.from_str(path))?
 }
 

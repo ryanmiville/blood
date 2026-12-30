@@ -1,6 +1,6 @@
 # sql.duckdb
 
-Use the [Blood SQL interface](../README.md) with the [bduck](../../bduck/) embedded engine. The layer reports `sql.Dialect.Duckdb` so query builders emit numbered parameters. It runs the SQL subset implemented by bduck without linking DuckDB. `Open` uses bduck's own writable format except for `.duckdb` paths, which open an existing supported DuckDB checkpoint read-only. To import a table into another session, use `SELECT * FROM read_duckdb(?, ?)` with the file and table names.
+Use the [Blood SQL interface](../README.md) with the [bduck](../../bduck/) embedded engine. The layer reports `sql.Dialect.Duckdb` so query builders emit numbered parameters. It runs the SQL subset implemented by bduck without linking DuckDB. `Open` uses bduck's own writable format except for `.duckdb` paths, which open an existing supported DuckDB checkpoint read-only. For a single transaction against an existing upstream file, use the [native Blood transaction API](../../bduck/README.md#editing-a-duckdb-checkpoint-in-blood). To import a table into another session, use `SELECT * FROM read_duckdb(?, ?)` with the file and table names.
 
 ```blood
 provide { sql.duckdb.Memory } {

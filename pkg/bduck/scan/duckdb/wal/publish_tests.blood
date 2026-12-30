@@ -1,0 +1,208 @@
+namespace bduck
+
+priv fn edit_checkpoint(path: str) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let source = Database.memory()
+    let _ = source.query("CREATE TABLE prices(id INTEGER, amount DECIMAL(9,2)); INSERT INTO prices VALUES (1,10),(2,20)")?
+    let original = source.encode_duckdb()?
+    std.sys.Fs.write(path, original)?
+    let empty = DuckdbTransaction.open(path)?
+    assert !empty.commit()?
+    assert !std.sys.Fs.exists("$path.wal")?
+    let a = DuckdbTransaction.open(path)?
+    let b = DuckdbTransaction.open(path)?
+    let _ = a.query("UPDATE prices SET amount=? WHERE id=1", [.Int(77)])?
+    let _ = a.query("DELETE FROM prices WHERE id=2")?
+    let _ = a.query("INSERT INTO prices VALUES (3,33.50)")?
+    assert b.query("SELECT amount FROM prices WHERE id=1")?.columns[0].values[0].format() == "10.00"
+    let _ = b.query("TRUNCATE prices")?
+    let .Some(expected) = a.wal()? else { fail Error.Invalid("Expected a changed checkpoint") }
+    assert a.commit()?
+    assert (try b.commit()) is .Err(.Unsupported)
+    assert (try DuckdbTransaction.open(path)) is .Err(.Unsupported)
+    assert std.bytes.eq(original, std.sys.Fs.read(path)?)
+    let log = std.sys.Fs.read("$path.wal")?
+    assert std.bytes.eq(expected, log)
+    let recovered = Database.from_duckdb_snapshot(original, log)?
+    let rows = recovered.query("SELECT rowid,amount FROM prices ORDER BY id")?
+    assert rows.rows == 2
+    assert rows.columns[0].values[0] is .Int(0) && rows.columns[1].values[0].format() == "77.00"
+    assert rows.columns[0].values[1] is .Int(2) && rows.columns[1].values[1].format() == "33.50"
+}
+
+test "DuckDB file transactions stage changes privately and reject a second publisher" {
+    if !std.os.macos() && !std.os.linux() { return }
+    provide { std.sys.MemFs } { edit_checkpoint("/sales.duckdb")? }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bduck-edit")?
+        defer dir.close_quiet()
+        edit_checkpoint(dir.join("sales.duckdb")?)?
+    }
+}
+
+test "a byte-identical replacement cannot inherit a pending file transaction" {
+    if !std.os.macos() && !std.os.linux() { return }
+    provide { std.sys.MemFs } {
+        let (original, _) = publication_sample()?
+        std.sys.Fs.write("/db", original)?
+        let tx = DuckdbTransaction.open("/db")?
+        let _ = tx.query("TRUNCATE t")?
+        std.sys.Fs.remove("/db")?
+        std.sys.Fs.write("/db", original)?
+        assert (try tx.commit()) is .Err(.Io)
+        assert !std.sys.Fs.exists("/db.wal")?
+        let detached = DuckdbTransaction.from_checkpoint(original)?
+        assert (try detached.commit()) is .Err(.Unsupported)
+    }
+}
+
+priv fn publication_sample() -> (Vec<u8>, Vec<u8>) fails { Error } {
+    let db = encode_duckdb(sample_table(1), "t")?
+    let wal = encode_duckdb_wal(db, [.Insert { table: "t", values: sample_table(2) }])?
+    (move db, move wal)
+}
+
+priv fn check_wal_publication(path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (db, wal) = publication_sample()?
+    std.sys.Fs.write(path, db)?
+    {
+        let reader = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move reader)
+        std.sys.Fs.lock(reader, .RangeShared { start: 0, len: 1 })?
+        assert (try publish_duckdb_wal(path, db, wal)) is .Err(.Io)
+        assert !std.sys.Fs.exists("$path.wal")?
+    }
+    publish_duckdb_wal(path, db, wal)?
+    assert std.bytes.eq(std.sys.Fs.read(path)?, db)
+    assert std.bytes.eq(std.sys.Fs.read("$path.wal")?, wal)
+    assert (try publish_duckdb_wal(path, db, wal)) is .Err(.Unsupported)
+    assert read_duckdb_snapshot(db, std.sys.Fs.read("$path.wal")?, "t")?.rows == 4
+}
+
+test "DuckDB publication excludes readers and installs one complete WAL" {
+    if !std.os.macos() && !std.os.linux() { return }
+    provide { std.sys.MemFs } {
+        check_wal_publication("/db")?
+        assert std.sys.Fs.list("/")?.len() == 2
+    }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bduck-wal")?
+        defer dir.close_quiet()
+        check_wal_publication(dir.join("a.duckdb")?)?
+    }
+}
+
+test "DuckDB WAL publication rejects stale snapshots, aliases and recovery sidecars" {
+    if !std.os.macos() && !std.os.linux() { return }
+    provide { std.sys.MemFs } {
+        let (db, wal) = publication_sample()?
+        assert (try publish_duckdb_wal("/db", db, wal)) is .Err(.Io)
+        assert !std.sys.Fs.exists("/db")?
+        std.sys.Fs.write("/db", db)?
+        assert (try publish_duckdb_wal("/db", db, [])) is .Err(.Invalid)
+        assert (try publish_duckdb_wal("/db?query", db, wal)) is .Err(.Invalid)
+        assert (try publish_duckdb_wal("/db", db[0..db.len() - 1], wal)) is .Err(.Io)
+        let stale = db.clone()
+        stale[stale.len() - 1] ^= 1
+        assert (try publish_duckdb_wal("/db", stale, wal)) is .Err(.Io)
+        assert std.sys.Fs.list("/")?.len() == 1
+        for suffix in [".wal", ".wal.checkpoint", ".wal.recovery"] {
+            std.sys.Fs.write("/db$suffix", [7])?
+            assert (try publish_duckdb_wal("/db", db, wal)) is .Err(.Unsupported)
+            assert std.bytes.eq(std.sys.Fs.read("/db$suffix")?, [7])
+            std.sys.Fs.remove("/db$suffix")?
+        }
+        std.sys.Fs.symlink("/missing", "/db.wal")?
+        assert (try publish_duckdb_wal("/db", db, wal)) is .Err(.Unsupported)
+        std.sys.Fs.remove("/db.wal")?
+        std.sys.Fs.symlink("/db", "/alias")?
+        assert (try publish_duckdb_wal("/alias", db, wal)) is .Err(.Io)
+        std.sys.Fs.link_os(std.path.OsPath.from_str("/db"), std.path.OsPath.from_str("/link"))?
+        assert (try publish_duckdb_wal("/db", db, wal)) is .Err(.Io)
+        assert std.sys.Fs.list("/")?.len() == 3
+    }
+}
+
+@derive(Copy)
+priv enum PublicationRace { Replace, Recovery, Collision, LateError }
+
+priv layer CompetingPublication(path: str, race: PublicationRace): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        if race is .Replace { std.sys.Fs.rename("$path.swap", path)? }
+        if race is .Recovery { std.sys.Fs.write("$path.wal.recovery", [7])? }
+    }
+
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if race is .Collision { std.sys.Fs.write("$path.wal", [7])? }
+        std.sys.Fs.link_os(from, to)?
+        if race is .LateError { fail std.sys.io(.Denied, path) }
+    }
+
+    ..
+}
+
+priv fn check_publication_races(path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (db, wal) = publication_sample()?
+    std.sys.Fs.write(path, db)?
+    std.sys.Fs.write("$path.swap", db)?
+    provide { CompetingPublication(path, .Replace) } {
+        assert (try publish_duckdb_wal(path, db, wal)) is .Err(.Io)
+    }
+    assert !std.sys.Fs.exists("$path.wal")?
+    provide { CompetingPublication(path, .Recovery) } {
+        assert (try publish_duckdb_wal(path, db, wal)) is .Err(.Unsupported)
+    }
+    assert std.bytes.eq(std.sys.Fs.read("$path.wal.recovery")?, [7])
+    std.sys.Fs.remove("$path.wal.recovery")?
+    provide { CompetingPublication(path, .Collision) } {
+        assert (try publish_duckdb_wal(path, db, wal)) is .Err(.Io)
+    }
+    assert std.bytes.eq(std.sys.Fs.read("$path.wal")?, [7])
+    std.sys.Fs.remove("$path.wal")?
+    provide { CompetingPublication(path, .LateError) } {
+        assert (try publish_duckdb_wal(path, db, wal)) is .Err(.Io(msg)) && msg.contains("uncertain")
+    }
+    assert std.bytes.eq(std.sys.Fs.read("$path.wal")?, wal)
+}
+
+test "DuckDB WAL publication detects a replacement and preserves concurrent sidecars" {
+    if !std.os.macos() && !std.os.linux() { return }
+    provide { std.sys.MemFs } {
+        check_publication_races("/db")?
+        assert std.sys.Fs.list("/")?.len() == 2
+    }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bduck-wal")?
+        defer dir.close_quiet()
+        check_publication_races(dir.join("db")?)?
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+    }
+}
+
+priv fn check_publication_sync(path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (db, wal) = publication_sample()?
+    std.sys.Fs.write(path, db)?
+    provide { CatalogFault(.Stable) } {
+        assert (try publish_duckdb_wal(path, db, wal)) is .Err(.Io)
+    }
+    assert !std.sys.Fs.exists("$path.wal")?
+    provide { CatalogFault(.Directory) } {
+        assert (try publish_duckdb_wal(path, db, wal)) is .Err(.Io(msg)) && msg.contains("uncertain")
+    }
+    assert std.bytes.eq(std.sys.Fs.read("$path.wal")?, wal)
+    assert (try publish_duckdb_wal(path, db, wal)) is .Err(.Unsupported)
+}
+
+test "DuckDB file sync failure aborts while a directory sync failure preserves the published WAL" {
+    if !std.os.macos() && !std.os.linux() { return }
+    provide { std.sys.MemFs } {
+        check_publication_sync("/db")?
+        assert std.sys.Fs.list("/")?.len() == 2
+    }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bduck-wal")?
+        defer dir.close_quiet()
+        check_publication_sync(dir.join("db")?)?
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+    }
+}

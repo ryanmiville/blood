@@ -116,7 +116,7 @@ SELECT * FROM duckdb_file_columns('sales.duckdb');
 SELECT count(*) FROM read_duckdb('sales.duckdb', 'orders');
 ```
 
-The reader targets unencrypted DuckDB checkpoints with storage versions 64 through 69. Tests include files from DuckDB 1.4.4, 1.5.2 and 2.0.1. It supports ordinary main-schema tables with selected numeric, decimal, temporal and string encodings, including Roaring-compressed BOOLEAN values and null masks. Storage 69 scans apply persisted deletions and preserve the physical `rowid` of each surviving row. Non-contiguous row groups and deletion vectors from older storage versions are unsupported. Some upgraded files with mixed layouts may be rejected. File readers reject WAL sidecars and unsupported catalog entries or compression. Keep the source file unchanged. Existing DuckDB databases are read-only. Exports use storage version 69.
+The reader targets unencrypted DuckDB checkpoints with storage versions 64 through 69. Tests include files from DuckDB 1.4.4, 1.5.2 and 2.0.1. It supports ordinary main-schema tables with selected numeric, decimal, temporal and string encodings, including Roaring-compressed BOOLEAN values and null masks. Storage 69 scans apply persisted deletions and preserve the physical `rowid` of each surviving row. Non-contiguous row groups and deletion vectors from older storage versions are unsupported. Some upgraded files with mixed layouts may be rejected. File readers reject WAL sidecars and unsupported catalog entries or compression. Keep the source file unchanged. `Database.open` and `Database.open_duckdb` are read-only for DuckDB files. For a single write transaction, see [editing a DuckDB checkpoint](#editing-a-duckdb-checkpoint-in-blood). Exports use storage version 69.
 
 Given an immutable copy of a closed storage 69 checkpoint and its matching version 2 WAL, call `bduck.Database.from_duckdb_snapshot(database_bytes, wal_bytes)` to query the recovered tables together. This read-only database owns the rows of every ordinary table in `main` and keeps their physical row IDs, including gaps from deletes. For a single owned batch use `bduck.read_duckdb_snapshot(database_bytes, wal_bytes, table)`. It validates all WAL targets but skips the row data of untouched, unrequested tables. Both functions borrow the input slices during import. Ensure there are no checkpoint or recovery sidecars.
 
@@ -124,7 +124,19 @@ Replay accepts complete transactions with inserts, deletes and scalar updates ac
 
 ### Editing a DuckDB checkpoint in Blood
 
-Start from immutable bytes of a closed storage 69 checkpoint with no outstanding sidecars. A `DuckdbTransaction` keeps its own copy. Each call to `query` accepts one statement and optional bound values. Queries can read earlier changes in the same transaction. A failed statement leaves earlier changes intact. Drop the transaction to discard them.
+To change a closed, unencrypted storage 69 database with no outstanding sidecars, open a `DuckdbTransaction`. This example stores one transaction in a new `sales.duckdb.wal` beside the original file.
+
+```blood
+let tx = bduck.DuckdbTransaction.open("sales.duckdb")?
+let _ = tx.query("UPDATE orders SET amount = ? WHERE id = ?", [.Int(42), .Int(7)])?
+let published = tx.commit()?
+```
+
+Use a trusted, stable local directory on macOS or Linux with byte-range locks, hard links and directory sync. The file must be a regular file with one link. Avoid concurrent moves and writers that bypass DuckDB locking. The initial read uses a shared lock. Commit acquires an exclusive lock, verifies file identity and contents, and refuses existing WAL or recovery sidecars. It syncs a temporary file before linking it into place, then syncs the directory. If an error reports uncertain publication or durability, check the database and sidecars before retrying.
+
+Commit consumes the transaction. It returns `false` for no net change. After publication, keep both files together. Use DuckDB to recover and checkpoint the pair before opening another file transaction. For read-only access in Blood, pass both files to `Database.from_duckdb_snapshot`. Direct publication has been tested on macOS.
+
+For in-memory work, start from immutable checkpoint bytes. A `DuckdbTransaction` keeps its own copy. Each call to `query` accepts one statement and optional bound values. Queries can read earlier changes in the same transaction. A failed statement leaves earlier changes intact. Drop the transaction to discard them.
 
 ```blood
 let tx = bduck.DuckdbTransaction.from_checkpoint(database_bytes)?
