@@ -7,6 +7,7 @@ priv enum TableChange {
     RenameTable(str),
     Default { column: str, expression: Option<u64> },
     NotNull { column: str, required: bool },
+    ChangeType { column: str, ty: Type, precision: Option<u8>, expression: Option<u64> },
 }
 
 priv fn parse_table_change(mut p: Parser) -> TableChange fails { Error } {
@@ -14,6 +15,12 @@ priv fn parse_table_change(mut p: Parser) -> TableChange fails { Error } {
         let _ = eat(mut p, "column")
         let column = identifier(mut p)?
         let set = eat(mut p, "set")
+        if (set && eat(mut p, "data")) || peek(p) == "type" {
+            expect(mut p, "type")?
+            let (ty, precision) = parse_column_type(mut p)?
+            let expression: Option<u64> = if eat(mut p, "using") { .Some(parse_expr(mut p)?) } else { .None }
+            return .ChangeType { column: move column, ty: move ty, precision, expression }
+        }
         if !set { expect(mut p, "drop")? }
         if eat(mut p, "default") {
             let expression: Option<u64> = if set { .Some(parse_expr(mut p)?) } else { .None }
@@ -74,6 +81,49 @@ priv fn drop_column(mut table: Batch, mut constraints: Vec<Constraint>, slot: u6
         }
     }
     let _ = table.columns.try_remove(slot)
+}
+
+// Keep every original column available to USING until the last row has
+// converted. The rewritten table and its defaults publish together.
+priv fn change_column_type(name: str, mut p: Parser, mut table: Batch, mut constraints: Vec<Constraint>,
+    slot: u64, move ty: Type, precision: Option<u8>, expression: Option<u64>) fails { Error } {
+    for rule in constraints {
+        if rule.slots.contains(slot) && rule.kind is .PrimaryKey | .Unique | .ForeignKey | .Check {
+            fail .Bind("Cannot change the type of '${table.columns[slot].name}' with a key or CHECK constraint")
+        }
+    }
+    let source = if expression is .Some(id) {
+        if p.params != 0 || aggregate_call(p.nodes, id) || has_window(p.nodes, id) || has_projection_call(p.nodes, id, .Unnest) {
+            fail .Bind("ALTER COLUMN USING requires a scalar expression without parameters")
+        }
+        qualify(mut table, name, [])?
+        bind_expr(mut p.nodes, id, table)?
+        infer(p.nodes, id, table, [])?
+    } else { table.columns[slot].ty.clone() }
+
+    // USING applies only to existing rows. The catalog stores a typed
+    // constant, so convert it independently before changing the schema.
+    for rule in mut constraints {
+        if rule.kind is .Default(literal) && rule.slots[0] == slot {
+            let prior = default_value(table.columns[slot], literal)?
+            rule.kind = .Default(converted_default(prior, ty, precision, table.columns[slot].ty)?)
+        }
+    }
+    let remaining = check_batch_size(table.rows, table.columns.len())?
+    let values: Vec<Value> = Vec.with_capacity(table.rows)
+    for row in 0..table.rows {
+        let value = if expression is .Some(id) {
+            cast_result(eval(p.nodes, id, table, row, [])?, ty, precision, source)?
+        } else {
+            cast_result(table.columns[slot].values[row], ty, precision, source)?
+        }
+        remaining = remaining.checked_sub(payload_bytes(value)) ?? fail .Limit("Converted column exceeds the materialization limit")
+        values.push(move value)
+    }
+    if expression.is_some() { qualify(mut table, "", [])? }
+    table.columns[slot].values = move values
+    table.columns[slot].ty = move ty
+    table.columns[slot].precision = precision
 }
 
 priv fn alter_table(mut db: Database, mut p: Parser) -> Batch needs { std.sys.Fs } fails { Error } {
@@ -140,6 +190,11 @@ priv fn alter_table(mut db: Database, mut p: Parser) -> Batch needs { std.sys.Fs
                 let value = bind_default(p, id, col.ty, col.precision)?
                 constraints.push(Constraint { kind: .Default(move value), slots: [slot] })
             }
+        },
+        .ChangeType { column, ty, precision, expression } => {
+            let slot = column_index(table, "", column)?
+            if expression.is_some() { expand_macros(db, mut p)? }
+            change_column_type(name, mut p, mut table, mut constraints, slot, move ty, precision, expression)?
         },
         .NotNull { column, required } => {
             let slot = column_index(table, "", column)?
