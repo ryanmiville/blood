@@ -65,9 +65,32 @@ priv fn mutate(mut db: Database, mut p: Parser, params: [Value]) -> Batch
     if result.changed != 0 {
         qualify(mut table, "", [])?
         let constraints = stored.constraints.clone()
-        put_table(mut db, name, .Some(move table), move ids, move constraints)?
+        let inputs = autocommit_inputs(db, p)
+        put_table(mut db, name, .Some(move table), move ids, move constraints, .None, inputs)?
     }
     result
+}
+
+// Each statement has one query arena, including every nested SELECT,
+// CTE and set operand. Guard all named inputs, even a CTE that shadows
+// a table. Views and external sources lack journal generations.
+priv fn autocommit_inputs(db: Database, p: Parser) -> Option<Set<str>> {
+    if db.file.is_none() || db.in_transaction() { return .None }
+    let inputs: Set<str> = Set.new()
+    let ctes: Set<str> = Set.new()
+    for q in p.queries {
+        for cte in q.ctes { let _ = ctes.insert(std.text.ascii_lower_str(cte.name)) }
+    }
+    for q in p.queries {
+        for source in q.sources {
+            if source.query.is_some() || !source.values.is_empty() || is_sequence(source) { continue }
+            if source.function || source.name.is_empty() { return .None }
+            let name = std.text.ascii_lower_str(source.name)
+            if db.parquet_views.contains(name) || (!db.tables.contains(name) && !ctes.contains(name)) { return .None }
+            let _ = inputs.insert(move name)
+        }
+    }
+    .Some(move inputs)
 }
 
 priv fn create_table(mut db: Database, mut p: Parser, params: [Value]) -> Batch

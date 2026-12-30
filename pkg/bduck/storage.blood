@@ -1,6 +1,7 @@
 namespace bduck
 
-/// A snapshot held in memory. Separate handles see changes on refresh or reopen.
+/// A snapshot held in memory. Separate handles see changes on refresh,
+/// reopen or a successful commit that merged intervening writes.
 /// A transaction makes a private copy on the first write. Dropping the handle
 /// discards any uncommitted changes.
 pub struct Database {
@@ -318,7 +319,7 @@ priv fn scan_loaded(batch: Batch, scan: Scan) -> Batch {
 }
 
 priv fn put_table(mut db: Database, name: str, move table: Option<Batch>, move ids: RowIds = RowIds {},
-    move constraints: Vec<Constraint> = [], rename_to: Option<str> = .None)
+    move constraints: Vec<Constraint> = [], rename_to: Option<str> = .None, inputs: Option<Set<str>> = .None)
     needs { std.sys.Fs } fails { Error } {
     require_writable(db)?
     check_table_name(name)?
@@ -352,7 +353,7 @@ priv fn put_table(mut db: Database, name: str, move table: Option<Batch>, move i
         .None => db.tables.shift_remove(name),
     }
     if db.file.is_some() { let _ = db.changed.insert(name.clone()) }
-    publish(mut db) catch {
+    publish(mut db, inputs) catch {
         e => {
             if db.uncertain { fail e }
             if rename_to is .Some(target) { let _ = db.tables.remove(target) }
@@ -365,10 +366,13 @@ priv fn put_table(mut db: Database, name: str, move table: Option<Batch>, move i
     }
 }
 
-priv fn publish(mut db: Database) needs { std.sys.Fs } fails { Error } {
+// Only row mutations supply a complete input set, possibly empty.
+// Other autocommits require a current snapshot. Explicit transactions
+// check their writes together in Database.commit.
+priv fn publish(mut db: Database, inputs: Option<Set<str>>) needs { std.sys.Fs } fails { Error } {
     if db.in_transaction() { return }
     defer db.changed.clear()
-    save_catalog(mut db, .Commit)?
+    save_catalog(mut db, .Commit, inputs)?
 }
 
 /// Replaces the file with one complete checkpoint of the committed tables.

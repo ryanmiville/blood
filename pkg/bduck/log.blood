@@ -92,7 +92,8 @@ priv fn inspect_tables(bytes: [u8], journal: Journal, previous: Map<str, Table>)
     tables
 }
 
-priv fn recover(bytes: [u8], move base: Option<Journal> = .None, writes: Set<str> = Set.new()) -> Journal fails { Error } {
+priv fn recover(bytes: [u8], move base: Option<Journal> = .None, writes: Set<str> = Set.new(),
+    inputs: Option<Set<str>> = .None) -> Journal fails { Error } {
     let reader = bind.reader_with_limit(bytes, MAX_CATALOG_BYTES) catch {
         bind.TooLarge => fail .Limit("Catalog exceeds $MAX_CATALOG_BYTES bytes"),
     }
@@ -131,7 +132,7 @@ priv fn recover(bytes: [u8], move base: Option<Journal> = .None, writes: Set<str
         if available < DIGEST_SIZE { break }
         reader.at = at + RECORD_HEADER
         let kind: RecordKind = if at == start { .Checkpoint } else { .Commit }
-        apply_record(bytes[0..end], mut reader, mut journal, kind, writes) catch {
+        apply_record(bytes[0..end], mut reader, mut journal, kind, writes, inputs) catch {
             std.Malformed { at: offset } => fail .Invalid("Invalid catalog at byte $offset"),
             _ => ?,
         }
@@ -142,7 +143,8 @@ priv fn recover(bytes: [u8], move base: Option<Journal> = .None, writes: Set<str
     journal
 }
 
-priv fn apply_record(bytes: [u8], mut reader: bind.Reader, mut journal: Journal, kind: RecordKind, writes: Set<str>)
+priv fn apply_record(bytes: [u8], mut reader: bind.Reader, mut journal: Journal, kind: RecordKind,
+    writes: Set<str>, inputs: Option<Set<str>>)
     fails { std.Malformed, Error } {
     let count: u64 = bind.Pack.unpack(bytes, mut reader)?
     let seen: Set<str> = Set.new()
@@ -154,7 +156,9 @@ priv fn apply_record(bytes: [u8], mut reader: bind.Reader, mut journal: Journal,
         if !seen.insert(name.clone()) { fail .Invalid("Duplicate table '$name'") }
         // Every committed mention advances the table generation, even if
         // a drop and recreate eventually restore the original bytes.
-        if writes.contains(name) { fail .Io("Table '$name' changed since the transaction snapshot. Roll back and refresh") }
+        if writes.contains(name) || (inputs is .Some(reads) && reads.contains(name)) {
+            fail .Io("Table '$name' changed since this snapshot. Roll back any active transaction and refresh")
+        }
         let (at, len) = bind.unpack_u8_span(bytes, mut reader)?
         if len == 0 {
             if constrained || kind is .Checkpoint { fail .Invalid("Invalid table drop") }
@@ -224,9 +228,10 @@ priv struct Uncertain {
     priv cause: std.sys.IoError,
 }
 
-priv fn save_catalog(mut db: Database, kind: RecordKind) needs { std.sys.Fs } fails { Error } {
+priv fn save_catalog(mut db: Database, kind: RecordKind, inputs: Option<Set<str>> = .None)
+    needs { std.sys.Fs } fails { Error } {
     let .Some(file) = db.file.clone() else { return }
-    let next = persist(mut db, file, kind) catch {
+    let next = persist(mut db, file, kind, inputs) catch {
         Uncertain { cause } => {
             db.uncertain = true
             db.transaction = .Idle
@@ -239,7 +244,7 @@ priv fn save_catalog(mut db: Database, kind: RecordKind) needs { std.sys.Fs } fa
     db.file = .Some(move next)
 }
 
-priv fn persist(mut db: Database, file: Backing, kind: RecordKind) -> Backing
+priv fn persist(mut db: Database, file: Backing, kind: RecordKind, inputs: Option<Set<str>>) -> Backing
     needs { std.sys.Fs } fails { Error, std.sys.IoError, Uncertain } {
     let lock = std.sys.Fs.lock_path(file.path)?
     defer lock.release()
@@ -257,7 +262,10 @@ priv fn persist(mut db: Database, file: Backing, kind: RecordKind) -> Backing
     // over a committed record.
     if size != stat.len { fail .Io("Incomplete database read while committing '${file.path}'") }
     let same_file = file.identity.is_some() && stat.file_id() == file.identity
-    let merging = same_file && kind is .Commit && db.transaction is .Writing && size > file.end
+    // Explicit transactions use snapshot isolation. A row autocommit
+    // can merge only if we know all of its input tables and none changed.
+    let merging = same_file && kind is .Commit && size > file.end &&
+        (db.transaction is .Writing || inputs.is_some())
     // Revalidate the complete history through the handle's last acknowledged
     // commit before accepting a suffix. A checkpoint changes file identity.
     let boundary = if merging { file.end } else { size }
@@ -266,7 +274,7 @@ priv fn persist(mut db: Database, file: Backing, kind: RecordKind) -> Backing
         fail .Io("Database changed since opening '${file.path}'. Refresh or reopen before writing")
     }
     if !merging { return publish_catalog(db, file, kind, fd, size)? }
-    let journal = recover(current, .Some(move prefix), db.changed)?
+    let journal = recover(current, .Some(move prefix), db.changed, inputs)?
     if journal.end == file.end { return publish_catalog(db, file, kind, fd, size)? }
 
     // Keep the transaction and its rollback image intact until publication.

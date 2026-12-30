@@ -1,0 +1,182 @@
+namespace bduck
+
+test "row autocommits merge unrelated generations and preserve constraints and row IDs" {
+    provide { std.sys.MemFs } {
+        let a = Database.open("/store")?
+        let _ = a.query("""
+            CREATE TABLE lefts(id INT PRIMARY KEY, v INT DEFAULT 3);
+            INSERT INTO lefts VALUES (1,10), (2,20);
+            CREATE TABLE rights AS SELECT range AS v FROM range(3)
+        """)?
+        let b = Database.open("/store")?
+        let reader = Database.open("/store")?
+        let _ = a.query("DELETE FROM lefts WHERE id=1")?
+        let _ = b.query("UPDATE rights SET v=v+1")?
+        assert b.query("SELECT rowid FROM lefts")?.columns[0].values[0] is .Int(1)
+        assert a.query("FROM rights")?.columns[0].values[0] is .Int(0)
+        let changed = a.query_params("""
+            INSERT INTO lefts VALUES (2,?), (3,DEFAULT)
+            ON CONFLICT(id) DO UPDATE SET v=excluded.v RETURNING v
+        """, [.Int(30)])?
+        assert changed.changed == 2 && changed.columns[0].values[0] is .Int(30)
+        assert a.query("FROM rights")?.columns[0].values[0] is .Int(1)
+        let _ = b.query("TRUNCATE rights")?
+        assert (try b.query("INSERT INTO lefts VALUES (2,5)")) is .Err(.UniqueViolation)
+        assert reader.query("FROM rights")?.rows == 3
+        assert reader.query("FROM lefts")?.columns[0].values[0] is .Int(1)
+        reader.refresh()?
+        assert reader.query("FROM rights")?.rows == 0
+        let rows = reader.query("SELECT rowid,v FROM lefts ORDER BY id")?
+        assert rows.rows == 2 && rows.columns[0].values[0] is .Int(2)
+        assert rows.columns[0].values[1] is .Int(3)
+        assert rows.columns[1].values[1] is .Int(3)
+    }
+}
+
+test "autocommits guard nested inputs and the target across identical replacements" {
+    provide { std.sys.MemFs } {
+        let writer = Database.open("/store")?
+        let _ = writer.query("""
+            CREATE TABLE src AS SELECT 1 AS v;
+            CREATE TABLE dst(v INT);
+            CREATE TABLE unrelated AS SELECT 0 AS v
+        """)?
+        let shadow = Database.open("/store")?
+        let statement = """
+            INSERT INTO dst WITH s AS (SELECT v FROM SRC)
+            SELECT v FROM (SELECT * FROM s) nested UNION ALL SELECT 9
+        """
+        let _ = writer.query("UPDATE unrelated SET v=1")?
+        assert shadow.query(statement)?.changed == 2
+        writer.refresh()?
+        let stale = Database.open("/store")?
+        let explicit = Database.open("/store")?
+        let _ = explicit.query("BEGIN")?
+        let _ = writer.query("UPDATE src SET v=2; UPDATE src SET v=1")?
+        let before = std.sys.Fs.read("/store")?
+        for sql in [
+            statement.clone(), "INSERT INTO dst SELECT d.v FROM dst d JOIN src s ON d.v=s.v",
+            "INSERT INTO dst SELECT (SELECT max(v) FROM src)", "INSERT INTO src VALUES (7)",
+        ] {
+            assert (try stale.query(sql)) is .Err(.Io)
+            assert stale.changed.is_empty() && stale.query("FROM dst")?.rows == 2
+            assert std.sys.Fs.read("/store")? == before
+        }
+        // Explicit transactions retain table-level snapshot isolation.
+        let _ = writer.query("DROP TABLE src; CREATE TABLE src AS SELECT 3 AS v")?
+        assert (try stale.query(statement)) is .Err(.Io)
+        let _ = explicit.query("INSERT INTO dst SELECT v FROM src; COMMIT")?
+        assert explicit.query("FROM src")?.columns[0].values[0] is .Int(3)
+        assert explicit.query("FROM dst")?.columns[0].values[2] is .Int(1)
+        assert (try stale.query("DELETE FROM dst WHERE v=1")) is .Err(.Io)
+    }
+}
+
+test "metadata edits, registrations, views and external inputs require a current snapshot" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/v", view_fixture()?)?
+        let writer = Database.open("/store")?
+        let _ = writer.query("CREATE TABLE t(k INT); CREATE TABLE other(v INT)")?
+        let stale = Database.open("/store")?
+        let _ = stale.query("CREATE TEMP VIEW hits AS SELECT * FROM read_parquet('/v')")?
+        let _ = writer.query("INSERT INTO other VALUES(1)")?
+        let before = std.sys.Fs.read("/store")?
+        for sql in [
+            "CREATE TABLE local_t AS SELECT 1", "DROP TABLE t", "ALTER TABLE t RENAME TO r",
+            "CHECKPOINT", "INSERT INTO t SELECT * FROM hits", "INSERT INTO t SELECT * FROM read_parquet('/v')",
+        ] {
+            assert (try stale.query(sql)) is .Err(.Io)
+        }
+        assert (try stale.register("x", sample_table(1).to_arrow()?)) is .Err(.Io)
+        assert stale.query("FROM t")?.rows == 0 && !stale.tables.contains("r")
+        assert std.sys.Fs.read("/store")? == before
+        let _ = stale.query("SELECT * FROM hits; INSERT INTO t VALUES (2)")?
+        assert stale.query("FROM other")?.rows == 1 && stale.query("FROM hits")?.rows == 4
+    }
+}
+
+test "row autocommits reject damaged suffixes and replacement identities" {
+    provide { std.sys.MemFs } {
+        let writer = Database.open("/store")?
+        let _ = writer.query("CREATE TABLE t(k INT)")?
+        let stale = Database.open("/store")?
+        let _ = writer.query("CREATE TABLE other(v INT)")?
+        let bytes = std.sys.Fs.read("/store")?
+        let end = bytes.len() - 1
+        {
+            let fd = std.sys.Fs.open("/store", .ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert std.sys.Fs.write_at(fd, end, [bytes[end] ^ 1])? == 1
+        }
+        let insert = "INSERT INTO t VALUES(1)"
+        assert (try stale.query(insert)) is .Err(.Invalid)
+        assert stale.query("FROM t")?.rows == 0 && !stale.tables.contains("other")
+        std.sys.Fs.write_atomic("/store", bytes)?
+        assert (try stale.query(insert)) is .Err(.Io)
+        assert std.sys.Fs.read("/store")? == bytes
+        stale.refresh()?
+        assert stale.query(insert)?.changed == 1
+        let current = Database.open("/store")?
+        current.checkpoint()?
+        assert (try stale.query(insert)) is .Err(.Io)
+        let saved = Database.open("/store")?
+        assert saved.query("FROM t")?.rows == 1
+    }
+}
+
+test "failed merged autocommits retain the correct side of the publication boundary" {
+    for fault in [SyncFailure.Ordered, SyncFailure.ShortMarker, SyncFailure.Stable, SyncFailure.AfterMarker] {
+        provide { std.sys.MemFs } {
+            let writer = Database.open("/store")?
+            let _ = writer.query("CREATE TABLE t(k INT); CREATE TABLE other(v INT)")?
+            let local = Database.open("/store")?
+            let original = local.snapshot.clone()
+            let _ = writer.query("INSERT INTO other VALUES(1)")?
+            let insert = "INSERT INTO t VALUES(2)"
+            provide { CatalogFault(fault) } {
+                assert (try local.query(insert)) is .Err(.Io)
+            }
+            assert !local.in_transaction() && local.changed.is_empty()
+            if fault is .Ordered | .ShortMarker {
+                assert !local.uncertain && local.snapshot == original
+                assert local.query("FROM t")?.rows == 0 && local.query("FROM other")?.rows == 0
+                let prior = Database.open("/store")?
+                assert prior.query("FROM t")?.rows == 0
+                let _ = local.query(insert)?
+            } else {
+                assert local.uncertain && (try local.query(insert)) is .Err(.Io)
+            }
+            assert local.query("FROM t")?.rows == 1 && local.query("FROM other")?.rows == 1
+            let saved = Database.open("/store")?
+            assert saved.query("FROM t")?.rows == 1 && saved.query("FROM other")?.rows == 1
+        }
+    }
+}
+
+test "parallel host autocommits merge independent writers and reject competing dependencies" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bduck-autocommit")?
+        defer dir.close_quiet()
+        let path = dir.join("store.bduck")?
+        let db = Database.open(path)?
+        for i in 0..4 { let _ = db.query("CREATE TABLE t$i(v INT)")? }
+        let snapshot = Database.open(path)?
+        let results = std.tasks.run_workers<std.Result<Batch, Error>>(4) { worker =>
+            let local = snapshot.clone()
+            try local.query("INSERT INTO t$worker VALUES ($worker)")
+        }
+        for result in results { assert result is .Ok(batch) && batch.changed == 1 }
+        let head = Database.open(path)?
+        for i in 0..4 {
+            let rows = head.query("FROM t$i")?
+            assert rows.rows == 1 && rows.columns[0].values[0] is .Int(v) && v == i.to_i64()
+        }
+        let race = std.tasks.run_workers<std.Result<Batch, Error>>(2) { worker =>
+            let local = head.clone()
+            try local.query("INSERT INTO t$worker SELECT v FROM t${1-worker}")
+        }
+        assert (race[0] is .Ok && race[1] is .Err(.Io)) || (race[1] is .Ok && race[0] is .Err(.Io))
+        let reopened = Database.open(path)?
+        assert reopened.query("FROM t0")?.rows + reopened.query("FROM t1")?.rows == 3
+    }
+}
