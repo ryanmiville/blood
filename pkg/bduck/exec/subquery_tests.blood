@@ -1,5 +1,24 @@
 namespace bduck
 
+test "anonymous subquery qualifiers restart in nested scopes and skip named sources" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT unnamed_subquery.a, unnamed_subquery2.a, named.x, unnamed_subquery3.col0
+            FROM (SELECT unnamed_subquery.a FROM (SELECT 42 AS a)),
+                 (SELECT 7 AS x) AS named, (SELECT 43 AS a), (VALUES (44))
+            """)?
+        let expected: Vec<i64> = [42, 43, 7, 44]
+        for i in 0..expected.len() { assert out.columns[i].values[0] is .Int(n) && n == expected[i] }
+        let joined = db.query("""
+            SELECT unnamed_subquery2.* FROM (SELECT 1 k)
+            JOIN (SELECT 1 k) ON unnamed_subquery.k = unnamed_subquery2.k
+            """)?
+        assert joined.rows == 1 && joined.columns.len() == 1
+        assert (try db.query("SELECT unnamed_subquery.a FROM (SELECT 42 AS a) t")) is .Err(.Bind)
+    }
+}
+
 test "scalar subqueries see outer CTEs, parameters and a nested aggregate" {
     provide { std.sys.MemFs } {
         let db = Database.memory()
