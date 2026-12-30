@@ -326,28 +326,30 @@ priv fn same_expr(nodes: [Expr], left: u64, right: u64) -> bool {
     b.window.is_none()
 }
 
-// SELECT aliases are visible in GROUP BY and HAVING when no input column shadows them.
-priv fn bind_group_clause(mut nodes: Vec<Expr>, id: u64, items: [Item], input: Batch) fails { Error } {
+// Input names take priority over SELECT aliases in GROUP BY, HAVING and QUALIFY.
+priv fn bind_clause(mut nodes: Vec<Expr>, id: u64, items: [Item], input: Batch) fails { Error } {
     if nodes[id].kind == .Column {
         if nodes[id].args.is_empty() && nodes[id].qualifier.is_empty() {
             let name = nodes[id].name.clone()
-            for item in items {
+            for i in 0..items.len() {
+                let item: view Item = items[items.len() - 1 - i]
                 if item.alias.is_empty() || !std.text.eq_ignore_ascii_case(item.alias, name) { continue }
-                for column in input.columns {
-                    if std.text.eq_ignore_ascii_case(name, column.name) {
-                        return bind_expr(mut nodes, id, input)?
-                    }
-                }
+                if find_column(input, "", name)?.is_some() { return bind_expr(mut nodes, id, input)? }
                 let alias = nodes[item.id].clone()
                 nodes[id] = move alias
-                return
+                return bind_expr(mut nodes, id, input)?
             }
         }
         return bind_expr(mut nodes, id, input)?
     }
     for i in 0..nodes[id].args.len() {
         let child = nodes[id].args[i]
-        bind_group_clause(mut nodes, child, items, input)?
+        bind_clause(mut nodes, child, items, input)?
+    }
+    if nodes[id].window.clone() is .Some(win) {
+        for arg in win.partition { bind_clause(mut nodes, arg, items, input)? }
+        for term in win.order { bind_clause(mut nodes, term.id, items, input)? }
+        for offset in frame_offsets(win) { bind_clause(mut nodes, offset, items, input)? }
     }
 }
 
@@ -369,7 +371,7 @@ priv fn group_keys(mut nodes: Vec<Expr>, q: Query, input: Batch) -> Vec<u64> fai
             }
             id = q.items[position.to_u64() - 1].id
         } else {
-            bind_group_clause(mut nodes, id, q.items, input)?
+            bind_clause(mut nodes, id, q.items, input)?
         }
         if aggregate_call(nodes, id) || has_window(nodes, id) {
             fail .Bind("GROUP BY cannot contain an aggregate or window")
@@ -465,8 +467,12 @@ priv fn plan_groups(mut nodes: Vec<Expr>, q: Query, input: Batch, params: [Value
     let plan = GroupPlan { keys: group_keys(mut nodes, q, input)?, items: move items }
     for item in q.items { group_slots(mut plan, nodes, item.id)? }
     if q.having is .Some(id) {
-        bind_group_clause(mut nodes, id, q.items, input)?
+        bind_clause(mut nodes, id, q.items, input)?
         if has_window(nodes, id) { fail .Bind("HAVING cannot contain a window") }
+        group_slots(mut plan, nodes, id)?
+    }
+    if q.qualify is .Some(id) {
+        bind_clause(mut nodes, id, q.items, input)?
         group_slots(mut plan, nodes, id)?
     }
 
@@ -525,7 +531,7 @@ priv fn project_groups(mut nodes: Vec<Expr>, plan: GroupPlan, q: Query, move gro
         nodes[id] = Expr { kind: .Column, name: grouped.columns[slot].name.clone(), args: [slot] }
     }
     if q.having is .Some(id) { grouped = filter_batch(nodes, id, grouped, params)? }
-    windows(mut nodes, plan.items, mut grouped, params)?
+    windows(mut nodes, plan.items, mut grouped, params, q.qualify)?
     project(nodes, plan.items, grouped, params)?
 }
 

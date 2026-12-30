@@ -66,13 +66,15 @@ priv fn uses_alias(nodes: [Expr], id: u64, items: [Item]) -> bool {
 priv fn add_sort_keys(nodes: [Expr], mut q: Query) -> u64 fails { Error } {
     if q.compound.is_some() || q.group_all { return 0 }
     let width = q.items.len()
-    for item in q.items {
-        if nodes[item.id].kind == .Star { return 0 }
-    }
+    let star = for item in q.items {
+        if nodes[item.id].kind == .Star { break true }
+    } else { false }
+    if star && q.qualify.is_none() { return 0 }
     for term in q.order {
         let id = term.id
-        if order_position(nodes, id, width)?.is_some() || nodes[id].kind == .Literal { continue }
-        if uses_alias(nodes, id, q.items) { continue }
+        if star && !has_window(nodes, id) { continue }
+        if !star && (order_position(nodes, id, width)?.is_some() || nodes[id].kind == .Literal) { continue }
+        if uses_alias(nodes, id, q.items) && !(q.qualify.is_some() && has_window(nodes, id)) { continue }
         let found = for item in q.items {
             if same_expr(nodes, id, item.id) { break true }
         } else { false }
@@ -98,6 +100,7 @@ priv fn resolve_order(mut nodes: Vec<Expr>, mut q: Query) {
 
 priv fn needs_grouping(nodes: [Expr], q: Query) -> bool {
     if q.group_all || !q.groups.is_empty() || q.having.is_some() { return true }
+    if q.qualify is .Some(id) && aggregate_call(nodes, id) { return true }
     for item in q.items {
         if aggregate_call(nodes, item.id) { return true }
     }
@@ -114,7 +117,7 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
     -> Batch needs { std.sys.Fs } fails { Error } {
     // A bare star contributes no values to EXISTS. Drop it before scan
     // planning so only filter, join and correlation columns are loaded.
-    let exists_only = q.receiver is .Some(receiver) && receiver.kind == .Exists
+    let exists_only = q.receiver is .Some(receiver) && receiver.kind == .Exists && q.qualify.is_none()
         && q.compound.is_none() && q.order.is_empty() && q.offset == 0
     if exists_only && !q.sources.is_empty() && q.items.len() == 1 && q.items[0].alias.is_empty()
         && p.nodes[q.items[0].id].kind == .Star && p.nodes[q.items[0].id].qualifier.is_empty()
@@ -155,6 +158,11 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
         selected = select_rows(p.nodes, id, input, params)?
     }
     q.items = expand_stars(mut p.nodes, q.items, input)?
+    if q.qualify.is_some() {
+        for term in q.order {
+            if has_window(p.nodes, term.id) { bind_clause(mut p.nodes, term.id, q.items, input)? }
+        }
+    }
     resolve_order(mut p.nodes, mut q)
     // Hash aggregation visits the selected source rows directly. Sorting
     // spilled runs and the other operators still require a dense input.
@@ -170,15 +178,13 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
     // EXISTS binds the select list but need not evaluate it. Correlated
     // probes still need their key columns, and set operations need the rows.
     if exists_only && q.receiver is .Some(receiver) && p.nodes[receiver.node].probe.is_none() {
-        let windowed = for item in q.items {
-            if has_window(p.nodes, item.id) { break true }
-        } else { false }
-        if !windowed {
+        if !query_has_window(p.nodes, q) {
             for item in q.items { let _ = infer(p.nodes, item.id, input, params)? }
             return Batch { rows: std.num.min(input.rows, 1u64) }
         }
     }
-    windows(mut p.nodes, q.items, mut input, params)?
+    if q.qualify is .Some(id) { bind_clause(mut p.nodes, id, q.items, input)? }
+    windows(mut p.nodes, q.items, mut input, params, q.qualify)?
     for item in q.items { bind_expr(mut p.nodes, item.id, input)? }
     project(p.nodes, q.items, input, params)?
 }
@@ -195,6 +201,11 @@ priv fn execute_query(db: Database, mut p: Parser, id: u64, params: [Value], mut
     }
     lower_subqueries(db, mut p, mut q, params, mut scope, depth)?
     let hidden = add_sort_keys(p.nodes, mut q)?
+    // ORDER BY windows participate in the same stage as visible expressions.
+    if q.qualify.is_some() {
+        if q.group_all { fail .Bind("QUALIFY cannot be combined with GROUP BY ALL") }
+        if !query_has_window(p.nodes, q) { fail .Bind("QUALIFY requires a window function") }
+    }
     let result = execute_select(db, mut p, mut q, params, mut scope, depth)?
     if q.distinct { result = distinct_rows(result, hidden) }
     if q.compound is .Some(op) {
@@ -203,6 +214,9 @@ priv fn execute_query(db: Database, mut p: Parser, id: u64, params: [Value], mut
     }
     while scope.len() > before { let _ = scope.pop() ?? fail .Invalid("Missing CTE") }
     if q.order.is_empty() && q.limit.is_none() && q.offset == 0 { return move result }
+    if hidden > 0 && q.qualify.is_some() {
+        for term in q.order { let _ = order_position(p.nodes, term.id, result.columns.len() - hidden)? }
+    }
     let sorted = order_batch(p.nodes, q, result, params, db.options)?
     let width = sorted.columns.len() - hidden
     sorted.columns.truncate(width)

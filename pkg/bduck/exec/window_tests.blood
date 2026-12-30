@@ -247,3 +247,138 @@ test "frame expressions participate in rendering and projection matching" {
     assert same_expr(p.nodes, ids[0], ids[5])
     assert !same_expr(p.nodes, ids[4], ids[6])
 }
+
+test "QUALIFY follows WHERE and windows but precedes DISTINCT, ordering and limits" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let result = db.query_params("""
+            SELECT x, row_number() OVER (ORDER BY x DESC) AS r
+            FROM range(10) t(x) WHERE x > 2
+            QUALIFY r BETWEEN ? AND 5 ORDER BY x LIMIT 2 OFFSET 1
+            """, [.Int(2)])?
+        assert result.rows == 2
+        assert result.columns[0].values[0] is .Int(a) && a == 6
+        assert result.columns[0].values[1] is .Int(b) && b == 7
+        assert result.columns[1].values[0] is .Int(c) && c == 4
+        assert result.columns[1].values[1] is .Int(d) && d == 3
+        let distinct = db.query("""
+            SELECT DISTINCT x % 2 AS g FROM range(10) t(x)
+            QUALIFY row_number() OVER (ORDER BY x DESC) <= 3 ORDER BY g
+            """)?
+        assert distinct.rows == 2 && distinct.columns.len() == 1
+        assert distinct.columns[0].values[0] is .Int(0)
+        assert distinct.columns[0].values[1] is .Int(1)
+        let sorted = db.query("""
+            SELECT * FROM range(6) t(x) QUALIFY x < 4
+            ORDER BY row_number() OVER (ORDER BY x DESC), x LIMIT 2
+            """)?
+        assert sorted.columns.len() == 1
+        assert sorted.columns[0].values[0] is .Int(3)
+        assert sorted.columns[0].values[1] is .Int(2)
+        assert (try db.query("SELECT * FROM range(6) QUALIFY range < 4 ORDER BY row_number() OVER (), 2")) is .Err(.Bind)
+    }
+}
+
+test "QUALIFY binds aliases inside window expressions and prioritizes source columns" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let result = db.query("""
+            SELECT x + 1 AS y FROM range(5) t(x)
+            QUALIFY row_number() OVER (ORDER BY y DESC) <= 2 ORDER BY y
+            """)?
+        assert result.rows == 2
+        assert result.columns[0].values[0] is .Int(4)
+        assert result.columns[0].values[1] is .Int(5)
+        let shadow = db.query("""
+            SELECT x, row_number() OVER (ORDER BY x) AS x FROM range(5) t(x)
+            QUALIFY x < 2
+            """)?
+        assert shadow.rows == 2
+        let duplicate = db.query("""
+            SELECT x, row_number() OVER (ORDER BY x) AS n, row_number() OVER (ORDER BY x DESC) AS n
+            FROM range(5) t(x) QUALIFY n = 1
+            """)?
+        assert duplicate.rows == 1 && duplicate.columns[0].values[0] is .Int(4)
+        let nulls = db.query("SELECT x, row_number() OVER () AS n FROM range(5) t(x) QUALIFY n = NULL")?
+        assert nulls.rows == 0 && nulls.columns.len() == 2
+    }
+}
+
+test "grouped QUALIFY uses HAVING survivors and aggregates referenced only by the predicate" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        for limit in [0u64, 2] {
+            db.options = Options { group_rows: limit, scratch: "/" }
+            let result = db.query("""
+                SELECT x % 3 AS g, sum(x) AS s, row_number() OVER (ORDER BY sum(x) DESC) AS n
+                FROM range(9) t(x) GROUP BY g HAVING sum(x) < 14 QUALIFY n < 2 ORDER BY g
+                """)?
+            assert result.rows == 1
+            assert result.columns[0].values[0] is .Int(1)
+            assert result.columns[1].values[0] is .Int(12)
+            assert result.columns[2].values[0] is .Int(1)
+            let grouped = db.query("""
+                SELECT x % 3 AS g, sum(x) AS s FROM range(9) t(x)
+                GROUP BY g HAVING sum(x) < 14
+                QUALIFY row_number() OVER (ORDER BY s DESC) <= 2 AND count(*) > 1 ORDER BY g
+                """)?
+            assert grouped.rows == 2 && grouped.columns.len() == 2
+            assert grouped.columns[1].values[0] is .Int(9)
+            assert grouped.columns[1].values[1] is .Int(12)
+        }
+        let global = db.query("SELECT sum(x) AS s FROM range(6) t(x) QUALIFY row_number() OVER () = 1 AND count(*) > 1")?
+        assert global.rows == 1 && global.columns[0].values[0] is .Int(15)
+    }
+}
+
+test "predicate-only QUALIFY survives scan pruning, streaming and EXISTS" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        std.sys.write_text("/scores.csv", "id,score\n1,10\n2,30\n3,20\n")?
+        let result = db.query("""
+            SELECT id, row_number() OVER (ORDER BY id) AS r FROM '/scores.csv'
+            QUALIFY score > 10 ORDER BY id
+            """)?
+        assert result.rows == 2 && result.columns[1].values[0] is .Int(2)
+        let stream = db.query_batches("SELECT i FROM range(4097) t(i) QUALIFY row_number() OVER (ORDER BY i DESC) = 1", []) { batch =>
+            let data = Batch.from_arrow(batch)?
+            assert data.rows == 1 && data.columns[0].values[0] is .Int(4096)
+            true
+        }?
+        assert stream == 1
+        let exists = db.query("SELECT EXISTS (SELECT * FROM range(6) t(x) QUALIFY row_number() OVER () > 6)")?
+        assert exists.columns[0].values[0] is .Bool(false)
+        let union = db.query("""
+            SELECT x FROM range(6) t(x) QUALIFY rank() OVER (ORDER BY x DESC) <= 2
+            UNION ALL SELECT 9 ORDER BY 1
+            """)?
+        assert union.rows == 3 && union.columns[0].values[0] is .Int(4)
+        assert union.columns[0].values[2] is .Int(9)
+    }
+}
+
+test "QUALIFY rejects missing windows, bad aliases and invalid clause ordering" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        for sql in [
+            "SELECT x FROM range(5) t(x) QUALIFY x <= 2",
+            "SELECT x, row_number() OVER () AS r FROM range(0) t(x) QUALIFY missing < 2",
+            "SELECT x, row_number() OVER () AS r FROM range(5) t(x) QUALIFY t.r < 2",
+            "SELECT x, row_number() OVER () AS r FROM range(5) t(x) QUALIFY sum(x) > 1",
+            "SELECT row_number() OVER () AS r FROM range(5) t(x) QUALIFY max(r) OVER () < 4",
+            "SELECT x % 2 AS g, sum(x) FROM range(5) t(x) GROUP BY ALL QUALIFY row_number() OVER () = 1",
+        ] {
+            assert (try db.query(sql)) is .Err(.Bind)
+        }
+        for sql in [
+            "SELECT x FROM range(5) t(x) QUALIFY row_number() OVER () = 1 WHERE x > 2",
+            "SELECT x FROM range(5) t(x) QUALIFY row_number() OVER () = 1 GROUP BY x",
+            "SELECT x FROM range(5) t(x) QUALIFY row_number() OVER () = 1 QUALIFY x < 2",
+        ] {
+            assert (try db.query(sql)) is .Err(.Syntax)
+        }
+        let plan = db.query("EXPLAIN SELECT x FROM range(5) t(x) QUALIFY row_number() OVER () = 1 ORDER BY x")?
+        let .Text(text) = plan.columns[1].values[0] else { fail Error.Invalid("expected a logical plan") }
+        assert text.contains("WINDOW\n  QUALIFY (row_number() OVER () = 1)\n  PROJECTION x\n  ORDER BY x")
+    }
+}

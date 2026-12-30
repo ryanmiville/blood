@@ -420,9 +420,25 @@ priv fn collect_windows(nodes: [Expr], id: u64, mut ids: Vec<u64>) {
     for arg in nodes[id].args { collect_windows(nodes, arg, mut ids) }
 }
 
-priv fn windows(mut nodes: Vec<Expr>, items: [Item], mut input: Batch, params: [Value]) fails { Error } {
+priv fn query_has_window(nodes: [Expr], q: Query) -> bool {
+    if q.qualify is .Some(id) && has_window(nodes, id) { return true }
+    for item in q.items {
+        if has_window(nodes, item.id) { return true }
+    }
+    if q.compound.is_none() {
+        for term in q.order {
+            if has_window(nodes, term.id) { return true }
+        }
+    }
+    false
+}
+
+priv fn windows(
+    mut nodes: Vec<Expr>, items: [Item], mut input: Batch, params: [Value], predicate: Option<u64> = .None,
+) fails { Error } {
     let ids: Vec<u64> = []
     for item in items { collect_windows(nodes, item.id, mut ids) }
+    if predicate is .Some(id) { collect_windows(nodes, id, mut ids) }
     for id in ids {
         bind_expr(mut nodes, id, input)?
         let index = input.columns.len()
@@ -430,4 +446,5 @@ priv fn windows(mut nodes: Vec<Expr>, items: [Item], mut input: Batch, params: [
         input.columns.push(move column)
         nodes[id] = Expr { kind: .Column, name: nodes[id].name.clone(), args: [index] }
     }
+    if predicate is .Some(id) { input = filter_batch(nodes, id, input, params)? }
 }
