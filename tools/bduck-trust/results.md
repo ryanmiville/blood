@@ -582,6 +582,43 @@ Each engine ran six times in fresh processes, reversing the order of the three e
 | Blood after | 15.11 | 21.14 |
 | DuckDB | 189.62 | 40.95 |
 
+### Native CLI builds
+
+Three builds of [the same revision](https://github.com/ryanmiville/blood/commit/2c483f6e5) ran the 43 ClickBench queries on the first million rows of `typed0.parquet` with four threads and the explicit tie-breakers above. Each of six rounds used a different permutation of the three builds for each query. All 774 results matched the saved DuckDB output byte for byte. Time includes the macOS time wrapper, process startup and output. The table sums per-query medians. Q33 had the highest median peak RSS for each build.
+
+| Flags on `blood build bduckcli.main` | Executable bytes | Sum of medians (ms) | Q33 peak MiB |
+| --- | ---: | ---: | ---: |
+| Default | 5,873,781 | 2,148.62 | 521.2 |
+| `--lto full` | 5,610,824 | 2,065.23 | 521.7 |
+| `--opt z --lto full` | 3,541,445 | 3,496.49 | 520.7 |
+
+Full link-time optimization alone was faster than the default on 40 of 43 queries. Optimizing for the smallest executable was slower on all 43. These results cover the Apple silicon CLI with Blood 0.0.26. Measure the application separately when embedding the engine.
+
+### WebAssembly builds
+
+The [tested engine](https://github.com/ryanmiville/blood/commit/2c483f6e5) used Blood 0.0.26, wasm-ld 23.1.6 and Node 26.15.1 on Apple silicon. Build the [freestanding module](../../pkg/bduck/cabi/README.md#webassembly) with the flags below. Gzip sizes use `gzip -cn9`. All five modules instantiated with no host imports. Each passed exact Arrow IPC checks for a correlated comparison, an ordered correlated aggregate and JSON extraction. The checks also covered IPC registration, diagnostics, short reads and closed handles.
+
+| Flags | Module bytes | Gzip bytes | Group median ms | Ordered median ms |
+| --- | ---: | ---: | ---: | ---: |
+| Default | 4,177,679 | 1,568,243 | 2.172 | 5.102 |
+| `--opt s` | 3,558,343 | 1,353,904 | 2.294 | 5.639 |
+| `--opt z` | 3,225,635 | 1,236,636 | 2.409 | 5.997 |
+| `--lto full` | 3,909,170 | 1,466,743 | 2.050 | 5.013 |
+| `--opt z --lto full` | 2,914,086 | 1,140,871 | 1.964 | 5.695 |
+
+Each workload used a fresh Node process with one open session per build. After ten warmups per build, 30 measured rounds alternated forward and reverse build order. Timing includes copying SQL into the module, executing it and copying out the Arrow stream. It excludes module loading, opening the session and comparing the result. All 300 measured outputs matched the equivalent projections below byte for byte. These are short, warm in-memory operations. They do not measure browser startup or file scans.
+
+```sql
+SELECT i%64 AS k,count(*) AS n FROM range(262144) t(i) GROUP BY k ORDER BY k;
+-- Expected
+SELECT i AS k,4096::BIGINT AS n FROM range(64) t(i) ORDER BY i;
+
+SELECT i,concat('sku-',i::VARCHAR) AS label FROM range(32768) t(i)
+WHERE i%7=0 ORDER BY i DESC LIMIT 20;
+-- Expected
+SELECT (32767-i*7) AS i,concat('sku-',(32767-i*7)::VARCHAR) AS label FROM range(20) t(i);
+```
+
 ### TPC-DS follow-up
 
 The [December 30 follow-up](https://github.com/ryanmiville/blood/commit/52d15cf2b) used the same TPC-DS method described above. Each time column sums medians over queries with exact output. Other local builds were running during the comparison, so timing differences between releases are indicative.

@@ -45,6 +45,16 @@ are UTF-8 without a terminating NUL. Pass live, disjoint buffers and aligned
 
 ## WebAssembly
 
+For a smaller download, build with size optimization and full link-time optimization.
+
+```sh
+blood build bduck.cabi --emit cdylib --target wasm32-unknown-unknown --opt z --lto full -o bduck.wasm
+```
+
+The [build measurements](../../../tools/bduck-trust/results.md#webassembly-builds)
+include module sizes and two in-memory SQL workloads. Try `--lto full` alone
+when query speed matters more than download size.
+
 Call `__wasm_call_ctors()` once when exported. Use the module's exported
 memory for all pointers. The same entry points take 32-bit pointers and
 slice lengths. Pass handles as JavaScript `BigInt`. Read
