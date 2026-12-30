@@ -1,5 +1,7 @@
 namespace bduck_trust
 
+priv const DEFAULT_TIMEOUT_NS: u64 = 30_000_000_000
+
 @derive(cli.Command)
 priv struct Options {
     @cli.Command(default: "bduck", value_name: "PATH", help: "Blood CLI executable")
@@ -24,6 +26,8 @@ priv struct Options {
     priv spill_rows: Option<u64>,
     @cli.Command(value_name: "PATH", help: "Trusted SQL file, one query per line, instead of built-in groups")
     priv workload: Option<str>,
+    @cli.Command(value_name: "N", help: "Per-process timeout in seconds for --workload (default 30)")
+    priv timeout_seconds: Option<u64>,
     @cli.Command(value_name: "PATH", help: "Compare a trusted DuckDB SQLLogicTest file with isolated local setup")
     priv slt: Option<str>,
     @cli.Command(value_name: "PATH", help: "Use a local Parquet file as the workload table")
@@ -46,6 +50,14 @@ priv struct Engines {
     priv candidate_db: str = ":memory:",
     priv oracle_db: str = ":memory:",
     priv candidate_args: Vec<str> = [],
+    priv timeout_ns: u64 = DEFAULT_TIMEOUT_NS,
+}
+
+priv fn timeout_ns(options: Options) -> u64 fails { Error } {
+    let .Some(seconds) = options.timeout_seconds else { return DEFAULT_TIMEOUT_NS }
+    if options.workload.is_none() { fail Error { message: "--timeout-seconds requires --workload" } }
+    if seconds == 0 { fail Error { message: "--timeout-seconds must be positive" } }
+    seconds.checked_mul(1_000_000_000) ?? fail Error { message: "--timeout-seconds is too large" }
 }
 
 priv fn validate(options: Options) fails { Error } {
@@ -88,17 +100,17 @@ priv fn executable(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.St
     resolved
 }
 
-priv fn command(program: str, sql: str, move args: Vec<str>, database: str = ":memory:") -> std.sys.Command {
+priv fn command(program: str, sql: str, move args: Vec<str>, database: str, timeout_ns: u64) -> std.sys.Command {
     let cmd = std.sys.command(program)
     cmd.args = move args
     cmd.args.push(database.clone())
     cmd.args.push(sql.clone())
-    cmd.timeout_ns = 30_000_000_000
+    cmd.timeout_ns = timeout_ns
     cmd
 }
 
 priv fn candidate(engines: Engines, sql: str) -> std.sys.Command {
-    command(engines.bduck, sql, engines.candidate_args.clone(), engines.candidate_db)
+    command(engines.bduck, sql, engines.candidate_args.clone(), engines.candidate_db, engines.timeout_ns)
 }
 
 priv fn spill_args(options: Options, directory: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -108,10 +120,10 @@ priv fn spill_args(options: Options, directory: str) -> Vec<str> needs { std.sys
     ["--sort-rows", "$rows", "--join-rows", "$rows", "--group-rows", "$rows", "--scratch", scratch.clone()]
 }
 
-priv fn reference(program: str, sql: str, database: str = ":memory:") -> std.sys.Command {
-    command(program, sql, [
+priv fn reference(engines: Engines, sql: str) -> std.sys.Command {
+    command(engines.duckdb, sql, [
         "-no-agent", "-no-init", "-batch", "-bail", "-list", "-noheader", "-separator", "\t", "-nullvalue", "NULL",
-    ], database)
+    ], engines.oracle_db, engines.timeout_ns)
 }
 
 priv struct Run {
@@ -186,10 +198,12 @@ priv fn compare(query: Query, candidate: std.sys.Command, oracle: std.sys.Comman
 
 priv fn run(options: Options, directory: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Error } {
     validate(options)?
+    let timeout = timeout_ns(options)?
     let engines = Engines {
         bduck: executable(options.bduck)?,
         duckdb: executable(options.duckdb)?,
         candidate_args: spill_args(options, directory)?,
+        timeout_ns: timeout,
     }
     if options.group is .Differential { return differential(engines, options)? }
     if options.slt is .Some(path) { return run_slt(engines, path)? }
@@ -210,7 +224,7 @@ priv fn run(options: Options, directory: str) -> u8 needs { std.sys.Env, std.sys
     } else {
         let path = std.path.join(directory, "numbers.parquet")
         if options.group is .All | .Parquet {
-            let _ = execute(reference(engines.duckdb, fixture(path)))?
+            let _ = execute(reference(engines, fixture(path)))?
         }
         workloads(options.group, path)
     }
@@ -220,7 +234,7 @@ priv fn run(options: Options, directory: str) -> u8 needs { std.sys.Env, std.sys
     let failures: u64 = 0
     for query in queries {
         let trial = candidate(engines, query.sql)
-        let oracle = reference(engines.duckdb, query.sql, engines.oracle_db)
+        let oracle = reference(engines, query.sql)
         compare(query, trial, oracle, options.check_only) catch {
             Error { message } => {
                 failures += 1

@@ -57,9 +57,12 @@ Exit status is 0 when every comparison passes, 1 for query failures and 2 for us
 ./bduck-trust --bduck /tmp/bduck --workload queries.sql --check-only
 ./bduck-trust --bduck /tmp/bduck --workload queries.sql --parquet hits.parquet --table hits --spill-rows 4096 --check-only
 ./bduck-trust --bduck /tmp/bduck --workload queries.sql --parquet hits.parquet --lazy
+./bduck-trust --bduck /tmp/bduck --workload queries.sql --parquet hits.parquet --lazy --timeout-seconds 120
 ```
 
 Supply a trusted UTF-8 file with one read-only SQL query per line. The harness runs each line verbatim in both CLIs, skips blank lines and standalone `--` comments, and reports the original one-based line number. Use explicit ordering for multirow results. SQL runs with your local account's privileges.
+
+For long-running local workloads, set `--timeout-seconds N` to a positive whole number of seconds. The default is 30. The limit applies separately to each bduck and DuckDB process, including Parquet imports, correctness checks and each timed repetition. Only `--workload` accepts this option. All other modes, including SQLLogicTest, keep their 30-second limit.
 
 Without `--parquet`, each query uses a fresh in-memory database. With `--parquet`, both engines first import the same local file into separate temporary databases using `CREATE TABLE ... AS SELECT * FROM read_parquet(...)`. The table defaults to `hits`. Use `--table` to match the name in the SQL. The harness excludes imports from timing and includes opening the database for each query.
 

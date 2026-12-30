@@ -29,7 +29,7 @@ test "lazy Parquet queries use identical view setup and original SQL on both CLI
     let engines = Engines { bduck: "bduck", duckdb: "duckdb" }
     for query in queries {
         let trial = candidate(engines, query.sql)
-        let oracle = reference(engines.duckdb, query.sql, engines.oracle_db)
+        let oracle = reference(engines, query.sql)
         assert trial.args == [":memory:", query.sql.clone()]
         assert oracle.args[oracle.args.len() - 2] == ":memory:"
         assert oracle.args[oracle.args.len() - 1] == query.sql
@@ -65,6 +65,38 @@ test "workload options reject incompatible inputs before starting either CLI" {
     assert (try validate(cli.parse<Options>(["--workload", "queries.sql", "--table", "hits"])?)).is_err()
 }
 
+test "workload timeout applies to both engines including Parquet setup" {
+    let options = cli.parse<Options>(["--workload", "queries.sql", "--parquet", "hits.parquet", "--timeout-seconds", "120"])?
+    validate(options)?
+    let engines = Engines { bduck: "bduck", duckdb: "duckdb", timeout_ns: timeout_ns(options)? }
+    let setup = parquet_setup("hits.parquet", "hits", .Table)?
+    assert candidate(engines, setup).timeout_ns == 120_000_000_000
+    assert reference(engines, setup).timeout_ns == 120_000_000_000
+    assert candidate(engines, "SELECT count(*) FROM hits;").timeout_ns == 120_000_000_000
+    assert reference(engines, "SELECT count(*) FROM hits;").timeout_ns == 120_000_000_000
+}
+
+test "workload timeout rejects zero and conversion overflow" {
+    let zero = cli.parse<Options>(["--workload", "queries.sql", "--timeout-seconds", "0"])?
+    let largest = cli.parse<Options>(["--workload", "queries.sql", "--timeout-seconds", "18446744073"])?
+    let overflow = cli.parse<Options>(["--workload", "queries.sql", "--timeout-seconds", "18446744074"])?
+    assert (try timeout_ns(zero)).is_err()
+    assert timeout_ns(largest)? == 18_446_744_073_000_000_000
+    assert (try timeout_ns(overflow)).is_err()
+}
+
+test "SQLLogicTest and built-in groups retain their fixed timeout" {
+    let slt = cli.parse<Options>(["--slt", "sample.test"])?
+    assert timeout_ns(slt)? == 30_000_000_000
+    let invalid: Vec<Vec<str>> = [
+        ["--timeout-seconds", "60"],
+        ["--group", "tpch", "--timeout-seconds", "60"],
+        ["--group", "differential", "--timeout-seconds", "60"],
+        ["--slt", "sample.test", "--timeout-seconds", "60"],
+    ]
+    for args in invalid { assert (try timeout_ns(cli.parse<Options>(args)?)).is_err() }
+}
+
 test "spill options create private scratch and reach only the bduck command" {
     provide { std.sys.Host } {
         std.r#test.with_temp_dir("bduck-trust", { directory =>
@@ -78,7 +110,7 @@ test "spill options create private scratch and reach only the bduck command" {
             assert trial.args == [
                 "--sort-rows", "17", "--join-rows", "17", "--group-rows", "17", "--scratch", scratch, ":memory:", query.clone(),
             ]
-            let oracle = reference(engines.duckdb, query)
+            let oracle = reference(engines, query)
             assert !oracle.args.contains("--scratch")
             assert !oracle.args.contains("--join-rows")
             assert oracle.args[oracle.args.len() - 1] == query
