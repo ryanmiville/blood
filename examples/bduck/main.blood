@@ -163,11 +163,14 @@ test "two typed commits recover together beside a DuckDB checkpoint" {
         sql.duckdb.with_transaction(path) { tx =>
             provide { sql.duckdb.InTransaction(tx) } {
                 assert sql"INSERT INTO sales VALUES ($area, 10)".exec()? == 1
+                let _ = sql"CREATE TABLE adjustments(area VARCHAR, amount BIGINT)".exec()?
+                assert sql"INSERT INTO adjustments VALUES ($area, 1)".exec()? == 1
             }
         }?
         let total = sql.duckdb.with_transaction(path) { tx =>
             provide { sql.duckdb.InTransaction(tx) } {
-                assert sql"UPDATE sales SET amount=amount+1 WHERE area=$area AND amount=10".exec()? == 1
+                let correction = sql"SELECT amount FROM adjustments WHERE area=$area".scalar<i64>()?
+                assert sql"UPDATE sales SET amount=amount+$correction WHERE area=$area AND amount=10".exec()? == 1
                 sql"SELECT sum(amount) FROM sales WHERE area=$area".scalar<i64>()?
             }
         }?
@@ -257,6 +260,28 @@ test "an address retains typed fields and compares city names without regard to 
             assert saved.value.values()[0] is .Text("Ålesund")
             assert saved.value.values()[1] is .Int(5)
             assert sql"SELECT count(*) FROM stops WHERE destination.city = $city".scalar<i64>()? == 0
+        }
+    }
+}
+
+test "a MAP retains a stored NULL and distinguishes it from a missing key" {
+    provide { std.sys.MemFs } {
+        let path = "/stock.bduck"
+        let ty = bduck.MapType.new(.Text, .Integer)?
+        let counts = sql.duckdb.Map { value: bduck.MapValue.new(ty, [(.Text("west"), .Int(7)), (.Text("east"), .Null)])? }
+        provide { sql.duckdb.Open(path) } {
+            sql.exec_script("CREATE TABLE stock(counts MAP(VARCHAR, INTEGER))")?
+            assert sql"INSERT INTO stock VALUES ($counts)".exec()? == 1
+        }
+        provide { sql.duckdb.Open(path) } {
+            let east = "east"
+            assert sql"SELECT counts['west'] FROM stock".scalar<i32>()? == 7
+            assert sql"SELECT map_contains(counts,$east) FROM stock".scalar<bool>()?
+            assert sql"SELECT counts[$east] IS NULL FROM stock".scalar<bool>()?
+            assert !sql"SELECT map_contains(counts,'north') FROM stock".scalar<bool>()?
+            let saved = sql"SELECT counts FROM stock".scalar<sql.duckdb.Map>()?
+            assert saved.value.entries()[1].0 is .Text("east")
+            assert saved.value.entries()[1].1 is .Null
         }
     }
 }
