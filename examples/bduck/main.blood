@@ -611,6 +611,8 @@ test "typed JSON updates preserve the difference between a null document and SQL
         sql.duckdb.with_transaction(path) { tx =>
             provide { sql.duckdb.InTransaction(tx) } {
                 assert sql"SELECT payload FROM events WHERE id=1".scalar<sql.duckdb.Json>()?.value == stage.value
+                let patch = sql.duckdb.Json { value: std.json.Value.parse("{\"stage\":null,\"paid\":true}")? }
+                assert sql"UPDATE events SET payload=json_merge_patch(payload,$patch) WHERE id=1".exec()? == 1
                 let doc = sql"SELECT payload FROM events WHERE id=3".scalar<Option<sql.duckdb.Json>>()?
                 assert doc is .Some(json) && json.value is .Null
                 assert sql"SELECT payload FROM events WHERE id=4".scalar<Option<sql.duckdb.Json>>()?.is_none()
@@ -620,6 +622,7 @@ test "typed JSON updates preserve the difference between a null document and SQL
         let saved = bduck.Database.open_duckdb_snapshot(path)?
         let rows = saved.query("SELECT payload FROM events ORDER BY id")?
         assert rows.rows == 3 && rows.columns[0].ty is .Json
+        assert rows.columns[0].values[0] is .Text("{\"paid\":true}")
         assert rows.columns[0].values[1] is .Text("null")
         assert rows.columns[0].values[2] is .Null
         assert std.bytes.eq(checkpoint, std.sys.Fs.read(path)?)
