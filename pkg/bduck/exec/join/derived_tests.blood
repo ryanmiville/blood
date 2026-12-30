@@ -1,0 +1,69 @@
+namespace bduck
+
+priv fn derived_reduction(db: Database, sql: str, params: [Value] = [])
+    -> Option<Batch> needs { std.sys.Fs } fails { Error } {
+    let p = bound_parser(sql, params)?
+    let id = parse_query(mut p)?
+    let q = p.queries[id].clone()
+    let _ = add_sort_keys(p.nodes, mut q)?
+    let .Some(child) = q.sources[0].query else { fail .Invalid("Expected a derived query") }
+    reduce_derived_join(db, p.nodes, q, p.queries[child], params)?
+}
+
+test "derived joins group projected columns across vectors, duplicate keys and empty inputs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/sales.parquet", reduction_file()?)?
+        let db = Database.memory()
+        let _ = db.query("""
+            COPY (SELECT k::BIGINT AS k, region FROM (VALUES (2,'east'),(2,'west'),(3,'east'),(4,NULL)) t(k,region))
+                TO '/regions.parquet';
+            CREATE TABLE regions AS SELECT * FROM '/regions.parquet';
+            CREATE TABLE sales AS SELECT * FROM '/sales.parquet';
+            CREATE TEMP VIEW facts AS SELECT * FROM '/sales.parquet'
+            """)?
+        for (select, tail) in [
+            ("area, bucket, sum(v) revenue, count(v), count(*)", "GROUP BY area, bucket ORDER BY area, bucket DESC"),
+            ("bucket, sum(CASE WHEN area = 'west' THEN v ELSE 0 END) / sum(v) share", "GROUP BY bucket ORDER BY bucket"),
+            ("count(*), sum(t.v), max(t.area)", ""),
+        ] {
+            for minimum in [0i64, 3i64, 7i64] {
+                let params: Vec<Value> = [.Int(minimum)]
+                let head = "SELECT $select FROM (SELECT region, units%2, amount FROM"
+                let end = "WHERE k=units AND units>=? AND (label<>'last' OR region='west')) t(area,bucket,v) $tail"
+                let sql = "$head '/regions.parquet', facts $end"
+                let expected = db.query_params("$head regions, sales $end", params)?
+                assert derived_reduction(db, sql, params)?.is_some()
+                check_vector_batch(db.query_params(sql, params)?, expected)?
+            }
+        }
+    }
+}
+
+test "derived join reductions preserve projection errors and decline order sensitive or sliced inputs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/sales.parquet", reduction_file()?)?
+        let db = Database.memory()
+        let _ = db.query("COPY (SELECT 2::BIGINT AS k) TO '/keys.parquet'")?
+        let from = "FROM '/sales.parquet', '/keys.parquet' WHERE units=k"
+        let sql = "SELECT count(*) FROM (SELECT CAST(label AS INTEGER) $from) t"
+        assert (try db.query(sql)) is .Err(.Invalid)
+        let empty = "SELECT count(*) FROM (SELECT CAST(label AS INTEGER) $from AND units=0) t"
+        assert db.query(empty)?.columns[0].values[0] is .Int(0)
+        let names = "SELECT sum(x_1) FROM (SELECT label AS x, units AS x $from) t"
+        assert derived_reduction(db, names)?.is_some()
+        assert db.query(names)?.columns[0].values[0].format() == "4102"
+        for (items, inner, tail) in [
+            ("first(label)", "SELECT label $from", ""),
+            ("sum(v)", "SELECT amount::DECIMAL(38,2) v $from", ""),
+            ("count(*)", "SELECT DISTINCT label $from", ""),
+            ("count(*)", "SELECT label $from ORDER BY label", ""),
+            ("count(*)", "SELECT label $from LIMIT 1", ""),
+            ("count(*)", "SELECT label $from", "WHERE label='last'"),
+            ("count(*)", "SELECT unnest([units, k]) $from", ""),
+        ] {
+            let query = "SELECT $items FROM ($inner) t $tail"
+            assert derived_reduction(db, query)?.is_none()
+            assert db.query(query)?.rows == 1
+        }
+    }
+}

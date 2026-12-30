@@ -208,6 +208,10 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
         && p.nodes[q.items[0].id].edits.is_empty() && !needs_grouping(p.nodes, q) {
         q.items.clear()
     }
+    if exists_only && q.receiver is .Some(receiver) && !input_only && supplied.is_none() && scope.is_empty() {
+        let streamed = parquet_exists(db, mut p.nodes, mut q, receiver, params)?
+        if move streamed is .Some(batch) { return move batch }
+    }
     if q.receiver is .Some(receiver) && receiver.kind == .Scalar && !input_only && supplied.is_none() && scope.is_empty() {
         let streamed = parquet_scalar_groups(db, mut p.nodes, q, receiver, params)?
         if move streamed is .Some(batch) { return move batch }
@@ -215,6 +219,9 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
     let projected: Option<Batch> = if input_only || supplied.is_some() { .None }
     else if q.sources.len() >= 2 && scope.is_empty() {
         reduce_join(db, p.nodes, q, params)?
+    } else if scope.is_empty() && q.sources.len() == 1 && q.sources[0].query is .Some(id) &&
+        depth + 1 < MAX_EXPR_DEPTH && allow_vectors(q, db.options) {
+        reduce_derived_join(db, p.nodes, q, p.queries[id], params)?
     } else if allow_vectors(q, db.options) { vector_query(p.nodes, q, params)? } else { .None }
     if move projected is .Some(batch) {
         set_expressions(mut keys, p.nodes, q, hidden, batch.columns.len(), batch)

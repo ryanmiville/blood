@@ -1,0 +1,132 @@
+namespace bduck
+
+// Keep one typed representative of each qualifying equality key. The
+// existing probe can still compare those values directly if the outer
+// operand binds to a different type or collation.
+priv struct Existence {
+    priv keys: Vec<JoinKey> = [],
+    priv columns: Vec<u64> = [],
+    priv residual: Option<u64> = .None,
+    priv table: Batch = Batch {},
+    priv index: JoinIndex = JoinIndex { next: [] },
+    priv remaining: u64 = MAX_MATERIALIZED_BYTES,
+    priv join_rows: u64,
+}
+
+// For one integer inequality, an outer value differs from some inner
+// value exactly when it differs from the minimum or maximum. The endpoints
+// also cover widening comparisons that round adjacent integers together.
+priv fn retain_endpoints(mut column: Column, first: u64, second: u64, value: i64) fails { Error } {
+    let .Int(a) = column.values[first] else { fail .Invalid("Missing EXISTS endpoint") }
+    let .Int(b) = column.values[second] else { fail .Invalid("Missing EXISTS endpoint") }
+    if value < a && value < b { column.values[if a < b { first } else { second }] = .Int(value) }
+    if value > a && value > b { column.values[if a > b { first } else { second }] = .Int(value) }
+}
+
+priv fn add_existence_rows(mut state: Existence, nodes: [Expr], filter: Option<u64>, input: Batch, params: [Value])
+    fails { Error } {
+    for row in 0..input.rows {
+        if filter is .Some(id) && !truth(eval(nodes, id, input, row, params)?)? { continue }
+        let .Some(key) = join_key(state.keys, input, .Right, row)? else { continue }
+        let previous = state.index.heads.lookup(key)
+        if state.residual is .Some(slot) {
+            let .Int(value) = input.columns[state.columns[slot]].values[row] else { continue }
+            if previous is .Some(first) {
+                if state.index.next[first] is .Some(second) {
+                    retain_endpoints(mut state.table.columns[slot], first, second, value)?
+                    continue
+                }
+                if state.table.columns[slot].values[first] is .Int(prior) && prior == value { continue }
+            }
+        } else if previous.is_some() { continue }
+        let cost = state.columns.len() * std.mem.size_of<Value>()
+        for slot in state.columns { cost += payload_bytes(input.columns[slot].values[row]) }
+        let indexed = state.join_rows == 0 || state.table.rows < state.join_rows
+        if indexed {
+            cost += std.mem.size_of<Option<u64>>()
+            if previous.is_none() {
+                cost += std.mem.size_of<JoinValue>() + std.mem.size_of<u64>()
+                if key is .Encoded(text) { cost += text.len() }
+            }
+        } else if !state.index.next.is_empty() {
+            // A partial index cannot rule out misses. Continue with the
+            // scan fallback used by other probes over the join budget.
+            state.index = JoinIndex { next: [] }
+            state.remaining = MAX_MATERIALIZED_BYTES - validate_batch(state.table)?
+        }
+        state.remaining = state.remaining.checked_sub(cost) ??
+            fail .Limit("Correlated EXISTS keys exceed the materialization limit")
+        if indexed {
+            if previous is .Some(first) { state.index.next[first] = .Some(state.table.rows) }
+            else { state.index.heads.insert(move key, state.table.rows) }
+            state.index.next.push(.None)
+        }
+        for i in 0..state.columns.len() {
+            let slot = state.columns[i]
+            state.table.columns[i].values.push(input.columns[slot].values[row].clone())
+        }
+        state.table.rows += 1
+    }
+}
+
+priv fn existence_keys(nodes: [Expr], q: Query, schema: Batch, params: [Value], join_rows: u64)
+    -> Option<Existence> fails { Error } {
+    let .Some(root) = q.filter else { return .None }
+    let terms: Vec<u64> = []
+    conjuncts(nodes, root, mut terms)
+    let state = Existence { join_rows }
+    for id in terms {
+        let .Some(term) = correlated_term(nodes, id, schema)? else {
+            // An unresolved name can still be an outer reference. Leave
+            // mixed-scope predicates to the general correlation binder.
+            if (try infer(nodes, id, schema, params)) is .Err { return .None }
+            continue
+        }
+        let column: view Column = schema.columns[term.column]
+        if column.ty is .List | .Struct | .Map { return .None }
+        if is_key(term.op) {
+            state.keys.push(JoinKey {
+                left: state.columns.len(), right: term.column, ty: column.ty.clone(), null_safe: term.op == "is not distinct from",
+            })
+        } else if term.op == "<>" && integer_cell(column.ty) && state.residual.is_none() {
+            state.residual = .Some(state.columns.len())
+        } else { return .None }
+        state.columns.push(term.column)
+        state.table.columns.push(column.to_owned())
+    }
+    if state.keys.is_empty() { return .None }
+    for item in q.items {
+        if (try infer(nodes, item.id, schema, params)) is .Err { return .None }
+    }
+    .Some(move state)
+}
+
+// Commit to the streaming path only after the projected schema has proved
+// every correlation supported and every remaining predicate local.
+priv fn parquet_exists(db: Database, mut nodes: Vec<Expr>, mut q: Query, receiver: Subquery, params: [Value])
+    -> Option<Batch> needs { std.sys.Fs } fails { Error } {
+    if q.sources.len() != 1 || q.filter.is_none() || q.distinct || q.limit.is_some() ||
+        !q.subqueries.is_empty() || q.wrapped || needs_grouping(nodes, q) || query_has_window(nodes, q) { return .None }
+    for item in q.items {
+        if !(nodes[item.id].kind is .Column | .Literal | .Param) || !item.alias.is_empty() { return .None }
+    }
+    let .Some((path, expected, binary)) = single_parquet_source(db, nodes, q, params)? else { return .None }
+    with_parquet_file<Option<Batch>>(path, expected) { fd =>
+        let (file, size, _) = parquet_scan_plan(fd, path, binary, mut nodes, q, q.sources[0], params)?
+        let .Some(state) = existence_keys(nodes, q, file.schema, params, db.options.join_rows)? else { return .None }
+        prepare_correlation(mut nodes, mut q, receiver, file.schema, params)?
+        let .Some(boxed) = std.mem.take(mut nodes[receiver.node].probe) else { fail Error.Invalid("Missing EXISTS probe") }
+        let probe = boxed.take()
+        if probe.projection.is_some() || probe.conditions.len() != state.columns.len() {
+            fail Error.Invalid("Unexpected EXISTS projection")
+        }
+        let range = ParquetRange {}
+        let _ = visit_parquet_vectors(file, fd, size, path, expected, mut range) { move input =>
+            add_existence_rows(mut state, nodes, q.filter, input, params)?
+            true
+        }?
+        probe.index = move state.index
+        nodes[receiver.node].probe = .Some(Box.new(move probe))
+        .Some(move state.table)
+    }?
+}

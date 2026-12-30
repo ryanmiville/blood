@@ -1,0 +1,36 @@
+namespace bduck
+
+// Keep the derived relation's scope intact. Inlining its expressions
+// could skip unused values, repeat a computation for each aggregate,
+// or resolve a name against the wrong side of the join.
+priv fn reduce_derived_join(db: Database, nodes: [Expr], q: Query, inner: Query, params: [Value])
+    -> Option<Batch> needs { std.sys.Fs } fails { Error } {
+    if q.wrapped || q.receiver.is_some() || q.filter.is_some() || q.reshape.is_some() ||
+        !q.outer_keys.is_empty() || !q.subqueries.is_empty() || !needs_grouping(nodes, q) ||
+        inner.sources.len() < 2 || inner.wrapped || inner.receiver.is_some() || !inner.outer_keys.is_empty() ||
+        inner.limit.is_some() || inner.offset != 0 || !inner.order.is_empty() || !projection_only(nodes, inner) ||
+        modified_stars(nodes, inner) { return .None }
+    let .Some(predicate) = inner.filter else { return .None }
+    if has_window(nodes, predicate) || aggregate_call(nodes, predicate) { return .None }
+    let result: Option<Batch> = .None
+    with_parquet_product(db, nodes, inner, params) { fact, joined, move join, oversized =>
+        let local = nodes.to_vec()
+        let projection = bind_projection(mut local, inner, joined, params)?
+        let source: view Source = q.sources[0]
+        let name = if source.alias.is_empty() { std.text.ascii_lower_str(source.name) } else { source.alias.clone() }
+        qualify(mut projection.schema, name, source.columns)?
+        deduplicate_names(mut projection.schema.columns)
+        if !reorder_product(nodes, q, projection.schema, params, oversized)? { return }
+        let reduction = prepare_reduction(nodes, q, params, projection.schema, db.options.group_rows == 0)?
+        let .Some(BoundReduction { bound, query, plan }) = move reduction else { return }
+        let scan = group_scan(bound, plan, projection.schema, params)?
+        visit_join_inputs(fact, local, params, move join) { input =>
+            let page = project_filtered(local, projection.items, projection.filter, input, params)?
+            if page.rows == 0 { return }
+            consume_groups(mut scan, bound, plan, .None, page, params)?
+        }?
+        let grouped = finish_groups(move scan, plan)?
+        result = .Some(project_groups(mut bound, plan, query, move grouped, params)?)
+    }?
+    move result
+}
