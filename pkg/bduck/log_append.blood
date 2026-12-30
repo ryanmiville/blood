@@ -1,0 +1,62 @@
+namespace bduck
+
+@derive(Copy)
+priv struct AppendFrame {
+    priv before: u64,
+    priv at: u64,
+    priv len: u64,
+}
+
+priv fn native_table_ipc(batch: Batch, ids: RowIds, constraints: [Constraint]) -> std.bytes.Bytes fails { Error } {
+    let metadata: Vec<arrow.MetadataEntry> = []
+    if !constraints.is_empty() { metadata.push(constraint_metadata(constraints)) }
+    encode_arrow(batch, .Native, ids.gaps, move metadata)?
+}
+
+// Appending cannot change constraints, existing values or row ID gaps.
+// Leave all three on the base table. A checkpoint writes a complete table.
+priv fn write_append(mut bytes: Vec<u8>, name: str, batch: Batch, start: u64, complete: u64) -> bool fails { Error } {
+    if start == 0 || start >= batch.rows { fail .Invalid("Incorrect append boundary for '$name'") }
+    let suffix = slice_batch(batch, start, batch.rows - start)
+    let ipc = encode_arrow(suffix, .Native)?
+    if ipc.len() + 3 + bind.varint_len(start) >= complete { return false }
+    let _ = inspect_arrow(ipc)?
+    for _ in 0..3 { bind.Pack.pack("", mut bytes.items) }
+    bind.Pack.pack(name, mut bytes.items)
+    bind.Pack.pack(start, mut bytes.items)
+    append_catalog_payload(mut bytes, ipc)?
+    true
+}
+
+// Only tables with live appended rows need rebuilding. Make a single
+// native record for the snapshot so projected, parallel and indexed
+// scans continue to use the existing checked layout. The disk image
+// and the publication boundary still end at the last verified digest.
+priv fn restore_appends(bytes: [u8], at: u64, len: u64, base: StoredLayout, ids: RowIds,
+    constraints: [Constraint], frames: [AppendFrame], mut remaining: u64) -> std.bytes.Bytes fails { Error } {
+    let rows = load_stored(bytes[at..at + len], base, [])?
+    for frame in frames {
+        if frame.before != rows.rows { fail .Invalid("Incorrect stored append row count") }
+        let part = bytes[frame.at..frame.at + frame.len]
+        let (layout, used) = inspect_arrow(part)?
+        charge_catalog(mut remaining, used)?
+        if stored_rows(layout) == 0 || !fits_range(ids.gaps, rows.rows + stored_rows(layout), false) {
+            fail .Invalid("Invalid stored append row IDs")
+        }
+        with_stored_schema<()>(layout) { schema =>
+            if !schema.metadata.is_empty() { fail Error.Invalid("Unexpected append metadata") }
+        }?
+        let extra = load_stored(part, layout, [])?
+        if extra.columns.len() != rows.columns.len() { fail .Invalid("Wrong append column count") }
+        for i in 0..rows.columns.len() {
+            let a: view Column = rows.columns[i]
+            let b: view Column = extra.columns[i]
+            // VARCHAR dictionaries can differ between independent batches.
+            if a.name != b.name || a.ty != b.ty || a.precision != b.precision {
+                fail .Invalid("Wrong append schema for '${a.name}'")
+            }
+        }
+        append_union(mut rows, move extra)
+    }
+    native_table_ipc(rows, ids, constraints)?
+}

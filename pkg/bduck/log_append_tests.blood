@@ -1,0 +1,189 @@
+namespace bduck
+
+test "native append frames coalesce per transaction and restore projected and parallel scans" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let writer = Database.open("/db")?
+        let _ = writer.query("""
+            CREATE TABLE t AS SELECT range AS id, 'repeated' AS label FROM range(8192);
+            CREATE VIEW v AS SELECT * FROM t;
+            CHECKPOINT
+        """)?
+        let reader = Database.open("/db")?
+        let original = std.sys.Fs.read("/db")?
+        for i in 0..8 {
+            let _ = writer.query("BEGIN; INSERT INTO t VALUES ($i, 'unique$i')")?
+            let extra = writer.query("VALUES (100, NULL)")?
+            assert writer.append("t", move extra)? == 1
+            writer.commit()?
+        }
+        let bytes = std.sys.Fs.read("/db")?
+        assert bytes.len() - original.len() < original.len()
+        let journal = recover(bytes)?
+        let entries = journal.appends.get("t")?
+        assert entries.len() == 8 && entries[0].before == 8192 && entries[7].before == 8206
+        for frame in entries {
+            let (layout, _) = inspect_arrow(bytes[frame.at..frame.at + frame.len])?
+            assert stored_rows(layout) == 2
+        }
+        assert reader.query("FROM v")?.rows == 8192
+        reader.refresh()?
+        assert lookup_table(reader, "t")?.data is .Stored
+        let sql = "SELECT label, sum(id), count(*) FROM t GROUP BY label ORDER BY label"
+        check_vector_batch(reader.query_parallel(sql, [], 2)?, writer.query(sql)?)?
+        assert reader.query("FROM v")?.rows == 8208
+        assert std.sys.Fs.read("/db")? == bytes
+        let _ = writer.query("INSERT INTO t VALUES (8,'later')")?
+        reader.refresh()?
+        assert reader.query("FROM v")?.rows == 8209
+        reader.checkpoint()?
+        assert recover(std.sys.Fs.read("/db")?)?.appends.is_empty()
+        let fresh = Database.open("/db")?
+        check_vector_batch(fresh.query(sql)?, writer.query(sql)?)?
+    }
+}
+
+test "a narrow native base can reopen after a wider appended value and checkpoint" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let db = Database.open("/width")?
+        let _ = db.query("""
+            CREATE TABLE sales AS SELECT i % 64 AS units FROM range(4096) t(i);
+            CHECKPOINT;
+            INSERT INTO sales VALUES (4294967296),(-32769)
+            """)?
+        let journal = recover(std.sys.Fs.read("/width")?)?
+        assert journal.appends.get("sales")?.len() == 1
+        let sql = "SELECT count(*),min(units),max(units) FROM sales"
+        let reopened = Database.open("/width")?
+        let result = reopened.query_parallel(sql, [], 2)?
+        assert result.columns[0].values[0] is .Int(4098)
+        assert result.columns[1].values[0] is .Int(-32769)
+        assert result.columns[2].values[0] is .Int(4294967296)
+        reopened.checkpoint()?
+        let folded = Database.open("/width")?
+        check_vector_batch(folded.query(sql)?, result)?
+    }
+}
+
+test "native append preserves gaps and constraints and mixed edits replace the full table" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/db")?
+        let _ = db.query("""
+            CREATE TABLE t(i BIGINT PRIMARY KEY, n BIGINT DEFAULT 7 CHECK(n>0));
+            INSERT INTO t(i) SELECT range FROM range(128);
+            DELETE FROM t WHERE i IN (0,127);
+            BEGIN; INSERT INTO t(i) VALUES (130); INSERT INTO t(i) VALUES (131); COMMIT
+        """)?
+        assert recover(std.sys.Fs.read("/db")?)?.appends.get("t")?.len() == 1
+        let next = Database.open("/db")?
+        let rows = next.query("SELECT rowid,n FROM t WHERE i>=130 ORDER BY i")?
+        assert rows.rows == 2 && rows.columns[0].values[0] is .Int(128) && rows.columns[0].values[1] is .Int(129)
+        assert rows.columns[1].values[0] is .Int(7)
+        assert (try next.query("INSERT INTO t VALUES (130, 1)")) is .Err(.UniqueViolation)
+        assert (try next.query("INSERT INTO t VALUES (132, 0)")) is .Err(.CheckViolation)
+        let _ = next.query("BEGIN; INSERT INTO t(i) VALUES(132); UPDATE t SET n=9 WHERE i=1; INSERT INTO t(i) VALUES(133); COMMIT")?
+        assert recover(std.sys.Fs.read("/db")?)?.appends.is_empty()
+        let fresh = Database.open("/db")?
+        assert fresh.query("SELECT n FROM t WHERE i=1")?.columns[0].values[0] is .Int(9)
+        let _ = fresh.query("INSERT INTO t VALUES (1,11), (140,12) ON CONFLICT(i) DO UPDATE SET n=excluded.n")?
+        assert recover(std.sys.Fs.read("/db")?)?.appends.is_empty()
+        let reopened = Database.open("/db")?
+        assert reopened.query("SELECT n FROM t WHERE i=1")?.columns[0].values[0] is .Int(11)
+    }
+}
+
+test "native append transactions retain stale-writer and publication boundaries" {
+    provide { std.sys.MemFs } {
+        let writer = Database.open("/db")?
+        let _ = writer.query("CREATE TABLE a AS SELECT range AS i FROM range(128); CREATE TABLE b AS FROM a")?
+        let local = Database.open("/db")?
+        let stale = Database.open("/db")?
+        let _ = local.query("BEGIN; INSERT INTO a VALUES (500)")?
+        let _ = writer.query("INSERT INTO b VALUES (600)")?
+        local.commit()?
+        assert local.query("FROM b")?.rows == 129
+        assert (try stale.query("INSERT INTO a VALUES (700)")) is .Err(.Io)
+        assert stale.query("FROM a")?.rows == 128
+        let _ = local.query("BEGIN; INSERT INTO a VALUES (800)")?
+        provide { CatalogFault(.ShortMarker) } { assert (try local.commit()) is .Err(.Io) }
+        assert local.in_transaction()
+        local.rollback()?
+        assert local.query("FROM a")?.rows == 129
+        provide { CatalogFault(.AfterMarker) } { assert (try local.query("INSERT INTO a VALUES(900)")) is .Err(.Io) }
+        assert local.uncertain
+        let fresh = Database.open("/db")?
+        assert fresh.query("FROM a")?.rows == 130 && fresh.query("FROM b")?.rows == 129
+    }
+}
+
+test "native append recovery rejects mismatched base, rows, schema and duplicate keys with valid digests" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/db")?
+        let _ = db.query("CREATE TABLE t(i BIGINT PRIMARY KEY); INSERT INTO t SELECT range FROM range(64); CHECKPOINT")?
+        let bytes = std.sys.Fs.read("/db")?
+        let base = recover(bytes)?
+        let statements = [
+            "CREATE TABLE other AS SELECT range AS i FROM range(64); BEGIN; INSERT INTO other VALUES(90)",
+            "CREATE TABLE t AS SELECT range AS i FROM range(65); BEGIN; INSERT INTO t VALUES(90)",
+            "CREATE TABLE t AS SELECT range AS x FROM range(64); BEGIN; INSERT INTO t VALUES(90)",
+            "CREATE TABLE t AS SELECT range AS i FROM range(64); BEGIN; INSERT INTO t VALUES(1)",
+        ]
+        for index in 0..statements.len() {
+            let other = Database.open("/other$index")?
+            let _ = other.query(statements[index])?
+            let (record, _) = encode_record(other, .Commit, base.checksum)?
+            assert std.bytes.eq(record[RECORD_HEADER + 1..RECORD_HEADER + 4], [0u8,0,0])
+            let bad = bytes.clone()
+            bad.push_bytes(record)
+            assert (try decode_catalog("/db", move bad)) is .Err(.Invalid)
+        }
+        let _ = db.query("INSERT INTO t VALUES(90)")?
+        let full = std.sys.Fs.read("/db")?
+        for n in [bytes.len() + RECORD_HEADER, full.len() - 32, full.len() - 1] {
+            let partial = decode_catalog("/db", full.slice(0, n))?
+            assert get_table(partial, "t")?.rows == 64
+        }
+    }
+}
+
+test "native append COPY and nested rows recover with foreign keys across the same commit" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/db")?
+        let _ = db.query("""
+            CREATE TABLE p(i BIGINT PRIMARY KEY);
+            CREATE TABLE c(pid BIGINT REFERENCES p(i), items INTEGER[2]);
+            INSERT INTO p SELECT range FROM range(128);
+            INSERT INTO c SELECT range, [1,NULL] FROM range(128);
+            CHECKPOINT
+        """)?
+        std.sys.write_text("/more.csv", "i\n200\n201\n")?
+        let _ = db.query("""
+            BEGIN;
+            COPY p FROM '/more.csv' (FORMAT csv, HEADER);
+            INSERT INTO c VALUES (200, [2,NULL]), (201, NULL);
+            COMMIT
+        """)?
+        let journal = recover(std.sys.Fs.read("/db")?)?
+        assert journal.appends.contains("p") && journal.appends.contains("c")
+        let reopened = Database.open("/db")?
+        let rows = reopened.query("SELECT items FROM c WHERE pid >= 200 ORDER BY pid")?
+        assert rows.rows == 2 && rows.columns[0].values[0].format() == "[2, NULL]"
+        assert rows.columns[0].values[1] is .Null
+        assert (try reopened.query("DELETE FROM p WHERE i = 200")) is .Err(.ForeignKeyViolation)
+        assert (try reopened.query("INSERT INTO c VALUES(300, NULL)")) is .Err(.ForeignKeyViolation)
+    }
+}
+
+test "native append cannot introduce its own row IDs or exceed the combined value budget" {
+    let base = encode_arrow(sample_table(1), .Native)?
+    let (layout, used) = inspect_arrow(base)?
+    let remaining = MAX_MATERIALIZED_BYTES
+    let gaps = [RowGap { position: 0, skipped: 3 }]
+    let bad = encode_arrow(sample_table(2), .Native, gaps)?
+    let file = base.view_of().to_vec()
+    file.push_bytes(bad)
+    let frame = AppendFrame { before: 2, at: base.len(), len: bad.len() }
+    assert (try restore_appends(file, 0, base.len(), layout, RowIds {}, [], [frame], mut remaining)) is .Err(.Invalid)
+    remaining = used - 1
+    let plain = AppendFrame { before: 2, at: 0, len: base.len() }
+    assert (try restore_appends(base, 0, base.len(), layout, RowIds {}, [], [plain], mut remaining)) is .Err(.Limit)
+}

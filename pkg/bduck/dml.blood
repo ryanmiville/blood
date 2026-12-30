@@ -68,8 +68,9 @@ priv fn mutate(mut db: Database, mut p: Parser, params: [Value]) -> Batch
     qualify(mut table, alias, [])?
     // Stage values and row IDs together so a failing expression or RETURNING
     // clause cannot consume an ID or leave a gap in the published table.
+    let append_start: Option<u64> = .None
     let result = if command == "insert" {
-        insert_rows(db, mut p, mut table, mut ids, params, defaults, stored.constraints, mode)?
+        insert_rows(db, mut p, mut table, mut ids, params, defaults, stored.constraints, mode, mut append_start)?
     } else if command == "merge" {
         merge_rows(db, mut p, mut table, mut ids, params, defaults, stored.constraints)?
     } else if command == "truncate" {
@@ -85,7 +86,7 @@ priv fn mutate(mut db: Database, mut p: Parser, params: [Value]) -> Batch
         qualify(mut table, "", [])?
         let constraints = stored.constraints.clone()
         let inputs = autocommit_inputs(db, p)
-        put_table(mut db, name, .Some(move table), move ids, move constraints, .None, inputs)?
+        put_table(mut db, name, .Some(move table), move ids, move constraints, .None, inputs, append_start)?
     }
     result
 }
@@ -211,7 +212,7 @@ priv fn insert_values_query(p: Parser, root: u64) -> Option<u64> {
 }
 
 priv fn insert_rows(db: Database, mut p: Parser, mut table: Batch, mut ids: RowIds,
-    params: [Value], defaults: [Value], constraints: [Constraint], mode: InsertMode) -> Batch
+    params: [Value], defaults: [Value], constraints: [Constraint], mode: InsertMode, mut append_start: Option<u64>) -> Batch
     needs { std.sys.Fs } fails { Error } {
     let names: Vec<str> = if !starts_insert_values(mut p) && eat(mut p, "(") { parse_names(mut p)? } else { [] }
     let by_name = eat(mut p, "by") && !eat(mut p, "position")
@@ -263,7 +264,10 @@ priv fn insert_rows(db: Database, mut p: Parser, mut table: Batch, mut ids: RowI
         action.returning = !items.is_empty()
         if by_name { action.by_name = move slots }
         resolve_conflicts(p.nodes, move action, constraints, before, mut table, mut ids, params, defaults)?
-    } else { (before, added) }
+    } else {
+        append_start = .Some(before)
+        (before, added)
+    }
     append_ids(mut ids, start, table.rows - start, db.in_transaction())?
     if items.is_empty() { return Batch { changed } }
     let rows: Vec<u64> = []
