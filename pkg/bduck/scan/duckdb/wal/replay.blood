@@ -51,7 +51,7 @@ priv fn read_wal_vector(mut r: Metadata, kind: u64, rows: u64, mut out: Vec<Valu
         if len != (rows + 63) / 64 * 8 { fail .Invalid("Invalid WAL validity size") }
         validity = Metadata.take(mut r, len)?
     }
-    if kind == 25 {
+    if duckdb_string(kind) {
         let size = Metadata.property(mut r, 107)?
         if Metadata.property(mut r, 108)? != rows * 4 { fail .Invalid("Invalid WAL string lengths") }
         let lengths = Metadata.take(mut r, rows * 4)?
@@ -64,7 +64,7 @@ priv fn read_wal_vector(mut r: Metadata, kind: u64, rows: u64, mut out: Vec<Valu
             if mask == 1 && packed_field(r.data, 1, validity * 8 + i)? == 0 {
                 if len != 0 { fail .Invalid("Nonempty null WAL string") }
                 out.push(.Null)
-            } else { push_duckdb_text(r.data[offset..offset + len], mut remaining, mut out)? }
+            } else { push_duckdb_string(kind, r.data[offset..offset + len], mut remaining, mut out)? }
             offset += len
         }
         if offset != r.at { fail .Invalid("Unexpected WAL string data") }
@@ -429,7 +429,7 @@ priv fn recover_snapshot(
 /// The WAL is limited to 64 MiB and 65536 frames after its header. The
 /// checkpoint and cumulative metadata reads are each limited to 256 MiB.
 /// All loaded tables share a 512 MiB expansion limit for checkpoint and
-/// inserted slots, UTF-8 bytes, update staging, validity and deletion flags.
+/// inserted slots, VARCHAR and BLOB bytes, update staging, validity and deletion flags.
 /// Column types and catalog limits are the same as read_duckdb.
 pub fn read_duckdb_snapshot(database: [u8], wal: [u8], table: str) -> Batch fails { Error } {
     let name = std.text.ascii_lower_str(table)

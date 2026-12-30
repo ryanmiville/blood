@@ -64,9 +64,9 @@ priv fn standalone_segment() -> Vec<u8> fails { std.Malformed, std.compress.gzip
     std.compress.gzip.decompress(std.enc.base64_decode_vec(data, .Standard)?, 1000)?
 }
 
-priv fn string_segment(data: [u8], encoding: u64, count: u64, budget: u64) -> Vec<Value> fails { Error } {
+priv fn string_segment(data: [u8], encoding: u64, count: u64, budget: u64, kind: u64 = 25) -> Vec<Value> fails { Error } {
     let segment = Segment {
-        encoding, count, block: 0, offset: 0, size: data.len(),
+        kind, encoding, count, block: 0, offset: 0, size: data.len(),
         stats: SegmentStats { has_null: true, has_value: true },
     }
     let remaining = budget
@@ -125,6 +125,17 @@ test "DICT_FSST rejects invalid symbol tables, lengths, references and UTF-8" {
     dangling[17] = 0
     dangling[18] = 255
     assert (try string_segment(dangling, 15, 2, 128)) is .Err(.Invalid)
+    assert (try string_segment(dangling, 15, 2, 128, 26)) is .Err(.Invalid)
+}
+
+test "DICT_FSST accepts non-UTF-8 symbols only in BLOB columns" {
+    let bytes = tiny_dictionary()
+    bytes[41] = 255
+    assert (try string_segment(bytes, 15, 2, 6)) is .Err(.Invalid)
+    let binary = string_segment(bytes, 15, 2, 6, 26)?
+    assert binary[0] is .Blob(b) && b == [255, 169, 88]
+    assert binary[1] is .Blob(b) && b == [255, 169, 88]
+    assert (try string_segment(bytes, 15, 2, 5, 26)) is .Err(.Limit)
 }
 
 test "standalone FSST rejects invalid packed widths and strings crossing the symbol table" {

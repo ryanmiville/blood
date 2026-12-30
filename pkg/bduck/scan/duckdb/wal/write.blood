@@ -55,22 +55,21 @@ priv fn MetadataWriter.use_table(mut w: MetadataWriter, table: StoredTable, mut 
     MetadataWriter.end_frame(mut w, frame)?
 }
 
-// A validity bit distinguishes empty text from NULL. Both have length zero.
+// A validity bit distinguishes empty VARCHAR and BLOB from NULL.
 priv fn MetadataWriter.wal_text(mut w: MetadataWriter, values: [Value]) fails { Error } {
     let size: u64 = 0
     for value in values {
-        if value is .Text(s) { size += s.len() }
+        size += payload_bytes(value)
     }
     check_wal_size(w.bytes.len(), size + values.len() * 4)?
     MetadataWriter.property(mut w, 107, size)
     MetadataWriter.property(mut w, 108, values.len() * 4)
     for value in values {
-        let len = if value is .Text(s) { s.len().to_u32() } else { 0u32 }
-        w.bytes.push_u32_le(len)
+        w.bytes.push_u32_le(payload_bytes(value).to_u32())
     }
     MetadataWriter.property(mut w, 109, size)
     for value in values {
-        if value is .Text(s) { w.bytes.push_str(s) }
+        w.bytes.push_bytes(duckdb_string_bytes(value)?)
     }
 }
 
@@ -84,7 +83,7 @@ priv fn MetadataWriter.wal_vector(mut w: MetadataWriter, column: Column, values:
         MetadataWriter.property(mut w, 101, valid.len())
         w.bytes.push_bytes(valid)
     }
-    if column.ty == .Text {
+    if column.ty is .Text | .Blob {
         MetadataWriter.wal_text(mut w, values)?
     } else {
         let (data, rows) = duckdb_fixed_segment(column, values)?

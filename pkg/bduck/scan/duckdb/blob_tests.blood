@@ -1,0 +1,116 @@
+namespace bduck
+
+// DuckDB v2.0.1 CLI checkpoint (DICT_FSST) followed by two WAL commits.
+// ATTACH 'blob.duckdb' AS sample (BLOCK_SIZE 65536);
+// USE sample;
+// CREATE TABLE packet(v BLOB, note VARCHAR);
+// INSERT INTO packet VALUES (NULL, 'null'),(unhex(''), 'empty'),(unhex('00ff805c58'), '🦆'),
+// (unhex(repeat('ff00',2048)), 'long'),(NULL,NULL);
+// CHECKPOINT;
+// PRAGMA disable_checkpoint_on_shutdown;
+// INSERT INTO packet VALUES (unhex('00fe'), NULL), (NULL, 'wal'), (unhex(''), '');
+// UPDATE packet SET v=unhex('80c0c100') WHERE rowid=5;
+priv fn blob_snapshot() -> Vec<u8> fails { std.Malformed, std.compress.gzip.Error } {
+    let data = ""
+    data.push("H4sIAAAAAAACA+3azYtVZRgA8OfcD7lQmZKQiotZ1HbSEDSkCNSwRGhRUBDaNPfccZx7x6FGQyScqKRFf0CQ4SZMQxLaiNiiWUQm")
+    data.push("prQpwZaSFASuKgjndM69Z5wZx8whopTf75nLec/7Pu/H/XgP3DP3k88Obnzmp83vb3p+49Yr1bgtex/tX92/5q/b1zfXrV+zZm36")
+    data.push("2Opbj3Noy45jJ7edOLXh7Pbj+yePNgMAAAD4VzywotH/w7U9HyU3b65UrhfLjEbvsNlLBwAAAHeMi+sevmdk7YcPTp9nNwjf/wEA")
+    data.push("AOCO19oSPz/x6/HT09/3m1EZjEozkrwwHLE78mOtMzA8Wt4ZGCxair+8sRPdYp7Rim5OlqWx6LWBzlg7LXKLztXyvNu+aGxgcCQd")
+    data.push("z7IzURa/Lnrno+xN88LKLBuK2FnchGhGbXT3eFrUrpipLRRVE6UkjTcrWdaKei9jOOpz71kAtzKz7/PNVG8VO7rYb/fvjG5N0ooY")
+    data.push("inMx0fdNLJ/Tb1acj7dWXYh3+opxdkVysa+3S6cHPFAMuHjOgGVmzJs7jaL3/Pnr+fRpZ2x8Xzn91cNHDk4v5Xx8+tyFWFqOuWnB")
+    data.push("k1e617Bec3VBTzYtLn/17kzF9TKNJ5Py91LJP3o7Zi2otoBnP385fzddbVb5xl96JTFzyU26y5lZZF5zJiaWdNdaVjYjujNX5lye")
+    data.push("G8ULPOv87aS8mie7ig+a/fdf7/u57/nMsXKTD/Hv8/4nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    data.push("AAAAAAAAAAAAAAAAAAAAAAAAAMDdatWzf7z33fcfvFtfElErKu6r9BqyiZdeyEIIIYQQQgghhBB3e/Qsi2gs+L7C5fK4NH/Ui0K1")
+    data.push("2j0f3dNup52x8X1XDx852N49OlTmvfz03P7fNtybAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    data.push("AAAAAAAAAAAAAAAAAAD4P2nGK2lUWrHkULJlx7HkZLLtRHIq2XA22X482T+ZHE2aQ5Fk2fIyvf/SxOdXli271IwVQ3nfSq0zMDy6")
+    data.push("aGxgcCQdz3IjZd7kgR/PbX2oXm3GyjTPq+Zz5MUsy/tlWas4SdJoXMt6RqLSjnsrs5bViUpMFelF2tT1tGqeVjRXr6dVXx9o91rr")
+    data.push("Zd2VqTdefeSXx7c3o3n7636qzHux77fTX17+6uNmrEojiVZ0VzC99sXl2mMkau2o1borqE18MRlFa57dmF7ELZb0J6jRyKtyMQIA")
+    std.compress.gzip.decompress(std.enc.base64_decode_vec(data, .Standard)?, 143730)?
+}
+
+test "DuckDB BLOB and VARCHAR share compressed storage and keep separate payload types" {
+    let pair = blob_snapshot()?
+    let rows = read_duckdb_snapshot(pair[0..143360], pair[143360..143730], "packet")?
+    assert rows.rows == 8
+    assert rows.columns[0].ty == .Blob && rows.columns[1].ty == .Text
+    assert rows.columns[0].values[0] is .Null
+    assert rows.columns[0].values[1] is .Blob(b) && b.is_empty()
+    assert rows.columns[0].values[2] is .Blob(b) && b == [0, 255, 128, 92, 88]
+    assert rows.columns[1].values[2] is .Text("🦆")
+    assert rows.columns[0].values[3] is .Blob(b) && b.len() == 4096 && b[4094] == 255 && b[4095] == 0
+    assert rows.columns[0].values[4] is .Null
+    assert rows.columns[0].values[5] is .Blob(b) && b == [128, 192, 193, 0]
+    assert rows.columns[0].values[6] is .Null
+    assert rows.columns[0].values[7] is .Blob(b) && b.is_empty()
+}
+
+test "BLOB continuation preserves prior WAL bytes across repeated inserts and updates" {
+    provide { std.sys.Fs.Empty } {
+        let pair = blob_snapshot()?
+        let db = pair[0..143360]
+        let original = pair[143360..143730]
+        let first = DuckdbTransaction.from_snapshot(db, original)?
+        let _ = first.query("UPDATE packet SET v=? WHERE rowid=6", [.Blob([255, 0, 192])])?
+        let _ = first.query("INSERT INTO packet VALUES (?, 'more')", [.Blob([])])?
+        let .Some(wal) = first.wal()? else { fail Error.Invalid("Missing first BLOB commit") }
+        assert std.bytes.eq(wal[0..original.len()], original)
+        let next = DuckdbTransaction.from_snapshot(db, wal)?
+        let _ = next.query("UPDATE packet SET v=NULL WHERE rowid=5")?
+        let _ = next.query("UPDATE packet SET v=? WHERE rowid=8", [.Blob([128, 0, 255])])?
+        let .Some(final_log) = next.wal()? else { fail Error.Invalid("Missing second BLOB commit") }
+        assert std.bytes.eq(final_log[0..wal.len()], wal)
+        let rows = read_duckdb_snapshot(db, final_log, "packet")?
+        assert rows.rows == 9
+        assert rows.columns[0].values[5] is .Null
+        assert rows.columns[0].values[6] is .Blob(b) && b == [255, 0, 192]
+        assert rows.columns[0].values[7] is .Blob(b) && b.is_empty()
+        assert rows.columns[0].values[8] is .Blob(b) && b == [128, 0, 255]
+    }
+}
+
+test "BLOB export spans overflow blocks and charges every binary byte" {
+    let big: Vec<u8> = Vec.filled(DUCK_BLOCK + 31, 255)
+    big[DUCK_BLOCK - 20] = 0
+    let input = Batch { rows: 5, columns: [Column { name: "v", ty: .Blob, values: [
+        .Blob(big.clone()), .Null, .Blob([]), .Blob([0, 128, 255]), .Blob(Vec.filled(4096, 192)),
+    ] }] }
+    let bytes = encode_duckdb(input, "packet")?
+    let db = checkpoint(bytes)?
+    let table = main_tables(mut db, bytes)?.get("packet")?
+    let budget = 5 * std.mem.size_of<Value>() + big.len() + 4099
+    let remaining = budget
+    let (rows, _) = scan_checkpoint_with_limit(mut db, bytes, table, Scan { all: true }, mut remaining)?
+    assert remaining == 0
+    assert rows.columns[0].values[0] is .Blob(b) && b == big
+    assert rows.columns[0].values[1] is .Null
+    assert rows.columns[0].values[2] is .Blob(b) && b.is_empty()
+    assert rows.columns[0].values[3] is .Blob(b) && b == [0, 128, 255]
+    assert rows.columns[0].values[4] is .Blob(b) && b.len() == 4096 && b[4095] == 192
+    remaining = budget - 1
+    assert (try scan_checkpoint_with_limit(mut db, bytes, table, Scan { all: true }, mut remaining)) is .Err(.Limit)
+    let start = 12288 + DUCK_BLOCK
+    bytes.put_u32_le(start + 8, std.u32.MAX)
+    seal_duckdb_block(mut bytes, start, DUCK_BLOCK)
+    assert (try read_duckdb(bytes, "packet")) is .Err(.Invalid)
+}
+
+test "DuckDB WAL validates string lengths, budgets and VARCHAR UTF-8 before materializing" {
+    // One non-null raw byte. Only the logical type distinguishes VARCHAR from BLOB.
+    let data: Vec<u8> = [100,0,0, 107,0,1, 108,0,4, 1,0,0,0, 109,0,1, 255, 255,255]
+    let out: Vec<Value> = []
+    let remaining = 1u64
+    let blob = Metadata { data }
+    read_wal_vector(mut blob, 26, 1, mut out, mut remaining)?
+    assert out[0] is .Blob(b) && b == [255]
+    assert remaining == 0
+    let limited = Metadata { data }
+    assert (try read_wal_vector(mut limited, 26, 1, mut out, mut remaining)) is .Err(.Limit)
+    remaining = 1
+    let text = Metadata { data }
+    assert (try read_wal_vector(mut text, 25, 1, mut out, mut remaining)) is .Err(.Invalid)
+    remaining = 1
+    data[9] = 2
+    let bad = Metadata { data }
+    assert (try read_wal_vector(mut bad, 26, 1, mut out, mut remaining)) is .Err(.Invalid)
+    assert out.len() == 1
+}

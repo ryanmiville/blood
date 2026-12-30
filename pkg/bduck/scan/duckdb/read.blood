@@ -584,11 +584,15 @@ priv fn Metadata.bound(mut r: Metadata, kind: u64) -> Value fails { Error } {
     value
 }
 
+// DuckDB stores VARCHAR and BLOB in the same variable-width vectors.
+// Keep the logical type until the decoded payload is materialized.
+priv fn duckdb_string(kind: u64) -> bool { kind == 25 || kind == 26 }
+
 priv fn Metadata.statistics(mut r: Metadata, kind: u64) -> SegmentStats fails { Error } {
     let stats = SegmentStats { has_null: r.property(100)? == 1, has_value: r.property(101)? == 1 }
     let _ = r.property(102)?
     r.field(103)?
-    if kind == 25 && r.version < 69 {
+    if duckdb_string(kind) && r.version < 69 {
         for field in [200u16, 201u16] {
             if r.property(field)? != 8 { fail .Invalid("Invalid DuckDB string bounds") }
             let _ = r.take(8)?
@@ -596,7 +600,7 @@ priv fn Metadata.statistics(mut r: Metadata, kind: u64) -> SegmentStats fails { 
         let _ = r.property(202)?
         let _ = r.property(203)?
         let _ = r.property(204)?
-    } else if kind == 25 {
+    } else if duckdb_string(kind) {
         if r.optional(204)? { let _ = r.number()? }
         if r.optional(205)? {
             let size = r.number()?
@@ -659,6 +663,7 @@ priv fn Metadata.table_stats(mut r: Metadata, columns: [StoredColumn]) fails { E
 }
 
 priv struct Segment {
+    priv kind: u64,
     priv count: u64,
     priv block: i64,
     priv offset: u64,
@@ -679,7 +684,7 @@ priv fn Metadata.segment(mut r: Metadata, kind: u64, remaining: u64, blocks: u64
     let stats = r.statistics(kind)?
     let overflow: Set<u64> = Set.new()
     if r.optional(105)? {
-        if kind != 25 || (encoding != 1 && encoding != 12) { fail .Unsupported("DuckDB segment state for compression $encoding") }
+        if !duckdb_string(kind) || (encoding != 1 && encoding != 12) { fail .Unsupported("DuckDB segment state for compression $encoding") }
         r.present()?
         let n = r.property(1)?
         if n == 0 || n >= blocks { fail .Invalid("Invalid DuckDB overflow block count") }
@@ -698,7 +703,7 @@ priv fn Metadata.segment(mut r: Metadata, kind: u64, remaining: u64, blocks: u64
         size = r.number()?
     }
     r.end()?
-    Segment { count, block, offset, encoding, size, stats: move stats, overflow: move overflow }
+    Segment { kind, count, block, offset, encoding, size, stats: move stats, overflow: move overflow }
 }
 
 priv fn Checkpoint.payload(mut db: Checkpoint, bytes: [u8], segment: Segment) -> [u8] from { bytes } fails { Error } {
@@ -839,9 +844,10 @@ priv fn numeric_values(data: [u8], kind: u64, segment: Segment, mut out: Vec<Val
     }
 }
 
-priv fn push_duckdb_text(text: [u8], mut remaining: u64, mut out: Vec<Value>) fails { Error } {
-    if text.len() > remaining { fail .Limit("DuckDB text exceeds materialization limit") }
+priv fn push_duckdb_string(kind: u64, text: [u8], mut remaining: u64, mut out: Vec<Value>) fails { Error } {
+    if text.len() > remaining { fail .Limit("DuckDB string exceeds materialization limit") }
     remaining -= text.len()
+    if kind == 26 { out.push(.Blob(text.to_vec())); return }
     let value = std.text.from_utf8_slice(text) ?? fail .Invalid("Invalid DuckDB UTF-8")
     out.push(.Text(move value))
 }
@@ -882,17 +888,18 @@ priv fn Checkpoint.string_bytes(mut db: Checkpoint, bytes: [u8], blocks: Set<u64
 }
 
 // The length appears only in the first block. Continuations can split a UTF-8 scalar.
-priv fn Checkpoint.overflow_text(mut db: Checkpoint, bytes: [u8], marker: [u8], blocks: Set<u64>, mut remaining: u64) -> str fails { Error } {
+priv fn Checkpoint.overflow_string(mut db: Checkpoint, bytes: [u8], marker: [u8], segment: Segment, mut remaining: u64) -> Value fails { Error } {
     if marker.len() != DUCK_STRING_MARKER { fail .Invalid("Invalid DuckDB overflow marker") }
     let id = std.bytes.load_u64_le(marker, 0)
     let offset = std.bytes.load_u32_le(marker, 8).to_u64()
-    let page = db.string_page(bytes, blocks, id)?
+    let page = db.string_page(bytes, segment.overflow, id)?
     if offset > db.size - 20 { fail .Invalid("Invalid DuckDB overflow pointer") }
     let length = std.bytes.load_u32_le(page, offset).to_u64()
-    if length > blocks.len() * (db.size - 16) - offset - 4 { fail .Invalid("Invalid DuckDB overflow length") }
+    if length > segment.overflow.len() * (db.size - 16) - offset - 4 { fail .Invalid("Invalid DuckDB overflow length") }
     charge_catalog(mut remaining, length)?
-    let data = db.string_bytes(bytes, blocks, id, page, offset + 4, length)?
-    data.into_str() ?? fail .Invalid("Invalid DuckDB UTF-8")
+    let data = db.string_bytes(bytes, segment.overflow, id, page, offset + 4, length)?
+    if segment.kind == 26 { return .Blob(move data) }
+    .Text(data.into_str() ?? fail .Invalid("Invalid DuckDB UTF-8"))
 }
 
 priv fn Checkpoint.plain_text(mut db: Checkpoint, bytes: [u8], data: [u8], segment: Segment, mut remaining: u64, mut out: Vec<Value>) fails { Error } {
@@ -909,9 +916,9 @@ priv fn Checkpoint.plain_text(mut db: Checkpoint, bytes: [u8], data: [u8], segme
         if current > size || current < previous { fail .Invalid("Invalid DuckDB string offset") }
         let entry = data[count - current..count - previous]
         if offset < 0 && previous != current {
-            out.push(.Text(db.overflow_text(bytes, entry, segment.overflow, mut remaining)?))
+            out.push(db.overflow_string(bytes, entry, segment, mut remaining)?)
         } else {
-            push_duckdb_text(entry, mut remaining, mut out)?
+            push_duckdb_string(segment.kind, entry, mut remaining, mut out)?
         }
         previous = current
     }
@@ -939,7 +946,7 @@ priv fn Checkpoint.zstd_text(mut db: Checkpoint, bytes: [u8], data: [u8], segmen
         let total: u64 = 0
         for j in 0..rows { total += std.bytes.load_u32_le(page, start + 4 * j).to_u64() }
         if total != expanded { fail .Invalid("DuckDB ZSTD string lengths disagree") }
-        if expanded > remaining { fail .Limit("DuckDB text exceeds materialization limit") }
+        if expanded > remaining { fail .Limit("DuckDB string exceeds materialization limit") }
         // Repeated pointers into the same frame still cost decoder work.
         if compressed > db.compressed_remaining { fail .Limit("DuckDB ZSTD input exceeds file limit") }
         db.compressed_remaining -= compressed
@@ -951,7 +958,7 @@ priv fn Checkpoint.zstd_text(mut db: Checkpoint, bytes: [u8], data: [u8], segmen
         let pos: u64 = 0
         for j in 0..rows {
             let end = pos + std.bytes.load_u32_le(page, start + 4 * j).to_u64()
-            push_duckdb_text(decoded[pos..end], mut remaining, mut out)?
+            push_duckdb_string(segment.kind, decoded[pos..end], mut remaining, mut out)?
             pos = end
         }
     }
@@ -962,9 +969,9 @@ priv fn text_values(data: [u8], segment: Segment, mut remaining: u64, mut out: V
     let size = r.fixed(4)?
     let count = r.fixed(4)?
     match segment.encoding {
-        4 => plain_dictionary_text(data, segment.count, size, count, mut remaining, mut out)?,
-        7 => standalone_fsst(data, segment.count, size, count, mut remaining, mut out)?,
-        15 => dictionary_text(data, segment.count, size, count, mut remaining, mut out)?,
+        4 => plain_dictionary_text(data, segment, size, count, mut remaining, mut out)?,
+        7 => standalone_fsst(data, segment, size, count, mut remaining, mut out)?,
+        15 => dictionary_text(data, segment, size, count, mut remaining, mut out)?,
         _ => fail .Unsupported("DuckDB string compression ${segment.encoding}"),
     }
 }
@@ -988,7 +995,7 @@ priv fn Checkpoint.validity(mut db: Checkpoint, bytes: [u8], mut r: Metadata, st
                 }
             },
             13 => roaring_values(db.payload(bytes, segment)?, segment.count, db.version, .Validity(at), mut out)?,
-            14 if kind == 25 => (),
+            14 if duckdb_string(kind) => (),
             _ => fail .Unsupported("DuckDB validity compression ${segment.encoding}"),
         }
         at += segment.count
@@ -1008,13 +1015,13 @@ priv fn Checkpoint.column(mut db: Checkpoint, bytes: [u8], pointer: MetadataPoin
             fail .Unsupported("DuckDB INTERVAL compression ${segment.encoding}")
         }
         if segment.encoding == 2 {
-            if kind == 25 { fail .Unsupported("DuckDB constant string") }
+            if duckdb_string(kind) { fail .Unsupported("DuckDB constant string") }
             for _ in 0..segment.count { out.push(segment.stats.minimum.clone()) }
         } else {
             let payload = db.payload(bytes, segment)?
-            if kind == 25 && segment.encoding == 1 { db.plain_text(bytes, payload, segment, mut remaining, mut out)? }
-            else if kind == 25 && segment.encoding == 12 { db.zstd_text(bytes, payload, segment, mut remaining, mut out)? }
-            else if kind == 25 { text_values(payload, segment, mut remaining, mut out)? }
+            if duckdb_string(kind) && segment.encoding == 1 { db.plain_text(bytes, payload, segment, mut remaining, mut out)? }
+            else if duckdb_string(kind) && segment.encoding == 12 { db.zstd_text(bytes, payload, segment, mut remaining, mut out)? }
+            else if duckdb_string(kind) { text_values(payload, segment, mut remaining, mut out)? }
             else if kind == 10 && segment.encoding == 13 {
                 roaring_values(payload, segment.count, db.version, .Boolean, mut out)?
             } else { numeric_values(payload, kind, segment, mut out)? }
@@ -1112,6 +1119,7 @@ priv fn scan_checkpoint_with_limit(
             19 => .Temporal(.Timestamp),
             20 => .Temporal(.TimestampNs),
             25 => .Text,
+            26 => .Blob,
             27 => .Interval,
             35 => .Temporal(.TimeNs),
             _ => fail .Unsupported("DuckDB column type ${column.sql_type}"),
@@ -1178,7 +1186,7 @@ priv fn finish_duckdb_values(column: StoredColumn, ty: Type, mut values: Vec<Val
 /// constant, RLE and bit-packed data. Reads Roaring validity and BOOLEAN
 /// data, FLOAT and DOUBLE including ALP and ALPRD, DECIMAL through precision
 /// 38, uncompressed INTERVAL, dates, times and timestamps without time zones,
-/// and plain (including overflow), dictionary, FSST or ZSTD VARCHAR.
+/// and plain (including overflow), dictionary, FSST or ZSTD VARCHAR and BLOB.
 /// File size, cumulative metadata and cumulative ZSTD input are each
 /// limited to 256 MiB, expanded data to 512 MiB.
 /// Applies storage 69 deletion vectors in contiguous row groups. Does not
