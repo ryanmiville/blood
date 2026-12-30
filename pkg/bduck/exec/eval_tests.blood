@@ -125,6 +125,47 @@ test "like matches Unicode scalars and retries percent against repeated suffixes
     assert evaluate_expression("null like '%'")? is .Null
 }
 
+test "LIKE uses unescaped literal spans only at UTF-8 boundaries" {
+    let batch = Batch {
+        rows: 3,
+        columns: [Column { name: "s", ty: .Text, values: [.Text("é🦆a"), .Text(""), .Null] }],
+    }
+    for pattern in ["é🦆a", "é%%", "%%a", "%%🦆%%", "%", "%%", "é%a", "%_a"] {
+        let p = Parser { tokens: tokenize("s LIKE '$pattern'")? }
+        let id = parse_expr(mut p)?
+        bind_expr(mut p.nodes, id, batch)?
+        assert eval(p.nodes, id, batch, 0, [])? is .Bool(true)
+        let empty = eval(p.nodes, id, batch, 1, [])?
+        assert empty is .Bool(hit) && hit == (pattern == "%" || pattern == "%%")
+        assert eval(p.nodes, id, batch, 2, [])? is .Null
+        assert (try eval(p.nodes, id, batch, 3, [])) is .Err(.Invalid)
+    }
+    assert evaluate_expression("'' LIKE ''")? is .Bool(true)
+    assert evaluate_expression("'é🦆a' LIKE ''")? is .Bool(false)
+    assert evaluate_expression("'é🦆a' LIKE '🦆%'")? is .Bool(false)
+    assert evaluate_expression("'é🦆a' LIKE '%🦆'")? is .Bool(false)
+    assert evaluate_expression("'é🦆a' NOT LIKE '%🦆🦆%'")? is .Bool(true)
+    assert evaluate_expression("'é🦆a' ILIKE '%%É🦆%%'")? is .Bool(true)
+    assert evaluate_expression("'é🦆a' LIKE '%%' ESCAPE '%'")? is .Bool(false)
+}
+
+test "column LIKE checks types, row availability and dynamic patterns" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let result = db.query("SELECT s LIKE p, s ILIKE '%É%', s LIKE NULL FROM (VALUES ('é_', '%_'), ('', '%'), (NULL, '%')) t(s, p)")?
+        assert result.columns[0].values[0] is .Bool(true)
+        assert result.columns[0].values[1] is .Bool(true)
+        assert result.columns[1].values[0] is .Bool(true)
+        assert result.columns[1].values[1] is .Bool(false)
+        for col in result.columns { assert col.values[2] is .Null }
+        for value in result.columns[2].values { assert value is .Null }
+        assert (try db.query("SELECT i LIKE '%' FROM range(0) t(i)")) is .Err(.Bind)
+        assert (try db.query("SELECT missing LIKE '%' FROM range(1) t(i)")) is .Err(.Bind)
+        assert (try db.query("SELECT s LIKE 1 FROM (VALUES ('x')) t(s)")) is .Err(.Bind)
+        assert (try db.query("SELECT s LIKE '%!' ESCAPE '!' FROM (VALUES ('x')) t(s)")) is .Err(.Syntax)
+    }
+}
+
 test "LIKE ESCAPE quotes wildcards and respects NOT and case folding" {
     assert evaluate_expression("'a%b' LIKE 'a!%b' ESCAPE '!'")? is .Bool(true)
     assert evaluate_expression("'axb' NOT LIKE 'a!%b' ESCAPE '!'")? is .Bool(true)

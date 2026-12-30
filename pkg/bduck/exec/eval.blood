@@ -312,8 +312,23 @@ priv fn arithmetic(op: str, a: Value, b: Value) -> Value fails { Error } {
     }
 }
 
-/// Match one Unicode scalar at a time. Only the latest '%' can need extending.
 priv fn like(text: str, pattern: str, escape: Option<u8>) -> bool fails { Error } {
+    // Without ESCAPE, a literal with optional '%' at either end can use the
+    // standard string searches. Valid UTF-8 literals only match at scalar boundaries.
+    if escape.is_none() {
+        let start: u64 = 0
+        let end = pattern.len()
+        while start < end && pattern.byte(start) == '%' { start += 1 }
+        while end > start && pattern.byte(end - 1) == '%' { end -= 1 }
+        let literal: view str = pattern[start..end]
+        if std.bytes.find_any2(literal, '_', '%').is_none() {
+            if start != 0 && end != pattern.len() { return text.contains(literal) }
+            if start != 0 { return text.ends_with(literal) }
+            if end != pattern.len() { return text.starts_with(literal) }
+            return text == literal
+        }
+    }
+    // Match one Unicode scalar at a time. Only the latest '%' can need extending.
     let at: u64 = 0
     let p: u64 = 0
     let after_percent: Option<u64> = .None
@@ -513,19 +528,30 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
     }
 }
 
+priv fn row_column(input: Batch, expr: Expr, row: u64) -> u64 fails { Error } {
+    let index = resolve_column(input, expr)?
+    if row >= input.columns[index].values.len() { fail .Invalid("Missing row $row in column $index") }
+    index
+}
+
 priv fn eval(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value]) -> Value fails { Error } {
     let expr: view Expr = nodes[id]
     match expr.kind {
         .Literal => expr.value.clone(),
         .Column => {
-            let index = resolve_column(input, expr)?
-            let .Some(value) = input.columns[index].values.get_cloned(row) else { fail .Invalid("Missing row $row in column $index") }
-            value
+            let index = row_column(input, expr, row)?
+            input.columns[index].values[row].clone()
         },
         .Param => params[parameter_index(expr, params)?].clone(),
         .Star => fail .Bind("Unexpected '*' in expression"),
         .Unary => unary_value(expr.name, eval(nodes, expr.args[0], input, row, params)?)?,
         .Binary => {
+            // Borrow the row and literal directly for repeated text filters.
+            if (expr.name == "like" || expr.name == "ilike") &&
+                nodes[expr.args[0]].kind == .Column && nodes[expr.args[1]].kind == .Literal {
+                let index = row_column(input, nodes[expr.args[0]], row)?
+                return like_value(expr.name, input.columns[index].values[row], nodes[expr.args[1]].value, "")?
+            }
             let left = eval(nodes, expr.args[0], input, row, params)?
             if !(left is .Null) {
                 if expr.name == "and" && !truth(left)? { return .Bool(false) }
