@@ -10,7 +10,7 @@ priv enum Scalar {
     Lcm,
     Mod,
     Factorial,
-    RegexpReplace,
+    Regex(RegexKind),
     Text(Type),
     Numeric(Type),
     Calendar(Type),
@@ -32,7 +32,10 @@ priv fn scalar_signature(name: str, count: u64) -> Scalar fails { Error } {
         "lcm" | "least_common_multiple" if two => .Lcm
         "mod" if two => .Mod
         "factorial" if one => .Factorial
-        "regexp_replace" if three || count == 4 => .RegexpReplace
+        "regexp_matches" if two || three => .Regex(.Matches)
+        "regexp_full_match" if two || three => .Regex(.FullMatch)
+        "regexp_extract" if two || three || count == 4 => .Regex(.Extract)
+        "regexp_replace" if three || count == 4 => .Regex(.Replace)
         "length" | "len" | "char_length" | "character_length" | "strlen" | "octet_length" if one => .Text(.Int)
         "ascii" | "unicode" if one => .Text(.Integer)
         "position" | "strpos" | "instr" if two => .Text(.Int)
@@ -62,11 +65,33 @@ priv fn scalar_signature(name: str, count: u64) -> Scalar fails { Error } {
         "date_trunc" | "datetrunc" if two => .Calendar(.Temporal(.Timestamp))
         "date_diff" | "datediff" if three => .Calendar(.Int)
         "make_date" if three => .Calendar(.Temporal(.Date))
+        "make_timestamp" if one || count == 6 => .Calendar(.Temporal(.Timestamp))
+        "make_timestamp_ms" if one => .Calendar(.Temporal(.Timestamp))
+        "make_timestamp_ns" if one => .Calendar(.Temporal(.TimestampNs))
+        "epoch_ms" | "epoch_us" | "epoch_ns" if one => .Calendar(.Int)
         _ => fail .Bind("unknown function or invalid argument count for $name($count arguments)")
     }
 }
 
+priv fn timestamp_constructor(name: str) -> bool {
+    name == "make_timestamp" || name == "make_timestamp_ms" || name == "make_timestamp_ns"
+}
+
 priv fn check_calendar_arguments(name: str, args: [Type]) fails { Error } {
+    if timestamp_constructor(name) {
+        for i in 0..args.len() {
+            let arg = args[i]
+            if arg is .Null | .Text || integer_cell(arg) { continue }
+            if i == 5 && (integral_type(arg) || arg is .Float | .Real | .Decimal) { continue }
+            fail .Bind("$name requires BIGINT arguments and numeric seconds")
+        }
+        return
+    }
+    if epoch_width(name) is .Some {
+        if args[0] is .Temporal { return }
+        if name == "epoch_ms" && (integer_cell(args[0]) || args[0] is .Null) { return }
+        fail .Bind("$name requires a temporal value")
+    }
     if name == "make_date" {
         for arg in args {
             if !integer_cell(arg) && arg != .Null { fail .Bind("MAKE_DATE requires integer components") }
@@ -100,12 +125,7 @@ priv fn scalar_type(name: str, args: [Type], places: i64 = 0) -> Type fails { Er
         }
         .NullIf => args[0]
         .Concat => .Text
-        .RegexpReplace => {
-            for arg in args {
-                if !(arg is .Text | .Null) { fail .Bind("regexp_replace requires text arguments") }
-            }
-            .Text
-        }
+        .Regex(kind) => regex_type(kind, args)?
         .Factorial => {
             if !(args[0] is .TinyInt | .SmallInt | .Integer | .UTinyInt | .USmallInt | .Null) {
                 fail .Bind("factorial requires an INTEGER")
@@ -134,6 +154,7 @@ priv fn scalar_type(name: str, args: [Type], places: i64 = 0) -> Type fails { Er
         }
         .Calendar(ty) => {
             check_calendar_arguments(name, args)?
+            if name == "epoch_ms" && !(args[0] is .Temporal) { return .Temporal(.Timestamp) }
             ty
         }
         .Numeric(ty) => {
@@ -170,8 +191,15 @@ priv fn round_places(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> O
 }
 
 priv fn scalar_call_type(nodes: [Expr], expr: Expr, args: [Type], input: Batch, params: [Value]) -> Type fails { Error } {
-    if expr.name == "regexp_replace" && args.len() == 4 && references_column(nodes, expr.args[3]) {
-        fail .Bind("regexp_replace options must be constant")
+    if timestamp_constructor(expr.name) {
+        for i in 0..args.len() {
+            if args[i] is .Text && nodes[expr.args[i]].kind != .Literal {
+                fail .Bind("${expr.name} requires numeric arguments")
+            }
+        }
+    }
+    if expr.name.starts_with("regexp_") && scalar_signature(expr.name, args.len())? is .Regex(kind) {
+        return regex_call_type(kind, nodes, expr, args, input, params)?
     }
     if expr.name == "factorial" && args.len() == 1 {
         let kind = nodes[expr.args[0]].kind
@@ -241,7 +269,7 @@ priv fn scalar(name: str, args: [Value]) -> Value fails { Error } {
         }
         .Extremum => extremum(name, args)?
         .Concat => concatenate(name, args)
-        .RegexpReplace => regexp_replace(args)?
+        .Regex(kind) => regex_scalar(kind, args)?
         .Mod => {
             if args[0] is .Null || args[1] is .Null { return .Null }
             let ty = if args[0] is .Text { mod_literal_type(type_of(args[1]))? }

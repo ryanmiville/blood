@@ -585,9 +585,9 @@ priv fn bind_expr(mut nodes: Vec<Expr>, id: u64, input: Batch) fails { Error } {
         let value = eval(nodes, id, input, 0, []) ?? Value.Null
         nodes[id].value = move value
     }
-    if nodes[id].kind == .Call && nodes[id].name == "regexp_replace" && nodes[id].substitution.is_none() {
-        let prepared = prepare_substitution(nodes, nodes[id])
-        nodes[id].substitution = move prepared
+    if nodes[id].kind == .Call && nodes[id].name.starts_with("regexp_") && nodes[id].compiled_regex.is_none() {
+        let prepared = prepare_regex(nodes, nodes[id])
+        nodes[id].compiled_regex = move prepared
     }
     if nodes[id].window.clone() is .Some(window) {
         for part in window.partition { bind_expr(mut nodes, part, input)? }
@@ -727,10 +727,12 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
     let expr: view Expr = nodes[id]
     if expr.probe is .Some(probe) { return probe_value(probe.view(), nodes, expr.args, input, row, params)? }
     check_scalar_call(expr)?
-    if expr.substitution is .Some(compiled) {
+    if expr.compiled_regex is .Some(compiled) {
         let text = eval(nodes, expr.args[0], input, row, params)?
-        let replacement = eval(nodes, expr.args[2], input, row, params)?
-        return substitute(compiled.view(), text, replacement)?
+        let replacement: Value = if compiled.view().options.kind == .Replace {
+            eval(nodes, expr.args[2], input, row, params)?
+        } else { .Null }
+        return apply_regex(compiled.view(), text, replacement)?
     }
     match expr.name {
         "like_escape" | "ilike_escape" => {
@@ -793,6 +795,13 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
                     return .Null
                 }
                 return args[0].clone()
+            }
+            // A dynamic pattern is compiled only on non-NULL rows. Literal
+            // patterns still report syntax errors when a selected row is NULL.
+            if expr.name.starts_with("regexp_") && scalar_signature(expr.name, args.len())? is .Regex(kind) &&
+                (args[0] is .Null || (kind == .Replace && args[2] is .Null)) &&
+                references_column(nodes, expr.args[1]) {
+                return .Null
             }
             let result = scalar(expr.name, args)?
             if result is .Real && infer(nodes, id, input, params)? == .Float { return cast(result, .Float)? }

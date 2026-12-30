@@ -3,7 +3,7 @@ namespace bduck
 @derive(Copy, Eq)
 priv enum Reduction {
     Count, CountIf, Sum, Avg, Min, Max, First, Last, AnyValue, ArgMin, ArgMax,
-    BoolAnd, BoolOr, StringAgg, Variance, VariancePop, Stddev, StddevPop, Quantile,
+    BoolAnd, BoolOr, StringAgg, Variance, VariancePop, Stddev, StddevPop, Quantile, Pair(PairStatistic),
 }
 
 priv fn reduction(name: str) -> Option<Reduction> {
@@ -27,6 +27,18 @@ priv fn reduction(name: str) -> Option<Reduction> {
         "stddev_samp" | "stddev" => .Some(.Stddev),
         "stddev_pop" => .Some(.StddevPop),
         "median" | "quantile_cont" => .Some(.Quantile),
+        "covar_pop" => .Some(.Pair(.Covariance)),
+        "covar_samp" => .Some(.Pair(.SampleCovariance)),
+        "corr" => .Some(.Pair(.Correlation)),
+        "regr_count" => .Some(.Pair(.Count)),
+        "regr_avgx" => .Some(.Pair(.AverageX)),
+        "regr_avgy" => .Some(.Pair(.AverageY)),
+        "regr_sxx" => .Some(.Pair(.SumXX)),
+        "regr_syy" => .Some(.Pair(.SumYY)),
+        "regr_sxy" => .Some(.Pair(.SumXY)),
+        "regr_slope" => .Some(.Pair(.Slope)),
+        "regr_intercept" => .Some(.Pair(.Intercept)),
+        "regr_r2" => .Some(.Pair(.RSquared)),
         _ => .None,
     }
 }
@@ -85,9 +97,11 @@ priv struct Accumulator {
     priv value: Value = .Null,
     priv best: Value = .Null,
     priv total: f64 = 0.0,
+    priv total_x: f64 = 0.0,
     priv integer_total: uint.I128 = uint.I128.ZERO,
-    priv mean: f64 = 0.0,
-    priv squares: f64 = 0.0,
+    priv x: Moments = Moments {},
+    priv y: Moments = Moments {},
+    priv cross: f64 = 0.0,
     priv text: str = "",
     priv samples: Vec<f64> = [],
     priv decimals: Vec<decimal.Decimal128> = [],
@@ -129,7 +143,7 @@ priv fn order_independent(kind: Reduction, source: Type) -> bool {
         .Count | .CountIf | .Min | .Max | .BoolAnd | .BoolOr | .Quantile => true,
         .Sum => !(source is .Float | .Real | .UHugeInt),
         .Avg | .First | .Last | .AnyValue | .ArgMin | .ArgMax | .StringAgg |
-        .Variance | .VariancePop | .Stddev | .StddevPop => false,
+        .Variance | .VariancePop | .Stddev | .StddevPop | .Pair => false,
     }
 }
 
@@ -158,7 +172,7 @@ priv fn plan_aggregate(nodes: [Expr], id: u64, input: Batch, params: [Value]) ->
         if kind != .Count || expr.distinct || n > 1 { fail .Bind("Expected an argument for '${expr.name}'") }
         return Aggregate { kind, ty: .Int, filter }
     }
-    let pair = kind is .ArgMin | .ArgMax || expr.name == "quantile_cont"
+    let pair = kind is .ArgMin | .ArgMax | .Pair || expr.name == "quantile_cont"
     if expr.name == "count_star" || !(n == 1 && !pair || n == 2 && (pair || kind == .StringAgg)) {
         fail .Bind("Invalid number of arguments for '${expr.name}'")
     }
@@ -166,6 +180,7 @@ priv fn plan_aggregate(nodes: [Expr], id: u64, input: Batch, params: [Value]) ->
     let source = infer(nodes, arg, input, params)?
     let ty: Type = match kind {
         .Count => .Int,
+        .Pair(statistic) => if statistic == .Count { .UInteger } else { .Real },
         .StringAgg => .Text,
         .BoolAnd | .BoolOr | .CountIf => {
             if !(source is .Bool | .Null) { fail .Bind("Expected a boolean for '${expr.name}'") }
@@ -189,8 +204,14 @@ priv fn plan_aggregate(nodes: [Expr], id: u64, input: Batch, params: [Value]) ->
     }
     if n == 2 {
         let second = expr.args[1]
-        let _ = infer(nodes, second, input, params)?
-        if kind is .ArgMin | .ArgMax {
+        let other = infer(nodes, second, input, params)?
+        if kind is .Pair {
+            // DuckDB converts string literals to DOUBLE, but requires
+            // an explicit cast for a VARCHAR expression.
+            if source != .Text || nodes[arg].kind != .Literal { let _ = numeric_type(expr.name, source)? }
+            if other != .Text || nodes[second].kind != .Literal { let _ = numeric_type(expr.name, other)? }
+        }
+        if kind is .Pair | .ArgMin | .ArgMax {
             agg.by = .Some(second)
         } else {
             if references_column(nodes, second) { fail .Bind("Expected a constant second argument for '${expr.name}'") }
@@ -228,6 +249,10 @@ priv fn accumulate(
     }
     let value = eval(nodes, arg, input, row, params)?
     let by: Value = if agg.by is .Some(index) { eval(nodes, index, input, row, params)? } else { .Null }
+    if agg.kind is .Pair {
+        value = cast(value, .Real)?
+        by = cast(by, .Real)?
+    }
     if !aggregate_accepts(agg.filter, nodes, input, row, params)? { return }
     if value is .Null && !(agg.kind is .First | .Last) { return }
     if agg.by.is_some() && by is .Null { return }
@@ -239,6 +264,12 @@ priv fn accumulate(
     state.count += 1
     match agg.kind {
         .Count => {},
+        .Pair(statistic) => {
+            if statistic == .Count { return }
+            let .Real(y) = value else { fail .Invalid("Expected a numeric Y argument") }
+            let .Real(x) = by else { fail .Invalid("Expected a numeric X argument") }
+            accumulate_pair(mut state, y, x)
+        },
         .First | .AnyValue | .Last => {
             if state.count == 1 || agg.kind == .Last { state.value = move value }
         },
@@ -287,11 +318,7 @@ priv fn accumulate(
             else { state.samples.push(scalar_real(value)?) }
         },
         .Variance | .VariancePop | .Stddev | .StddevPop => {
-            // Welford's update avoids subtracting two large raw moments.
-            let x = scalar_real(value)?
-            let delta = x - state.mean
-            state.mean += delta / state.count.to_f64()
-            state.squares += delta * (x - state.mean)
+            add_moment(mut state.y, scalar_real(value)?, state.count.to_f64())
         },
     }
 }
@@ -316,7 +343,9 @@ priv fn decimal_quantile(move samples: Vec<decimal.Decimal128>, q: Value) -> Val
 }
 
 priv fn finish_aggregate(state: Accumulator, agg: Aggregate) -> Value fails { Error } {
-    if state.count == 0 && agg.kind != .Count { return .Null }
+    if state.count == 0 {
+        return if agg.kind == .Count || agg.kind == .Pair(.Count) { .Int(0) } else { .Null }
+    }
     if agg.kind is .Sum | .Avg && agg.source is .Decimal(scale) {
         if agg.kind == .Avg && !agg.avg_via_sum {
             let denominator = state.count.to_f64() * decimal_power(scale)?.to_f64()
@@ -328,6 +357,7 @@ priv fn finish_aggregate(state: Accumulator, agg: Aggregate) -> Value fails { Er
     }
     match agg.kind {
         .Count => .Int(state.count),
+        .Pair(statistic) => finish_pair(state, statistic)?,
         .Sum | .CountIf => {
             if agg.ty == .Real { .Real(state.total) } else { .HugeInt(state.integer_total) }
         },
@@ -341,7 +371,7 @@ priv fn finish_aggregate(state: Accumulator, agg: Aggregate) -> Value fails { Er
             let denominator = if agg.kind is .Variance | .Stddev { state.count - 1 } else { state.count }
             if denominator == 0 { return .Null }
             if state.count == 1 { return .Real(0.0) }
-            let variance = state.squares / denominator.to_f64()
+            let variance = state.y.squares / denominator.to_f64()
             if agg.kind is .Stddev | .StddevPop { .Real(variance.sqrt()) } else { .Real(variance) }
         },
         .Quantile => {

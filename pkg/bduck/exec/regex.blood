@@ -1,9 +1,12 @@
 namespace bduck
 
-priv struct Substitution {
+@derive(Copy, Eq)
+priv enum RegexKind { Matches, FullMatch, Extract, Replace }
+
+priv struct CompiledRegex {
     priv pattern: regex.Pike,
     priv groups: u64,
-    priv global: bool,
+    priv options: RegexOptions,
 }
 
 priv fn push_regex_literal(mut source: str, text: str) {
@@ -59,30 +62,79 @@ priv fn push_regex_pattern(mut source: str, pattern: str) {
 
 @derive(Copy)
 priv struct RegexOptions {
+    priv kind: RegexKind,
+    priv group: Option<u64> = .Some(0),
     priv global: bool = false,
     priv literal: bool = false,
     priv fold: bool = false,
     priv dot_all: bool = false,
 }
 
-priv fn regex_options(options: str) -> RegexOptions fails { Error } {
-    let flags = RegexOptions {}
+priv fn regex_type(kind: RegexKind, args: [Type], parameter: bool = false) -> Type fails { Error } {
+    for i in 0..args.len() {
+        if i == 2 && kind == .Extract && !(args.len() == 3 && args[i] == .Text) {
+            if !(args[i] is .TinyInt | .SmallInt | .Integer | .UTinyInt | .USmallInt | .Null) &&
+                !(args[i] == .Int && parameter) {
+                fail .Bind("regexp_extract requires an INTEGER group")
+            }
+        } else if !(args[i] is .Text | .Null) { fail .Bind("Expected a text regular expression argument") }
+    }
+    if kind is .Matches | .FullMatch { .Bool } else { .Text }
+}
+
+priv fn RegexKind.option_start(kind: RegexKind) -> u64 {
+    if kind == .Replace { 3 } else { 2 }
+}
+
+// Options and the capture index are constant even when the pattern varies.
+priv fn regex_call_type(kind: RegexKind, nodes: [Expr], expr: Expr, args: [Type], input: Batch, params: [Value]) -> Type fails { Error } {
+    let ty = regex_type(kind, args, args.len() > 2 && nodes[expr.args[2]].kind == .Param)?
+    let extra: Vec<Value> = []
+    for i in kind.option_start()..args.len() {
+        let id = expr.args[i]
+        if references_column(nodes, id) { fail .Bind("Regex options and capture index must be constant") }
+        let value = eval(nodes, id, input, 0, params)?
+        if args[i] == .Text && value is .Null { fail .Invalid("Regex options must not be NULL") }
+        extra.push(move value)
+    }
+    let _ = regex_options(kind, extra)?
+    ty
+}
+
+// The third argument of regexp_extract is either a group or text flags.
+// An untyped NULL selects the group overload and yields an empty capture.
+priv fn regex_options(kind: RegexKind, extra: [Value]) -> RegexOptions fails { Error } {
+    let flags = RegexOptions { kind }
+    if extra.is_empty() { return flags }
+    if kind == .Extract && !(extra[0] is .Text) {
+        if extra[0] is .Null {
+            flags.group = .None
+        } else {
+            let group = scalar_integer(extra[0])?
+            if group < 0 || group > 9 { fail .Invalid("Regex group index must be between 0 and 9") }
+            flags.group = .Some(group.to_u64())
+        }
+        if extra.len() == 1 { return flags }
+    }
+    let option: view Value = extra[extra.len() - 1]
+    if option is .Null { fail .Invalid("Regex options must not be NULL") }
+    let .Text(options) = option else { fail .Bind("Expected text regex options") }
     for i in 0..options.len() {
         let flag = options.byte(i)
         match flag {
-            'g' => flags.global = true
+            'g' if kind == .Replace => flags.global = true
             'l' => flags.literal = true
             'i' => flags.fold = true
             'c' => flags.fold = false
             's' => flags.dot_all = true
             'm' | 'n' | 'p' => flags.dot_all = false
-            _ => if !std.text.is_ascii_space(flag) { fail .Invalid("Invalid regexp_replace options '$options'") }
+            _ => if !std.text.is_ascii_space(flag) { fail .Invalid("Invalid regex options '$options'") }
         }
     }
     flags
 }
 
-priv fn compile_substitution(pattern: str, flags: RegexOptions) -> Substitution fails { Error } {
+priv fn compile_regex(pattern: str, flags: RegexOptions) -> CompiledRegex fails { Error } {
     let source = ""
     if flags.fold { source.push("(?i)") }
     if flags.dot_all { source.push("(?s)") }
@@ -92,28 +144,29 @@ priv fn compile_substitution(pattern: str, flags: RegexOptions) -> Substitution 
         regex.Refused { why, .. } => fail .Invalid("Invalid regular expression: $why")
     }
     let info = parsed.info()
-    if info.has_lookaround { fail .Invalid("Lookaround is not supported in regexp_replace") }
+    if info.has_lookaround { fail .Invalid("Regular expression lookaround is not supported") }
     let program = regex.pike_from_parsed(parsed) catch {
         regex.Refused { why, .. } => fail .Invalid("Invalid regular expression: $why")
     }
-    Substitution { pattern: move program, groups: info.captures, global: flags.global }
+    CompiledRegex { pattern: move program, groups: info.captures, options: flags }
 }
 
 /// Only prepare successful literal compilations. A pattern error in a skipped
 /// CASE branch must stay dormant until its expression is evaluated.
-priv fn prepare_substitution(nodes: [Expr], expr: Expr) -> Option<Box<Substitution>> {
-    if expr.args.len() != 3 && expr.args.len() != 4 { return .None }
+priv fn prepare_regex(nodes: [Expr], expr: Expr) -> Option<Box<CompiledRegex>> {
+    let signature = scalar_signature(expr.name, expr.args.len()) ?? return .None
+    let .Regex(kind) = signature else { return .None }
     let pattern: view Expr = nodes[expr.args[1]]
     if pattern.kind != .Literal { return .None }
     let .Text(source) = pattern.value else { return .None }
-    let options = RegexOptions {}
-    if expr.args.len() == 4 {
-        let arg: view Expr = nodes[expr.args[3]]
+    let extra: Vec<Value> = []
+    for i in kind.option_start()..expr.args.len() {
+        let arg: view Expr = nodes[expr.args[i]]
         if arg.kind != .Literal { return .None }
-        let .Text(flags) = arg.value else { return .None }
-        options = regex_options(flags) ?? return .None
+        extra.push(arg.value.clone())
     }
-    let compiled = compile_substitution(source, options) ?? return .None
+    let options = regex_options(kind, extra) ?? return .None
+    let compiled = compile_regex(source, options) ?? return .None
     .Some(Box.new(move compiled))
 }
 
@@ -151,7 +204,7 @@ priv fn expand_replacement(mut out: std.bytes.Bytes, text: str, groups: u64, byt
     if captures.is_some() { append_substitution(mut out, rewrite[start..rewrite.len()])? }
 }
 
-priv fn substitute(compiled: Substitution, value: Value, replacement: Value) -> Value fails { Error } {
+priv fn substitute(compiled: CompiledRegex, value: Value, replacement: Value) -> Value fails { Error } {
     if value is .Null || replacement is .Null { return .Null }
     let .Text(text) = value else { fail .Bind("regexp_replace requires text input") }
     let .Text(rewrite) = replacement else { fail .Bind("regexp_replace requires a text replacement") }
@@ -172,7 +225,7 @@ priv fn substitute(compiled: Substitution, value: Value, replacement: Value) -> 
             matched = true
             copied = span.hi
         }
-        if !compiled.global { break }
+        if !compiled.options.global { break }
         at = span.hi
         if span.lo == span.hi {
             if at == text.len() { break }
@@ -188,15 +241,31 @@ priv fn substitute(compiled: Substitution, value: Value, replacement: Value) -> 
     .Text(out.to_str() ?? fail .Invalid("Regular expression split a UTF-8 character"))
 }
 
-priv fn regexp_replace(args: [Value]) -> Value fails { Error } {
-    let flags = RegexOptions {}
-    if args.len() == 4 {
-        if args[3] is .Null { fail .Invalid("regexp_replace options must not be NULL") }
-        let .Text(options) = args[3] else { fail .Bind("regexp_replace requires text options") }
-        flags = regex_options(options)?
+priv fn apply_regex(compiled: CompiledRegex, value: Value, replacement: Value) -> Value fails { Error } {
+    if value is .Null { return .Null }
+    if compiled.options.kind == .Replace { return substitute(compiled, value, replacement)? }
+    let .Text(text) = value else { fail .Bind("Expected text regex input") }
+    let work = compiled.pattern.work()
+    if compiled.options.kind == .Matches {
+        return .Bool(regex.find_first_bytes(compiled.pattern, mut work, text, 0).is_some())
     }
+    if compiled.options.kind == .FullMatch {
+        // A shorter preferred alternative may succeed before the one that
+        // covers the whole input. Constrain the search to the exact span.
+        let span = regex.Span { lo: 0, hi: text.len() }
+        return .Bool(regex.captures_bytes_span(compiled.pattern, mut work, text, span).is_some())
+    }
+    let .Some(group) = compiled.options.group else { return .Text("") }
+    if group > compiled.groups { return .Text("") }
+    let .Some(found) = regex.captures(compiled.pattern, mut work, text) else { return .Text("") }
+    .Text(found.text(text, group) ?? "")
+}
+
+priv fn regex_scalar(kind: RegexKind, args: [Value]) -> Value fails { Error } {
+    let flags = regex_options(kind, args[kind.option_start()..args.len()])?
     if args[1] is .Null { return .Null }
-    let .Text(pattern) = args[1] else { fail .Bind("regexp_replace requires a text pattern") }
-    let compiled = compile_substitution(pattern, flags)?
-    substitute(compiled, args[0], args[2])?
+    let .Text(pattern) = args[1] else { fail .Bind("Expected a text regular expression") }
+    let compiled = compile_regex(pattern, flags)?
+    if kind == .Replace { return apply_regex(compiled, args[0], args[2])? }
+    apply_regex(compiled, args[0], .Null)?
 }

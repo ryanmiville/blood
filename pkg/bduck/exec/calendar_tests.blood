@@ -1,5 +1,134 @@
 namespace bduck
 
+test "timestamp constructors bind integer units and preserve precision and NULLs" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT make_timestamp(n), make_timestamp_ms(n), make_timestamp_ns(n), epoch_ms(n)
+            FROM (VALUES (-1::BIGINT), (123456789), (NULL)) t(n)
+            """)?
+        let expected = ["1969-12-31 23:59:59.999999", "1969-12-31 23:59:59.999",
+                        "1969-12-31 23:59:59.999999999", "1969-12-31 23:59:59.999"]
+        for i in 0..expected.len() {
+            let column = out.columns[i]
+            assert column.ty == .Temporal(if i == 2 { .TimestampNs } else { .Timestamp })
+            assert column.values[0].format() == expected[i]
+            assert column.values[2] is .Null
+        }
+        assert out.columns[0].values[1] is .Temporal(us) && us.raw() == 123456789
+        assert out.columns[1].values[1] is .Temporal(ms) && ms.raw() == 123456789000
+        assert out.columns[2].values[1] is .Temporal(ns) && ns.raw() == 123456789
+        let half = db.query("SELECT make_timestamp(2024,1,1,1,2,0.5::FLOAT)")?
+        assert half.columns[0].values[0].format() == "2024-01-01 01:02:00.5"
+        let params = db.query_params("SELECT make_timestamp(?), epoch_ms(?), make_timestamp_ns('1')", [.Int(1), .Int(2)])?
+        assert params.columns[0].values[0] is .Temporal(a) && a.raw() == 1
+        assert params.columns[1].values[0] is .Temporal(b) && b.raw() == 2000
+        assert params.columns[2].values[0] is .Temporal(c) && c.raw() == 1
+        let empty = db.query("SELECT epoch_ms(NULL), epoch_ms(NULL::TIMESTAMP), epoch_ns(NULL::TIME_NS) WHERE false")?
+        assert empty.columns[0].ty == .Temporal(.Timestamp)
+        assert empty.columns[1].ty == .Int && empty.columns[2].ty == .Int
+    }
+}
+
+test "make_timestamp validates calendar fields and rounds seconds before carrying" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT make_timestamp(2024,2,29,23,59,59.9999999), make_timestamp(2024,2,29,24,0,0),
+                   make_timestamp(2024,2,29,23,59,60.1), make_timestamp(1970,1,1,0,0,0.0000005),
+                   make_timestamp(0,1,1,0,0,3.0000025), make_timestamp(2024,2,29,0,0,NULL)
+            """)?
+        assert out.columns[0].values[0].format() == "2024-03-01 00:00:00"
+        assert out.columns[1].values[0].format() == "2024-03-01 00:00:00"
+        assert out.columns[2].values[0].format() == "2024-03-01 00:00:00.1"
+        assert out.columns[3].values[0].format() == "1970-01-01 00:00:00.000001"
+        assert out.columns[4].values[0].format() == "0001-01-01 (BC) 00:00:03.000002"
+        assert out.columns[5].values[0] is .Null
+        for sql in [
+            "SELECT make_timestamp(2023,2,29,0,0,0)", "SELECT make_timestamp(1970,1,1,24,0,0.1)",
+            "SELECT make_timestamp(1970,1,1,0,60,0)", "SELECT make_timestamp(1970,1,1,0,0,61)",
+            "SELECT make_timestamp(1970,1,1,0,0,-0.0000001)", "SELECT make_timestamp(1970,1,1,0,0,'nan'::DOUBLE)",
+            "SELECT make_timestamp(1970,1,1,0,0,'infinity'::DOUBLE)", "SELECT make_timestamp(5881580,7,10,0,0,0)",
+        ] {
+            assert (try db.query(sql)) is .Err(.Invalid)
+        }
+        for sql in [
+            "SELECT make_timestamp(1::HUGEINT)", "SELECT make_timestamp_ms(1::UBIGINT)",
+            "SELECT make_timestamp_ns(1.0)", "SELECT make_timestamp('1'::VARCHAR)",
+            "SELECT make_timestamp(1970,1,1,0,0,TRUE)", "SELECT epoch_ms(1.0)", "SELECT epoch_ms('1000')",
+            "SELECT epoch_us(1)", "SELECT epoch_ns(1)", "SELECT epoch_ns(NULL)", "SELECT epoch_us(NULL)",
+        ] {
+            assert (try db.query(sql)) is .Err(.Bind)
+        }
+    }
+}
+
+test "epoch ticks retain nanoseconds and distinguish signed timestamps from clock times" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT epoch_ns(make_timestamp_ns(n)), epoch_us(make_timestamp_ns(n)),
+                   epoch_ms(make_timestamp(n)), epoch_ns(make_timestamp(n))
+            FROM (VALUES (-1001), (-500), (-1), (499), (500), (NULL)) t(n)
+            """)?
+        let nanos: Vec<i64> = [-1001, -500, -1, 499, 500]
+        let micros: Vec<i64> = [-2, -1, -1, 0, 0]
+        let millis: Vec<i64> = [-1, -1, 0, 0, 1]
+        for i in 0..nanos.len() {
+            assert out.columns[0].values[i] is .Int(ns) && ns == nanos[i]
+            assert out.columns[1].values[i] is .Int(us) && us == micros[i]
+            assert out.columns[2].values[i] is .Int(ms) && ms == millis[i]
+            assert out.columns[3].values[i] is .Int(wide) && wide == nanos[i] * 1000
+        }
+        for column in out.columns { assert column.ty == .Int && column.values[5] is .Null }
+        let clocks = db.query("""
+            SELECT epoch_ms(TIME '23:59:59.999999'), epoch_us(TIME_NS '00:00:00.000001999'),
+                   epoch_ns(TIME_NS '24:00:00'), epoch_ms(DATE '1969-12-31'),
+                   epoch_us(TIMESTAMP_S '1969-12-31 23:59:59'), epoch_ns(TIMESTAMP_MS '1969-12-31 23:59:59.999')
+            """)?
+        let expected: Vec<i64> = [86399999, 1, 86400000000000, -86400000, -1000000, -1000000]
+        for i in 0..expected.len() { assert clocks.columns[i].values[0] is .Int(n) && n == expected[i] }
+        let extended = db.query("""
+            SELECT epoch_ms(TIMESTAMP_S '1969-12-31 23:59:59'), epoch_ms(TIMESTAMP_MS '1969-12-31 23:59:59.999'),
+                   epoch_ms(make_timestamp_ns(-499001)), epoch_ms(TIME_NS '00:00:00.000999999')
+            """)?
+        let extended_ms: Vec<i64> = [-1000, -1, -1, 0]
+        for i in 0..extended_ms.len() { assert extended.columns[i].values[0] is .Int(n) && n == extended_ms[i] }
+    }
+}
+
+test "temporal epoch functions guard infinity sentinels and scale overflow" {
+    for name in ["make_timestamp", "make_timestamp_ns"] {
+        for raw in [std.i64.MIN, -std.i64.MAX, std.i64.MAX] {
+            assert (try scalar(name, [.Int(raw)])) is .Err(.Invalid)
+        }
+        for raw in [std.i64.MIN + 2, std.i64.MAX - 1] {
+            assert scalar(name, [.Int(raw)])? is .Temporal(t) && t.raw() == raw
+        }
+    }
+    for name in ["make_timestamp_ms", "epoch_ms"] {
+        assert (try scalar(name, [.Int(9223372036854776)])) is .Err(.Invalid)
+        assert (try scalar(name, [.Int(-9223372036854776)])) is .Err(.Invalid)
+        assert scalar(name, [.Int(9223372036854775)])? is .Temporal(t) && t.raw() == 9223372036854775000
+    }
+    for unit in [TemporalUnit.Date, .Timestamp, .TimestampNs] {
+        for word in ["infinity", "-infinity"] {
+            let stamp = Temporal.parse(unit, word)?
+            for name in ["epoch_ms", "epoch_us", "epoch_ns"] {
+                assert scalar(name, [.Temporal(stamp)])? is .Null
+            }
+        }
+    }
+    let date = Temporal.parse(.Date, "5881580-07-10")?
+    assert scalar("epoch_ms", [.Temporal(date)])? is .Int(185542587014400000)
+    assert (try scalar("epoch_us", [.Temporal(date)])) is .Err(.Invalid)
+    assert (try scalar("epoch_ns", [.Temporal(date)])) is .Err(.Invalid)
+    let last = Temporal.from_raw(.Timestamp, std.i64.MAX - 1)?
+    assert scalar("epoch_us", [.Temporal(last)])? is .Int(n) && n == std.i64.MAX - 1
+    assert (try scalar("epoch_ms", [.Temporal(last)])) is .Err(.Invalid)
+    assert (try scalar("epoch_ns", [.Temporal(last)])) is .Err(.Invalid)
+}
+
 test "timestamp extraction includes seconds in subsecond parts and preserves NULLs" {
     provide { std.sys.Fs.Empty } {
         let db = Database.memory()
@@ -122,6 +251,10 @@ test "time-only values and wide calendar dates retain their independent clocks" 
     assert scalar("hour", [.Text("24:00:00")])? is .Int(24)
     assert scalar("minute", [.Text("12:34:56.123456")])? is .Int(34)
     assert scalar("epoch", [.Text("23:57:43.987654")])? is .Real(seconds) && seconds == 86263.987654
+    for marker in ["bc", "bC", "Bc", "BC"] {
+        assert Temporal.parse(.Date, "1111-11-11 ($marker)")?.format() == "1111-11-11 (BC)"
+        assert Temporal.parse(.Timestamp, "0002-01-01 ($marker) 12:34:56")?.format() == "0002-01-01 (BC) 12:34:56"
+    }
     assert scalar("minute", [.Text("0002-01-01 (BC) 12:34:56")])? is .Int(34)
     assert scalar("year", [.Text("0002-01-01 (BC) 12:34:56")])? is .Int(year) && year == -1
     assert scalar("minute", [.Text("5881580-07-10 12:34:56")])? is .Int(34)

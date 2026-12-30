@@ -82,15 +82,14 @@ priv fn calendar_clock(time: str) -> i64 fails { Error } {
 }
 
 priv fn parse_calendar_stamp(text: str, roll_midnight: bool) -> CalendarStamp fails { Error } {
-    let era = text.find(" (BC)") ?? text.len()
-    let end = std.num.min(text[0..era].find(" ") ?? era, text.find("T") ?? era)
+    let end = std.num.min(text.find(" ") ?? text.len(), text.find("T") ?? text.len())
     if text[0..end].contains(":") {
         return CalendarStamp { date: std.time.civil_from_days(0), ns: calendar_clock(text)?, clock_only: true }
     }
-    let bc = era < text.len()
-    if bc && end != era { fail .Invalid("invalid date '$text'") }
+    let bc = end + 5 <= text.len() && text.byte(end + 4) == ')' &&
+        std.text.eq_ignore_ascii_case(text[end..end + 5], " (BC)")
     let date = calendar_day(text[0..end], bc)?
-    let separator = if bc { era + 5 } else { end }
+    let separator = if bc { end + 5 } else { end }
     if separator == text.len() { return CalendarStamp { date } }
     if text.byte(separator) != ' ' && text.byte(separator) != 'T' { fail .Invalid("invalid date '$text'") }
     let ns = calendar_clock(text[separator + 1..text.len()].trim())?
@@ -275,10 +274,73 @@ priv fn date_difference(unit: str, first: CalendarStamp, last: CalendarStamp) ->
     }
 }
 
+priv fn make_calendar_value(args: [Value]) -> Temporal fails { Error } {
+    let date = checked_date(scalar_integer(args[0])?, scalar_integer(args[1])?, scalar_integer(args[2])?)?
+    if args.len() == 3 { return from_stamp(.Date, CalendarStamp { date })? }
+    let hour = scalar_integer(args[3])?
+    let minute = scalar_integer(args[4])?
+    let seconds = scalar_real(args[5])?
+    if hour < 0 || hour > 24 || minute < 0 || minute > 59 || !seconds.is_finite() || seconds < 0.0 || seconds >= 61.0 {
+        fail .Invalid("invalid timestamp time components")
+    }
+    // Round the fractional part before carrying into the next second or day.
+    let whole = seconds.floor()
+    let micros = ((seconds - whole) * 1_000_000.0).round().to_i64()
+    let ns = ((hour * 3600 + minute * 60 + whole.to_i64()) * 1_000_000 + micros) * 1000
+    if hour == 24 && ns != DAY_NS { fail .Invalid("invalid timestamp time components") }
+    from_stamp(.Timestamp, CalendarStamp { date, ns })?
+}
+
+priv fn make_epoch_timestamp(name: str, value: Value) -> Temporal fails { Error } {
+    let raw = scalar_integer(value)?
+    let unit = if name == "make_timestamp_ns" { TemporalUnit.TimestampNs } else { TemporalUnit.Timestamp }
+    if name == "make_timestamp_ms" || name == "epoch_ms" {
+        raw = raw.checked_mul(1000) ?? fail .Invalid("timestamp overflow")
+    }
+    // Keep the same finite range as file and Arrow inputs. DuckDB 2.0.1
+    // also accepts i64.MIN in the two single-tick constructors.
+    let t = Temporal.from_raw(unit, raw)?
+    if t.is_infinite() { fail .Invalid("timestamp outside finite range") }
+    t
+}
+
+priv fn epoch_width(name: str) -> Option<i64> {
+    match name {
+        "epoch_ms" => .Some(1_000_000)
+        "epoch_us" => .Some(1000)
+        "epoch_ns" => .Some(1)
+        _ => .None
+    }
+}
+
+priv fn epoch_ticks(width: i64, t: Temporal) -> i64 fails { Error } {
+    let unit = t.unit()
+    let raw = t.raw()
+    // DuckDB 2.0.1 reports an unimplemented cast for epoch_ms on
+    // TIMESTAMP_S, TIMESTAMP_MS, TIMESTAMP_NS and TIME_NS. Convert those
+    // directly with the same rules as the corresponding microsecond types.
+    if unit == .TimestampNs && width == 1000 { return raw.div_floor(1000) }
+    if width == 1_000_000 && unit is .Timestamp | .TimestampNs {
+        let micros = if unit == .TimestampNs { raw.div_floor(1000) } else { raw }
+        let bias = if micros < 0 { -500i64 } else { 500i64 }
+        return (micros.checked_add(bias) ?? fail .Invalid("epoch overflow")) / 1000
+    }
+    let tick = tick_ns(unit)
+    if tick < width { return raw / (width / tick) }
+    raw.checked_mul(tick / width) ?? fail .Invalid("epoch overflow")
+}
+
 priv fn calendar_scalar(name: str, args: [Value]) -> Value fails { Error } {
-    if name == "make_date" {
-        let date = checked_date(scalar_integer(args[0])?, scalar_integer(args[1])?, scalar_integer(args[2])?)?
-        return .Temporal(from_stamp(.Date, CalendarStamp { date })?)
+    if name == "make_date" || (name == "make_timestamp" && args.len() == 6) {
+        return .Temporal(make_calendar_value(args)?)
+    }
+    if timestamp_constructor(name) || (name == "epoch_ms" && args[0] is .Int) {
+        return .Temporal(make_epoch_timestamp(name, args[0])?)
+    }
+    if epoch_width(name) is .Some(width) {
+        let .Temporal(t) = args[0] else { fail .Bind("$name requires a temporal value") }
+        if t.is_infinite() { return .Null }
+        return .Int(epoch_ticks(width, t)?)
     }
     let unit = date_unit(if args.len() > 1 { std.text.ascii_lower_str(args[0].format()) } else { name.clone() })
     let trunc = name == "date_trunc" || name == "datetrunc"

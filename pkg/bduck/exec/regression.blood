@@ -1,0 +1,66 @@
+namespace bduck
+
+@derive(Copy, Eq)
+priv enum PairStatistic {
+    Covariance, SampleCovariance, Correlation, Count, AverageX, AverageY,
+    SumXX, SumYY, SumXY, Slope, Intercept, RSquared,
+}
+
+// Welford's update avoids subtracting two large raw moments.
+@derive(Copy)
+priv struct Moments {
+    priv mean: f64 = 0.0,
+    priv squares: f64 = 0.0,
+}
+
+priv fn add_moment(mut moments: Moments, value: f64, count: f64) {
+    let delta = value - moments.mean
+    moments.mean += delta / count
+    if count > 1.0 { moments.squares += delta * (value - moments.mean) }
+}
+
+// SQL regression functions take (Y, X). The cross term uses the old
+// X mean and the updated Y mean, including for covar_pop and covar_samp.
+priv fn accumulate_pair(mut state: Accumulator, y: f64, x: f64) {
+    let count = state.count.to_f64()
+    let delta = x - state.x.mean
+    // DuckDB computes regression averages by summing, separately from
+    // the running means used to update the centered moments.
+    state.total += y
+    state.total_x += x
+    add_moment(mut state.x, x, count)
+    add_moment(mut state.y, y, count)
+    state.cross = std.f64.fma(delta, y - state.y.mean, state.cross)
+}
+
+priv fn finish_pair(state: Accumulator, statistic: PairStatistic) -> Value fails { Error } {
+    let n = state.count.to_f64()
+    let covariance = state.cross / n
+    let variance_x = state.x.squares / n
+    let variance_y = state.y.squares / n
+    match statistic {
+        .Count => .Int(checked_integer(state.count, .UInteger)?),
+        .AverageX => .Real(state.total_x / n),
+        .AverageY => .Real(state.total / n),
+        .Covariance => .Real(covariance),
+        .SampleCovariance => if state.count < 2 { .Null } else { .Real(state.cross / (n - 1.0)) },
+        .SumXX => .Real(variance_x * n),
+        .SumYY => .Real(variance_y * n),
+        .SumXY => .Real(covariance * n),
+        .Correlation | .RSquared => {
+            if statistic == .RSquared {
+                if variance_x == 0.0 { return .Null }
+                if variance_y == 0.0 { return .Real(1.0) }
+            }
+            let scale = variance_x.sqrt() * variance_y.sqrt()
+            let r = if scale == 0.0 { std.f64.NAN } else { covariance / scale }
+            .Real(if statistic == .RSquared { r * r } else { r })
+        },
+        .Slope | .Intercept => {
+            let slope = if variance_x == 0.0 { std.f64.NAN } else { covariance / variance_x }
+            if statistic == .Slope { return .Real(slope) }
+            if slope.is_nan() { return .Null }
+            .Real(std.f64.fma(-slope, state.total_x / n, state.total / n))
+        },
+    }
+}

@@ -134,7 +134,7 @@ priv fn restore_groups(fd: std.os.Fd, positions: u64, rows: u64, mut grouped: Ba
 }
 
 priv fn reduce_on_disk(
-    fd: std.os.Fd, nodes: [Expr], mut plan: GroupPlan, input: Batch, params: [Value], run_size: u64, mut grouped: Batch,
+    fd: std.os.Fd, mut nodes: Vec<Expr>, mut plan: GroupPlan, input: Batch, params: [Value], run_size: u64, mut grouped: Batch,
 ) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let layout = group_layout(input.rows, plan.aggregates)?
     std.sys.Fs.truncate(fd, layout.positions + input.rows * 8)?
@@ -143,8 +143,15 @@ priv fn reduce_on_disk(
     for i in 0..plan.aggregates.len() {
         let .Some(start) = layout.marks[i] else { continue }
         let terms = keys.clone()
-        let call: view Expr = nodes[plan.calls[i]]
-        for arg in call.args[0..call_arity(call)] { terms.push(Sort { id: arg }) }
+        let call = plan.calls[i]
+        for j in 0..call_arity(nodes[call]) {
+            let arg = nodes[call].args[j]
+            // Pair statistics compare their DOUBLE inputs for DISTINCT.
+            if plan.aggregates[i].kind is .Pair {
+                terms.push(Sort { id: nodes.len() })
+                nodes.push(Expr { kind: .Cast, name: "double", args: [arg] })
+            } else { terms.push(Sort { id: arg }) }
+        }
         let order = SortPlan { nodes, params, order: terms, columns: Vec.filled(terms.len(), Option.None) }
         mark_distinct(fd, start, order, input, run_size, plan.aggregates[i].filter)?
         plan.aggregates[i].distinct = false
@@ -176,7 +183,7 @@ priv fn spill_groups(mut nodes: Vec<Expr>, q: Query, input: Batch, params: [Valu
     let grouped = group_schema(nodes, plan, input, params)?
     if options.scratch.is_empty() { fail .Limit("GROUP BY needs a scratch directory to spill groups") }
     with_scratch(options.scratch) { fd =>
-        reduce_on_disk(fd, nodes, mut plan, input, params, options.group_rows, mut grouped)?
+        reduce_on_disk(fd, mut nodes, mut plan, input, params, options.group_rows, mut grouped)?
     } catch {
         std.sys.IoError { kind, .. } => fail .Io("GROUP BY scratch directory '${options.scratch}': $kind"),
         _ => ?,

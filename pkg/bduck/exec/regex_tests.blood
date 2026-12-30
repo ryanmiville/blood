@@ -1,5 +1,106 @@
 namespace bduck
 
+test "regexp_matches searches while regexp_full_match constrains the entire input" {
+    assert evaluate_expression("regexp_matches('abc', 'b')")? is .Bool(true)
+    assert evaluate_expression("regexp_full_match('abc', 'b')")? is .Bool(false)
+    assert evaluate_expression("regexp_full_match('abc', 'a|abc')")? is .Bool(true)
+    assert evaluate_expression("regexp_full_match('abc', 'a|bc')")? is .Bool(false)
+    assert evaluate_expression("regexp_full_match('abc', '.*?')")? is .Bool(true)
+    assert evaluate_expression("regexp_full_match('🦆', '.')")? is .Bool(true)
+    assert evaluate_expression("regexp_matches('abc', '')")? is .Bool(true)
+    assert evaluate_expression("regexp_full_match('', '')")? is .Bool(true)
+    assert evaluate_expression("regexp_full_match('abc', '')")? is .Bool(false)
+    assert evaluate_expression(r"regexp_matches('٣é', '\w')")? is .Bool(false)
+    assert evaluate_expression(r"regexp_full_match('é', '\p{L}')")? is .Bool(true)
+    assert evaluate_expression("regexp_matches('a\nb', 'a.b', 's')")? is .Bool(true)
+    assert evaluate_expression("regexp_full_match('a\nb', 'a.b', 'sn')")? is .Bool(false)
+    assert evaluate_expression("regexp_matches('Abc', 'A.', 'il')")? is .Bool(false)
+    assert evaluate_expression("regexp_full_match('Été', 'été', 'c i')")? is .Bool(true)
+}
+
+test "regexp_extract returns whole matches, numbered captures and empty missing groups" {
+    assert evaluate_expression(r"regexp_extract('A12 B34', '([A-Z])(\d+)')")?.format() == "A12"
+    assert evaluate_expression(r"regexp_extract('A12 B34', '([A-Z])(\d+)', 2)")?.format() == "12"
+    assert evaluate_expression("regexp_extract('Été', '(é)(.)', 1, 'i')")?.format() == "É"
+    assert evaluate_expression("regexp_extract('X.Y', 'x.', 'il')")?.format() == "X."
+    assert evaluate_expression("regexp_extract('abcdefghi', '(a)(b)(c)(d)(e)(f)(g)(h)(i)', 9)")?.format() == "i"
+    assert evaluate_expression("regexp_extract('🦆a', '(.)', 1 + 0)")?.format() == "🦆"
+    assert evaluate_expression("regexp_extract('abc', '(a)', 1::SMALLINT)")?.format() == "a"
+    assert evaluate_expression("regexp_extract('abc', '(a)', 0)")?.format() == "a"
+    for sql in [
+        "regexp_extract('abc', '(a)', 2)",
+        "regexp_extract('abc', '(d)?a', 1)",
+        "regexp_extract('abc', 'xyz')",
+        "regexp_extract('abc', '(a)', NULL)",
+        "regexp_extract('abc', '(a)', NULL::INTEGER, 'i')",
+    ] { assert evaluate_expression(sql)? is .Text(s) && s.is_empty() }
+    assert evaluate_expression("regexp_extract(NULL, '(a)', NULL)")? is .Null
+    assert evaluate_expression("regexp_extract('abc', NULL, 0)")? is .Null
+    assert evaluate_expression("regexp_matches(NULL, 'abc')")? is .Null
+    assert evaluate_expression("regexp_full_match('abc', NULL)")? is .Null
+}
+
+test "regex options and groups are constant and checked even on skipped branches" {
+    for sql in [
+        "regexp_extract('abc', '(a)', -1)",
+        "regexp_extract('abc', '(a)', 10)",
+        "regexp_extract('abc', NULL, 10)",
+        "regexp_extract('abc', 'a', '1')",
+        "regexp_extract('abc', 'a', NULL::VARCHAR)",
+        "regexp_extract('abc', 'a', 0, NULL)",
+        "regexp_matches('abc', 'a', NULL)",
+        "regexp_full_match(NULL, '[')",
+        "regexp_extract('abc', 'a', 'g')",
+        "regexp_matches(NULL, NULL, 'g')",
+        "regexp_full_match('abc', 'a', 'g')",
+        "CASE WHEN false THEN regexp_matches('x', 'x', 'z') ELSE true END",
+        "CASE WHEN false THEN regexp_extract('x', 'x', 10) ELSE 'ok' END",
+    ] { assert (try evaluate_expression(sql)) is .Err(.Invalid) }
+    for sql in [
+        "regexp_extract('abc')",
+        "regexp_extract('abc', '(a)', TRUE)",
+        "regexp_extract('abc', '(a)', 1::BIGINT)",
+        "regexp_extract('abc', '(a)', '1', 'i')",
+        "regexp_matches(1, 'a')",
+        "regexp_full_match('abc', 'a', 'i', 'c')",
+    ] { assert (try evaluate_expression(sql)) is .Err(.Bind) }
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        assert (try db.query("SELECT regexp_extract('x', '(x)', n) FROM (VALUES (1)) t(n)")) is .Err(.Bind)
+        assert (try db.query("SELECT regexp_matches('x', 'x', f) FROM (VALUES ('i')) t(f)")) is .Err(.Bind)
+        assert (try db.query("SELECT regexp_full_match('x', 'x', f) FROM (VALUES ('i')) t(f)")) is .Err(.Bind)
+        let lazy = db.query("SELECT CASE WHEN false THEN regexp_extract('a', '[') ELSE 'ok' END")?
+        assert lazy.columns[0].values[0].format() == "ok"
+    }
+}
+
+test "regex binding prepares literals and handles row patterns and parameters" {
+    for sql in ["regexp_matches('a', 'a')", "regexp_full_match('a', 'A', 'i')", "regexp_extract('a', '(A)', 1, 'i')"] {
+        let p = Parser { tokens: tokenize(sql)? }
+        let id = parse_expr(mut p)?
+        bind_expr(mut p.nodes, id, Batch {})?
+        assert p.nodes[id].compiled_regex.is_some()
+        bind_expr(mut p.nodes, id, Batch {})?
+        assert !(eval(p.nodes, id, Batch {}, 0, [])? is .Null)
+    }
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let rows = db.query("""
+            SELECT regexp_matches(s, p), regexp_full_match(s, p), regexp_extract(s, p, 1)
+            FROM (VALUES ('ab', '(a)'), ('Ab', '(.b)'), (NULL, '['), ('', NULL)) t(s,p)
+            """)?
+        assert rows.columns[0].ty == .Bool && rows.columns[1].ty == .Bool && rows.columns[2].ty == .Text
+        assert rows.columns[0].values[0] is .Bool(true)
+        assert rows.columns[1].values[0] is .Bool(false)
+        assert rows.columns[1].values[1] is .Bool(true)
+        assert rows.columns[2].values[1].format() == "Ab"
+        for col in rows.columns { assert col.values[2] is .Null && col.values[3] is .Null }
+        let bound = db.query_params("SELECT regexp_extract(?, ?, ?, ?)", [.Text("Ab"), .Text("(a)"), .Int(1), .Text("i")])?
+        assert bound.columns[0].values[0].format() == "A"
+        assert (try db.query("SELECT regexp_matches('x', p) FROM (VALUES ('[')) t(p)")) is .Err(.Invalid)
+    }
+}
+
 test "regexp_replace uses the first successful alternative and replaces once unless global" {
     assert evaluate_expression("regexp_replace('ab ab', 'a|ab', 'x')")?.format() == "xb ab"
     assert evaluate_expression("regexp_replace('ab ab', 'a|ab', 'x', 'g')")?.format() == "xb xb"
