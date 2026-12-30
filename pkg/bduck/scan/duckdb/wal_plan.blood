@@ -1,0 +1,134 @@
+namespace bduck
+
+// Edits retain their input order. Bind each table's edits together to
+// validate the checkpoint and detect conflicts with one table in memory.
+priv struct WalPlan {
+    priv slot: u64,
+    priv columns: Vec<u64> = [],
+    priv ends: Vec<u64> = [],
+}
+
+priv struct WalAssignments {
+    priv removed: Vec<bool> = [],
+    priv updated: Vec<bool> = [],
+    priv appended: u64 = 0,
+}
+
+priv fn wal_edit_columns(table: StoredTable, base: Batch, batch: Batch, insert: bool)
+    -> Vec<u64> fails { Error } {
+    if insert && batch.columns.len() != base.columns.len() {
+        fail .Bind("WAL column count mismatch for '${table.name}'")
+    }
+    let columns: Vec<u64> = []
+    for i in 0..batch.columns.len() {
+        let col: view Column = batch.columns[i]
+        let slot = if insert { i } else { column_index(base, "", col.name)? }
+        let expected: view Column = base.columns[slot]
+        if col.name.contains("\0") || !std.text.eq_ignore_ascii_case(col.name, expected.name) ||
+            col.precision != expected.precision || col.ty != expected.ty {
+            fail .Bind("Expected ${expected.name} ${table.columns[slot].sql_type} at column ${slot + 1} of '${table.name}'")
+        }
+        columns.push(slot)
+    }
+    columns
+}
+
+// A vector starts relative to its row group. Splitting by row ID distance
+// alone can send an UPDATE across a physical vector or row group boundary.
+priv fn wal_edit_rows(
+    mut assigned: WalAssignments, mut plan: WalPlan, table: StoredTable, starts: [u64],
+    ids: [u64], mut remaining: u64,
+) fails { Error } {
+    if ids.is_empty() { fail .Invalid("WAL edits require at least one row ID") }
+    let width = table.columns.len()
+    let deleting = plan.columns.is_empty()
+    if deleting && assigned.removed.is_empty() {
+        charge_wal(mut remaining, table.rows * std.mem.size_of<bool>())?
+        assigned.removed = Vec.filled(table.rows, false)
+    } else if !deleting && assigned.updated.is_empty() {
+        charge_wal(mut remaining, table.rows * width * std.mem.size_of<bool>())?
+        assigned.updated = Vec.filled(table.rows * width, false)
+    }
+    let end: u64 = 0
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if id >= table.rows || (i > 0 && id <= ids[i - 1]) {
+            fail .Invalid("WAL row IDs must increase and refer to checkpoint rows")
+        }
+        if id >= end {
+            if i > 0 { plan.ends.push(i) }
+            let group = starts.partition_point({ start => start <= id })
+            let stop = if group == starts.len() { table.rows } else { starts[group] }
+            end = std.num.min(stop, id + MAX_WAL_ROWS - (id - starts[group - 1]) % MAX_WAL_ROWS)
+        }
+        if !assigned.removed.is_empty() && assigned.removed[id] {
+            fail .Invalid("WAL edit overlaps a delete at row $id")
+        }
+        let first = id * width
+        if deleting {
+            if !assigned.updated.is_empty() {
+                for slot in first..first + width {
+                    if assigned.updated[slot] { fail .Invalid("WAL delete overlaps an update at row $id") }
+                }
+            }
+            assigned.removed[id] = true
+        } else {
+            for col in plan.columns {
+                if assigned.updated[first + col] { fail .Invalid("Duplicate WAL assignment at row $id") }
+                assigned.updated[first + col] = true
+            }
+        }
+    }
+    plan.ends.push(ids.len())
+}
+
+priv fn plan_wal_edits(
+    mut file: Checkpoint, bytes: [u8], catalog: Map<str, StoredTable>, edits: [DuckdbEdit], mut budget: WalBudget,
+) -> Vec<WalPlan> fails { Error } {
+    if edits.is_empty() { fail .Invalid("A WAL requires at least one edit") }
+    check_wal_records(edits.len())?
+    let plans: Vec<WalPlan> = []
+    let sources: Vec<Vec<u64>> = Vec.filled(catalog.len(), [])
+    for edit in edits {
+        let name = match edit {
+            .Insert { table, .. } | .Update { table, .. } | .Delete { table, .. } => std.text.ascii_lower_str(table),
+        }
+        let slot = catalog.index_of_str_opt(name) ?? fail .Bind("No DuckDB table 'main.$name'")
+        let table: view StoredTable = catalog.values_view()[slot]
+        if table.constrained || table.indexed { fail .Unsupported("Cannot write a WAL for constrained or indexed table '$name'") }
+        sources[slot].push(plans.len())
+        plans.push(WalPlan { slot })
+    }
+    for slot in 0..catalog.len() {
+        let table: view StoredTable = catalog.values_view()[slot]
+        let (base, starts) = scan_checkpoint_with_limit(mut file, bytes, table, Scan { all: true },
+            mut budget.remaining, !sources[slot].is_empty())?
+        let _ = check_table(base)?
+        let assigned = WalAssignments {}
+        for i in sources[slot] {
+            match edits[i] {
+                .Insert { values, .. } => {
+                    if values.rows == 0 { fail .Invalid("Empty WAL insert for '${table.name}'") }
+                    charge_wal(mut budget.remaining, check_table(values)?)?
+                    let _ = wal_edit_columns(table, base, values, true)?
+                    assigned.appended += values.rows
+                },
+                .Update { row_ids, values, .. } => {
+                    if row_ids.len() != values.rows { fail .Invalid("WAL update row count mismatch") }
+                    // The vector entries and their replay staging are charged
+                    // together at emission. Count only the UTF-8 payload here.
+                    let text = check_table(values)? - values.rows * values.columns.len() * std.mem.size_of<Value>()
+                    check_wal_size(text)?
+                    charge_wal(mut budget.remaining, text)?
+                    plans[i].columns = wal_edit_columns(table, base, values, false)?
+                    wal_edit_rows(mut assigned, mut plans[i], table, starts, row_ids, mut budget.remaining)?
+                },
+                .Delete { row_ids, .. } => {
+                    wal_edit_rows(mut assigned, mut plans[i], table, starts, row_ids, mut budget.remaining)?
+                },
+            }
+        }
+        let _ = wal_ids(assigned.removed, table.rows + assigned.appended, mut budget.remaining)?
+    }
+    plans
+}

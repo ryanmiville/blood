@@ -1,5 +1,19 @@
 namespace bduck
 
+/// One operation in a version 2 WAL transaction. Physical row IDs refer
+/// to the input checkpoint. Update columns are matched by name.
+pub enum DuckdbEdit {
+    Insert { table: str, values: Batch },
+    Update { table: str, row_ids: Vec<u64>, values: Batch },
+    Delete { table: str, row_ids: Vec<u64> },
+}
+
+@derive(Copy)
+priv struct WalBudget {
+    priv records: u64 = 0,
+    priv remaining: u64 = MAX_MATERIALIZED_BYTES,
+}
+
 // Version 2 stores its first record unframed. The database identifier is a
 // list of serialized integers, not a 16-byte blob.
 priv fn MetadataWriter.wal_header(mut w: MetadataWriter, bytes: [u8], iteration: u64) {
@@ -11,7 +25,9 @@ priv fn MetadataWriter.wal_header(mut w: MetadataWriter, bytes: [u8], iteration:
     MetadataWriter.end(mut w)
 }
 
-priv fn MetadataWriter.begin_frame(mut w: MetadataWriter, op: u64) -> u64 {
+priv fn MetadataWriter.begin_frame(mut w: MetadataWriter, op: u64, mut budget: WalBudget) -> u64 fails { Error } {
+    budget.records += 1
+    check_wal_records(budget.records)?
     let offset = w.bytes.len()
     w.bytes.push_u64_le(0)
     w.bytes.push_u64_le(0)
@@ -28,8 +44,8 @@ priv fn MetadataWriter.end_frame(mut w: MetadataWriter, offset: u64) fails { Err
     w.bytes.put_u64_le(offset + 8, checksum)
 }
 
-priv fn MetadataWriter.use_table(mut w: MetadataWriter, table: StoredTable) fails { Error } {
-    let frame = MetadataWriter.begin_frame(mut w, 25)
+priv fn MetadataWriter.use_table(mut w: MetadataWriter, table: StoredTable, mut budget: WalBudget) fails { Error } {
+    let frame = MetadataWriter.begin_frame(mut w, 25, mut budget)?
     MetadataWriter.field(mut w, 103)
     MetadataWriter.property(mut w, 100, 2)
     check_wal_size(w.bytes.len(), table.schema.len() + table.name.len())?
@@ -80,8 +96,8 @@ priv fn MetadataWriter.wal_vector(mut w: MetadataWriter, column: Column, values:
     MetadataWriter.end(mut w)
 }
 
-priv fn MetadataWriter.insert_chunk(mut w: MetadataWriter, batch: Batch, start: u64, rows: u64) fails { Error } {
-    let frame = MetadataWriter.begin_frame(mut w, 26)
+priv fn MetadataWriter.insert_chunk(mut w: MetadataWriter, batch: Batch, start: u64, rows: u64, mut budget: WalBudget) fails { Error } {
+    let frame = MetadataWriter.begin_frame(mut w, 26, mut budget)?
     MetadataWriter.field(mut w, 101)
     MetadataWriter.property(mut w, 100, rows)
     MetadataWriter.property(mut w, 101, batch.columns.len())
@@ -92,78 +108,118 @@ priv fn MetadataWriter.insert_chunk(mut w: MetadataWriter, batch: Batch, start: 
     MetadataWriter.end_frame(mut w, frame)?
 }
 
-// Validate the same checkpoint pages and charge the same materialized cells
-// as a complete replay. Only one original table needs to be held at a time.
-priv fn validate_wal_inserts(
-    mut file: Checkpoint, bytes: [u8], catalog: Map<str, StoredTable>, inserts: [(str, Batch)],
-) -> Vec<u64> fails { Error } {
-    if inserts.is_empty() { fail .Invalid("An insert WAL requires at least one table") }
-    let targets: Vec<u64> = []
-    let sources: Vec<Option<u64>> = Vec.filled(catalog.len(), .None)
-    let remaining = MAX_MATERIALIZED_BYTES
-    let records: u64 = 1
-    for (name, batch) in inserts {
-        let key = std.text.ascii_lower_str(name)
-        let slot = catalog.index_of_str_opt(key) ?? fail .Bind("No DuckDB table 'main.$name'")
-        if sources[slot].is_some() { fail .Bind("Duplicate WAL target '$name'") }
-        let table: view StoredTable = catalog.values_view()[slot]
-        if table.constrained || table.indexed { fail .Unsupported("Cannot write a WAL for constrained or indexed table '$name'") }
-        if batch.rows == 0 { fail .Invalid("Empty WAL insert for '$name'") }
-        if batch.columns.len() != table.columns.len() { fail .Bind("WAL column count mismatch for '$name'") }
-        charge_wal(mut remaining, check_table(batch)?)?
-        records += 1 + (batch.rows + MAX_WAL_ROWS - 1) / MAX_WAL_ROWS
-        check_wal_records(records)?
-        sources[slot] = .Some(targets.len())
-        targets.push(slot)
+// A DELETE contains only row IDs. An UPDATE prefixes the IDs with the
+// replacement vector and specifies either a column or its validity child.
+priv fn MetadataWriter.change_chunk(
+    mut w: MetadataWriter, ids: [Value], path: [u64], data: Option<Column>, mut budget: WalBudget,
+) fails { Error } {
+    let update = data.is_some()
+    let count: u64 = if update { 2 } else { 1 }
+    let frame = MetadataWriter.begin_frame(mut w, if update { 28 } else { 27 }, mut budget)?
+    if update {
+        charge_wal(mut budget.remaining, wal_update_bytes(ids.len()))?
+        MetadataWriter.property(mut w, 101, path.len())
+        for slot in path { binfmt.push_uleb128(mut w.bytes, slot) }
     }
-    for slot in 0..catalog.len() {
-        let table: view StoredTable = catalog.values_view()[slot]
-        let base = scan_checkpoint_with_limit(mut file, bytes, table, Scan { all: true }, mut remaining)?
-        let _ = check_table(base)?
-        let .Some(source) = sources[slot] else { continue }
-        let batch: view Batch = inserts[source].1
-        for i in 0..batch.columns.len() {
-            let col: view Column = batch.columns[i]
-            let expected: view Column = base.columns[i]
-            if col.name.contains("\0") || !std.text.eq_ignore_ascii_case(col.name, expected.name) ||
-                col.precision != expected.precision || col.ty != expected.ty {
-                fail .Bind("Expected ${expected.name} ${table.columns[i].sql_type} at column ${i + 1} of '${table.name}'")
-            }
-        }
-    }
-    targets
+    let rowid = Column { name: "rowid", ty: .Int }
+    MetadataWriter.field(mut w, if update { 102 } else { 101 })
+    MetadataWriter.property(mut w, 100, ids.len())
+    MetadataWriter.property(mut w, 101, count)
+    if data is .Some(col) { MetadataWriter.logical_type(mut w, col)? }
+    MetadataWriter.logical_type(mut w, rowid)?
+    MetadataWriter.property(mut w, 102, count)
+    if data is .Some(col) { MetadataWriter.wal_vector(mut w, col, col.values)? }
+    MetadataWriter.wal_vector(mut w, rowid, ids)?
+    MetadataWriter.end(mut w)
+    MetadataWriter.end_frame(mut w, frame)?
 }
 
-/// Encodes one atomic insert transaction for a closed, unencrypted DuckDB
-/// storage 69 checkpoint. Borrows the checkpoint and batches. Returns a
-/// complete version 2 WAL in memory and never opens or changes a file.
+priv fn wal_row_vector(rows: [u64]) -> Vec<Value> {
+    let values: Vec<Value> = Vec.with_capacity(rows.len())
+    for row in rows { values.push(.Int(row.to_i64())) }
+    values
+}
+
+priv fn MetadataWriter.update_chunk(
+    mut w: MetadataWriter, column: Column, slot: u64, ids: [Value], start: u64, mut budget: WalBudget,
+) fails { Error } {
+    let payload = Column { name: "", ty: column.ty, precision: column.precision }
+    let selected: Vec<Value> = []
+    let validity = Column { name: "", ty: .Bool }
+    for i in 0..ids.len() {
+        let value: view Value = column.values[start + i]
+        if value is .Null { validity.values.push(.Null) }
+        else {
+            validity.values.push(.Bool(false))
+            payload.values.push(value.to_owned())
+            selected.push(ids[i].clone())
+        }
+    }
+    if !selected.is_empty() {
+        MetadataWriter.change_chunk(mut w, selected, [slot], .Some(move payload), mut budget)?
+    }
+    // A non-null assignment must also clear any previous NULL marker.
+    MetadataWriter.change_chunk(mut w, ids, [slot, 0], .Some(move validity), mut budget)?
+}
+
+/// Encodes one atomic transaction for a closed, unencrypted DuckDB storage
+/// 69 checkpoint. Borrows all input and returns a complete version 2 WAL
+/// in memory. No file is opened or changed.
 ///
-/// Supply one nonempty batch per distinct, unconstrained, unindexed table
-/// in main. Names ignore ASCII case. Columns must match in order,
-/// name, type and decimal precision. Null cells keep the column's type.
-/// The entire checkpoint must be readable by [[Database.from_duckdb_snapshot]].
-/// Its size, frame count and materialization limits apply to the pair.
+/// Edits are written in order. Inserts append full batches in column order.
+/// Update batches may name a subset of columns in any order. Names ignore
+/// ASCII case. Types and decimal precision must match exactly. Each edit
+/// must be nonempty. Only unconstrained, unindexed main tables are writable.
+///
+/// Update and delete IDs must strictly increase within each edit and refer
+/// to the original checkpoint. Newly inserted rows cannot be edited. Rejects
+/// duplicate assignments, repeated deletes and updates to deleted rows in
+/// either order. Separate columns of one row can be updated independently.
+/// The limits of [[Database.from_duckdb_snapshot]] apply to the whole pair.
 ///
 /// Keep the checkpoint immutable and pair it only with the returned bytes.
 /// Never append to an existing WAL or attach this log to an open database.
 /// For file-based recovery stage a new private copy with no other sidecars.
-pub fn encode_duckdb_wal(database: [u8], inserts: [(str, Batch)]) -> Vec<u8> fails { Error } {
+pub fn encode_duckdb_wal(database: [u8], edits: [DuckdbEdit]) -> Vec<u8> fails { Error } {
     let file = wal_checkpoint(database)?
     let catalog = main_tables(mut file, database)?
-    let targets = validate_wal_inserts(mut file, database, catalog, inserts)?
+    let budget = WalBudget {}
+    let plans = plan_wal_edits(mut file, database, catalog, edits, mut budget)?
     let w = MetadataWriter {}
     MetadataWriter.wal_header(mut w, database, file.iteration)
-    for i in 0..targets.len() {
-        MetadataWriter.use_table(mut w, catalog.values_view()[targets[i]])?
-        let batch: view Batch = inserts[i].1
+    for i in 0..plans.len() {
+        let plan: view WalPlan = plans[i]
+        if i == 0 || plan.slot != plans[i - 1].slot {
+            MetadataWriter.use_table(mut w, catalog.values_view()[plan.slot], mut budget)?
+        }
         let at: u64 = 0
-        while at < batch.rows {
-            let rows = std.num.min(MAX_WAL_ROWS, batch.rows - at)
-            MetadataWriter.insert_chunk(mut w, batch, at, rows)?
-            at += rows
+        match edits[i] {
+            .Insert { values, .. } => {
+                while at < values.rows {
+                    let rows = std.num.min(MAX_WAL_ROWS, values.rows - at)
+                    MetadataWriter.insert_chunk(mut w, values, at, rows, mut budget)?
+                    at += rows
+                }
+            },
+            .Update { values, row_ids, .. } => {
+                for end in plan.ends {
+                    let ids = wal_row_vector(row_ids[at..end])
+                    for j in 0..plan.columns.len() {
+                        MetadataWriter.update_chunk(mut w, values.columns[j], plan.columns[j], ids, at, mut budget)?
+                    }
+                    at = end
+                }
+            },
+            .Delete { row_ids, .. } => {
+                for end in plan.ends {
+                    let ids = wal_row_vector(row_ids[at..end])
+                    MetadataWriter.change_chunk(mut w, ids, [], .None, mut budget)?
+                    at = end
+                }
+            },
         }
     }
-    let flush = MetadataWriter.begin_frame(mut w, 100)
+    let flush = MetadataWriter.begin_frame(mut w, 100, mut budget)?
     MetadataWriter.end_frame(mut w, flush)?
     move w.bytes
 }

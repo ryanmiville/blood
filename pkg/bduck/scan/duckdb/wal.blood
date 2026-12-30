@@ -107,6 +107,10 @@ priv fn charge_wal(mut remaining: u64, size: u64) fails { Error } {
     remaining -= size
 }
 
+priv fn wal_update_bytes(rows: u64) -> u64 {
+    rows * (std.mem.size_of<WalUpdate>() + std.mem.size_of<Value>())
+}
+
 priv fn wal_insert(mut r: Metadata, table: StoredTable, mut batch: Batch, mut remaining: u64) fails { Error } {
     let count = table.columns.len()
     let rows = wal_rows(mut r, 101, count)?
@@ -164,7 +168,7 @@ priv fn wal_change(
     if Metadata.property(mut r, 102)? != count { fail .Invalid("WAL column count mismatch") }
     let values: Vec<Value> = []
     if update {
-        charge_wal(mut remaining, rows * (std.mem.size_of<WalUpdate>() + std.mem.size_of<Value>()))?
+        charge_wal(mut remaining, wal_update_bytes(rows))?
         let kind: u64 = if validity { 10 } else { physical_kind(table.columns[column].kind) }
         read_wal_vector(mut r, kind, rows, mut values, mut remaining)?
         if !validity { finish_duckdb_values(table.columns[column], target.batch.columns[column].ty, mut values, 0)? }
@@ -183,7 +187,7 @@ priv fn wal_change(
     for i in 0..rows {
         let row = Metadata.fixed(mut r, 8)?
         if i == 0 { first = row }
-        if row >= target.changes.committed || (i > 0 && row <= previous) || row - first >= 2048 ||
+        if row >= target.changes.committed || (i > 0 && row <= previous) || row - first >= MAX_WAL_ROWS ||
             (row < target.changes.removed.len() && target.changes.removed[row]) {
             fail .Invalid("Invalid WAL row ID")
         }
@@ -300,7 +304,8 @@ priv fn load_wal_table(
 ) fails { Error } {
     // Every ordinary table has at least one column, including empty tables.
     if !table.batch.columns.is_empty() { return }
-    table.batch = scan_checkpoint_with_limit(mut file, bytes, relation, Scan { all: true }, mut remaining)?
+    let (batch, _) = scan_checkpoint_with_limit(mut file, bytes, relation, Scan { all: true }, mut remaining)?
+    table.batch = move batch
     table.changes.committed = table.batch.rows
 }
 

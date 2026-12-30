@@ -15,7 +15,7 @@ test "the DuckDB WAL encoder reproduces an upstream transaction byte for byte" {
         Column { name: "I", ty: .Int, values: [.Int(42), .Int(-1), .Int(0)] },
         Column { name: "s", ty: .Text, values: [.Text("🩸"), .Null, .Text("")] },
     ] }
-    let wal = encode_duckdb_wal(database, [("T", move batch)])?
+    let wal = encode_duckdb_wal(database, [.Insert { table: "T", values: move batch }])?
     assert std.bytes.eq(wal, expected)
     assert read_duckdb_snapshot(database, wal, "t")?.rows == 4
 }
@@ -35,7 +35,10 @@ test "a WAL spans tables and chunk boundaries with just one commit" {
         Column { name: "k", ty: .Integer, values: [.Int(2048)] },
         Column { name: "n", ty: .Int, values: [.Int(123)] },
     ] }
-    let wal = encode_duckdb_wal(database, [("p", move parent), ("C", move child)])?
+    let wal = encode_duckdb_wal(database, [
+        .Insert { table: "p", values: move parent },
+        .Insert { table: "C", values: move child },
+    ])?
     let r = Metadata { data: wal }
     read_wal_header(mut r, database, checkpoint(database)?)?
     for op in [25u64, 26u64, 26u64, 25u64, 26u64, 100u64] {
@@ -84,53 +87,61 @@ test "exported WAL vectors retain integer widths, decimal coefficients and typed
         })
     }
     let database = encode_duckdb(empty_like(batch), "Facts")?
-    let inserts: Vec<(str, Batch)> = [("facts", move batch)]
+    let inserts: Vec<DuckdbEdit> = [.Insert { table: "facts", values: batch.clone() }]
     let wal = encode_duckdb_wal(database, inserts)?
     let result = read_duckdb_snapshot(database, wal, "FACTS")?
     assert result.rows == 2
     for i in 0..result.columns.len() {
-        let expected: view Column = inserts[0].1.columns[i]
+        let expected: view Column = batch.columns[i]
         let actual: view Column = result.columns[i]
         assert actual.ty == expected.ty && actual.precision == expected.precision
         assert actual.values[0].format() == expected.values[0].format()
         assert actual.values[1] is .Null
     }
+    let checkpoint = encode_duckdb(result, "facts")?
+    for col in mut batch.columns { col.values.swap(0, 1) }
+    let changes = encode_duckdb_wal(checkpoint, [
+        .Update { table: "Facts", row_ids: [0, 1], values: move batch },
+    ])?
+    let updated = read_duckdb_snapshot(checkpoint, changes, "facts")?
+    for i in 0..updated.columns.len() {
+        assert updated.columns[i].values[0] is .Null
+        assert updated.columns[i].values[1].format() == result.columns[i].values[0].format()
+    }
 }
 
-test "WAL encoding rejects unsupported, ambiguous and malformed insert sets" {
+test "WAL encoding rejects unsupported and malformed insert sets" {
     let batch = Batch { rows: 1, columns: [
         Column { name: "i", ty: .TinyInt, values: [.Int(1)] },
         Column { name: "d", ty: .Decimal(2), precision: .Some(9), values: [.Null] },
     ] }
     let database = encode_duckdb(batch, "t")?
     assert (try encode_duckdb_wal(database, [])) is .Err(.Invalid)
-    assert (try encode_duckdb_wal(database, [("t", empty_like(batch))])) is .Err(.Invalid)
-    assert (try encode_duckdb_wal(database, [("other", batch.clone())])) is .Err(.Bind)
-    assert (try encode_duckdb_wal(database, [("t", batch.clone()), ("T", batch.clone())])) is .Err(.Bind)
-    assert (try encode_duckdb_wal(native_checkpoint()?, [("readings", batch.clone())])) is .Err(.Unsupported)
+    assert (try encode_duckdb_wal(database, [.Insert { table: "t", values: empty_like(batch) }])) is .Err(.Invalid)
+    assert (try encode_duckdb_wal(database, [.Insert { table: "other", values: batch.clone() }])) is .Err(.Bind)
+    assert (try encode_duckdb_wal(native_checkpoint()?, [.Insert { table: "readings", values: batch.clone() }])) is .Err(.Unsupported)
     let old = older_checkpoints()?
-    assert (try encode_duckdb_wal(old[0..208896], [("visits", batch.clone())])) is .Err(.Unsupported)
-    let inserts: Vec<(str, Batch)> = [("t", move batch)]
-    inserts[0].1.columns.swap(0, 1)
-    assert (try encode_duckdb_wal(database, inserts)) is .Err(.Bind)
-    inserts[0].1.columns.swap(0, 1)
-    inserts[0].1.columns[1].precision = .Some(10)
-    assert (try encode_duckdb_wal(database, inserts)) is .Err(.Bind)
-    inserts[0].1.columns[1].precision = .Some(9)
-    inserts[0].1.columns[0].ty = .SmallInt
-    assert (try encode_duckdb_wal(database, inserts)) is .Err(.Bind)
-    inserts[0].1.columns[0].ty = .TinyInt
-    inserts[0].1.columns[0].values[0] = .Int(128)
-    assert (try encode_duckdb_wal(database, inserts)) is .Err(.Invalid)
-    inserts[0].1.columns[0].values.clear()
-    assert (try encode_duckdb_wal(database, inserts)) is .Err(.Invalid)
+    assert (try encode_duckdb_wal(old[0..208896], [.Insert { table: "visits", values: batch.clone() }])) is .Err(.Unsupported)
+    batch.columns.swap(0, 1)
+    assert (try encode_duckdb_wal(database, [.Insert { table: "t", values: batch.clone() }])) is .Err(.Bind)
+    batch.columns.swap(0, 1)
+    batch.columns[1].precision = .Some(10)
+    assert (try encode_duckdb_wal(database, [.Insert { table: "t", values: batch.clone() }])) is .Err(.Bind)
+    batch.columns[1].precision = .Some(9)
+    batch.columns[0].ty = .SmallInt
+    assert (try encode_duckdb_wal(database, [.Insert { table: "t", values: batch.clone() }])) is .Err(.Bind)
+    batch.columns[0].ty = .TinyInt
+    batch.columns[0].values[0] = .Int(128)
+    assert (try encode_duckdb_wal(database, [.Insert { table: "t", values: batch.clone() }])) is .Err(.Invalid)
+    batch.columns[0].values.clear()
+    assert (try encode_duckdb_wal(database, [.Insert { table: "t", values: batch.clone() }])) is .Err(.Invalid)
 }
 
 test "a new WAL is bound to its checkpoint identity and iteration" {
     let sample = wal_samples()?
     let database = sample[0..536576].to_vec()
     let batch = read_duckdb(database, "t")?
-    let wal = encode_duckdb_wal(database, [("t", move batch)])?
+    let wal = encode_duckdb_wal(database, [.Insert { table: "t", values: move batch }])?
     database[124] ^= 1
     seal_duckdb_block(mut database, 0, 4096)
     assert (try read_duckdb_snapshot(database, wal, "t")) is .Err(.Invalid("WAL database ID mismatch"))
@@ -147,4 +158,115 @@ test "WAL size and record limits include the final commit frame" {
     check_wal_size(67108864 - 21, 21)?
     assert (try check_wal_size(67108864 - 20, 21)) is .Err(.Limit)
     assert (try check_wal_size(1, std.u64.MAX)) is .Err(.Limit)
+}
+
+test "one WAL transaction preserves input order, row gaps and partial updates across tables" {
+    let sample = multi_wal_sample()?
+    let database = sample[0..208896]
+    let first = Batch { rows: 1, columns: [
+        Column { name: "k", ty: .Integer, values: [.Int(51)] },
+        Column { name: "s", ty: .Text, values: [.Text("first insert")] },
+    ] }
+    let second = first.clone()
+    second.columns[0].values[0] = .Int(52)
+    let labels = Batch { rows: 2, columns: [
+        Column { name: "S", ty: .Text, values: [.Null, .Text("restored")] },
+    ] }
+    let key = Batch { rows: 1, columns: [Column { name: "k", ty: .Integer, values: [.Int(49)] }] }
+    let wal = encode_duckdb_wal(database, [
+        .Insert { table: "P", values: move first },
+        .Update { table: "p", row_ids: [0, 2], values: move labels },
+        .Delete { table: "c", row_ids: [0, 3] },
+        .Update { table: "P", row_ids: [2], values: move key },
+        .Delete { table: "p", row_ids: [1] },
+        .Insert { table: "p", values: move second },
+    ])?
+    assert (try Database.from_duckdb_snapshot(database, wal[0..wal.len() - 21])) is .Err(.Invalid)
+    let snapshot = Database.from_duckdb_snapshot(database, wal)?
+    provide { std.sys.MemFs } {
+        let rows = snapshot.query("SELECT rowid,k,s FROM p ORDER BY rowid")?
+        assert rows.rows == 4
+        let ids: Vec<i64> = [0, 2, 3, 4]
+        let keys: Vec<i64> = [10, 49, 51, 52]
+        for i in 0..rows.rows {
+            assert rows.columns[0].values[i] is .Int(id) && id == ids[i]
+            assert rows.columns[1].values[i] is .Int(k) && k == keys[i]
+        }
+        assert rows.columns[2].values[0] is .Null
+        assert rows.columns[2].values[1] is .Text(s) && s == "restored"
+        let child = snapshot.query("SELECT rowid FROM c ORDER BY rowid")?
+        assert child.rows == 2
+        assert child.columns[0].values[0] is .Int(1)
+        assert child.columns[0].values[1] is .Int(2)
+    }
+    assert read_duckdb(database, "p")?.rows == 3
+}
+
+test "sparse WAL edits split at vector boundaries and update columns by name" {
+    let original = Batch { rows: 4101, columns: [
+        Column { name: "id", ty: .Int }, Column { name: "flag", ty: .Bool },
+    ] }
+    for i in 0..original.rows {
+        original.columns[0].values.push(.Int(i.to_i64()))
+        original.columns[1].values.push(.Null)
+    }
+    let bytes = encode_duckdb(original, "t")?
+    let change = Batch { rows: 4, columns: [
+        Column { name: "flag", ty: .Bool, values: [.Bool(true), .Null, .Bool(false), .Bool(true)] },
+        Column { name: "id", ty: .Int, values: [.Int(11), .Int(12), .Null, .Null] },
+    ] }
+    let wal = encode_duckdb_wal(bytes, [
+        .Update { table: "t", row_ids: [2047, 2048, 4095, 4096], values: move change },
+        .Delete { table: "t", row_ids: [0, 2046, 2049, 4100] },
+    ])?
+    let snapshot = Database.from_duckdb_snapshot(bytes, wal)?
+    provide { std.sys.MemFs } {
+        let b = snapshot.query("SELECT rowid,id,flag FROM t WHERE rowid IN (2047,2048,4095,4096) ORDER BY rowid")?
+        assert b.rows == 4
+        assert b.columns[1].values[0] is .Int(11)
+        assert b.columns[1].values[1] is .Int(12)
+        assert b.columns[1].values[2] is .Null
+        assert b.columns[1].values[3] is .Null
+        assert b.columns[2].values[0] is .Bool(true)
+        assert b.columns[2].values[1] is .Null
+        assert b.columns[2].values[2] is .Bool(false)
+        assert b.columns[2].values[3] is .Bool(true)
+        assert snapshot.query("SELECT count(*) FROM t")?.columns[0].values[0] is .Int(4097)
+    }
+}
+
+test "WAL edits reject conflicting writes, invalid checkpoint IDs and invalid column data" {
+    let original = Batch { rows: 2, columns: [
+        Column { name: "a", ty: .TinyInt, values: [.Int(0), .Int(1)] },
+    ] }
+    let bytes = encode_duckdb(original, "t")?
+    let change = Batch { rows: 1, columns: [
+        Column { name: "a", ty: .TinyInt, values: [.Int(2)] },
+    ] }
+    let update = DuckdbEdit.Update { table: "T", row_ids: [1], values: change.clone() }
+    let delete = DuckdbEdit.Delete { table: "t", row_ids: [1] }
+    assert (try encode_duckdb_wal(bytes, [update.clone(), update.clone()])) is .Err(.Invalid)
+    assert (try encode_duckdb_wal(bytes, [delete.clone(), delete.clone()])) is .Err(.Invalid)
+    assert (try encode_duckdb_wal(bytes, [update.clone(), delete.clone()])) is .Err(.Invalid)
+    assert (try encode_duckdb_wal(bytes, [move delete, move update])) is .Err(.Invalid)
+    let invalid: Vec<Vec<u64>> = [[], [0,0], [1,0], [2], [std.u64.MAX]]
+    for ids in invalid {
+        assert (try encode_duckdb_wal(bytes, [.Delete { table: "t", row_ids: ids.clone() }])) is .Err(.Invalid)
+    }
+    assert (try encode_duckdb_wal(bytes, [
+        .Insert { table: "t", values: original.clone() },
+        .Update { table: "t", row_ids: [2], values: change.clone() },
+    ])) is .Err(.Invalid)
+    assert (try encode_duckdb_wal(bytes, [
+        .Update { table: "t", row_ids: [0,1], values: change.clone() },
+    ])) is .Err(.Invalid)
+    change.columns[0].name = "missing"
+    assert (try encode_duckdb_wal(bytes, [
+        .Update { table: "t", row_ids: [0], values: change.clone() },
+    ])) is .Err(.Bind)
+    change.columns[0].name = "a"
+    change.columns[0].values[0] = .Int(128)
+    assert (try encode_duckdb_wal(bytes, [
+        .Update { table: "t", row_ids: [0], values: move change },
+    ])) is .Err(.Invalid)
 }

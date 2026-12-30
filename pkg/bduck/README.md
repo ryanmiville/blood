@@ -103,14 +103,22 @@ Given an immutable copy of a closed storage 69 checkpoint and its matching versi
 
 Replay accepts complete transactions with inserts, deletes and scalar updates across tables. Each chunk holds up to 2,048 rows. Update and delete IDs must increase within a chunk and span at most 2,048 positions. Bulk row groups, schema changes and incomplete tails are rejected. The WAL limit is 64 MiB and 65,536 records. Loaded tables and staged edits share a 512 MiB expansion budget.
 
-Blood applications can generate a complete version 2 WAL for a closed, fully checkpointed storage 69 database. Start from immutable checkpoint bytes with no outstanding sidecars. Each call creates one transaction for all supplied tables in `main`. The encoder validates every main table against the replay limits and never writes to disk.
+Blood applications can generate a complete version 2 WAL for a closed, fully checkpointed storage 69 database. Start from immutable checkpoint bytes with no outstanding sidecars. Each call creates one transaction for all supplied edits in `main`. The encoder validates every main table against the replay limits and never writes to disk.
 
 ```blood
-let wal = bduck.encode_duckdb_wal(database_bytes, [("orders", move orders), ("items", move items)])?
+let wal = bduck.encode_duckdb_wal(database_bytes, [
+    .Update { table: "orders", row_ids: [3, 9], values: move revised_prices },
+    .Delete { table: "items", row_ids: [15] },
+    .Insert { table: "orders", values: move new_orders },
+])?
 let recovered = bduck.Database.from_duckdb_snapshot(database_bytes, wal)?
 ```
 
-Supply one nonempty batch per target. Columns must match the checkpoint in order, name, type and decimal precision. Names ignore ASCII case. Use typed columns even when every cell is NULL. Targets with constraints or indexes are unsupported. Keep the WAL and its exact checkpoint together. For DuckDB recovery, stage a new private copy of the checkpoint and its matching `.wal` file before opening either. Never append to a log, overwrite an existing pair or add a WAL to an open database.
+Supply nonempty `DuckdbEdit` operations in the order to write them. Inserts append all columns in checkpoint order. Updates name a subset of columns in any order and supply one row per ID. In this example, the two rows of `revised_prices` correspond to physical row IDs 3 and 9. Names ignore ASCII case. Types and decimal precision must match exactly, even when every cell is NULL. Targets with constraints or indexes are unsupported.
+
+Use physical `rowid` values from the original checkpoint, in strictly increasing order within each update or delete. Inserts in this transaction cannot be targeted. Different edits may change separate columns of one row. The encoder rejects repeated assignments to a cell, repeated deletes and any row targeted by both an update and a delete. The recovered database preserves gaps left by deletes. Checkpoints with pre-existing row deletions are unsupported.
+
+Keep the WAL and its exact checkpoint together. For DuckDB recovery, stage a new private copy of the checkpoint and its matching `.wal` file before opening either. Never append to a log, overwrite an existing pair or add a WAL to an open database.
 
 To exchange data in the other direction, use the bduck export syntax below. The output is a new DuckDB checkpoint containing uncompressed tables in the `main` schema. `COPY orders` preserves the source name. Query exports use `data` by default. `EXPORT DATABASE` includes all tables visible to the session, including uncommitted edits. A rollback leaves the exported file in place. The DuckDB writer omits indexes and rejects named tables with constraints, including tables in a read-only upstream checkpoint. Use `COPY (SELECT …)` for a data-only export. CSV, Parquet and Arrow outputs also carry data only.
 

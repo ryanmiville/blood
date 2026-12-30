@@ -907,12 +907,13 @@ priv fn physical_kind(kind: u64) -> u64 {
 
 priv fn scan_checkpoint(mut db: Checkpoint, bytes: [u8], table: StoredTable, scan: Scan) -> Batch fails { Error } {
     let remaining = MAX_MATERIALIZED_BYTES
-    scan_checkpoint_with_limit(mut db, bytes, table, scan, mut remaining)?
+    let (batch, _) = scan_checkpoint_with_limit(mut db, bytes, table, scan, mut remaining)?
+    move batch
 }
 
 priv fn scan_checkpoint_with_limit(
-    mut db: Checkpoint, bytes: [u8], table: StoredTable, scan: Scan, mut remaining: u64,
-) -> Batch fails { Error } {
+    mut db: Checkpoint, bytes: [u8], table: StoredTable, scan: Scan, mut remaining: u64, retain_groups: bool = false,
+) -> (Batch, Vec<u64>) fails { Error } {
     let selected = projected_names(scan.names)
     let indices: Vec<u64> = []
     let batch = Batch {}
@@ -953,8 +954,10 @@ priv fn scan_checkpoint_with_limit(
     let r = Metadata { data, version: db.version }
     r.table_stats(table.columns)?
     let groups = r.fixed(8)?
+    let starts: Vec<u64> = []
     for _ in 0..groups {
         let (rows, pointers) = r.group(batch.rows, table.rows - batch.rows, table.columns.len())?
+        if retain_groups { starts.push(batch.rows) }
         for i in 0..indices.len() {
             let slot = indices[i]
             db.column(bytes, pointers[slot], physical_kind(table.columns[slot].kind), rows, mut remaining, mut batch.columns[i].values)?
@@ -966,7 +969,7 @@ priv fn scan_checkpoint_with_limit(
         let ty = batch.columns[i].ty
         finish_duckdb_values(table.columns[indices[i]], ty, mut batch.columns[i].values, 0)?
     }
-    batch
+    (move batch, move starts)
 }
 
 // A NULL slot may hold arbitrary bits. Validate logical types immediately
