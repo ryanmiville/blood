@@ -63,7 +63,7 @@ priv fn relation(mut rng: std.rand.Rng, index: u64) -> Sample {
         rows.push("($id, $key, $value)")
     }
     let threshold = rng.range_i64(-4, 5)
-    let body = match index % 12 {
+    let body = match index % 20 {
         0 => "SELECT k, count(*), count(v), sum(v), min(v), max(v) FROM t GROUP BY k ORDER BY k NULLS FIRST",
         1 => "SELECT id, k, v FROM t WHERE v >= $threshold OR k IS NULL ORDER BY v DESC NULLS LAST, id LIMIT 4",
         2 => "SELECT a.id, b.id, a.v + b.v FROM t a LEFT JOIN t b ON a.k = b.k AND b.v > $threshold ORDER BY 1, 2",
@@ -75,7 +75,15 @@ priv fn relation(mut rng: std.rand.Rng, index: u64) -> Sample {
         8 => "SELECT k FROM t INTERSECT SELECT k FROM t WHERE v > $threshold ORDER BY 1",
         9 => "SELECT k FROM t INTERSECT ALL SELECT k FROM t WHERE v > $threshold ORDER BY 1",
         10 => "SELECT k FROM t EXCEPT SELECT k FROM t WHERE v > $threshold ORDER BY 1",
-        _ => "SELECT k FROM t EXCEPT ALL SELECT k FROM t WHERE v > $threshold ORDER BY 1",
+        11 => "SELECT k FROM t EXCEPT ALL SELECT k FROM t WHERE v > $threshold ORDER BY 1",
+        12 => "SELECT a.id, b.id, b.v FROM t a ASOF LEFT JOIN (SELECT * FROM t WHERE id < 3) b ON a.k = b.k AND a.id >= b.id ORDER BY a.id",
+        13 => "SELECT id,z,pos FROM t CROSS JOIN LATERAL unnest([k,v]) WITH ORDINALITY u(z,pos) ORDER BY id,pos",
+        14 => "SELECT id, m['key'], map_contains(m,'value') FROM (SELECT id, map(['key','value'],[k,v]) m FROM t) s ORDER BY id",
+        15 => "SELECT id, json_extract(json_object('k', k, 'v', v),'v'), json_type(json_object('k',k),'k') FROM t ORDER BY id",
+        16 => "SELECT id, s.x, s.y[1] FROM (SELECT id, struct_pack(x:=v, y:=[k,v]) s FROM t) p ORDER BY id",
+        17 => "SELECT id, array_inner_product(array_value(coalesce(k,0),coalesce(v,0))::DOUBLE[2],array_value(2,3)::DOUBLE[2])::INTEGER FROM t ORDER BY id",
+        18 => "SELECT id, list_sum([k,v]), list_count(list_distinct([k,v])), list_count([k,v]) FROM t ORDER BY id",
+        _ => "SELECT k, sum(v::DECIMAL(9,2) * 1.25), sum(v::DECIMAL(9,2) + 0.25) FROM t GROUP BY k ORDER BY k NULLS LAST",
     }
     Sample { shape: .Relation(move body), parts: move rows }
 }
@@ -144,7 +152,7 @@ priv fn reduce(engines: Engines, mut sample: Sample, mut diff: Difference)
 priv fn differential(engines: Engines, options: Options) -> u8
     needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Error } {
     let seed = options.seed ?? 1
-    let count = if options.replay.is_some() { 1 } else { options.cases ?? 48 }
+    let count = if options.replay.is_some() { 1 } else { options.cases ?? 60 }
     let failures: u64 = 0
     for i in 0..count {
         let index = options.replay ?? i

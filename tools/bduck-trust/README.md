@@ -95,9 +95,9 @@ Each result identifies the header's one-based line number. `PASS` means the norm
 ./bduck-trust --bduck /tmp/bduck --group differential --seed 20261229 --case 17
 ```
 
-This group checks correctness once per query. It cycles through scalar expressions, three-valued logic with NULLs, and small relational queries over generated `VALUES` rows. Relational cases cover grouping, joins, sorting, limits, window functions, distinct values, subqueries, unions, intersections and differences. Every query that returns multiple rows has an explicit order.
+This group checks correctness once per query. It cycles through scalar expressions, three-valued logic with NULLs, and small relational queries over generated `VALUES` rows. Relational cases cover grouping, joins, sorting, limits, window functions, distinct values, subqueries, unions, intersections and differences. They also cover ASOF joins, lateral unnest with ordinality, maps, JSON, structs, array products, list aggregates and decimal reductions. Every query that returns multiple rows has an explicit order.
 
-The default seed is 1 and the default count is 48. Set `--cases` from 1 to 1000, or use `--case` to replay one zero-based index. A case depends only on its seed and index. On failure the harness prints both, then tries removing individual SELECT expressions or VALUES rows. It retains a deletion only after both CLIs reproduce a row mismatch or the same bduck rejection. The report shows the reduced SQL and the first differing line, or the rejection.
+The default seed is 1 and the default count is 60. Set `--cases` from 1 to 1000, or use `--case` to replay one zero-based index. A case depends only on its seed and index. On failure the harness prints both, then tries removing individual SELECT expressions or VALUES rows. It retains a deletion only after both CLIs reproduce a row mismatch or the same bduck rejection. The report shows the reduced SQL and the first differing line, or the rejection.
 
 ## TPC-H
 
