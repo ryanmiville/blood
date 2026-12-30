@@ -9,6 +9,10 @@ priv struct Checkpoint {
     priv size: u64,
     priv root: u64,
     priv verified: Vec<bool>,
+    // Only the separate WAL row-group view can address uncheckpointed
+    // blocks. It tracks every claimed eight-byte slot across commits.
+    priv wal_start: Option<u64> = .None,
+    priv claimed: std.BitSet = std.BitSet.new(),
     priv budget: u64 = MAX_CATALOG_BYTES,
     priv compressed_remaining: u64 = MAX_CATALOG_BYTES,
 }
@@ -108,6 +112,7 @@ priv fn checkpoint(bytes: [u8]) -> Checkpoint fails { Error } {
 
 priv fn Checkpoint.block(mut db: Checkpoint, bytes: [u8], id: u64) -> u64 fails { Error } {
     if id >= db.verified.len() { fail .Invalid("Invalid DuckDB block number") }
+    if db.wal_start is .Some(first) && id < first { fail .Unsupported("DuckDB WAL reuses a checkpoint block") }
     let at = 12288 + id * db.size
     if !db.verified[id] {
         verify_duckdb_block(bytes[at..at + db.size])?
@@ -731,7 +736,20 @@ priv struct Segment {
     priv overflow: Set<u64> = Set.new(),
 }
 
-priv fn Metadata.segment(mut r: Metadata, kind: u64, remaining: u64, blocks: u64) -> Segment fails { Error } {
+// A partial WAL block can hold several disjoint, eight-byte aligned segments.
+// With at most 256 MiB of input, a bit per slot uses at most 4 MiB.
+priv fn Checkpoint.claim_wal_range(mut db: Checkpoint, bytes: [u8], id: u64, offset: u64, size: u64) fails { Error } {
+    let room = db.size - 8
+    if offset % 8 != 0 || offset > room || size == 0 || size > room - offset {
+        fail .Invalid("Invalid DuckDB WAL segment extent")
+    }
+    let start = (db.block(bytes, id)? + offset) / 8
+    for slot in start..start + (size + 7) / 8 {
+        if db.claimed.get(slot) || !db.claimed.set(slot) { fail .Invalid("Overlapping DuckDB WAL segments") }
+    }
+}
+
+priv fn Checkpoint.segment(mut db: Checkpoint, bytes: [u8], mut r: Metadata, kind: u64, remaining: u64) -> Segment fails { Error } {
     if r.version < 68 && r.optional(100)? { let _ = r.number()? }
     let count = r.property(101)?
     if count == 0 || count > remaining { fail .Invalid("Invalid DuckDB segment row count") }
@@ -742,6 +760,7 @@ priv fn Metadata.segment(mut r: Metadata, kind: u64, remaining: u64, blocks: u64
     let stats = r.statistics(kind)?
     let overflow: Set<u64> = Set.new()
     if r.optional(105)? {
+        let blocks = db.verified.len()
         if !duckdb_string(kind) || (encoding != 1 && encoding != 12) { fail .Unsupported("DuckDB segment state for compression $encoding") }
         r.present()?
         let n = r.property(1)?
@@ -761,6 +780,16 @@ priv fn Metadata.segment(mut r: Metadata, kind: u64, remaining: u64, blocks: u64
         size = r.number()?
     }
     r.end()?
+    if db.wal_start.is_some() {
+        if encoding == 2 || encoding == 14 {
+            if block != -1 || offset != 0 { fail .Invalid("Unexpected DuckDB WAL constant block") }
+        } else {
+            if block < 0 { fail .Invalid("Missing DuckDB WAL data block") }
+            db.claim_wal_range(bytes, block.to_u64(), offset, size)?
+        }
+        let room = db.size - 8
+        for id in overflow.items_view() { db.claim_wal_range(bytes, id, 0, room)? }
+    }
     Segment { kind, count, block, offset, encoding, size, stats: move stats, overflow: move overflow }
 }
 
@@ -1038,7 +1067,7 @@ priv fn Checkpoint.validity(mut db: Checkpoint, bytes: [u8], mut r: Metadata, st
     r.field(101)?
     let at = start
     for _ in 0..r.property(100)? {
-        let segment = r.segment(53, out.len() - at, db.verified.len())?
+        let segment = db.segment(bytes, mut r, 53, out.len() - at)?
         match segment.encoding {
             1 => {
                 let bits = db.payload(bytes, segment)?
@@ -1065,10 +1094,19 @@ priv fn Checkpoint.validity(mut db: Checkpoint, bytes: [u8], mut r: Metadata, st
 priv fn Checkpoint.column(mut db: Checkpoint, bytes: [u8], pointer: MetadataPointer, kind: u64, count: u64, mut remaining: u64, mut out: Vec<Value>) fails { Error } {
     let data = db.metadata(bytes, pointer)?
     let r = Metadata { data, version: db.version }
+    db.column_data(bytes, mut r, kind, .Some(count), mut remaining, mut out)?
+}
+
+// PersistentColumnData is shared by checkpoint pages and inline WAL
+// groups. A WAL group stores its count after the last column, so charge
+// each segment before decoding it and check the trailing count separately.
+pub fn Checkpoint.column_data(mut db: Checkpoint, bytes: [u8], mut r: Metadata, kind: u64,
+    count: Option<u64>, mut remaining: u64, mut out: Vec<Value>) fails { Error } {
     let start = out.len()
-    let end = start + count
+    let limit = count ?? MAX_MATERIALIZED_BYTES / std.mem.size_of<Value>()
     for _ in 0..r.property(100)? {
-        let segment = r.segment(kind, end - out.len(), db.verified.len())?
+        let segment = db.segment(bytes, mut r, kind, limit - (out.len() - start))?
+        if db.wal_start.is_some() { charge_wal(mut remaining, segment.count * std.mem.size_of<Value>())? }
         if kind == 27 && segment.encoding != 1 {
             fail .Unsupported("DuckDB INTERVAL compression ${segment.encoding}")
         }
@@ -1085,7 +1123,9 @@ priv fn Checkpoint.column(mut db: Checkpoint, bytes: [u8], pointer: MetadataPoin
             } else { numeric_values(payload, kind, segment, mut out)? }
         }
     }
-    if out.len() != end { fail .Invalid("DuckDB segment row count mismatch") }
+    if out.len() == start || (count is .Some(rows) && out.len() - start != rows) {
+        fail .Invalid("DuckDB segment row count mismatch")
+    }
     db.validity(bytes, mut r, start, kind, mut out)?
     r.end()?
 }

@@ -1,0 +1,40 @@
+namespace bduck
+
+// DuckDB v2.0.1 writes segments optimistically into the database file,
+// then logs their PersistentCollectionData (storage/table/column_data.cpp).
+// This view has no metadata budget and can only claim appended blocks.
+//
+// ReplayRowGroupData appends at the next physical slot. A later flat
+// INSERT in this transaction can supply the unflushed tail. No rows of
+// either kind may be updated or deleted until the commit record.
+priv fn wal_groups(mut db: Checkpoint, bytes: [u8], mut r: Metadata, table: StoredTable,
+    mut batch: Batch, mut remaining: u64) fails { Error } {
+    if db.verified.is_empty() {
+        let size = bytes.len() - 12288
+        if size % db.size != 0 { fail .Invalid("Partial DuckDB WAL data block") }
+        db.verified = Vec.filled(size / db.size, false)
+    }
+    Metadata.field(mut r, 101)?
+    let groups = Metadata.property(mut r, 100)?
+    if groups == 0 { fail .Invalid("Empty DuckDB WAL row group collection") }
+    if groups > MAX_WAL_RECORDS { fail .Limit("DuckDB WAL frame exceeds 65536 row groups") }
+    for _ in 0..groups {
+        if Metadata.property(mut r, 100)? != table.columns.len() { fail .Invalid("WAL row group type count mismatch") }
+        wal_columns(mut r, table, 101)?
+        let rows: Option<u64> = .None
+        for i in 0..table.columns.len() {
+            let kind = physical_kind(table.columns[i].kind)
+            let ty = batch.columns[i].ty
+            Checkpoint.column_data(mut db, bytes, mut r, kind, rows, mut remaining, mut batch.columns[i].values)?
+            finish_duckdb_values(table.columns[i], ty, mut batch.columns[i].values, batch.rows)?
+            rows = .Some(batch.columns[i].values.len() - batch.rows)
+        }
+        let count = rows ?? fail .Invalid("Empty DuckDB WAL row group")
+        if Metadata.property(mut r, 102)? != batch.rows || Metadata.property(mut r, 103)? != count {
+            fail .Invalid("Non-contiguous DuckDB WAL row group or wrong row count")
+        }
+        Metadata.end(mut r)?
+        batch.rows += count
+    }
+    Metadata.end(mut r)?
+}

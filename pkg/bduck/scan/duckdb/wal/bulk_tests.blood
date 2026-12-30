@@ -1,0 +1,139 @@
+namespace bduck
+
+// DuckDB v2.0.1 (8d78114e90) CLI. The checkpoint header counts one block.
+// Two more blocks belong to three row groups of 2048, 2048 and 905 rows.
+// SET threads=1;
+// ATTACH 'rows.duckdb' AS sample (BLOCK_SIZE 16384, ROW_GROUP_SIZE 2048);
+// USE sample;
+// CREATE TABLE b(id INTEGER, d DECIMAL(9,2));
+// INSERT INTO b VALUES (-1,1.23);
+// CHECKPOINT;
+// PRAGMA disable_checkpoint_on_shutdown;
+// INSERT INTO b SELECT i%7, CASE WHEN i%3=0 THEN NULL ELSE 3.45 END FROM range(5001) tbl(i);
+// UPDATE b SET d=7.35 WHERE rowid=2049;
+// DELETE FROM b WHERE rowid=4100;
+// INSERT INTO b VALUES (99,9.99);
+priv fn bulk_snapshot() -> Vec<u8> fails { std.Malformed, std.compress.gzip.Error } {
+    let data = ""
+    data.push("H4sIAAAAAAACA+3dT2gUVxzA8d9vdowrVFlbcrBaEA/2IGhSSqtYQau9VBAEPVTUbjYzu0noaq2gFltc8VIvOUgPBQu9KCh41Rws")
+    data.push("FP8cdhEET01U1EJLtLSHthQKFqfvzbwd3XUTJ6glC98PK5nN9715My+bQxYS7/T9Vfrnq4+Km7Zv3DyZk0wOvLWyb2X/1H118O7q")
+    data.push("/v63wzV905/n2Lmxm8XRHVfuX+q9nB/f+kAAAAAAAMBLMX7wzx8v7F1xWjtnP/38evcxn3z4gK0DAAAAAKDbfv7f0HwetRF+/gcA")
+    data.push("AAAAoOt9c+K3fOHv94rNn/cD8QbFC0TNwbDIXjEf/erA8B73zsCgLfZhYlXiQzOiLPGYKAqlZ/9A9dNPQjvWTs6553HXUhTVRUsN")
+    data.push("O8cuEITmaH4UVUSG7HsP9nz2U71hfAF1mdcQz56qOcCyA2qOhnJbo6gsmowYFm151yIre8dmzbI59RG7mjdkjiT+jFSkLnE2pZEe")
+    data.push("WSOifnI900x2A2tec4OfvdBDSVd6KM+zlBd/eZKurfeRyLXcT7zryfnt9ofpmz6P6cz2NTlvx6vocJMZ1ndfrpmt3zyvPH5/y1VT")
+    data.push("6lIrxBfppjSv1Gt5leXtdj7xfJ97TeqIfcXN/u/zp97Pm+LreW+KcQAAAAAAAAAAAAAAAAAAAAAAAAAAAABevms//Pvtxa9Pfm6P")
+    data.push("7e8C29+stv8NoG/+zTH/etw4Go1Go9FoNBqNRqPRaDQajUaj0Wg0Go1Go9Fos7+xDzQajUaj0Wg0Go1GazbrQvUWDx7/3yOaXQQA")
+    data.push("AAAAgC409tP1O3ffqf/B+100Go1Go9FoNBqNRqPRaDQajUaj0Wg0Go1Go3V/AwAAAAAAAAAAAAAA3SuQUiheWQrH9JyO6U0tjuqO")
+    data.push("K3pfL2nvZc2P69YHWhGNotfchMFf9o3eOLt8IpBFFTPb86sDw3u0ZP823uJcMsRftm3z+S3fHw7kjdAMyZlRgcyPokB6Q1HzrC7z")
+    data.push("GuLZKaFNGkqtUDYjzTJmrSFzJGZgWaQidYm7RFEjOepJ/g7fiGhtvZ3/xPQjdrrXMt0NXZhM6jhW25aa8NK1Jrx0sVfb1jIHZ3am")
+    data.push("l6tt69XcxLKYzasV7MoZt8Drri3YnWELjhYy78Hxue7E9sZmsA+nlqTXlpwi2z60j53pPqSXe6aYZR+WVsyM5Nkc9900+ejLz1b9")
+    data.push("vm53IEGmb7EP3ZBrJ774edOhngWBLDHrqbsMr8PWBrLALm6SlMW/69n9i4/zmk/O9XxX9KYbcvKVDY92HTq6PZDFbnfULa3Jcn7h")
+    data.push("RSz3vhsy9+Oru767t/bXQF4P05vv/OJKb35Q0pv3J3PTXsl/4xqM/Rf1AAA=")
+    std.compress.gzip.decompress(std.enc.base64_decode_vec(data, .Standard)?, 62743)?
+}
+
+test "DuckDB native WAL row groups preserve physical IDs and later committed changes" {
+    let pair = bulk_snapshot()?
+    let db = pair[0..61440]
+    let wal = pair[61440..62743]
+    assert read_duckdb(db, "b")?.rows == 1
+    let inserted = read_duckdb_snapshot(db, wal[0..908], "b")?
+    assert inserted.rows == 5002 && inserted.columns[0].values[0] is .Int(-1)
+    for i in 0..5001 {
+        assert inserted.columns[0].values[i + 1] is .Int(n) && n == (i % 7).to_i64()
+        if i % 3 == 0 { assert inserted.columns[1].values[i + 1] is .Null }
+        else { assert inserted.columns[1].values[i + 1].format() == "3.45" }
+    }
+    provide { std.sys.Fs.Empty } {
+        let recovered = Database.from_duckdb_snapshot(db, wal)?
+        assert recovered.is_read_only()
+        let totals = recovered.query("SELECT count(*),sum(id)::BIGINT,sum(d),count(d),max(rowid) FROM b")?
+        assert totals.columns[0].values[0] is .Int(5002) && totals.columns[1].values[0] is .Int(15091)
+        assert totals.columns[2].values[0].format() == "11513.97" && totals.columns[3].values[0] is .Int(3335)
+        assert totals.columns[4].values[0] is .Int(5002)
+        let changed = recovered.query("SELECT rowid,d FROM b WHERE rowid IN (2049,4100,5002) ORDER BY rowid")?
+        assert changed.rows == 2 && changed.columns[0].values[0] is .Int(2049)
+        assert changed.columns[1].values[0].format() == "7.35" && changed.columns[1].values[1].format() == "9.99"
+    }
+    assert (try DuckdbTransaction.from_snapshot(db, wal)) is .Err(.Unsupported)
+    assert (try recover_snapshot(db, wal, .None, 5001 * 2 * std.mem.size_of<Value>())) is .Err(.Limit)
+}
+
+test "DuckDB bulk WAL reads require intact, complete, disjoint blocks outside the checkpoint" {
+    let pair = bulk_snapshot()?
+    let db = pair[0..61440].to_vec()
+    let original = pair[61440..62743]
+    for end in [28672u64, 45056, 61439] {
+        assert (try read_duckdb_snapshot(db[0..end], original, "b")) is .Err(.Invalid)
+    }
+    for at in [28691u64, 45099] {
+        db[at] ^= 1
+        assert (try read_duckdb_snapshot(db, original, "b")) is .Err(.Invalid("DuckDB block checksum mismatch"))
+        assert read_duckdb(db, "b")?.rows == 1
+        db[at] ^= 1
+    }
+    // Point to the catalog, beyond the file, into an earlier segment in
+    // this group, or to the first group's INTEGER segment again.
+    for (at, value) in [(141u64, 0u8), (141, 3), (316, 1), (400, 1)] {
+        let altered = original.to_vec()
+        altered[at] = value
+        let hash = duckdb_payload_checksum(altered[92..887])
+        altered.put_u64_le(84, hash)
+        if at == 141 && value == 0 {
+            assert (try read_duckdb_snapshot(db, altered, "b")) is .Err(.Unsupported)
+        } else if at == 141 {
+            assert (try read_duckdb_snapshot(db, altered, "b")) is .Err(.Invalid("Invalid DuckDB block number"))
+        } else {
+            assert (try read_duckdb_snapshot(db, altered, "b")) is .Err(.Invalid("Overlapping DuckDB WAL segments"))
+        }
+    }
+}
+
+test "DuckDB bulk WAL validates schema, group dimensions and order even with valid checksums" {
+    let pair = bulk_snapshot()?
+    let db = pair[0..61440]
+    let wal = pair[61440..62743]
+    // Group count, type count, type, precision, column count, segment
+    // count and size, validity block, start and row counts, object end.
+    for at in [99u64, 102, 105, 119, 129, 135, 188, 204, 352, 355, 611, 884] {
+        let altered = wal.to_vec()
+        altered[at] ^= 1
+        let hash = duckdb_payload_checksum(altered[92..887])
+        altered.put_u64_le(84, hash)
+        assert (try read_duckdb_snapshot(db, altered, "b")) is .Err
+    }
+    let missing = wal[0..41].to_vec()
+    missing.push_bytes(wal[76..908])
+    assert (try read_duckdb_snapshot(db, missing, "b")) is .Err(.Invalid("Unexpected DuckDB WAL row groups"))
+    let repeated = wal[0..887].to_vec()
+    repeated.push_bytes(wal[41..908])
+    assert (try read_duckdb_snapshot(db, repeated, "b")) is .Err(.Invalid("Unexpected DuckDB WAL row groups"))
+    assert (try read_duckdb_snapshot(db, wal[0..887], "b")) is .Err(.Invalid)
+}
+
+// This pair has no physical blocks. All data and validity segments are
+// constants and the table itself is created in the same transaction.
+// SET threads=1;
+// ATTACH 'constant.duckdb' AS sample (BLOCK_SIZE 16384, ROW_GROUP_SIZE 2048);
+// USE sample;
+// CHECKPOINT;
+// PRAGMA disable_checkpoint_on_shutdown;
+// CREATE TABLE plain AS SELECT 55::INTEGER AS v,TRUE AS yes FROM range(6145);
+test "DuckDB bulk WAL constant segments need no blocks and still consume the expansion budget" {
+    let data = ""
+    data.push("H4sIAAAAAAACA+3bzysEYRgH8OcZSyI1XHAQJVGKXdFwUDZEOTm4qtXMDrKI8uMgU/4Dd9mj254oLhx3Lxz9uCm1lxUtJwev950Z")
+    data.push("60eZrFLK93PYeed93+d53mdrt3Zqd/ZPZ7czk/VDE4Nj2RL6lpWujnBH5Ov1XtPojUS6rb5wcJ66w9zRY3MydbfW+GDk788IAAAA")
+    data.push("AAAAAH7FxWr+/GChPfp6Lz4pbBzwr+XeZRhvHQAAAAAAAAB+/wMAAAAAAADAn2HSlEVanPS6Q87xET9yc5JTfMdrjQ9s5Pmez9hW")
+    data.push("jwUcP+AyVllz07p1bRJbxPJ1high08ihqRKFErGZeSEsKluOJRbnLPUQYUEulfj37nrp4py7K03eKKNiZY4VSw6qhJAVp1VRGbZu")
+    data.push("LavJirdJT61/nqvRtpZ0dHfcpHpbZfmQX4gT/z8NTz3HDSN7qU6TGlS6kFuvSlWoUIfV3HYcPS7XNlUpbVqOSHYYJ7IpTe66IUSm")
+    data.push("MFJmiWtUeHC0v7Pai/lWJS5U4p9XcqccXZX8D806+r/qtimgWy6+2VDhCBx8Akd71ywX3ysXW0j2GrZfE5T6H/vs88ZS523/pPzW")
+    data.push("EeIFEi85IsU0AAA=")
+    let pair = std.compress.gzip.decompress(std.enc.base64_decode_vec(data, .Standard)?, 13509)?
+    let db = pair[0..12288]
+    let wal = pair[12288..13509]
+    let rows = read_duckdb_snapshot(db, wal, "plain")?
+    assert rows.rows == 6145 && rows.columns[0].values[6144] is .Int(55)
+    assert rows.columns[1].values[6144] is .Bool(true)
+    assert (try recover_snapshot(db, wal, .None, 6144 * 2 * std.mem.size_of<Value>())) is .Err(.Limit)
+    assert (try DuckdbTransaction.from_snapshot(db, wal)) is .Err(.Unsupported)
+}

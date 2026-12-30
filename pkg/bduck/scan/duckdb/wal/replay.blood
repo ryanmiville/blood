@@ -111,11 +111,15 @@ priv fn wal_update_bytes(rows: u64) -> u64 {
     rows * (std.mem.size_of<WalUpdate>() + std.mem.size_of<Value>())
 }
 
+priv fn wal_columns(mut r: Metadata, table: StoredTable, field: u16) fails { Error } {
+    for i in 0..table.columns.len() { wal_type(mut r, table.columns[i].sql_type, table.columns[i].nocase)? }
+    if Metadata.property(mut r, field)? != table.columns.len() { fail .Invalid("WAL column count mismatch") }
+}
+
 priv fn wal_insert(mut r: Metadata, table: StoredTable, mut batch: Batch, mut remaining: u64) fails { Error } {
     let count = table.columns.len()
     let rows = wal_rows(mut r, 101, count)?
-    for i in 0..count { wal_type(mut r, table.columns[i].sql_type, table.columns[i].nocase)? }
-    if Metadata.property(mut r, 102)? != count { fail .Invalid("WAL column count mismatch") }
+    wal_columns(mut r, table, 102)?
     charge_wal(mut remaining, rows * count * std.mem.size_of<Value>())?
     let start = batch.rows
     for i in 0..count {
@@ -348,6 +352,8 @@ priv fn replay_wal(
 ) -> u64 fails { Error } {
     let r = Metadata { data: wal }
     read_wal_header(mut r, bytes, file)?
+    let bulk = Checkpoint { version: file.version, size: file.size, iteration: file.iteration,
+        root: std.u64.MAX, budget: 0, verified: [], wal_start: .Some(file.verified.len()) }
     let state: WalState = .Start
     let records: u64 = 0
     let slot: u64 = 0
@@ -381,6 +387,16 @@ priv fn replay_wal(
                 if !(state is .Selected | .Changed) { fail .Invalid("WAL mutation without USE_TABLE") }
                 if op == 26 { wal_insert(mut entry, catalog.values_view()[slot], mut tables[slot].batch, mut remaining)? }
                 else { wal_change(mut entry, catalog.values_view()[slot], op == 28, mut tables[slot], mut remaining, continuing)? }
+                state = .Changed
+            },
+            29 => {
+                if continuing { fail .Unsupported("Cannot continue a DuckDB WAL with bulk row groups") }
+                if !(state is .Selected) || tables[slot].batch.rows != tables[slot].changes.committed {
+                    fail .Invalid("Unexpected DuckDB WAL row groups")
+                }
+                bulk.compressed_remaining = file.compressed_remaining
+                wal_groups(mut bulk, bytes, mut entry, catalog.values_view()[slot], mut tables[slot].batch, mut remaining)?
+                file.compressed_remaining = bulk.compressed_remaining
                 state = .Changed
             },
             100 => {
@@ -446,6 +462,11 @@ priv fn recover_snapshot(
 /// Accepts ordinary CREATE TABLE records before any row operations in the
 /// same transaction, plus USE_TABLE, flat INSERT, DELETE or UPDATE
 /// chunks of 1–2048 rows on ordinary main-schema tables, and WAL_FLUSH.
+/// For bulk appends, supply the whole database file including all blocks
+/// beyond the checkpoint. Up to 65536 contiguous groups per ROW_GROUP_DATA
+/// frame can precede flat inserts. Groups must use disjoint ranges in
+/// checksummed appended blocks or constants. Reused checkpoint blocks
+/// and writable continuation of logs containing bulk groups are unsupported.
 /// UPDATE supports a scalar column and its validity child. DELETE and UPDATE
 /// require increasing, live physical row IDs spanning at most 2048 positions
 /// per chunk. The result omits deleted rows and has no implicit ID column.
