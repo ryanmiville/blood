@@ -33,22 +33,28 @@ priv fn mutate(mut db: Database, mut p: Parser, params: [Value]) -> Batch
     let name = std.text.ascii_lower_str(identifier(mut p)?)
     require_table_target(db, name)?
     let table = get_table(db, name)?
+    let ids = lookup_table(db, name)?.ids.clone()
     let alias = if command != "truncate" && eat(mut p, "as") { identifier(mut p)? } else { name.clone() }
     qualify(mut table, alias, [])?
-    // Stage the whole change, including RETURNING, before publishing the table.
+    // Stage values and row IDs together so a failing expression or RETURNING
+    // clause cannot consume an ID or leave a gap in the published table.
     let result = if command == "insert" {
-        insert_rows(db, mut p, mut table, params)?
+        let before = table.rows
+        let inserted = insert_rows(db, mut p, mut table, params)?
+        append_ids(mut ids, before, inserted.changed, db.in_transaction())?
+        move inserted
     } else if command == "truncate" {
         end_statement(p)?
         let count = table.rows
+        retain_ids(mut ids, count, [])?
         table = empty_like(table)
         Batch { changed: count }
     } else {
-        change_rows(mut p, mut table, command, params)?
+        change_rows(mut p, mut table, mut ids, command, params)?
     }
     if result.changed != 0 {
         qualify(mut table, "", [])?
-        put_table(mut db, name, .Some(move table))?
+        put_table(mut db, name, .Some(move table), move ids)?
     }
     result
 }
@@ -95,7 +101,9 @@ priv fn create_table(mut db: Database, mut p: Parser, params: [Value]) -> Batch
         }
     }
     let count = table.rows
-    put_table(mut db, name, .Some(move table))?
+    let ids = RowIds {}
+    append_ids(mut ids, 0, count, db.in_transaction())?
+    put_table(mut db, name, .Some(move table), move ids)?
     Batch { changed: count }
 }
 
@@ -189,8 +197,12 @@ priv fn insert_rows(db: Database, mut p: Parser, mut table: Batch, params: [Valu
     result
 }
 
-priv fn change_rows(mut p: Parser, mut table: Batch, command: str, params: [Value]) -> Batch fails { Error } {
-    let assignments: Vec<Option<u64>> = Vec.filled(table.columns.len(), .None)
+priv fn change_rows(mut p: Parser, mut table: Batch, mut ids: RowIds, command: str, params: [Value]) -> Batch fails { Error } {
+    // Resolve targets and expand RETURNING stars against the physical schema.
+    // An actual column named rowid remains an ordinary writable column.
+    let width = table.columns.len()
+    let assignments: Vec<Option<u64>> = Vec.filled(width, .None)
+    let with_id = false
     if command == "update" {
         expect(mut p, "set")?
         loop {
@@ -199,13 +211,23 @@ priv fn change_rows(mut p: Parser, mut table: Batch, command: str, params: [Valu
             if assignments[target].is_some() { fail .Bind("Duplicate assignment to '$name'") }
             expect(mut p, "=")?
             let id = parse_expr(mut p)?
-            let _ = infer(p.nodes, id, table, params)?
+            if needs_rowid(p.nodes, id) { with_id = true }
             assignments[target] = .Some(id)
             if !eat(mut p, ",") { break }
         }
     }
     let filter: Option<u64> = if eat(mut p, "where") { .Some(parse_expr(mut p)?) } else { .None }
     let items = parse_returning(mut p, table)?
+    if filter is .Some(id) && needs_rowid(p.nodes, id) { with_id = true }
+    if command == "delete" {
+        for item in items {
+            if needs_rowid(p.nodes, item.id) { with_id = true }
+        }
+    }
+    if with_id { append_rowid(mut table, ids)? }
+    for assignment in assignments {
+        if assignment is .Some(id) { let _ = infer(p.nodes, id, table, params)? }
+    }
     let rows: Vec<u64> = []
     if filter is .Some(id) {
         rows = select_rows(p.nodes, id, table, params)?
@@ -215,15 +237,19 @@ priv fn change_rows(mut p: Parser, mut table: Batch, command: str, params: [Valu
     let result = Batch {}
     if command == "delete" {
         if !items.is_empty() { result = project(p.nodes, items, take_rows(table, rows), params)? }
+        table.columns.truncate(width)
         let kept: Vec<u64> = []
         let next: u64 = 0
         for row in 0..table.rows {
             if next < rows.len() && row == rows[next] { next += 1 } else { kept.push(row) }
         }
+        retain_ids(mut ids, table.rows, kept)?
         table = take_rows(table, kept)
     } else {
         // Every right-hand side reads the same original row, even for a swap.
         let original = take_rows(table, rows)
+        // UPDATE RETURNING sees only the newly written physical columns.
+        table.columns.truncate(width)
         for i in 0..assignments.len() {
             let .Some(id) = assignments[i] else { continue }
             let ty = table.columns[i].ty

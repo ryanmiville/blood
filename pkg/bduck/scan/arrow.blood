@@ -447,7 +447,7 @@ pub fn Batch.to_arrow(batch: Batch) -> arrow.RecordBatch fails { Error } {
     arrow_record(batch, .Interchange)?
 }
 
-priv fn arrow_record(batch: Batch, encoding: ArrowEncoding) -> arrow.RecordBatch fails { Error } {
+priv fn arrow_record(batch: Batch, encoding: ArrowEncoding, gaps: [RowGap] = []) -> arrow.RecordBatch fails { Error } {
     let _ = validate_batch(batch)?
     let fields: Vec<arrow.Field> = []
     let arrays: Vec<arrow.Array> = []
@@ -459,12 +459,14 @@ priv fn arrow_record(batch: Batch, encoding: ArrowEncoding) -> arrow.RecordBatch
         fields.push(move field)
         arrays.push(move array)
     }
-    let schema = arrow.Schema.new(move fields)
+    let metadata = if encoding == .Native { row_id_metadata(gaps) } else { [] }
+    let schema = arrow.Schema.with_metadata(move fields, move metadata)
     arrow.RecordBatch.with_row_count(move schema, move arrays, batch.rows) catch { e => fail arrow_error(e) }
 }
 
-priv fn encode_arrow(batch: Batch, encoding: ArrowEncoding = .Interchange) -> std.bytes.Bytes fails { Error } {
-    let record = arrow_record(batch, encoding)?
+priv fn encode_arrow(batch: Batch, encoding: ArrowEncoding = .Interchange, gaps: [RowGap] = [])
+    -> std.bytes.Bytes fails { Error } {
+    let record = arrow_record(batch, encoding, gaps)?
     let writer = arrow.FileWriter.new(record.schema().to_owned()) catch { e => fail arrow_error(e) }
     writer.write_batch(record) catch { e => fail arrow_error(e) }
     writer.finish() catch { e => fail arrow_error(e) }

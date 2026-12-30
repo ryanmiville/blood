@@ -184,31 +184,56 @@ priv fn passes_join(nodes: [Expr], residual: [u64], input: Batch, params: [Value
     true
 }
 
-/// USING keeps each key in its left position. Only a full join coalesces both sides.
+// Keep both source keys for qualified references. Bare names and unqualified
+// stars use the merged key at the first visible occurrence of each name.
 priv fn merge_using(mut out: Batch, keys: [JoinKey], width: u64, join: Join) fails { Error } {
-    let omit = Vec.filled(out.columns.len(), false)
+    let merged: Vec<Option<Column>> = []
+    let remaining: u64 = 0
     for part in keys {
         let i = part.left
         let j = width + part.right
-        omit[j] = true
-        if join is .Right { out.columns.swap(i, j) }
-        if !(join is .Full) { continue }
-        let ty = common_type(out.columns[i].ty, out.columns[j].ty)
-        for row in 0..out.rows {
-            if out.columns[i].values[row] is .Null {
-                let value = cast(out.columns[j].values[row], ty)?
-                out.columns[i].values[row] = move value
-            } else if out.columns[i].ty != ty {
-                let value = cast(out.columns[i].values[row], ty)?
-                out.columns[i].values[row] = move value
-            }
+        let primary = if join == .Right { j } else { i }
+        let slot = if out.columns[i].hidden { j } else { i }
+        let hidden = out.columns[i].hidden && out.columns[j].hidden
+        if join != .Full && (primary == slot || hidden) {
+            let other = if primary == i { j } else { i }
+            out.columns[other].qualified_only = true
+            continue
         }
-        out.columns[i].ty = ty
+        // A full join needs coalesced values. A key from the other side
+        // needs its own slot so both qualified stars stay in source order.
+        if merged.is_empty() {
+            remaining = MAX_MATERIALIZED_BYTES - validate_batch(out)?
+            merged = Vec.filled(out.columns.len(), .None)
+        }
+        let cells = out.rows * std.mem.size_of<Value>()
+        if cells > remaining { fail .Limit("USING keys exceed the materialization limit") }
+        remaining -= cells
+        let (ty, precision) = if join == .Full { set_column_type(out.columns[i], out.columns[j]) }
+            else { (out.columns[primary].ty, out.columns[primary].precision) }
+        let column = Column { name: out.columns[primary].name.clone(), ty, precision, hidden }
+        for row in 0..out.rows {
+            let source = if join == .Full && out.columns[i].values[row] is .Null { j } else { primary }
+            let value = cast(out.columns[source].values[row], ty)?
+            if value is .Text(s) {
+                if s.len() > remaining { fail .Limit("USING keys exceed the materialization limit") }
+                remaining -= s.len()
+            }
+            column.values.push(move value)
+        }
+        merged[slot] = .Some(move column)
+        out.columns[i].qualified_only = true
+        out.columns[j].qualified_only = true
     }
+    if merged.is_empty() { return }
+    let original = std.mem.take(mut out.columns)
     let at: u64 = 0
-    out.columns.retain { _ =>
+    for col in move original {
+        let extra = std.mem.take(mut merged[at])
+        if move extra is .Some(key) { out.columns.push(move key) }
+        // An earlier merged key has no table qualifier of its own.
+        if !col.qualified_only || !col.qualifier.is_empty() { out.columns.push(move col) }
         at += 1
-        !omit[at - 1]
     }
 }
 

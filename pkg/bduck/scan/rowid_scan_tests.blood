@@ -1,0 +1,92 @@
+namespace bduck
+
+test "base table rowid is an explicit BIGINT and never widens stars" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE events AS SELECT range + 10 AS id FROM range(6)")?
+        let .Input(plain) = stored_scan(db, "SELECT * FROM events")? else { fail Error.Invalid("expected an input scan") }
+        assert plain.columns.len() == 1
+        let alias = stored_scan(db, "SELECT id AS rowid FROM events ORDER BY rowid")?
+        assert alias is .Input(input) && input.columns.len() == 1 && input.columns[0].name == "id"
+        let .Input(ids) = stored_scan(db, "SELECT rowid FROM events")? else { fail Error.Invalid("expected a rowid scan") }
+        assert ids.columns.len() == 1 && ids.columns[0].hidden
+        let sample = take_rows(ids, [4, 1])
+        assert sample.columns[0].hidden && sample.columns[0].values[0] is .Int(4)
+        let out = db.query("SELECT e.*, e.ROWID FROM events e WHERE e.rowid >= 2 ORDER BY e.rowid DESC LIMIT 2")?
+        assert out.rows == 2 && out.columns.len() == 2
+        assert out.columns[0].values[0] is .Int(15)
+        assert out.columns[1].ty == .Int && !out.columns[1].hidden
+        assert out.columns[1].values[1] is .Int(4)
+        let sorted = db.query("SELECT * FROM events ORDER BY rowid DESC LIMIT 1")?
+        assert sorted.columns.len() == 1 && sorted.columns[0].values[0] is .Int(15)
+        let projected = db.query("WITH ids AS (SELECT rowid FROM events) SELECT * FROM ids WHERE rowid=3")?
+        assert projected.columns.len() == 1 && projected.columns[0].values[0] is .Int(3)
+    }
+}
+
+test "stored rowid retains original positions across filtering and pagination" {
+    provide { std.sys.MemFs } {
+        let first = Database.open("/journal")?
+        let _ = first.query("CREATE TABLE events AS SELECT range + 10 AS id FROM range(6); COPY events TO '/events.duckdb'")?
+        for path in ["/journal", "/events.duckdb"] {
+            let db = Database.open(path)?
+            let page = db.query("SELECT e.rowid FROM events e WHERE id >= 13 LIMIT 2 OFFSET 1")?
+            assert page.rows == 2
+            assert page.columns[0].values[0] is .Int(4) && page.columns[0].values[1] is .Int(5)
+            assert db.query("SELECT rowid FROM events LIMIT 1")?.columns[0].values[0] is .Int(0)
+            let filtered = db.query("SELECT * FROM events WHERE rowid = 4")?
+            assert filtered.columns.len() == 1 && filtered.columns[0].values[0] is .Int(14)
+        }
+        assert (try first.query("SELECT rowid FROM read_duckdb('/events.duckdb','events')")) is .Err(.Bind)
+    }
+}
+
+test "physical rowid shadowing follows positional aliases before projection" {
+    provide { std.sys.MemFs } {
+        let first = Database.open("/journal")?
+        let _ = first.query("CREATE TABLE marks AS SELECT 91 AS RowID, 25 AS score")?
+        let db = Database.open("/journal")?
+        let actual = db.query("SELECT *, rowid FROM marks")?
+        assert actual.columns.len() == 3
+        assert actual.columns[2].values[0] is .Int(91) && actual.columns[2].ty == .Integer
+        let restored = db.query("SELECT m.rowid, m.k FROM marks m(k)")?
+        assert restored.columns[0].values[0] is .Int(0) && restored.columns[1].values[0] is .Int(91)
+        let alias = db.query("SELECT rowid FROM marks m(k, RoWiD)")?
+        assert alias.columns[0].values[0] is .Int(25)
+        assert (try db.query("SELECT rowid FROM marks m(a, b, c)")) is .Err(.Bind)
+        assert (try db.query("SELECT marks.rowid FROM marks m(k)")) is .Err(.Bind)
+    }
+}
+
+test "rowid demand reaches windows grouping filters and HAVING" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE events AS SELECT range + 10 AS id FROM range(6)")?
+        let ranked = db.query("SELECT id FROM events QUALIFY row_number() OVER (ORDER BY rowid DESC) = 1")?
+        assert ranked.rows == 1 && ranked.columns[0].values[0] is .Int(15)
+        let part = db.query("SELECT count(*) OVER (PARTITION BY rowid % 2) FROM events")?
+        assert part.columns[0].values[0] is .Int(3)
+        let grouped = db.query("SELECT count(*) FROM events GROUP BY rowid % 2")?
+        assert grouped.rows == 2 && grouped.columns[0].values[0] is .Int(3)
+        assert db.query("SELECT count(*) FROM events HAVING max(rowid)=5")?.rows == 1
+        assert db.query("SELECT count(*) FILTER (WHERE rowid > 2) FROM events")?.columns[0].values[0] is .Int(3)
+    }
+}
+
+test "derived sources and Parquet views have no implicit rowid" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        std.sys.Fs.write("/events.parquet", view_fixture()?)?
+        let _ = db.query("CREATE TEMP VIEW events AS SELECT * FROM read_parquet('/events.parquet')")?
+        for sql in [
+            "SELECT rowid FROM range(2)",
+            "SELECT rowid FROM (VALUES (1)) t(x)",
+            "SELECT rowid FROM (SELECT 1 AS x) t",
+            "WITH t AS (SELECT 1 AS x) SELECT rowid FROM t",
+            "SELECT rowid FROM events",
+            "SELECT rowid FROM read_parquet('/events.parquet')",
+        ] {
+            assert (try db.query(sql)) is .Err(.Bind)
+        }
+    }
+}

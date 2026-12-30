@@ -1,0 +1,34 @@
+namespace sql.duckdb
+
+@derive(Copy, Eq, sql.Row)
+priv struct EventSlot {
+    priv rowid: i64,
+    priv code: i32,
+}
+
+test "typed row identifiers retain deletion gaps when a Blood connection reopens" {
+    provide { std.sys.MemFs } {
+        let path = "/slots.bduck"
+        provide { Open(path) } {
+            sql.exec_script("CREATE TABLE events(code INTEGER); INSERT INTO events VALUES (11),(22),(33);")?
+            let deleted = sql"DELETE FROM events WHERE code = ${22i64} RETURNING rowid, code".returning_one<EventSlot>()?
+            assert deleted == EventSlot { rowid: 1, code: 22 }
+            let pending = sql.tx_write { mut tx =>
+                let _ = tx.exec(sql"INSERT INTO events VALUES (${44i64})")?
+                tx.scalar<i64>(sql"SELECT rowid FROM events WHERE code = ${44i64}")?
+            }?
+            assert pending == 36_028_797_018_960_000
+            assert sql.scalar<i64>("SELECT rowid FROM events WHERE code = ?", [sql.int(44)])? == 3
+            sql.exec_script("CHECKPOINT")?
+        }
+        provide { Open(path) } {
+            let stmt = sql.frag("SELECT rowid, code FROM events WHERE rowid = ?").prepare()?
+            assert stmt.query_opt<EventSlot>([sql.int(1)])? is .None
+            assert stmt.query_one<EventSlot>([sql.int(2)])? == EventSlot { rowid: 2, code: 33 }
+            assert stmt.query_one<EventSlot>([sql.int(3)])? == EventSlot { rowid: 3, code: 44 }
+            let result = sql.Db.run(.Auto, .Query, "SELECT * FROM events WHERE rowid = 2", [], 0)?
+            let .Rows { rows } = move result else { fail sql.Error.Internal }
+            assert rows.columns == ["code"]
+        }
+    }
+}

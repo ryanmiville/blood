@@ -1,0 +1,137 @@
+namespace bduck
+
+// Dense tables need no per-row storage. Each gap is a cumulative offset
+// from the given position onward. A gap at the end records deleted tail
+// rows, including the high-water mark of a completely empty table.
+@derive(Copy)
+priv struct RowGap {
+    priv position: u64,
+    priv skipped: u64,
+}
+
+priv struct RowIds {
+    priv gaps: Vec<RowGap> = [],
+    priv local: Option<LocalIds> = .None,
+}
+
+// DuckDB 2.0.1 assigns inserts in a transaction a separate range per table.
+// Positions in these gaps are relative to the first pending row.
+priv const LOCAL_ROW_ID: u64 = 36_028_797_018_960_000
+
+priv struct LocalIds {
+    priv start: u64,
+    priv gaps: Vec<RowGap> = [],
+}
+
+priv fn slot_id(gaps: [RowGap], row: u64) -> u64 {
+    let end = gaps.partition_point({ gap => gap.position <= row })
+    if end == 0 { return row }
+    row + gaps[end - 1].skipped
+}
+
+priv fn row_id(ids: RowIds, row: u64) -> i64 {
+    if ids.local is .Some(local) && row >= local.start {
+        return (LOCAL_ROW_ID + slot_id(local.gaps, row - local.start)).to_i64()
+    }
+    slot_id(ids.gaps, row).to_i64()
+}
+
+priv fn skipped_rows(gaps: [RowGap]) -> u64 {
+    if gaps.is_empty() { return 0 }
+    gaps[gaps.len() - 1].skipped
+}
+
+priv fn gap_bytes(gaps: [RowGap]) -> u64 { gaps.len() * std.mem.size_of<RowGap>() }
+
+priv fn fits_range(gaps: [RowGap], rows: u64, local: bool) -> bool {
+    let limit = if local { std.i64.MAX.to_u64() - LOCAL_ROW_ID + 1 } else { LOCAL_ROW_ID }
+    rows <= limit && skipped_rows(gaps) <= limit - rows
+}
+
+priv fn validate_gaps(gaps: [RowGap], rows: u64) fails { Error } {
+    if gaps.len() > MAX_MATERIALIZED_BYTES / std.mem.size_of<RowGap>() { fail .Limit("Too many row ID gaps") }
+    let skipped: u64 = 0
+    let position: u64 = 0
+    for gap in gaps {
+        if gap.position > rows || (skipped > 0 && gap.position <= position) || gap.skipped <= skipped {
+            fail .Invalid("Invalid row ID gaps")
+        }
+        skipped = gap.skipped
+        position = gap.position
+    }
+}
+
+// A committed ID must stay below the local range, including after all
+// surviving pending rows have been assigned their final consecutive IDs.
+priv fn validate_ids(ids: RowIds, rows: u64) -> u64 fails { Error } {
+    let committed = rows
+    let used: u64 = 0
+    if ids.local is .Some(local) {
+        if local.start > rows { fail .Invalid("Invalid row ID boundary") }
+        committed = local.start
+        let pending = rows - committed
+        validate_gaps(local.gaps, pending)?
+        if !fits_range(local.gaps, pending, true) { fail .Invalid("Invalid transaction row ID") }
+        used = gap_bytes(local.gaps)
+    }
+    validate_gaps(ids.gaps, committed)?
+    if !fits_range(ids.gaps, rows, false) { fail .Invalid("Invalid committed row ID") }
+    used + gap_bytes(ids.gaps) + encoded_ids_size(ids.gaps)
+}
+
+priv fn append_ids(mut ids: RowIds, rows: u64, added: u64, pending: bool) fails { Error } {
+    if added == 0 { return }
+    let end = rows.checked_add(added) ?? fail .Limit("Row ID range exhausted")
+    if !fits_range(ids.gaps, end, false) { fail .Limit("Row ID range exhausted") }
+    if ids.local is .Some(local) {
+        if !pending || local.start > rows { fail .Invalid("Invalid transaction row ID boundary") }
+        if !fits_range(local.gaps, end - local.start, true) { fail .Limit("Transaction row ID range exhausted") }
+    } else if pending {
+        ids.local = .Some(LocalIds { start: rows })
+    }
+}
+
+// Walk the sorted selection and existing gaps together. Include one extra
+// position at the old row count to preserve the next ID after tail deletes.
+priv fn retained_gaps(gaps: [RowGap], start: u64, end: u64, keep: [u64]) -> Vec<RowGap> {
+    let out: Vec<RowGap> = []
+    let cursor: u64 = 0
+    let skipped: u64 = 0
+    for i in 0..keep.len() + 1 {
+        let slot = (if i == keep.len() { end } else { keep[i] }) - start
+        while cursor < gaps.len() && gaps[cursor].position <= slot {
+            skipped = gaps[cursor].skipped
+            cursor += 1
+        }
+        let offset = skipped + (slot - i)
+        if offset != skipped_rows(out) { out.push(RowGap { position: i, skipped: offset }) }
+    }
+    out
+}
+
+priv fn retain_ids(mut ids: RowIds, rows: u64, keep: [u64]) fails { Error } {
+    for i in 0..keep.len() {
+        if keep[i] >= rows || (i > 0 && keep[i - 1] >= keep[i]) { fail .Invalid("Invalid row ID selection") }
+    }
+    if keep.len() == rows { return }
+    let end = rows
+    let count = keep.len()
+    if ids.local is .Some(local) {
+        end = local.start
+        count = keep.partition_point({ row => row < end })
+        let gaps = retained_gaps(local.gaps, end, rows, keep[count..keep.len()])
+        ids.local = .Some(LocalIds { start: count, gaps: move gaps })
+    }
+    ids.gaps = retained_gaps(ids.gaps, 0, end, keep[0..count])
+}
+
+// Removing the local boundary packs surviving inserts after the last
+// committed ID. The persistent format only carries the committed gaps.
+priv fn commit_ids(mut tables: Map<str, Table>) {
+    let values = tables.values_view_mut()
+    for i in 0..values.len() {
+        if std.mem.replace(mut values[i].ids.local, .None) is .Some(local) {
+            values[i].used -= gap_bytes(local.gaps)
+        }
+    }
+}

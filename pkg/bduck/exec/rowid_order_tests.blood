@@ -1,0 +1,41 @@
+namespace bduck
+
+test "ordering by a hidden identifier preserves the visible star width" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE t(k INTEGER); INSERT INTO t VALUES (15),(42),(9)")?
+        for sql in [
+            "SELECT * FROM t ORDER BY rowid DESC",
+            "SELECT t.* FROM t ORDER BY -t.rowid",
+            "SELECT t.* FROM t JOIN t x ON x.k=t.k ORDER BY x.rowid DESC",
+            "SELECT * FROM t ORDER BY rowid DESC, 1",
+        ] {
+            let out = db.query(sql)?
+            assert out.columns.len() == 1 && out.rows == 3
+            assert out.columns[0].values[0] is .Int(9)
+            assert out.columns[0].values[2] is .Int(15)
+        }
+        assert (try db.query("SELECT * FROM t ORDER BY rowid, 2")) is .Err(.Bind)
+        let alias = db.query("SELECT *, k AS rowid FROM t ORDER BY rowid")?
+        assert alias.columns.len() == 2 && alias.columns[0].values[0] is .Int(9)
+    }
+}
+
+test "order by resolves the final explicit alias before duplicate input names" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        for sql in [
+            "SELECT i, i%2 AS i, sum(i) FROM range(1,5) t(i) GROUP BY i ORDER BY i,3",
+            "SELECT i AS k, i%2 AS k FROM range(1,5) t(i) ORDER BY k,1",
+            "SELECT *, i%2 AS i FROM range(1,5) t(i) ORDER BY i,1",
+        ] {
+            let out = db.query(sql)?
+            let order: Vec<i64> = [2, 4, 1, 3]
+            for i in 0..4 { assert out.columns[0].values[i] is .Int(n) && n == order[i] }
+        }
+        let trailing = db.query("SELECT i%2 AS i, i FROM range(1,5) t(i) ORDER BY i,2")?
+        assert trailing.columns[1].values[0] is .Int(2)
+        let qualified = db.query("SELECT i, i%2 AS i FROM range(1,5) t(i) ORDER BY t.i")?
+        assert qualified.columns[0].values[0] is .Int(1)
+    }
+}

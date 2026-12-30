@@ -58,12 +58,48 @@ priv struct Scan {
     priv names: Vec<str> = [],
     priv filters: Vec<ScanFilter> = [],
     priv all: bool = false,
+    priv rowid: bool = false,
+    priv qualifier: str = "",
+}
+
+priv fn needs_rowid(nodes: [Expr], id: u64) -> bool {
+    let scan = Scan { all: true }
+    collect_names(nodes, id, mut scan)
+    scan.rowid
+}
+
+// Call after physical aliases are bound, before any filtering or pagination.
+priv fn append_rowid(mut input: Batch, ids: RowIds) fails { Error } {
+    for col in input.columns {
+        if std.text.eq_ignore_ascii_case(col.name, "rowid") { return }
+    }
+    let used = validate_batch(input)?
+    if input.rows > (MAX_MATERIALIZED_BYTES - used) / std.mem.size_of<Value>() {
+        fail .Limit("Row identifiers exceed the materialization limit")
+    }
+    let qualifier = if input.columns.is_empty() { "" } else { input.columns[0].qualifier.clone() }
+    let values: Vec<Value> = Vec.with_capacity(input.rows)
+    for row in 0..input.rows { values.push(.Int(row_id(ids, row))) }
+    input.columns.push(Column { name: "rowid", qualifier: move qualifier, ty: .Int, hidden: true, values: move values })
 }
 
 priv fn collect_names(nodes: [Expr], id: u64, mut scan: Scan) {
     let e: view Expr = nodes[id]
-    if e.kind == .Star || e.window.is_some() { scan.all = true; return }
-    if e.kind == .Column { scan.names.push(e.name.clone()); return }
+    if e.kind == .Star { scan.all = true; return }
+    if e.kind == .Column {
+        if std.text.eq_ignore_ascii_case(e.name, "rowid") && (scan.qualifier.is_empty() ||
+            e.qualifier.is_empty() || std.text.eq_ignore_ascii_case(e.qualifier, scan.qualifier)) {
+            scan.rowid = true
+        }
+        if !scan.all { scan.names.push(e.name.clone()) }
+        return
+    }
+    if e.window is .Some(win) {
+        scan.all = true
+        for arg in win.partition { collect_names(nodes, arg, mut scan) }
+        for term in win.order { collect_names(nodes, term.id, mut scan) }
+        for offset in frame_offsets(win) { collect_names(nodes, offset, mut scan) }
+    }
     if e.kind == .Call && e.name == "count" && call_arity(e) == 1 && nodes[e.args[0]].kind == .Star {
         if e.filtered { collect_names(nodes, e.args[1], mut scan) }
         return
@@ -128,16 +164,23 @@ priv fn scan_plan(nodes: [Expr], q: Query, source: Source, params: [Value]) -> S
     scan_projection(nodes, q, params)?
 }
 
-priv fn scan_projection(nodes: [Expr], q: Query, params: [Value]) -> Scan fails { Error } {
-    let scan = Scan {}
+priv fn scan_projection(nodes: [Expr], q: Query, params: [Value], qualifier: str = "") -> Scan fails { Error } {
+    let scan = Scan { qualifier: qualifier.clone() }
     for item in q.items { collect_names(nodes, item.id, mut scan) }
     for id in q.groups { collect_names(nodes, id, mut scan) }
     if q.having is .Some(id) { collect_names(nodes, id, mut scan) }
     if q.qualify is .Some(id) { collect_names(nodes, id, mut scan) }
-    for term in q.order { collect_names(nodes, term.id, mut scan) }
+    for term in q.order {
+        // A direct output alias was already collected with its SELECT item.
+        if nodes[term.id].kind == .Column && uses_alias(nodes, term.id, q.items) { continue }
+        collect_names(nodes, term.id, mut scan)
+    }
     for relation in q.sources {
         if relation.on is .Some(id) { collect_names(nodes, id, mut scan) }
-        for name in relation.using { scan.names.push(name.clone()) }
+        for name in relation.using {
+            if std.text.eq_ignore_ascii_case(name, "rowid") { scan.rowid = true }
+            if !scan.all { scan.names.push(name.clone()) }
+        }
     }
     if q.filter is .Some(id) {
         collect_names(nodes, id, mut scan)
@@ -150,29 +193,36 @@ priv fn scan_projection(nodes: [Expr], q: Query, params: [Value]) -> Scan fails 
 priv fn scan_table(
     db: Database, nodes: [Expr], q: Query, source: Source, name: str, params: [Value],
 ) -> Scanned fails { Error } {
-    if q.sources.len() == 1 && db.tables.get_view(name) is .Some(table)
-        && table.data is .Stored { at, len, layout } {
+    let table = lookup_table(db, name)?
+    let qualifier = if source.alias.is_empty() { name.clone() } else { source.alias.clone() }
+    let scan = scan_projection(nodes, q, params, qualifier)?
+    // Row identifiers need the original slots. Stored pruning would renumber them.
+    if !scan.rowid && q.sources.len() == 1 && table.data is .Stored { at, len, layout } {
         // Stored scans can apply aliases to the full schema before projection.
-        let scan = scan_projection(nodes, q, params)?
         let bytes = db.snapshot.view_of()[at..at + len]
         let fields = arrow_columns(layout.schema(), 0)?
-        let qualifier = if source.alias.is_empty() { name.clone() } else { source.alias.clone() }
         qualify(mut fields, qualifier, source.columns)?
         if allow_vectors(q, db.options) && vector_stored(nodes, q, params, bytes, layout, fields, scan)? is .Some(result) {
             return .Projected(move result)
         }
-        if source.columns.is_empty() {
-            if q.receiver.is_none() && q.filter is .Some(id) {
-                let selection = StoredSelection {}
-                let _ = prune_stored(nodes, id, params, fields, bytes, layout, mut selection)?
-                if selection.filtered {
-                    return .Input(load_stored(bytes, layout, scan.names, .Some(selection.rows.view_of()))?)
-                }
+        if source.columns.is_empty() && q.receiver.is_none() && q.filter is .Some(id) {
+            let selection = StoredSelection {}
+            let _ = prune_stored(nodes, id, params, fields, bytes, layout, mut selection)?
+            if selection.filtered {
+                return .Input(load_stored(bytes, layout, scan.names, .Some(selection.rows.view_of()))?)
             }
-            return .Input(get_table(db, name, scan)?)
         }
     }
-    .Input(get_table(db, name, scan_plan(nodes, q, source, params)?)?)
+    if !source.columns.is_empty() {
+        scan.all = true
+        scan.names.clear()
+    }
+    let input = get_table(db, name, scan)?
+    if scan.rowid {
+        if !source.columns.is_empty() { qualify(mut input, qualifier, source.columns)? }
+        append_rowid(mut input, table.ids)?
+    }
+    .Input(move input)
 }
 
 priv fn scan_path(nodes: [Expr], source: Source, params: [Value]) -> str fails { Error } {

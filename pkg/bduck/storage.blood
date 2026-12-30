@@ -20,6 +20,7 @@ pub struct Database {
 priv struct Table {
     priv data: Table.Data,
     priv used: u64,
+    priv ids: RowIds = RowIds {},
 }
 
 priv enum Table.Data {
@@ -52,7 +53,7 @@ pub fn Database.memory() -> Database { Database {} }
 /// An incomplete final transaction is ignored and removed by the next writer.
 /// Opening verifies the journal and inspects the currently visible IPC tables.
 /// SQL values are materialized on demand. The file is limited to 256 MiB,
-/// the expanded values and UTF-8 payloads together to 512 MiB.
+/// the expanded values, UTF-8 payloads and row ID metadata together to 512 MiB.
 pub fn Database.open(path: str) -> Database needs { std.sys.Fs } fails { Error } {
     if std.text.eq_ignore_ascii_case(std.path.extension(path) ?? "", "duckdb") {
         return Database.open_duckdb(path)?
@@ -232,7 +233,11 @@ pub fn Database.begin(mut db: Database, access: AccessMode = .ReadWrite) fails {
 /// writes require reopening. Check the committed state before retrying.
 pub fn Database.commit(mut db: Database) needs { std.sys.Fs } fails { Error } {
     if !db.in_transaction() { fail .Invalid("No transaction to commit") }
-    if db.transaction is .Writing { save_catalog(mut db, .Commit)? }
+    let writing = db.transaction is .Writing
+    // A retryable error must leave provisional IDs visible to this transaction.
+    // Both success and uncertain publication end the transaction.
+    defer { if writing && !db.in_transaction() { commit_ids(mut db.tables) } }
+    if writing { save_catalog(mut db, .Commit)? }
     db.changed.clear()
     db.transaction = .Idle
 }
@@ -247,8 +252,13 @@ pub fn Database.rollback(mut db: Database) fails { Error } {
     }
 }
 
-priv fn get_table(db: Database, name: str, scan: Scan = Scan { all: true }) -> Batch fails { Error } {
+priv fn lookup_table(db: Database, name: str) -> view Table from { db } fails { Error } {
     let .Some(table) = db.tables.get_view(name) else { fail .Bind("Table '$name' does not exist") }
+    table
+}
+
+priv fn get_table(db: Database, name: str, scan: Scan = Scan { all: true }) -> Batch fails { Error } {
+    let table = lookup_table(db, name)?
     match table.data {
         .Duckdb(relation) => {
             let file = checkpoint(db.snapshot)?
@@ -272,15 +282,16 @@ priv fn get_table(db: Database, name: str, scan: Scan = Scan { all: true }) -> B
     }
 }
 
-priv fn put_table(mut db: Database, name: str, move table: Option<Batch>)
+priv fn put_table(mut db: Database, name: str, move table: Option<Batch>, move ids: RowIds = RowIds {})
     needs { std.sys.Fs } fails { Error } {
     require_writable(db)?
     check_table_name(name)?
     require_table_target(db, name)?
     let replacement: Option<Table> = match move table {
         .Some(batch) => {
-            let used = check_table(batch)?
-            .Some(Table { data: .Loaded(move batch), used })
+            let used = check_table(batch)? + validate_ids(ids, batch.rows)?
+            if used > MAX_MATERIALIZED_BYTES { fail .Limit("Table exceeds the materialization limit") }
+            .Some(Table { data: .Loaded(move batch), used, ids: move ids })
         },
         .None => .None,
     }
@@ -327,6 +338,7 @@ priv fn check_table(batch: Batch) -> u64 fails { Error } {
     if batch.columns.is_empty() { fail .Invalid("A table needs at least one column") }
     let names: Set<str> = Set.new()
     for column in batch.columns {
+        if column.hidden || column.qualified_only { fail .Invalid("Cannot store a virtual column") }
         if !names.insert(std.text.ascii_lower_str(column.name)) {
             fail .Bind("Duplicate column '${column.name}'")
         }

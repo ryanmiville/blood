@@ -1,0 +1,134 @@
+namespace bduck
+
+test "sparse IDs survive journal refresh, stored checkpoint and an empty table" {
+    provide { std.sys.MemFs } {
+        let writer = Database.open("/ids")?
+        let _ = writer.query("CREATE TABLE t AS SELECT range AS v FROM range(6)")?
+        let reader = Database.open("/ids")?
+        assert lookup_table(reader, "t")?.ids.gaps.is_empty()
+        let _ = writer.query("DELETE FROM t WHERE v % 2 = 0 OR v = 5")?
+        reader.refresh()?
+        let table = lookup_table(reader, "t")?
+        assert table.ids.gaps.len() == 3
+        assert row_id(table.ids, 0) == 1 && row_id(table.ids, 1) == 3
+        assert row_id(table.ids, 2) == 6
+        assert table.used == lookup_table(writer, "t")?.used
+        let _ = writer.query("CREATE TABLE other AS SELECT 1 AS a")?
+        reader.refresh()?
+        assert row_id(lookup_table(reader, "t")?.ids, 2) == 6
+        reader.checkpoint()?
+        let reopened = Database.open("/ids")?
+        let _ = reopened.query("BEGIN; INSERT INTO t VALUES (11),(12); DELETE FROM t WHERE v = 11; COMMIT")?
+        reader.refresh()?
+        let saved = lookup_table(reader, "t")?
+        assert saved.ids.local.is_none()
+        assert row_id(saved.ids, 2) == 6 && row_id(saved.ids, 3) == 7
+        assert saved.used == lookup_table(reopened, "t")?.used
+        let _ = reopened.query("DELETE FROM t")?
+        let empty = Database.open("/ids")?
+        assert row_id(lookup_table(empty, "t")?.ids, 0) == 7
+        let _ = empty.query("INSERT INTO t VALUES (13)")?
+        let final_db = Database.open("/ids")?
+        let result = final_db.query("SELECT rowid, v FROM t")?
+        assert result.rows == 1 && result.columns[0].values[0] is .Int(7)
+        assert result.columns[1].values[0] is .Int(13)
+    }
+}
+
+test "row ID metadata belongs only to native catalog recovery" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/db")?
+        let gaps = [RowGap { position: 0, skipped: 4 }]
+        let input = sample_table(1)
+        let record = arrow_record(input, .Native, gaps)?
+        let data = arrow.write_file(record.schema().to_owned(), [record.clone()])?
+        db.register("a", record)?
+        db.register_ipc("b", data)?
+        std.sys.Fs.write_atomic("/external.arrow", data)?
+        let _ = db.query("CREATE TABLE c AS FROM '/external.arrow'")?
+        put_table(mut db, "d", .Some(move input), RowIds { gaps: gaps.to_vec() })?
+        let reader = Database.open("/db")?
+        for name in ["a", "b", "c"] {
+            assert lookup_table(reader, name)?.ids.gaps.is_empty()
+        }
+        assert row_id(lookup_table(reader, "d")?.ids, 0) == 4
+        let _ = reader.query("COPY d TO '/export.arrow' (FORMAT arrow)")?
+        let exported = std.sys.Fs.read("/export.arrow")?
+        assert arrow.FileReader.new(exported)?.schema().metadata.is_empty()
+        assert get_table(reader, "d")?.to_arrow()?.schema().metadata.is_empty()
+    }
+}
+
+test "row ID accounting matches packed counts, multi-byte deltas and padding" {
+    let gaps: Vec<RowGap> = []
+    for i in 1..=129 {
+        gaps.push(RowGap { position: i * 128, skipped: i * 16384 })
+        if i < 126 { continue }
+        let meta = row_id_metadata(gaps)
+        assert encoded_ids_size(gaps) == meta[0].key.len() + meta[0].value.len()
+        let schema = arrow.Schema.with_metadata([], move meta)
+        let budget = encoded_ids_size(gaps) + gap_bytes(gaps)
+        let (ids, used) = read_ids(schema, i * 128, budget)?
+        assert ids.gaps.len() == i && used == budget
+        for j in 0..i {
+            assert ids.gaps[j].position == gaps[j].position && ids.gaps[j].skipped == gaps[j].skipped
+        }
+    }
+}
+
+priv fn gap_schema(bytes: [u8]) -> arrow.Schema {
+    arrow.Schema.with_metadata([], [
+        arrow.MetadataEntry { key: ROW_ID_GAPS, value: std.enc.base64_str(bytes, .Standard) },
+    ])
+}
+
+test "row ID metadata rejects noncanonical, corrupt and unbounded gaps" {
+    let invalid: Vec<Vec<u8>> = [
+        [], [0], [1, 0], [1, 0, 1, 0], [129, 0, 0, 1], [1, 0, 0], [1, 3, 1],
+        [2, 1, 1, 0, 1], [2, 1, 1, 1, 0], [2, 1, 1, 2, 1], [4, 0, 1, 1, 1, 1, 1, 1, 1],
+    ]
+    for bytes in invalid {
+        assert (try read_ids(gap_schema(bytes), 2, MAX_MATERIALIZED_BYTES)) is .Err(.Invalid)
+    }
+    let schema = gap_schema([1, 0, 1])
+    let size = ROW_ID_GAPS.len() + 4 + std.mem.size_of<RowGap>()
+    assert (try read_ids(schema, 2, size - 1)) is .Err(.Limit)
+    let (_, used) = read_ids(schema, 2, size)?
+    assert used == size
+    schema.metadata.push(arrow.MetadataEntry { key: ROW_ID_GAPS, value: "AQAB" })
+    assert (try read_ids(schema, 2, MAX_MATERIALIZED_BYTES)) is .Err(.Invalid)
+    let bad = arrow.Schema.with_metadata([], [arrow.MetadataEntry { key: ROW_ID_GAPS, value: "!@#$" }])
+    assert (try read_ids(bad, 2, MAX_MATERIALIZED_BYTES)) is .Err(.Invalid)
+    let huge = arrow.Schema.with_metadata([], row_id_metadata([RowGap { position: 0, skipped: LOCAL_ROW_ID }]))
+    assert (try read_ids(huge, 1, MAX_MATERIALIZED_BYTES)) is .Err(.Invalid)
+    let (ids, _) = read_ids(huge, 0, MAX_MATERIALIZED_BYTES)?
+    assert ids.gaps[0].skipped == LOCAL_ROW_ID
+}
+
+test "malformed row ID gaps reject a checksummed commit without advancing a reader" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/journal")?
+        let reader = Database.open("/journal")?
+        let start = reader.snapshot.len()
+        put_table(mut db, "t", .Some(sample_table(1)), RowIds { gaps: [RowGap { position: 0, skipped: 1 }] })?
+        let image = std.sys.Fs.read("/journal")?
+        let end = image.len() - DIGEST_SIZE
+        let cursor = start + RECORD_HEADER
+        // Change the skipped count from one to zero in both Arrow schemas.
+        let changed = false
+        while cursor < end {
+            let at = std.bytes.find(image, cursor, end, b"AQAB")
+            if at == end { break }
+            image[at + 3] = 'A'
+            cursor = at + 4
+            changed = true
+        }
+        assert changed
+        let checksum = std.crypto.sha256(image[start..end])
+        for i in 0..DIGEST_SIZE { image[end + i] = checksum[i] }
+        let _ = recover(image)?
+        assert (try extend_catalog(mut reader, image.clone())) is .Err(.Invalid)
+        assert reader.snapshot.len() == start && reader.tables.is_empty()
+        assert (try decode_catalog("/journal", move image)) is .Err(.Invalid)
+    }
+}

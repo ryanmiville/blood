@@ -68,7 +68,11 @@ priv fn inspect_tables(bytes: [u8], journal: Journal, previous: Map<str, Table>)
         } else {
             let (layout, used) = inspect_arrow(bytes[at..at + len])?
             charge_catalog(mut remaining, used)?
-            tables.insert(name.clone(), Table { data: .Stored { at, len, layout: move layout }, used })
+            let (ids, size) = read_ids(layout.schema(), layout.num_rows(), remaining)?
+            charge_catalog(mut remaining, size)?
+            tables.insert(name.clone(), Table {
+                data: .Stored { at, len, layout: move layout }, ids: move ids, used: used + size,
+            })
         }
     }
     tables
@@ -164,7 +168,7 @@ priv fn encode_record(db: Database, kind: RecordKind, previous: [u8; 32])
                 .Duckdb => fail .Unsupported("Cannot append to a DuckDB checkpoint"),
                 .Stored { at, len, .. } => append_ipc(mut bytes, db.snapshot[at..at + len])?,
                 .Loaded(batch) => {
-                    let ipc = encode_arrow(batch, .Native)?
+                    let ipc = encode_arrow(batch, .Native, table.ids.gaps)?
                     let _ = inspect_arrow(ipc)?
                     append_ipc(mut bytes, ipc)?
                 },

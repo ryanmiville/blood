@@ -3,7 +3,10 @@ namespace bduck
 priv fn empty_like(input: Batch) -> Batch {
     let out = Batch {}
     for col in input.columns {
-        out.columns.push(Column { name: col.name.clone(), qualifier: col.qualifier.clone(), ty: col.ty, precision: col.precision })
+        out.columns.push(Column {
+            name: col.name.clone(), qualifier: col.qualifier.clone(), ty: col.ty, precision: col.precision,
+            hidden: col.hidden, qualified_only: col.qualified_only,
+        })
     }
     out
 }
@@ -47,7 +50,7 @@ priv fn expand_stars(mut nodes: Vec<Expr>, items: [Item], input: Batch) -> Vec<I
     for item in items {
         if nodes[item.id].kind != .Star {
             let name = if item.alias.is_empty() { expr_name(nodes, item.id) } else { item.alias.clone() }
-            out.push(Item { id: item.id, alias: move name })
+            out.push(Item { id: item.id, alias: move name, implicit: item.implicit || item.alias.is_empty() })
             continue
         }
         if !item.alias.is_empty() { fail .Bind("Cannot alias a star expression") }
@@ -55,10 +58,11 @@ priv fn expand_stars(mut nodes: Vec<Expr>, items: [Item], input: Batch) -> Vec<I
         let qualifier = nodes[item.id].qualifier.clone()
         for i in 0..input.columns.len() {
             let col: view Column = input.columns[i]
+            if col.hidden || (col.qualified_only && qualifier.is_empty()) { continue }
             if !qualifier.is_empty() && !std.text.eq_ignore_ascii_case(col.qualifier, qualifier) { continue }
             let id = nodes.len()
             nodes.push(Expr { kind: .Column, name: col.name.clone(), qualifier: col.qualifier.clone(), args: [i] })
-            out.push(Item { id, alias: col.name.clone() })
+            out.push(Item { id, alias: col.name.clone(), implicit: true })
         }
         if before == out.len() { fail .Bind("Star expression has no matching columns") }
     }
@@ -213,9 +217,12 @@ priv fn values_batch(nodes: [Expr], rows: [Vec<u64>], params: [Value]) -> Batch 
 }
 
 priv fn qualify(mut input: Batch, name: str, aliases: [str]) fails { Error } {
-    if aliases.len() > input.columns.len() { fail .Bind("Too many aliases for '$name'") }
-    for i in 0..input.columns.len() {
-        input.columns[i].qualifier = name.clone()
-        if i < aliases.len() { input.columns[i].name = aliases[i].clone() }
+    let physical: u64 = 0
+    for column in mut input.columns {
+        column.qualifier = name.clone()
+        if column.hidden || column.qualified_only { continue }
+        if physical < aliases.len() { column.name = aliases[physical].clone() }
+        physical += 1
     }
+    if aliases.len() > physical { fail .Bind("Too many aliases for '$name'") }
 }

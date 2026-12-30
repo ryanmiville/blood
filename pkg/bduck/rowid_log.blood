@@ -1,0 +1,76 @@
+namespace bduck
+
+// The native journal stores sparse IDs in table schema metadata. A missing
+// key means a dense sequence from zero. The packed payload is a nonzero
+// count and unsigned (position delta, skipped delta) pairs starting at (0,0).
+priv const ROW_ID_GAPS: str = "bduck.rowid_gaps"
+
+// Called on validated gaps. Account for the retained key and base64 value
+// in the layout as well as the expanded gaps charged by validate_ids.
+priv fn encoded_ids_size(gaps: [RowGap]) -> u64 {
+    if gaps.is_empty() { return 0 }
+    let size = bind.varint_len(gaps.len())
+    let previous = RowGap { position: 0, skipped: 0 }
+    for gap in gaps {
+        size += bind.varint_len(gap.position - previous.position) + bind.varint_len(gap.skipped - previous.skipped)
+        previous = gap
+    }
+    ROW_ID_GAPS.len() + std.enc.base64_encoded_len(size, .Standard)
+}
+
+priv fn row_id_metadata(gaps: [RowGap]) -> Vec<arrow.MetadataEntry> {
+    if gaps.is_empty() { return [] }
+    let bytes: Vec<u8> = []
+    bind.Pack.pack(gaps.len(), mut bytes.items)
+    let previous = RowGap { position: 0, skipped: 0 }
+    for gap in gaps {
+        bind.Pack.pack(gap.position - previous.position, mut bytes.items)
+        bind.Pack.pack(gap.skipped - previous.skipped, mut bytes.items)
+        previous = gap
+    }
+    [arrow.MetadataEntry { key: ROW_ID_GAPS, value: std.enc.base64_str(bytes, .Standard) }]
+}
+
+priv fn unpack_ids(value: str, rows: u64, remaining: u64) -> RowIds fails { Error, std.Malformed } {
+    // The caller has already bounded the row count by the table size.
+    // At most one gap per row plus one trailing high-water mark is legal.
+    let limit = bind.varint_len(rows + 1) + 2 * (rows + 1) * bind.MAX_VARINT_U64_BYTES
+    if value.len() > std.enc.base64_encoded_len(limit, .Standard) {
+        fail .Invalid("Oversized row ID metadata")
+    }
+    let budget = remaining
+    charge_catalog(mut budget, ROW_ID_GAPS.len() + value.len())?
+    let bytes = std.enc.base64_decode_vec(value, .Standard)?
+    let reader = bind.reader_with_limit(bytes, limit) catch {
+        bind.TooLarge => fail .Invalid("Oversized row ID metadata"),
+    }
+    let count = bind.unsigned(bytes, mut reader, rows + 1)?
+    if count == 0 || count > (bytes.len() - reader.at) / 2 { fail .Invalid("Invalid row ID gap count") }
+    if count > budget / std.mem.size_of<RowGap>() { fail .Limit("Too many row ID gaps") }
+    let gaps: Vec<RowGap> = Vec.with_capacity(count)
+    let position: u64 = 0
+    let skipped: u64 = 0
+    for _ in 0..count {
+        position += bind.unsigned(bytes, mut reader, rows - position)?
+        skipped += bind.unsigned(bytes, mut reader, LOCAL_ROW_ID - skipped)?
+        gaps.push(RowGap { position, skipped })
+    }
+    bind.finished(bytes, reader)?
+    RowIds { gaps: move gaps }
+}
+
+// Only catalog recovery interprets the key. Arrow registration, COPY and
+// query results expose ordinary batches, never the native table identity.
+priv fn read_ids(schema: arrow.Schema, rows: u64, remaining: u64) -> (RowIds, u64) fails { Error } {
+    let ids = RowIds {}
+    for entry in schema.metadata {
+        if entry.key != ROW_ID_GAPS { continue }
+        if !ids.gaps.is_empty() { fail .Invalid("Duplicate row ID metadata") }
+        ids = unpack_ids(entry.value, rows, remaining) catch {
+            std.Malformed => fail .Invalid("Malformed row ID metadata"),
+            _ => ?,
+        }
+    }
+    let used = validate_ids(ids, rows)?
+    (move ids, used)
+}
