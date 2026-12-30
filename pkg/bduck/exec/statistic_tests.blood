@@ -1,0 +1,191 @@
+namespace bduck
+
+test "product and higher moments use non-null samples and converted DISTINCT keys across spills" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let sql = """
+            SELECT g, product(x), skewness(x), kurtosis(x), kurtosis_pop(x), sem(x),
+                bit_and(x), bit_or(x), bit_xor(x)
+            FROM (VALUES (1,1),(1,2),(1,4),(1,9),(1,NULL),(2,NULL),(3,4),(3,4),(3,4),(3,4)) t(g,x)
+            GROUP BY g ORDER BY g
+            """
+        let out = db.query(sql)?
+        let expected: Vec<f64> = [72.0, 1.3309377322476703, 1.5, -1.0, 1.541103500742244]
+        for i in 0..expected.len() {
+            assert out.columns[i+1].ty == .Real
+            assert out.columns[i+1].values[0] is .Real(v) && (v - expected[i]).abs() < 1e-13
+        }
+        assert out.columns[6].values[0] is .Int(0)
+        assert out.columns[7].values[0] is .Int(15)
+        assert out.columns[8].values[0] is .Int(14)
+        for i in 1..9 { assert out.columns[i].values[1] is .Null }
+        for i in 2..5 { assert out.columns[i].values[2] is .Null }
+        assert out.columns[5].values[2] is .Real(v) && v == 0.0
+        compare_group_paths(sql, 1)?
+        let filtered = """
+            SELECT product(DISTINCT x) FILTER (x<>2), bit_xor(DISTINCT x) FILTER (x<>2),
+                sem(DISTINCT x) FILTER (x<>2), skewness(DISTINCT x) FILTER (x<>2)
+            FROM (VALUES (1),(1),(2),(4),(9),(NULL)) t(x)
+            """
+        let result = db.query(filtered)?
+        assert result.columns[0].values[0] is .Real(v) && v == 36.0
+        assert result.columns[1].values[0] is .Int(12)
+        assert result.columns[2].values[0] is .Real(v) && (v - 1.9051586888313607).abs() < 1e-14
+        assert result.columns[3].values[0] is .Real(v) && (v - 0.7221086457211354).abs() < 1e-14
+        compare_group_paths(filtered, 1)?
+        let rounded = "SELECT product(DISTINCT x), bit_xor(DISTINCT x) FROM (VALUES (9007199254740992),(9007199254740993)) t(x)"
+        let distinct = db.query(rounded)?
+        assert distinct.columns[0].values[0] is .Real(v) && v == 9007199254740992.0
+        assert distinct.columns[1].values[0] is .Int(1)
+        compare_group_paths(rounded, 1)?
+    }
+}
+
+test "bitwise reductions retain the operand width and sign" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        for ty in [Type.TinyInt, .SmallInt, .Integer, .Int, .HugeInt, .UTinyInt, .USmallInt, .UInteger, .UBigInt, .UHugeInt] {
+            let name = integer_name(ty)
+            let first: i64 = if unsigned_integer(ty) { 126 } else { -2 }
+            let out = db.query("""
+                SELECT bit_and(x), bit_or(x), bit_xor(x)
+                FROM (SELECT i::$name AS x FROM (VALUES ($first),(3),(NULL)) t(i)) s
+                """)?
+            let expected: Vec<i64> = if unsigned_integer(ty) { [2,127,125] } else { [2,-1,-3] }
+            for i in 0..3 {
+                assert out.columns[i].ty == ty
+                assert compare(out.columns[i].values[0], .Int(expected[i]))? == .Equal
+            }
+        }
+        let wide = db.query("""
+            SELECT bit_or(x::uhugeint), bit_xor(x::uhugeint)
+            FROM (VALUES ('340282366920938463463374607431768211454'),('1')) t(x)
+            """)?
+        for col in wide.columns { assert col.values[0] is .UHugeInt(v) && v == uint.U128.MAX }
+    }
+}
+
+test "central moments stay stable at large offsets and ordered products preserve overflow" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let offset = db.query("""
+            SELECT skewness(x), kurtosis(x), kurtosis_pop(x), sem(x)
+            FROM (VALUES (1000000000000001),(1000000000000002),(1000000000000004),(1000000000000009)) t(x)
+            """)?
+        let expected: Vec<f64> = [1.3241286932212724, 1.473847737106466, -1.0034869683858045, 1.5347536447260843]
+        for i in 0..expected.len() {
+            assert offset.columns[i].values[0] is .Real(v) && (v - expected[i]).abs() < 1e-13
+        }
+        let ordered = """
+            SELECT product(x ORDER BY i), product(x ORDER BY i DESC)
+            FROM (VALUES (1,1e308),(2,2),(3,1e-308)) t(i,x)
+            """
+        let out = db.query(ordered)?
+        assert out.columns[0].values[0] is .Real(v) && v > 0.0 && !v.is_finite()
+        assert out.columns[1].values[0] is .Real(v) && (v - 2.0).abs() < 1e-14
+        compare_group_paths(ordered, 1)?
+    }
+}
+
+test "window frames and list reductions share product, bitwise and moment finalization" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let frames = db.query("""
+            SELECT product(DISTINCT x) FILTER (i<>3) OVER w, bit_xor(x) OVER w,
+                skewness(x) OVER w, kurtosis(x) OVER w, kurtosis_pop(x) OVER w, sem(x) OVER w
+            FROM (VALUES (1,1,1),(2,1,2),(3,1,4),(4,1,9),(5,1,2),(6,2,NULL)) t(i,g,x)
+            WINDOW w AS (PARTITION BY g ORDER BY i ROWS 3 PRECEDING) ORDER BY i
+            """)?
+        assert frames.columns[0].values[4] is .Real(v) && v == 18.0
+        assert frames.columns[1].values[4] is .Int(13)
+        assert frames.columns[2].values[1] is .Null
+        assert frames.columns[3].values[2] is .Null
+        assert frames.columns[4].values[0] is .Null
+        assert frames.columns[5].values[0] is .Real(v) && v == 0.0
+        let list = db.query("""
+            SELECT list_product(x), list_bit_xor(x), list_skewness(x), list_kurtosis(x), list_kurtosis_pop(x),
+                list_sem(x), list_bit_and(x), list_bit_or(x), list_aggregate(x,'product')
+            FROM (VALUES ([1,2,NULL,4,9]),([]),(NULL)) t(x)
+            """)?
+        assert frames.columns[0].values[3] is .Real(v) && v == 18.0
+        assert list.columns[0].values[0] is .Real(v) && v == 72.0
+        for i in 1..6 { assert compare(frames.columns[i].values[3], list.columns[i].values[0])? == .Equal }
+        for col in frames.columns { assert col.values[5] is .Null }
+        assert list.columns[6].values[0] is .Int(0)
+        assert list.columns[7].values[0] is .Int(15)
+        assert list.columns[8].values[0] is .Real(v) && v == 72.0
+        for col in list.columns { assert col.values[1] is .Null && col.values[2] is .Null }
+    }
+}
+
+test "weighted averages preserve checked arithmetic, complete pairs and IEEE division" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let sql = """
+            SELECT g, weighted_avg(x,w), wavg(weight:=w, value:=x)
+            FROM (VALUES (1,1,2),(1,2,1),(1,NULL,100),(1,10,NULL),(2,1,0),(3,1,2),(3,2,-2),(4,NULL,3)) t(g,x,w)
+            GROUP BY g ORDER BY g
+            """
+        let out = db.query(sql)?
+        for i in 1..3 {
+            assert out.columns[i].ty == .Real
+            assert out.columns[i].values[0] is .Real(v) && v == 4.0 / 3.0
+            assert out.columns[i].values[1] is .Real(v) && v.is_nan()
+            assert out.columns[i].values[2] is .Real(v) && v < 0.0 && !v.is_finite()
+            assert out.columns[i].values[3] is .Null
+        }
+        compare_group_paths(sql, 1)?
+        assert (try db.query("SELECT weighted_avg(2147483647,2)")) is .Err(.Invalid)
+        let exact = db.query("SELECT wavg(x,1) FROM (VALUES (9007199254740993),(-9007199254740992)) t(x)")?
+        assert exact.columns[0].values[0] is .Real(v) && v == 0.5
+        let fixed = db.query("""
+            SELECT weighted_avg(x::decimal(18,3),w::decimal(18,3))
+            FROM (VALUES (1.25,0.5),(1.75,1.5)) t(x,w)
+            """)?
+        assert fixed.columns[0].values[0] is .Real(v) && v == 1.625
+        for call in ["wavg(1)", "wavg(1,2) OVER ()", "weighted_avg(DISTINCT 1,2)", "wavg(1,2 ORDER BY 1)",
+                     "weighted_avg(1,2) FILTER (true)", "wavg(sum(i),2)", "list_aggregate([1], 'weighted_avg',2)"] {
+            assert (try db.query("SELECT $call FROM range(0) t(i)")) is .Err(.Bind)
+        }
+    }
+}
+
+test "stored weighted averages expand the built-in without capturing temporary macros" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/orders")?
+        let _ = db.query("""
+            CREATE TABLE orders(x INTEGER, w INTEGER);
+            INSERT INTO orders VALUES (2,1), (4,3);
+            CREATE VIEW weighted AS SELECT weighted_avg(x,w) AS price FROM orders;
+            CHECKPOINT;
+            """)?
+        let reader = Database.open("/orders")?
+        let _ = reader.query("CREATE TEMP MACRO weighted_avg(x,w) AS x+w")?
+        let result = reader.query("SELECT price FROM weighted")?
+        assert result.rows == 1 && result.columns[0].values[0] is .Real(v) && v == 3.5
+        assert reader.query("SELECT weighted_avg(2,1)")?.columns[0].values[0] is .Int(3)
+    }
+}
+
+test "statistical reductions validate argument types and exceptional samples" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let empty = db.query("""
+            SELECT product(i), sem(i), skewness(i), kurtosis(i), kurtosis_pop(i),
+                bit_and(i), bit_or(i), bit_xor(i), wavg(i,i) FROM range(0) t(i)
+            """)?
+        for col in empty.columns { assert col.values[0] is .Null }
+        for call in ["bit_and(true)", "bit_or(1.2)", "bit_xor('1')", "sem(false)", "product('1'::varchar)",
+                     "skewness(i,i)", "kurtosis(*)", "kurtosis_pop()"] {
+            assert (try db.query("SELECT $call FROM range(0) t(i)")) is .Err(.Bind)
+        }
+        let literal = db.query("SELECT product('2'), bit_or(NULL), sem('inf'::double)")?
+        assert literal.columns[0].values[0] is .Real(v) && v == 2.0
+        assert literal.columns[1].ty == .Int && literal.columns[1].values[0] is .Null
+        assert literal.columns[2].values[0] is .Real(v) && v.is_nan()
+        assert (try db.query("SELECT product('bad') FILTER(false)")) is .Err(.Invalid)
+        for name in ["skewness", "kurtosis", "kurtosis_pop"] {
+            assert (try db.query("SELECT $name(i*1e120) FROM range(4) t(i)")) is .Err(.Invalid)
+        }
+    }
+}

@@ -19,6 +19,37 @@ priv fn add_moment(mut moments: Moments, value: f64, count: f64) {
     if count > 1.0 { moments.squares += delta * (value - moments.mean) }
 }
 
+// Pébay's one-point update for centered moments. Update in descending
+// order so each formula uses the preceding sample's lower moments.
+// The two running sums hold centered cubes and fourth powers respectively.
+priv fn add_higher_moments(mut state: Accumulator, value: f64) {
+    let n = state.count.to_f64()
+    let delta = value - state.y.mean
+    let step = delta / n
+    let square = step * step
+    let term = delta * step * (n - 1.0)
+    state.total_x += term * square * (n * n - 3.0 * n + 3.0) + 6.0 * square * state.y.squares - 4.0 * step * state.total
+    state.total += term * step * (n - 2.0) - 3.0 * step * state.y.squares
+    state.y.squares += term
+    state.y.mean += step
+}
+
+priv fn finish_higher_moments(state: Accumulator, kind: Reduction) -> Value fails { Error } {
+    let required = if kind == .Skewness { 3 } else if kind == .Kurtosis { 4 } else { 2 }
+    let m2 = state.y.squares
+    if state.count < required || m2 == 0.0 { return .Null }
+    let n = state.count.to_f64()
+    let value = if kind == .Skewness {
+        n * (n - 1.0).sqrt() / (n - 2.0) * (state.total / m2 / m2.sqrt())
+    } else {
+        let excess = n * (state.total_x / m2 / m2) - 3.0
+        if kind == .KurtosisPop { excess }
+        else { (n - 1.0) * ((n + 1.0) * excess + 6.0) / ((n - 2.0) * (n - 3.0)) }
+    }
+    if !value.is_finite() { fail .Invalid("Aggregate moment is out of range") }
+    .Real(value)
+}
+
 // SQL regression functions take (Y, X). The cross term uses the old
 // X mean and the updated Y mean, including for covar_pop and covar_samp.
 priv fn accumulate_pair(mut state: Accumulator, y: f64, x: f64) {

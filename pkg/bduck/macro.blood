@@ -9,6 +9,22 @@ priv struct ScalarMacro {
     priv root: u64 = 0,
 }
 
+priv fn weighted_average(name: str) -> bool {
+    name is "weighted_avg" | "wavg"
+}
+
+// DuckDB defines this as a macro. Keep the original operand types through
+// checked multiplication, CASE coercion and both sums before division.
+priv fn weighted_average_macro() -> ScalarMacro fails { Error } {
+    let parser = Parser { tokens: tokenize("sum(value * weight) / sum(case when value is not null then weight else 0 end)")? }
+    let root = parse_expr(mut parser)?
+    end_statement(parser)?
+    let def = ScalarMacro { root, nodes: move parser.nodes, defaults: [.None, .None] }
+    def.slots.insert("value", 0)
+    def.slots.insert("weight", 1)
+    move def
+}
+
 priv fn drop_macro(mut db: Database, mut p: Parser) -> Batch fails { Error } {
     if db.in_transaction() { fail .Invalid("Cannot drop a temporary macro inside a transaction") }
     let optional = eat(mut p, "if")
@@ -70,7 +86,8 @@ priv fn create_macro(mut db: Database, mut p: Parser, replace: bool) -> Batch fa
                 fail .Bind("Unknown macro parameter '${node.name}'")
             }
         }
-        if node.window.is_some() || (node.kind == .Call && is_aggregate(node.name)) {
+        if node.window.is_some() || (node.kind == .Call && (is_aggregate(node.name) ||
+            (weighted_average(node.name) && !db.macros.contains(node.name)))) {
             fail .Unsupported("A scalar macro cannot contain aggregates or windows")
         }
     }
@@ -142,7 +159,13 @@ priv fn macro_call(db: Database, mut p: Parser, call: Expr, mut budget: MacroBud
     let name: view str = call.name
     if !budget.active.insert(name.to_owned()) { fail .Bind("Recursive macro '$name'") }
     defer { let _ = budget.active.remove(name) }
-    let .Some(def) = db.macros.get_view(name) else { fail .Bind("Unknown macro '$name'") }
+    if db.macros.get_view(name) is .Some(def) { return bind_macro(db, mut p, call, def, mut budget)? }
+    if weighted_average(name) { return bind_macro(db, mut p, call, weighted_average_macro()?, mut budget)? }
+    fail .Bind("Unknown macro '$name'")
+}
+
+priv fn bind_macro(db: Database, mut p: Parser, call: Expr, def: ScalarMacro, mut budget: MacroBudget) -> u64 fails { Error } {
+    let name: view str = call.name
     check_scalar_call(call)?
     if call.args.len() > def.defaults.len() { fail .Bind("Too many arguments for macro '$name'") }
     if def.defaults.len() > budget.remaining { fail .Limit("Macro expansion limit exceeded") }
@@ -173,14 +196,14 @@ priv fn macro_call(db: Database, mut p: Parser, call: Expr, mut budget: MacroBud
 }
 
 priv fn expand_macros(db: Database, mut p: Parser, defining: str = "", start: u64 = 0) fails { Error } {
-    if db.macros.is_empty() && defining.is_empty() { return }
+    if db.macros.is_empty() && defining.is_empty() && !p.nodes.any({ node => weighted_average(node.name) }) { return }
     let count = p.nodes.len()
     let changed = Vec.filled(count, false)
     let any = false
     let first_window = count
     for id in start..count {
         let node: view Expr = p.nodes[id]
-        if node.origin == .Function && (node.name == defining || db.macros.contains(node.name)) {
+        if node.origin == .Function && (node.name == defining || db.macros.contains(node.name) || weighted_average(node.name)) {
             p.nodes[id].origin = .Macro
             changed[id] = true
             any = true

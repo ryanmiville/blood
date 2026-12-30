@@ -3,7 +3,8 @@ namespace bduck
 @derive(Copy, Eq)
 priv enum Reduction {
     Count, CountIf, Sum, Avg, Min, Max, First, Last, AnyValue, ArgMin, ArgMax,
-    BoolAnd, BoolOr, StringAgg, List, Variance, VariancePop, Stddev, StddevPop, Quantile, Pair(PairStatistic),
+    BoolAnd, BoolOr, BitAnd, BitOr, BitXor, StringAgg, List, Product, Variance, VariancePop,
+    Stddev, StddevPop, Sem, Skewness, Kurtosis, KurtosisPop, Quantile, Pair(PairStatistic),
 }
 
 priv fn reduction(name: str) -> Option<Reduction> {
@@ -21,6 +22,14 @@ priv fn reduction(name: str) -> Option<Reduction> {
         "arg_max" | "argmax" | "max_by" => .Some(.ArgMax),
         "bool_and" => .Some(.BoolAnd),
         "bool_or" => .Some(.BoolOr),
+        "bit_and" => .Some(.BitAnd),
+        "bit_or" => .Some(.BitOr),
+        "bit_xor" => .Some(.BitXor),
+        "product" => .Some(.Product),
+        "sem" => .Some(.Sem),
+        "skewness" => .Some(.Skewness),
+        "kurtosis" => .Some(.Kurtosis),
+        "kurtosis_pop" => .Some(.KurtosisPop),
         "string_agg" | "group_concat" | "listagg" => .Some(.StringAgg),
         "list" | "array_agg" => .Some(.List),
         "var_samp" | "variance" => .Some(.Variance),
@@ -46,6 +55,17 @@ priv fn reduction(name: str) -> Option<Reduction> {
 
 priv fn is_aggregate(name: str) -> bool {
     reduction(name).is_some()
+}
+
+// These reductions bind DOUBLE inputs. Conversion precedes FILTER and
+// DISTINCT, including when the distinct keys are sorted on disk.
+priv fn double_arguments(kind: Reduction) -> bool {
+    kind is .Pair | .Product | .Sem | .Skewness | .Kurtosis | .KurtosisPop
+}
+
+priv fn bind_double_argument(name: str, ty: Type, node: Expr) fails { Error } {
+    if ty == .Text && node.kind == .Literal { return }
+    let _ = numeric_type(name, ty)?
 }
 
 priv fn aggregate_call(nodes: [Expr], id: u64) -> bool {
@@ -153,11 +173,12 @@ priv fn bind_argument_order(nodes: [Expr], expr: Expr, input: Batch, params: [Va
 priv fn order_independent(kind: Reduction, source: Type) -> bool {
     match kind {
         .Min | .Max => source != .NoCaseText,
-        .Count | .CountIf | .BoolAnd | .BoolOr | .Quantile => true,
+        .Count | .CountIf | .BoolAnd | .BoolOr | .BitAnd | .BitOr | .BitXor | .Quantile => true,
         .Sum => !(source is .Float | .Real | .UHugeInt),
         .Avg => source is .Temporal,
         .First | .Last | .AnyValue | .ArgMin | .ArgMax | .StringAgg | .List |
-        .Variance | .VariancePop | .Stddev | .StddevPop | .Pair => false,
+        .Variance | .VariancePop | .Stddev | .StddevPop | .Pair | .Product |
+        .Sem | .Skewness | .Kurtosis | .KurtosisPop => false,
     }
 }
 
@@ -192,9 +213,16 @@ priv fn plan_aggregate(nodes: [Expr], id: u64, input: Batch, params: [Value]) ->
     }
     let arg = expr.args[0]
     let (source, source_precision) = infer_info(nodes, arg, input, params)?
+    if double_arguments(kind) { bind_double_argument(expr.name, source, nodes[arg])? }
     let ty: Type = match kind {
         .Count => .Int,
         .Pair(statistic) => if statistic == .Count { .UInteger } else { .Real },
+        .Product | .Sem | .Skewness | .Kurtosis | .KurtosisPop => .Real,
+        .BitAnd | .BitOr | .BitXor => {
+            if source == .Null { .Int }
+            else if integral_type(source) { source.clone() }
+            else { fail .Bind("Expected an integer for '${expr.name}'") }
+        },
         .StringAgg => .Text,
         .List => .List(ListType.new(source, source_precision)?),
         .BoolAnd | .BoolOr | .CountIf => {
@@ -225,12 +253,7 @@ priv fn plan_aggregate(nodes: [Expr], id: u64, input: Batch, params: [Value]) ->
     if n == 2 {
         let second = expr.args[1]
         let other = infer(nodes, second, input, params)?
-        if kind is .Pair {
-            // DuckDB converts string literals to DOUBLE, but requires
-            // an explicit cast for a VARCHAR expression.
-            if agg.source != .Text || nodes[arg].kind != .Literal { let _ = numeric_type(expr.name, agg.source)? }
-            if other != .Text || nodes[second].kind != .Literal { let _ = numeric_type(expr.name, other)? }
-        }
+        if kind is .Pair { bind_double_argument(expr.name, other, nodes[second])? }
         if kind is .Pair | .ArgMin | .ArgMax {
             agg.by = .Some(second)
             agg.by_type = move other
@@ -281,9 +304,9 @@ priv fn accumulate(
     }
     let value = eval(nodes, arg, input, row, params)?
     let by: Value = if agg.by is .Some(index) { eval(nodes, index, input, row, params)? } else { .Null }
-    if agg.kind is .Pair {
+    if double_arguments(agg.kind) {
         value = cast(value, .Real)?
-        by = cast(by, .Real)?
+        if agg.kind is .Pair { by = cast(by, .Real)? }
     } else if agg.kind == .Avg && agg.ty is .Temporal && agg.ty != agg.source {
         // The implicit conversion precedes FILTER and DISTINCT. Check each
         // input against the narrower nanosecond date range.
@@ -328,6 +351,15 @@ priv fn accumulate(
         .BoolAnd | .BoolOr => {
             if state.count == 1 || truth(value)? == (agg.kind == .BoolOr) { state.value = move value }
         },
+        .BitAnd | .BitOr | .BitXor => {
+            let op = if agg.kind == .BitAnd { "&" } else if agg.kind == .BitOr { "|" } else { "xor" }
+            state.value = if state.count == 1 { move value } else { bitwise_value(op, state.value, value, agg.ty)? }
+        },
+        .Product => {
+            let x = scalar_real(value)?
+            if state.count == 1 { state.total = x } else { state.total *= x }
+        },
+        .Skewness | .Kurtosis | .KurtosisPop => add_higher_moments(mut state, scalar_real(value)?),
         .StringAgg => {
             let .Text(separator) = agg.separator else { return }
             let text = value.format(agg.source_precision, agg.source)
@@ -372,7 +404,7 @@ priv fn accumulate(
             if agg.ty is .Decimal(scale) { state.decimals.push(cast_decimal(value, scale)?) }
             else { state.samples.push(scalar_real(value)?) }
         },
-        .Variance | .VariancePop | .Stddev | .StddevPop => {
+        .Variance | .VariancePop | .Stddev | .StddevPop | .Sem => {
             add_moment(mut state.y, scalar_real(value)?, state.count.to_f64())
         },
     }
@@ -448,6 +480,13 @@ priv fn finish_aggregate(state: Accumulator, agg: Aggregate) -> Value fails { Er
     match agg.kind {
         .Count => .Int(state.count),
         .Pair(statistic) => finish_pair(state, statistic)?,
+        .Product => .Real(state.total),
+        .Skewness | .Kurtosis | .KurtosisPop => finish_higher_moments(state, agg.kind)?,
+        .Sem => {
+            if state.count == 1 && !state.y.mean.is_finite() { return .Real(std.f64.NAN) }
+            let n = state.count.to_f64()
+            .Real((state.y.squares / n).sqrt() / n.sqrt())
+        },
         .Sum | .CountIf => {
             if agg.ty == .Real { .Real(state.total) } else { .HugeInt(state.integer_total) }
         },
@@ -472,7 +511,8 @@ priv fn finish_aggregate(state: Accumulator, agg: Aggregate) -> Value fails { Er
             sorted.sort_by { a, b => a.cmp(b) }
             cast(.Real(std.perf.stats.quantile_sorted(sorted, scalar_real(agg.quantile)?)), agg.ty)?
         },
-        .Min | .Max | .First | .Last | .ArgMin | .ArgMax | .AnyValue | .BoolAnd | .BoolOr | .List => state.value.clone(),
+        .Min | .Max | .First | .Last | .ArgMin | .ArgMax | .AnyValue | .BoolAnd | .BoolOr |
+        .BitAnd | .BitOr | .BitXor | .List => state.value.clone(),
     }
 }
 
