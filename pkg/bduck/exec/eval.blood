@@ -354,7 +354,9 @@ priv fn call_info(nodes: [Expr], expr: Expr, input: Batch, params: [Value]) -> (
         return (.Bool, .None)
     }
     if expr.members is .Some(members) {
-        check_member_types(nodes[expr.args[0]], args[0], members.view().column.ty)?
+        for i in 0..args.len() {
+            check_member_types(nodes[expr.args[i]], args[i], members.view().table.columns[i].ty)?
+        }
         return (.Bool, .None)
     }
     if expr.name == "in" || expr.name == "between" { return (.Bool, .None) }
@@ -773,10 +775,11 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
     if expr.probe is .Some(probe) { return probe_value(probe.view(), nodes, expr, input, row, params)? }
     check_scalar_call(expr)?
     if expr.members is .Some(members) {
-        let col = members.view()
-        if col.column.values.is_empty() { return .Bool(col.kind == .All) }
-        let (value, ty) = comparison_input(nodes, expr.args[0], input, row, params, col.column.ty)?
-        return matches_member(col, expr.name, value, ty)?
+        let index = members.view()
+        if expr.args.len() > 1 { return matches_member_row(index, nodes, expr, input, row, params)? }
+        if index.table.rows == 0 { return .Bool(index.kind == .All) }
+        let (value, ty) = comparison_input(nodes, expr.args[0], input, row, params, index.table.columns[0].ty)?
+        return matches_member(index, expr.name, value, ty)?
     }
     if expr.compiled_regex is .Some(compiled) {
         let text = eval(nodes, expr.args[0], input, row, params)?

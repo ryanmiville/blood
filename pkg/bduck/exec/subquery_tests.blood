@@ -103,6 +103,73 @@ test "IN subqueries preserve unknown misses and empty-set semantics" {
     }
 }
 
+test "row IN resolves NULL per candidate before combining matches" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let b = db.query("""
+            WITH s(x,y) AS (VALUES (1,2), (1,NULL), (NULL,4), (1,2))
+            SELECT (a,b) IN (FROM s), (a,b) NOT IN (FROM s),
+                   ROW(a,b) = ANY (FROM s), (a,b) <> ALL (FROM s)
+            FROM (VALUES (1,2), (1,3), (3,4), (2,2), (2,NULL), (NULL,2)) t(a,b)
+            """)?
+        assert b.rows == 6
+        for i in 0..4 {
+            let column: view Column = b.columns[i]
+            assert column.ty == .Bool
+            assert column.values[0] is .Bool(hit) && hit == (i % 2 == 0)
+            assert column.values[3] is .Bool(hit) && hit == (i % 2 != 0)
+            for j in [1u64, 2, 4, 5] { assert column.values[j] is .Null }
+        }
+        let nullable = db.query("""
+            SELECT (x,y) IN (SELECT i,i+1 FROM range(1,4) t(i))
+            FROM (VALUES (NULL,2),(1,NULL),(NULL,8),(9,NULL)) s(x,y)
+            """)?
+        assert nullable.columns[0].values[0] is .Null
+        assert nullable.columns[0].values[1] is .Null
+        assert nullable.columns[0].values[2] is .Bool(false)
+        assert nullable.columns[0].values[3] is .Bool(false)
+    }
+}
+
+test "row subqueries bind by position and compare typed expressions" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let b = db.query_params("""
+            SELECT ('2', ?, 1.230) IN (SELECT 2::UTINYINT, 'x', 1.23),
+                   (1,2.101) IN (SELECT 1,2.10),
+                   (NULL,2) NOT IN (SELECT 1,2 WHERE false),
+                   (NULL,2) IN (SELECT 1,2 WHERE false),
+                   (1,2) > ALL (VALUES (0,NULL),(1,1)),
+                   (1,NULL) > ANY (SELECT 1,2),
+                   (1,2) = ALL (VALUES (1,2),(1,NULL)),
+                   (1,2) <> SOME (SELECT 3,NULL)
+            """, [.Text("x")])?
+        for i in [0u64, 2, 4, 5, 7] { assert b.columns[i].values[0] is .Bool(true) }
+        for i in [1u64, 3] { assert b.columns[i].values[0] is .Bool(false) }
+        assert b.columns[6].values[0] is .Null
+        let filtered = db.query("""
+            SELECT x FROM range(5) t(x)
+            WHERE ((x, x+1)) IN (SELECT 1,2 UNION ALL SELECT 2,4)
+            """)?
+        assert filtered.rows == 1
+        assert filtered.columns[0].values[0] is .Int(1)
+    }
+}
+
+test "row subqueries reject mismatched widths and incompatible fields on empty inputs" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        for sql in [
+            "SELECT (1,2) IN (SELECT 1)",
+            "SELECT (1,2) NOT IN (SELECT 1,2,3 WHERE false)",
+            "SELECT (1,2) = ANY (SELECT 1,'2') FROM range(0)",
+            "SELECT ROW(1,'2'::VARCHAR) IN (SELECT 1,2 WHERE false)",
+            "SELECT ROW() IN (SELECT 1)",
+        ] { assert (try db.query(sql)) is .Err(.Bind) }
+        assert (try db.query("SELECT (1,'bad') IN (SELECT 1,2 WHERE false)")) is .Err(.Invalid)
+    }
+}
+
 test "a UNION scopes each subquery to its own branch" {
     provide { std.sys.MemFs } {
         let db = Database.memory()

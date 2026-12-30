@@ -133,6 +133,8 @@ An aggregate can order its own inputs, as in `string_agg(name, ', ' ORDER BY sco
 
 Use `ANY` (or `SOME`) and `ALL` with a comparison operator and a single-column subquery, as in `price > ALL (SELECT cost FROM parts)`. An empty result gives false for `ANY` and true for `ALL`, including when the left operand is NULL. For other results, a true comparison settles `ANY` and a false comparison settles `ALL`. Otherwise an unknown comparison makes the result NULL. Correlated comparisons support outer columns in the projection and filter. Explicit grouping, ordering, limits, set operations and window functions are unsupported in a correlated comparison subquery.
 
+For an uncorrelated subquery with multiple columns, use a row on the left of `IN`, `NOT IN`, `ANY`, `SOME` or `ALL`, as in `(sku, region) IN (SELECT sku, region FROM offers)`. The field counts must match. Equality compares each field by position. A mismatch rules out a candidate even when another field is NULL. Ordered comparisons use the first differing field and sort NULL last. This syntax also accepts `ROW(sku, region)`. It does not support standalone row values or lists of rows on the right of `IN`.
+
 `SELECT * FROM repeat(42, 3)` returns three rows. Use string literals for text values. A missing identifier is an error. Derived tables, CTEs and `CREATE TABLE AS` disambiguate repeated column names with numeric suffixes. A top-level query can return duplicate labels.
 
 Later select items and `WHERE` can reference earlier select aliases. Input columns take precedence over aliases. For example, `SELECT price * qty AS cost, cost * 2 AS doubled FROM sales WHERE doubled > 100` can reuse both names. The engine limits alias expansion to 65,536 expression nodes.

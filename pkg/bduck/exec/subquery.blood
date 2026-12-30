@@ -14,7 +14,7 @@ priv struct Subquery {
 
 priv struct Membership {
     priv kind: Quantifier,
-    priv column: Column,
+    priv table: Batch,
     priv keys: Set<str> = Set.new(),
     priv has_null: bool = false,
 }
@@ -24,12 +24,15 @@ priv fn equality_index(kind: Quantifier, op: str) -> bool {
     kind == .In || (kind == .Any && op == "=") || (kind == .All && op == "<>")
 }
 
-priv fn membership_index(move column: Column, kind: Quantifier = .In, op: str = "in") -> Membership {
-    let result = Membership { kind, column: move column }
+priv fn membership_index(move table: Batch, kind: Quantifier = .In, op: str = "in") -> Membership {
+    let result = Membership { kind, table: move table }
     if !equality_index(kind, op) { return move result }
-    for value in result.column.values {
-        if value is .Null { result.has_null = true }
-        else { let _ = result.keys.insert(key(value)) }
+    for row in 0..result.table.rows {
+        let nullable = for column in result.table.columns {
+            if column.values[row] is .Null { break true }
+        } else { false }
+        if nullable { result.has_null = true }
+        else { let _ = result.keys.insert(row_key(result.table, row)) }
     }
     result
 }
@@ -44,6 +47,10 @@ priv struct ComparisonSet {
 
 priv fn decisive(mut state: ComparisonSet, op: str, left: Value, right: Value, target: Type) -> bool fails { Error } {
     let result = typed_compare(if state.kind == .In { "=" } else { op }, left, right, target)?
+    record_comparison(mut state, result)?
+}
+
+priv fn record_comparison(mut state: ComparisonSet, result: Value) -> bool fails { Error } {
     if result is .Null { state.unknown = true; return false }
     truth(result)? != (state.kind == .All)
 }
@@ -55,14 +62,65 @@ priv fn comparison_result(state: ComparisonSet) -> Value {
 priv fn matches_member(members: Membership, op: str, value: Value, ty: Type) -> Value fails { Error } {
     let state = ComparisonSet { kind: members.kind }
     if value is .Null { return .Null }
-    if equality_index(members.kind, op) && same_key_type(value, members.column.ty) {
+    let column: view Column = members.table.columns[0]
+    if equality_index(members.kind, op) && same_key_type(value, column.ty) {
         if members.keys.contains(key(value)) { return .Bool(members.kind != .All) }
         state.unknown = members.has_null
     } else {
-        let target = comparison_type(ty, members.column.ty)
-        for candidate in members.column.values {
+        let target = comparison_type(ty, column.ty)
+        for candidate in column.values {
             if decisive(mut state, op, value, candidate, target)? { return .Bool(members.kind != .All) }
         }
+    }
+    comparison_result(state)
+}
+
+// Equality compares fields with SQL AND. Any mismatch settles the row,
+// even when a different field is NULL. Ordered comparisons instead use
+// DuckDB's lexicographic order on rows, with NULL fields sorting last.
+priv fn compare_member_row(left: [(Value, Type)], table: Batch, row: u64, condition: (Ordering, bool)) -> Value fails { Error } {
+    let (expected, invert) = condition
+    let unknown = false
+    for i in 0..left.len() {
+        let right: view Value = table.columns[i].values[row]
+        if expected == .Equal && (left[i].0 is .Null || right is .Null) {
+            unknown = true
+            continue
+        }
+        let order = compare_as(left[i].0, right, left[i].1)?
+        if order != .Equal { return .Bool((order == expected) != invert) }
+    }
+    if unknown { .Null } else { .Bool((expected == .Equal) != invert) }
+}
+
+priv fn matches_member_row(members: Membership, nodes: [Expr], expr: Expr, input: Batch, row: u64,
+    params: [Value]) -> Value fails { Error } {
+    let left: Vec<(Value, Type)> = []
+    let indexed = equality_index(members.kind, expr.name)
+    let encoded = ""
+    for i in 0..expr.args.len() {
+        let column: view Column = members.table.columns[i]
+        let ty = column.ty
+        let (value, source) = comparison_input(nodes, expr.args[i], input, row, params, ty)?
+        // A row constructor evaluates every field before matching, even
+        // when the subquery is empty or an earlier field already differs.
+        if value is .Text && ty != .Null && ty != .Text {
+            value = cast_result(value, ty, column.precision, source)?
+        }
+        if value is .Null || !same_key_type(value, ty) { indexed = false }
+        if indexed { encoded.push(key(value)) }
+        left.push((move value, comparison_type(source, ty)))
+    }
+    if indexed {
+        if members.keys.contains(encoded) { return .Bool(members.kind != .All) }
+        if !members.has_null { return .Bool(members.kind == .All) }
+    }
+    let op = if members.kind == .In { "=" } else { expr.name }
+    let condition = comparison_test(op) ?? fail .Bind("Invalid comparison operator '$op'")
+    let state = ComparisonSet { kind: members.kind }
+    for candidate in 0..members.table.rows {
+        let result = compare_member_row(left, members.table, candidate, condition)?
+        if record_comparison(mut state, result)? { return .Bool(members.kind != .All) }
     }
     comparison_result(state)
 }
@@ -142,13 +200,24 @@ priv fn lower_subqueries(db: Database, mut p: Parser, mut q: Query, params: [Val
             p.nodes[subquery.node] = Expr { kind: .Literal, value: .Bool(result.rows != 0) }
             continue
         }
-        if result.columns.len() != 1 { fail .Bind("Scalar and comparison subqueries require exactly one column") }
         if subquery.kind == .Scalar {
+            if result.columns.len() != 1 { fail .Bind("Scalar subqueries require exactly one column") }
             let scalar = scalar_result(mut p, result.columns[0])?
             p.nodes[subquery.node] = move scalar
         } else {
-            let column = result.columns.pop() ?? fail .Invalid("Missing subquery column")
-            let indexed = membership_index(move column, subquery.kind, p.nodes[subquery.node].name)
+            // Keep ROW intact for output labels, then expose its operands
+            // to the ordinary expression binder in projection order.
+            let left = p.nodes[subquery.node].args[0]
+            if p.nodes[left].kind == .Call && p.nodes[left].name == "row" {
+                check_scalar_call(p.nodes[left])?
+                let fields = std.mem.take(mut p.nodes[left].args)
+                p.nodes[subquery.node].args = move fields
+            }
+            let width = p.nodes[subquery.node].args.len()
+            if width == 0 || result.columns.len() != width {
+                fail .Bind("Subquery returns ${result.columns.len()} columns, expected $width")
+            }
+            let indexed = membership_index(move result, subquery.kind, p.nodes[subquery.node].name)
             p.nodes[subquery.node].members = .Some(Box.new(move indexed))
         }
     }
