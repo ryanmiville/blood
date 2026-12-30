@@ -237,3 +237,26 @@ test "bind a fixed route and expand nullable parcel weights after reopening" {
         assert result.columns[0].values[0] is .Int(5)
     }
 }
+
+test "an address retains typed fields and compares city names without regard to case" {
+    provide { std.sys.MemFs } {
+        let path = "/delivery.bduck"
+        let ty = bduck.StructType.new([
+            bduck.StructField { name: "city", ty: .Text },
+            bduck.StructField { name: "door", ty: .Integer },
+        ])?
+        let address = sql.duckdb.Struct { value: bduck.StructValue.new(ty, [.Text("Ålesund"), .Int(5)])? }
+        provide { sql.duckdb.Open(path) } {
+            sql.exec_script("CREATE TABLE stops(destination STRUCT(city VARCHAR, door INTEGER))")?
+            assert sql"INSERT INTO stops VALUES ($address)".exec()? == 1
+        }
+        provide { sql.duckdb.Open(path) } {
+            let city = "ålesund"
+            let saved = sql"SELECT destination FROM stops WHERE destination.city COLLATE NOCASE = $city".scalar<sql.duckdb.Struct>()?
+            assert saved.value.ty().fields()[0].name == "city"
+            assert saved.value.values()[0] is .Text("Ålesund")
+            assert saved.value.values()[1] is .Int(5)
+            assert sql"SELECT count(*) FROM stops WHERE destination.city = $city".scalar<i64>()? == 0
+        }
+    }
+}

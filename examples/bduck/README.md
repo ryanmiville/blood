@@ -22,6 +22,7 @@ The program prints `West  2 orders  42 total`. The [tests](main.blood) show how 
 - Run a ledger migration and preserve a 38-digit decimal amount, large signed sums, unsigned IDs and timestamps to the nanosecond.
 - Store arbitrary bytes and signed calendar intervals, then read the exact values back and calculate a delivery date.
 - Bind a fixed-size route and a list of nullable weights. Reopen the database, expand the weights with `UNNEST` and collect them in sorted order with `list`.
+- Save a delivery address as a named `STRUCT`, search for the city with `COLLATE NOCASE` and recover the original spelling.
 - Recover an in-memory DuckDB snapshot and run two `sql.duckdb.with_transaction` callbacks beside a closed checkpoint on macOS or Linux. The second callback updates a row inserted by the first. The test reopens both commits and verifies the original checkpoint is unchanged.
 - Evaluate `gamma` and `nextafter` with the embedded engine.
 
@@ -30,7 +31,7 @@ The program prints `West  2 orders  42 total`. The [tests](main.blood) show how 
 The example pins all dependencies to the revision below. For direct columnar queries, add the engine to an existing Blood project.
 
 ```sh
-rev=85474de10802c8b6ed88339125c23a72d0361765
+rev=227ac8d1e72acc65494396631322ced8e32f9046
 blood pkg add "github:ryanmiville/blood@$rev" --path pkg/bduck --name bduck --caps Fs,Scheduler
 ```
 
