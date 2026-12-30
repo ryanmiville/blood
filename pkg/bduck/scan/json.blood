@@ -1,5 +1,7 @@
 namespace bduck
 
+priv const MAX_JSON_RECORD_BYTES: u64 = 16 * 1024 * 1024
+
 @derive(Copy, Eq)
 priv enum JsonFormat { Auto, Array, Lines, Unstructured }
 
@@ -20,6 +22,12 @@ priv fn json_format(name: str, option: Option<Value>) -> JsonFormat fails { Erro
     }
 }
 
+priv fn json_line(mut line: std.json.Cursor) -> Option<std.json.Cursor> from { line } fails { Error, std.json.Bad } {
+    let .Some(doc) = line.next_doc()? else { return .None }
+    if !line.at_end() { fail .Invalid("Expected one JSON document per line") }
+    .Some(doc)
+}
+
 // A single array is a sequence of records in auto mode. Multiple arrays
 // are separate documents, as are arrays in explicit line/document modes.
 priv fn json_records(data: [u8], format: JsonFormat, visit: (std.json.Cursor) -> () fails E)
@@ -30,9 +38,7 @@ priv fn json_records(data: [u8], format: JsonFormat, visit: (std.json.Cursor) ->
             let end = std.bytes.find_byte(data, start, data.len(), '\n')
             let line = std.json.Cursor.new(data[start..end])
             start = end + 1
-            let .Some(doc) = line.next_doc()? else { continue }
-            if !line.at_end() { fail .Invalid("Expected one JSON document per line") }
-            visit(doc)?
+            if json_line(mut line)? is .Some(doc) { visit(doc)? }
         }
         return
     }
@@ -69,6 +75,7 @@ priv struct JsonNode {
     priv seen: bool = false,
     priv kind: std.json.Kind = .Null,
     priv scalar: Type = .Null,
+    priv invalid_number: bool = false,
     priv element: Option<u64> = .None,
     priv fields: Vec<(str, u64)> = [],
     priv slots: std.BTreeMap<str, u64> = std.BTreeMap.new(),
@@ -123,7 +130,7 @@ priv fn json_scalar_type(doc: std.json.Cursor, prior: Type) -> Type fails { std.
     }
 }
 
-priv fn infer_json(doc: std.json.Cursor, index: u64, depth: u64, mut nodes: Vec<JsonNode>)
+priv fn infer_json(doc: std.json.Cursor, index: u64, depth: u64, mut nodes: Vec<JsonNode>, mut names: u64)
     fails { Error, std.json.Bad } {
     if depth > arrow.MAX_NESTING_DEPTH { fail .Limit("JSON exceeds the nesting depth limit") }
     let kind = doc.kind()?
@@ -136,7 +143,7 @@ priv fn infer_json(doc: std.json.Cursor, index: u64, depth: u64, mut nodes: Vec<
     if kind == .Array {
         let child = if nodes[index].element is .Some(id) { id } else { json_node(mut nodes)? }
         nodes[index].element = .Some(child)
-        while cursor.next_elem()? is .Some(item) { infer_json(item, child, depth + 1, mut nodes)? }
+        while cursor.next_elem()? is .Some(item) { infer_json(item, child, depth + 1, mut nodes, mut names)? }
     } else if kind == .Object {
         let seen = std.BTreeSet.new<str>()
         while cursor.next_field()? is .Some(field) {
@@ -145,14 +152,20 @@ priv fn infer_json(doc: std.json.Cursor, index: u64, depth: u64, mut nodes: Vec<
             if !seen.insert(key.clone()) { fail .Invalid("Duplicate JSON field '$key'") }
             let child = if nodes[index].slots.get_cloned(key) is .Some(id) { id } else {
                 let id = json_node(mut nodes)?
+                names = names.checked_sub(key.len()) ?? fail .Limit("JSON schema exceeds the materialization limit")
                 nodes[index].slots.insert(key.clone(), id)
                 nodes[index].fields.push((move key, id))
                 id
             }
-            infer_json(field.value, child, depth + 1, mut nodes)?
+            infer_json(field.value, child, depth + 1, mut nodes, mut names)?
         }
     } else {
         let ty = json_scalar_type(doc, nodes[index].scalar)?
+        // A later mixed type can keep this numeric token as JSON. Only
+        // reject it if the final schema requires a DOUBLE conversion.
+        if ty == .Real && json_floating_number(doc.raw()?) && (try doc.as_f64()).is_err() {
+            nodes[index].invalid_number = true
+        }
         nodes[index].scalar = move ty
     }
 }
@@ -160,6 +173,7 @@ priv fn infer_json(doc: std.json.Cursor, index: u64, depth: u64, mut nodes: Vec<
 priv fn json_column_type(nodes: [JsonNode], index: u64) -> Type fails { Error } {
     let node: view JsonNode = nodes[index]
     if !node.seen || node.scalar == .Json { return .Json }
+    if node.invalid_number { fail .Invalid("JSON number out of range") }
     if node.element is .Some(child) { return .List(ListType.new(json_column_type(nodes, child)?)?) }
     if node.kind != .Object { return node.scalar.clone() }
     if node.fields.is_empty() { return .Map(MapType.new(.Text, .Json)?) }
@@ -184,13 +198,29 @@ priv fn json_columns(nodes: [JsonNode], rows: u64) -> (Batch, bool) fails { Erro
     (move out, expand)
 }
 
+// Field lookup uses original JSON key spellings, even after SQL aliases
+// or deduplication have changed the output labels.
+priv fn append_json_record(raw: [u8], expand: bool, keys: [str], mut out: Batch, mut remaining: u64) fails { Error } {
+    let row = parse_json_bytes(raw)?
+    for i in 0..out.columns.len() {
+        let column: view Column = out.columns[i]
+        let key = if keys.is_empty() { column.name } else { keys[i] }
+        let value = if !expand { from_json_value(row, column.ty)? }
+            else if row.get_view(key) is .Some(cell) { from_json_value(cell, column.ty, column.precision)? }
+            else { Value.Null }
+        charge_element(mut remaining, value)?
+        out.columns[i].values.push(move value)
+    }
+}
+
 priv fn json_batch(data: [u8], format: JsonFormat, move schema: Batch) -> Batch fails { Error, std.json.Bad } {
     let nodes: Vec<JsonNode> = [JsonNode {}]
+    let names = MAX_MATERIALIZED_BYTES
     let rows: u64 = 0
     json_records(data, format) { doc =>
-        if doc.raw()?.len() > 16777216 { fail .Limit("JSON record exceeds 16 MiB") }
+        if doc.raw()?.len() > MAX_JSON_RECORD_BYTES { fail .Limit("JSON record exceeds 16 MiB") }
         if !schema.columns.is_empty() && doc.kind()? != .Object { fail .Invalid("Expected a JSON object") }
-        infer_json(doc, 0, 0, mut nodes)?
+        infer_json(doc, 0, 0, mut nodes, mut names)?
         rows += 1
     }?
     let (out, expand) = if schema.columns.is_empty() { json_columns(nodes, rows)? } else {
@@ -199,14 +229,7 @@ priv fn json_batch(data: [u8], format: JsonFormat, move schema: Batch) -> Batch 
     }
     let remaining = check_batch_size(rows, out.columns.len())?
     json_records(data, format) { doc =>
-        let row = parse_json_bytes(doc.raw()?)?
-        for column in mut out.columns {
-            let value = if !expand { from_json_value(row, column.ty)? }
-                else if row.get_view(column.name) is .Some(cell) { from_json_value(cell, column.ty, column.precision)? }
-                else { Value.Null }
-            charge_element(mut remaining, value)?
-            column.values.push(move value)
-        }
+        append_json_record(doc.raw()?, expand, [], mut out, mut remaining)?
     }?
     deduplicate_names(mut out.columns)
     move out

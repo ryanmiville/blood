@@ -1,0 +1,149 @@
+namespace bduck
+
+priv const NDJSON_CHUNK_BYTES: u64 = 64 * 1024
+
+priv struct NdjsonScan {
+    priv stamp: std.sys.Stat,
+    priv schema: Batch,
+    priv expand: bool,
+    priv keys: Vec<str>,
+    priv records: u64,
+}
+
+priv fn check_ndjson_file(fd: std.os.Fd, stamp: std.sys.Stat) needs { std.sys.Fs } fails { Error } {
+    let current = std.sys.Fs.stat_fd(fd) catch { e => fail Error.Io("NDJSON: $e") }
+    if current != stamp { fail .Io("NDJSON file changed during scan") }
+}
+
+// Limit the document itself. A line can have arbitrarily much whitespace
+// around its value. EOF at a line boundary also completes scalar numbers.
+priv fn visit_ndjson_records(fd: std.os.Fd, stamp: std.sys.Stat, visit: ([u8]) -> bool fails E)
+    needs { std.sys.Fs } fails { Error, E } {
+    let frame = std.json.Framer.with_options(std.json.FramerOptions { max_value_bytes: .Some(MAX_JSON_RECORD_BYTES) })
+    let at = 0u64
+    let seen = false
+    while at < stamp.len {
+        let n = std.num.min(stamp.len - at, NDJSON_CHUNK_BYTES)
+        let bytes = std.sys.Fs.read_exact_at(fd, at, n) catch { e => fail Error.Io("NDJSON: $e") }
+        at += n
+        let start = 0u64
+        while start < n {
+            let end = std.bytes.find_byte(bytes, start, n, '\n')
+            let complete = end < n || at == stamp.len
+            let part: [u8] = bytes[start..end]
+            if complete && frame.stream_offset() == 0 && !seen {
+                let raw = ndjson_line(part)?
+                if !raw.is_empty() && !visit(raw)? { return }
+            } else if seen {
+                if std.json.skip_ws(part, 0) != part.len() { fail .Invalid("Expected one JSON document per line") }
+            } else {
+                match frame.feed_eof(part, complete) {
+                    .Value { span, consumed } => {
+                        if std.json.skip_ws(part, consumed) != part.len() { fail .Invalid("Expected one JSON document per line") }
+                        if !visit(frame.value(part, span))? { return }
+                        seen = true
+                    },
+                    .Invalid { reason: .ValueTooLarge, .. } => fail .Limit("JSON record exceeds 16 MiB"),
+                    .Invalid { at: offset, .. } => fail .Invalid("Malformed JSON at byte $offset"),
+                    .NeedMore | .Eof => (),
+                }
+            }
+            if complete { frame.reset(); seen = false }
+            start = end + 1
+        }
+    }
+    check_ndjson_file(fd, stamp)?
+}
+
+priv fn ndjson_line(data: [u8]) -> [u8] from { data } fails { Error } {
+    let line = std.json.Cursor.new(data)
+    let .Some(doc) = json_line(mut line) catch {
+        std.json.Bad { at, .. } => fail Error.Invalid("Malformed JSON at byte $at"),
+        _ => ?,
+    } else { return [] }
+    let raw = doc.raw() catch { std.json.Bad { at, .. } => fail .Invalid("Malformed JSON at byte $at") }
+    let start = std.json.skip_ws(data, 0)
+    data[start..start + raw.len()]
+}
+
+// Infer across every record before binding a projection. Late sparse keys
+// and mixed scalar types can change both the shape and the SQL types.
+priv fn open_ndjson(path: str, source: Source) -> (std.os.Fd, NdjsonScan) needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { e => fail Error.Io("$e") }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let stamp = std.sys.Fs.stat_fd(fd) catch { e => fail Error.Io("$e") }
+    if !(stamp.kind is .File) { fail .Io("NDJSON input must be a regular file: '$path'") }
+    let nodes: Vec<JsonNode> = [JsonNode {}]
+    let names = MAX_MATERIALIZED_BYTES
+    let records = 0u64
+    visit_ndjson_records(fd, stamp) { raw =>
+        check_json_escapes(raw)?
+        infer_json(std.json.Cursor.new(raw), 0, 0, mut nodes, mut names) catch {
+            std.json.Bad { at, .. } => fail Error.Invalid("Malformed JSON at byte $at"),
+            _ => ?,
+        }
+        records += 1
+        true
+    }?
+    let (schema, expand) = json_columns(nodes, 0)?
+    let keys = schema.columns.map { column => column.name.clone() }
+    deduplicate_names(mut schema.columns)
+    qualify(mut schema, if source.alias.is_empty() { source.name } else { source.alias }, source.columns)?
+    (move fd, NdjsonScan { stamp, schema: move schema, expand, keys: move keys, records })
+}
+
+priv fn visit_ndjson_vectors(fd: std.os.Fd, scan: NdjsonScan, limit: u64, consume: (move Batch) -> bool fails E)
+    needs { std.sys.Fs } fails { Error, E } {
+    if limit == 0 { return }
+    let batch = empty_like(scan.schema)
+    let remaining = MAX_MATERIALIZED_BYTES
+    let rows = 0u64
+    visit_ndjson_records(fd, scan.stamp) { raw =>
+        remaining = remaining.checked_sub(batch.columns.len() * std.mem.size_of<Value>()) ??
+            fail Error.Limit("NDJSON exceeds the materialization limit")
+        append_json_record(raw, scan.expand, scan.keys, mut batch, mut remaining)?
+        batch.rows += 1
+        rows += 1
+        if batch.rows == VECTOR_ROWS || rows == scan.records || rows == limit ||
+            MAX_MATERIALIZED_BYTES - remaining >= MAX_JSON_RECORD_BYTES {
+            check_ndjson_file(fd, scan.stamp)?
+            let page = std.mem.replace(mut batch, empty_like(scan.schema))
+            remaining = MAX_MATERIALIZED_BYTES
+            if !consume(move page)? || rows == limit { return false }
+        }
+        true
+    }?
+}
+
+priv fn scan_ndjson(path: str, mut nodes: Vec<Expr>, q: Query, source: Source, params: [Value], options: Options)
+    -> Scanned needs { std.sys.Fs } fails { Error } {
+    let (fd, file) = open_ndjson(path, source)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if q.sources.len() == 1 && allow_vectors(q, options) && needs_grouping(nodes, q) {
+        let candidate = prepare_reduction(nodes, q, params, file.schema, options.group_rows == 0)?
+        if move candidate is .Some(reduction) {
+            let groups = group_scan(reduction.bound, reduction.plan, file.schema, params)?
+            visit_ndjson_vectors(fd, file, std.u64.MAX) { move input =>
+                consume_groups(mut groups, reduction.bound, reduction.plan, reduction.query.filter, input, params)?
+                true
+            }?
+            return .Projected(project_reduction(move reduction, move groups, params)?)
+        }
+    }
+    let remaining = MAX_MATERIALIZED_BYTES
+    if q.receiver.is_none() && q.outer_keys.is_empty() && stream_projection(nodes, q) {
+        let plan = bind_prefix(mut nodes, q, file.schema, params)?
+        let out = empty_like(plan.schema)
+        let limit = projection_input_rows(plan)
+        visit_ndjson_vectors(fd, file, limit) { move input =>
+            collect_prefix(mut plan, nodes, move input, params, mut out, mut remaining, "NDJSON")?
+        }?
+        return .Projected(move out)
+    }
+    let out = empty_like(file.schema)
+    visit_ndjson_vectors(fd, file, std.u64.MAX) { move input =>
+        append_scan_page(mut out, move input, mut remaining, "NDJSON")?
+        true
+    }?
+    .Input(move out)
+}

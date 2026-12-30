@@ -37,6 +37,20 @@ priv fn run_query_batches(
         if source.function && source.name is "read_csv" | "read_csv_auto" {
             return stream_csv(mut p.nodes, q, params, consume)?
         }
+        if source.function && json_source(source.name) {
+            let path = scan_path(p.nodes, source, params)?
+            let format = json_format(source.name, scan_option(p.nodes, source, params, "format")?)?
+            if format == .Lines {
+                let (fd, file) = open_ndjson(path, source)?
+                defer std.sys.Fs.close_quiet(move fd)
+                let plan = bind_projection(mut p.nodes, q, file.schema, params)?
+                let limit = projection_input_rows(plan)
+                visit_ndjson_vectors(fd, file, limit) { move input =>
+                    plan.emit(p.nodes, move input, params) { page => consume(page)? }?
+                }?
+                return plan.finish(consume)?
+            }
+        }
         if source.function && source.name == "read_duckdb" {
             return stream_checkpoint(mut p.nodes, q, params, consume)?
         }

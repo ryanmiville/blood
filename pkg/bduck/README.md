@@ -123,7 +123,12 @@ fields with SQL NULL and retains incompatible values as JSON.
 The `format` argument accepts `auto`, `array`, `newline_delimited` and
 `unstructured`. Input records are limited to 16 MiB each and the inferred
 schema to 65,536 nodes. Offset-bearing timestamps remain strings.
-The reader materializes the file and requires strict JSON. DuckDB also
+Use `read_ndjson`, `read_ndjson_auto` or `format='newline_delimited'` for
+bounded scans. The first pass infers the schema and checks every record
+on one open file. Projections and eligible serial aggregates consume
+batches on the second pass. Cancelling a batch consumer stops that pass.
+Automatic detection, arrays and unstructured input still materialize
+the file. The reader requires strict JSON. DuckDB also
 accepts some extensions, including trailing commas and non-finite numbers.
 
 ```sql

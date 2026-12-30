@@ -18,16 +18,25 @@ priv fn parse_json(text: str, depth: u64 = 0) -> std.json.Value fails { Error } 
 priv fn parse_json_bytes(bytes: [u8], depth: u64 = 0) -> std.json.Value fails { Error } {
     if bytes.len() > MAX_MATERIALIZED_BYTES { fail .Limit("JSON exceeds the materialization limit") }
     if depth > std.json.MAX_DEPTH { fail .Limit("JSON exceeds the nesting limit") }
-    if std.bytes.find(bytes, 0, bytes.len(), "\\u") < bytes.len() {
-        let cursor = std.json.Pull.with_surrogates(bytes, .Reject)
-        cursor.skip_value() catch { e => fail .Invalid("Malformed JSON at byte ${e.offset()}") }
-    }
+    check_json_escapes(bytes)?
     std.json.decode_value_bytes(bytes, std.json.MAX_DEPTH - depth) catch {
         e => fail .Invalid("Malformed JSON at byte ${e.offset()}"),
     }
 }
 
+priv fn check_json_escapes(bytes: [u8]) fails { Error } {
+    if std.bytes.find(bytes, 0, bytes.len(), "\\u") < bytes.len() {
+        let cursor = std.json.Pull.with_surrogates(bytes, .Reject)
+        cursor.skip_value() catch { e => fail .Invalid("Malformed JSON at byte ${e.offset()}") }
+    }
+}
+
 priv fn json_text(value: std.json.Value) -> Value { .Text(value.encode()) }
+
+priv fn json_floating_number(text: [u8]) -> bool {
+    for b in text { if b is '.' | 'e' | 'E' { return true } }
+    false
+}
 
 // Explicit casts require the declared object shape. File projections can
 // omit keys. TRY_CAST nulls individual failing children but cannot suppress
@@ -103,7 +112,7 @@ priv fn convert_json_value(value: std.json.Value, ty: Type, precision: Option<u8
     if value is .Number { value: n } {
         // Preserve integer and fixed-point digits. JSON floating numbers use
         // the SQL double conversion rules, including ties to even for integers.
-        if ty is .Bool || (!(ty is .Decimal) && (n.text.contains(".") || n.text.contains("e") || n.text.contains("E"))) {
+        if ty is .Bool || (!(ty is .Decimal) && json_floating_number(n.text)) {
             let x = value.as_f64() ?? fail .Invalid("JSON number out of range")
             return cast_result(.Real(x), ty, precision)?
         }

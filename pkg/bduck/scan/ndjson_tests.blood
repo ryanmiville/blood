@@ -1,0 +1,116 @@
+namespace bduck
+
+test "NDJSON infers late fields before projection and keeps original key spellings" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let line = "{\"id\":1,\"ID\":7,\"x\":[{\"k\":3}]}\r\n"
+        let input = line.repeat(4200)
+        input.push(" \nnull\n{\"id\":2,\"x\":[{\"label\":\"z\"}],\"extra\":true}")
+        std.sys.write_text("/late.ndjson", input)?
+        let source = "read_ndjson('/late.ndjson')"
+        let result = db.query("SELECT i,j,x,flag FROM $source t(i,j,x,flag) LIMIT 3 OFFSET 4199")?
+        assert result.rows == 3 && result.columns[0].values[0] is .Int(1)
+        assert result.columns[1].values[0] is .Int(7) && result.columns[1].values[2] is .Null
+        assert result.columns[3].ty == .Bool && result.columns[3].values[2] is .Bool(true)
+        let .List(list) = result.columns[2].values[2] else { assert false }
+        let .Struct(row) = list.values()[0] else { assert false }
+        assert row.values()[0] is .Null && row.values()[1] is .Text("z")
+        let expected = read_json(std.bytes.of_str(input), .Lines)?
+        let seen = 0u64
+        let count = db.query_batches("FROM read_json('/late.ndjson',format='newline_delimited')", []) { page =>
+            let batch = Batch.from_arrow(page)?
+            assert batch.rows <= VECTOR_ROWS && batch.columns[1].name == "ID_1"
+            check_vector_batch(batch, slice_batch(expected, seen, batch.rows))?
+            seen += batch.rows
+            true
+        }?
+        assert count == 4202 && seen == count
+        let grouped = db.query("SELECT id, sum(ID_1), count(extra) FROM $source GROUP BY id ORDER BY id")?
+        assert grouped.rows == 3 && grouped.columns[1].values[0].format() == "29400"
+        assert grouped.columns[2].values[1] is .Int(1) && grouped.columns[0].values[2] is .Null
+        let filtered = db.query("SELECT count(*),sum(id) FROM $source WHERE extra IS NULL")?
+        assert filtered.columns[0].values[0] is .Int(4201) && filtered.columns[1].values[0].format() == "4200"
+        assert db.query("SELECT id FROM $source ORDER BY id DESC NULLS LAST LIMIT 1")?.columns[0].values[0] is .Int(2)
+    }
+}
+
+test "NDJSON frames across UTF-8, scalar delimiters and escapes and rejects malformed late records" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let sql = "FROM read_ndjson_auto('/x')"
+        let prefix = " ".repeat(NDJSON_CHUNK_BYTES - 2)
+        for text in ["\"é\"\n\"x\"", "123.45\n0.7", "\"\\u263a\"\n\"z\"", "[]\r\n[2]", "10\n20"] {
+            let input = "$prefix$text"
+            std.sys.write_text("/x", input)?
+            check_vector_batch(db.query(sql)?, read_json(std.bytes.of_str(input), .Lines)?)?
+        }
+        for text in ["{}{}", "1 2", "{\"k\":\n1}", "{\"a\":1,\"\\u0061\":2}", "\"\\ud800\"", "[false,]"] {
+            std.sys.write_text("/x", "$prefix$text")?
+            assert (try db.query("$sql LIMIT 0")) is .Err(.Invalid)
+            let bad = "{\"a\":1}\n".repeat(5000)
+            std.sys.write_text("/x", "$bad$text")?
+            let count = 0u64
+            let result = try db.query_batches("$sql LIMIT 1", []) { _ => count += 1; true }
+            assert result is .Err(.Invalid) && count == 0
+        }
+        std.sys.write_text("/x", "\n\r\n  \n")?
+        let calls = 0u64
+        assert db.query_batches(sql, []) { page =>
+            calls += 1
+            assert page.num_rows() == 0 && page.schema().fields[0].name == "json"
+            true
+        }? == 0 && calls == 1
+        std.sys.write_text("/x", "1\n1e999")?
+        assert (try db.query("$sql LIMIT 1")) is .Err(.Invalid)
+        std.sys.write_text("/x", "1e999\ntrue")?
+        assert db.query(sql)?.columns[0].ty == .Json
+        let large = "x".repeat(MAX_JSON_RECORD_BYTES - 1)
+        std.sys.write_text("/x", "\"$large\"")?
+        assert (try db.query("$sql LIMIT 0")) is .Err(.Limit)
+    }
+}
+
+// Schema inference must reach EOF. Once conversion starts, deny any
+// attempt to read beyond its first chunk after a consumer has stopped.
+priv layer NdjsonPrefix(): std.sys.Fs needs { std.sys.Fs } {
+    let passes: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if at == 0 { let _ = passes.fetch_add(1, .Relaxed) }
+        if len > NDJSON_CHUNK_BYTES || at >= NDJSON_CHUNK_BYTES && passes.load(.Relaxed) > 1 {
+            fail std.sys.io(.Denied, "unexpected NDJSON read")
+        }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+test "NDJSON cancellation, LIMIT, errors and file changes stop the delivery pass" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let input = "{\"k\":1}\n".repeat(12000)
+        std.sys.write_text("/events", input)?
+        let sql = "SELECT k FROM read_ndjson('/events')"
+        provide { NdjsonPrefix() } {
+            assert db.query_batches(sql, [], { _ => false })? == VECTOR_ROWS
+        }
+        provide { NdjsonPrefix() } {
+            assert db.query("$sql WHERE k=1 LIMIT 2 OFFSET 2049")?.rows == 2
+        }
+        provide { NdjsonPrefix() } {
+            let count = db.query_batches(sql, []) { _ => fail SinkFailure {} } catch {
+                SinkFailure => 0u64,
+                _ => ?,
+            }
+            assert count == 0
+        }
+        let fd = std.sys.Fs.open("/events", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let calls = 0u64
+        let result = try db.query_batches(sql, []) { _ =>
+            calls += 1
+            let _ = std.sys.Fs.write_at(fd, input.len(), "{}\n") catch { e => fail Error.Invalid("$e") }
+            true
+        }
+        assert result is .Err(.Io) && calls == 1
+    }
+}
