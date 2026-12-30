@@ -72,6 +72,8 @@ FROM samples ORDER BY id;
 
 Positive indexes start at one. Negative indexes count from the end. An index of zero or a missing element returns NULL. Slice endpoints are inclusive. Use `prices[1:2]` for the first two elements and `prices[::-1]` to reverse the list. `array_length` includes NULL elements and `list_count` counts only non-NULL elements.
 
+Reduce a single list with `list_aggregate([3, NULL, 7], 'sum')` or `list_sum([3, NULL, 7])`. Both return 10. Use `list_avg`, `list_median` or `list_stddev_samp` for numeric summaries. The aggregate name must be constant. `array_to_string(['red', NULL, 'blue'], ', ')` skips NULL elements and returns `red, blue`.
+
 Use `list_inner_product` (also `list_dot_product`), `list_negative_inner_product` (also `list_negative_dot_product`), `list_distance`, `list_cosine_similarity` and `list_cosine_distance` with equal-length numeric lists or arrays. The operators `<->` and `<=>` compute Euclidean distance and cosine distance, respectively. For example, `SELECT [1,0] <-> [4,4]` returns `5.0`.
 
 The corresponding `array_` functions require equal fixed lengths and at least one `FLOAT` or `DOUBLE` array. `array_cross_product` also accepts three-element numeric lists and returns a fixed array of length three. Arithmetic uses `DOUBLE` by default. A `FLOAT` input selects single precision unless the other input uses `DOUBLE`.

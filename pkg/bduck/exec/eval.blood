@@ -402,6 +402,10 @@ priv fn infer_info(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> (Ty
 
 priv fn call_info(nodes: [Expr], expr: Expr, input: Batch, params: [Value]) -> (Type, Option<u8>) fails { Error } {
     check_scalar_call(expr)?
+    if list_reducer(expr.name) is .Some(call) {
+        let .Some(plan) = plan_list_reduction(call, nodes, expr, input, params)? else { return (.Null, .None) }
+        return (move plan.agg.ty, plan.agg.precision)
+    }
     if expr.name == "struct_pack" { return (.Struct(pack_type(nodes, expr, input, params)?), .None) }
     if concat_call(expr.name, expr.args.len()) {
         if expr.args.is_empty() { return (.Text, .None) }
@@ -936,6 +940,7 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
     let expr: view Expr = nodes[id]
     if expr.probe is .Some(probe) { return probe_value(probe.view(), nodes, expr, input, row, params)? }
     check_scalar_call(expr)?
+    if list_reducer(expr.name) is .Some(call) { return eval_list_reduction(call, nodes, expr, input, row, params)? }
     if arithmetic_alias(expr.name, expr.args.len()) is .Some(op) {
         if expr.args.len() == 1 { return eval_unary(op, nodes, id, input, row, params)? }
         return eval_binary(op, nodes, id, input, row, params)?

@@ -1,0 +1,108 @@
+namespace bduck
+
+@derive(Copy, Eq)
+priv enum ListReducer { Named, Shortcut, ArrayToString }
+
+// Only the aliases exposed by DuckDB are scalar functions. Other supported
+// aggregate names can still be supplied directly to list_aggregate.
+priv fn list_reducer(name: str) -> Option<ListReducer> {
+    match name {
+        "list_aggregate" | "list_aggr" | "array_aggregate" | "array_aggr" => .Some(.Named),
+        "list_sum" | "list_avg" | "list_min" | "list_max" | "list_count" |
+        "list_any_value" | "list_first" | "list_last" | "list_string_agg" |
+        "list_bool_and" | "list_bool_or" | "list_median" | "list_var_pop" |
+        "list_var_samp" | "list_stddev_pop" | "list_stddev_samp" => .Some(.Shortcut),
+        "array_to_string" | "array_to_string_comma_default" => .Some(.ArrayToString),
+        _ => .None,
+    }
+}
+
+priv struct ListReduction {
+    priv nodes: Vec<Expr>,
+    priv input: Batch,
+    priv agg: Aggregate,
+}
+
+priv fn list_constant(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> Value fails { Error } {
+    if references_column(nodes, id) || aggregate_call(nodes, id) || has_window(nodes, id) {
+        fail .Bind("List aggregate names and additional arguments must be constant")
+    }
+    eval(nodes, id, input, 0, params)?
+}
+
+// Bind the ordinary aggregate against a single element column, retaining
+// its declared width and precision even when the list is empty or NULL.
+priv fn plan_list_reduction(
+    call: ListReducer, nodes: [Expr], expr: Expr, input: Batch, params: [Value],
+) -> Option<ListReduction> fails { Error } {
+    let n = expr.args.len()
+    if expr.filtered || !expr.argument_order.is_empty() { fail .Bind("Expected a scalar list function") }
+    if (call == .Shortcut && n != 1) || (call == .Named && n < 2) || (call == .ArrayToString && n != 2) {
+        fail .Bind("Invalid number of arguments for '${expr.name}'")
+    }
+    let source = infer(nodes, expr.args[0], input, params)?
+    if call == .Named {
+        let ty = infer(nodes, expr.args[1], input, params)?
+        if !text_type(ty) && ty != .Null { fail .Bind("Expected a string aggregate name") }
+    }
+    let column = if source is .List(ty) {
+        Column { name: "element", ty: ty.element().to_owned(), precision: ty.precision() }
+    } else if call == .ArrayToString {
+        Column { name: "element", ty: .Text }
+    } else if source is .Null { return .None }
+    else { fail .Bind("${expr.name} requires a LIST or ARRAY") }
+    let name = match call {
+        .Shortcut => {
+            let suffix: view str = expr.name[5..]
+            suffix.to_owned()
+        },
+        .ArrayToString => "string_agg",
+        .Named => {
+            let .Text(text) = list_constant(nodes, expr.args[1], input, params)? else {
+                fail .Bind("Expected a non-NULL aggregate name")
+            }
+            std.text.ascii_lower_str(text)
+        },
+    }
+    let .Some(kind) = reduction(name) else { fail .Bind("Unknown aggregate '$name'") }
+    if n > 3 { fail .Bind("Invalid number of arguments for '$name'") }
+    let terms: Vec<Expr> = [Expr { kind: .Column, args: [0] }]
+    let args: Vec<u64> = [0]
+    if n == 3 || call == .ArrayToString {
+        let extra = expr.args[n - 1]
+        let (ty, precision) = infer_info(nodes, extra, input, params)?
+        if kind == .StringAgg && ty != .Null && !text_type(ty) { fail .Bind("Expected a string separator") }
+        if kind is .Pair | .Quantile { let _ = numeric_type(name, ty)? }
+        let value = list_constant(nodes, extra, input, params)?
+        // A NULL separator in list_aggr selects the one-argument overload.
+        if kind != .StringAgg || !(value is .Null) {
+            args.push(terms.len())
+            terms.push(Expr { kind: .Literal, value: move value, precision })
+        }
+    }
+    let id = terms.len()
+    terms.push(Expr { kind: .Call, name: move name, args: move args })
+    let batch = Batch { columns: [move column] }
+    let agg = plan_aggregate(terms, id, batch, [])?
+    .Some(ListReduction { nodes: move terms, input: move batch, agg: move agg })
+}
+
+priv fn eval_list_reduction(
+    call: ListReducer, nodes: [Expr], expr: Expr, input: Batch, row: u64, params: [Value],
+) -> Value fails { Error } {
+    let .Some(plan) = plan_list_reduction(call, nodes, expr, input, params)? else { return .Null }
+    let value = eval(nodes, expr.args[0], input, row, params)?
+    if value is .Null { return .Null }
+    if call == .ArrayToString && !(value is .List) { value = cast_list(value, ListType.new(.Text)?, false)? }
+    let .List(list) = move value else { fail .Invalid("Expected a list aggregate input") }
+    // The scalar evaluator owns the list. Move its backing vector into
+    // the input batch instead of building a second copy of the list.
+    let data = Box.into_inner(move list.data)
+    plan.input.rows = data.values.len()
+    plan.input.columns[0].values = move data.values
+    if call == .ArrayToString && plan.input.rows == 0 { return .Text("") }
+    let state = Accumulator {}
+    for i in 0..plan.input.rows { accumulate(mut state, plan.agg, plan.nodes, plan.input, i, [])? }
+    if plan.agg.kind == .List { return move state.value }
+    finish_aggregate(state, plan.agg)?
+}
