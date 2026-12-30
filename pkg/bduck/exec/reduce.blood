@@ -1,87 +1,138 @@
 namespace bduck
 
-// Keep a single global group across every input vector. DISTINCT sets,
-// quantile samples and concatenated strings need storage that grows with
-// the input, so those plans still use the general grouping executor.
-priv struct GlobalGroup {
-    priv nodes: Vec<Expr>,
-    priv plan: GroupPlan,
+priv struct GroupReduction {
+    priv output: u64,
+    priv states: Vec<Accumulator> = [],
+}
+
+// Keys and reduction states use the same dense, first-seen group IDs.
+// Only the current vector needs a selection or a row-to-group mapping.
+priv struct GroupedScan {
+    priv index: Map<str, u64> = Map.new(),
     priv grouped: Batch,
     priv totals: DecimalTotals,
-    priv ordinary: Vec<u64>,
-    priv states: Vec<Accumulator>,
+    priv ordinary: Vec<GroupReduction> = [],
+    priv remaining: u64 = MAX_MATERIALIZED_BYTES,
     priv count: u64 = 0,
 }
 
-priv fn plan_global_group(nodes: [Expr], q: Query, params: [Value], schema: Batch) -> Option<GlobalGroup> fails { Error } {
-    if q.sources.len() != 1 || q.receiver.is_some() || q.group_all || !q.groups.is_empty() ||
-        q.qualify.is_some() || !q.order.is_empty() || !needs_grouping(nodes, q) || query_has_window(nodes, q) {
+priv fn retained_text(state: Accumulator) -> u64 {
+    let value = if state.value is .Text(s) { s.len() } else { 0u64 }
+    if state.best is .Text(s) { value + s.len() } else { value }
+}
+
+// Charge new keys once, including both the encoded lookup key and the
+// projected values. Reserve space for the result alongside live states.
+priv fn GroupedScan.grow(mut scan: GroupedScan, start: u64, keys: u64) fails { Error } {
+    let width = scan.grouped.columns.len() * std.mem.size_of<Value>() +
+        scan.ordinary.len() * std.mem.size_of<Accumulator>() + scan.totals.reductions.len() * std.mem.size_of<DecimalSum>() +
+        std.mem.size_of<str>() + std.mem.size_of<u64>()
+    for group in start..scan.grouped.rows {
+        let bytes = width
+        if keys != 0 { bytes += scan.index.keys_view()[group].len() }
+        for i in 0..keys {
+            if scan.grouped.columns[i].values[group] is .Text(s) { bytes += s.len() }
+        }
+        if bytes > scan.remaining { fail .Limit("GROUP BY exceeds the materialization limit") }
+        scan.remaining -= bytes
+    }
+    for reduction in mut scan.totals.reductions {
+        reduction.sums.reserve(scan.grouped.rows - start)
+        while reduction.sums.len() < scan.grouped.rows { reduction.sums.push(DecimalSum {}) }
+    }
+    for reduction in mut scan.ordinary {
+        reduction.states.reserve(scan.grouped.rows - start)
+        while reduction.states.len() < scan.grouped.rows { reduction.states.push(Accumulator {}) }
+    }
+}
+
+priv fn consume_groups(
+    mut scan: GroupedScan, nodes: [Expr], plan: GroupPlan, filter: Option<u64>, input: Batch, params: [Value],
+) fails { Error } {
+    let rows: Vec<u64> = if filter is .Some(id) { select_rows(nodes, id, input, params)? } else { [] }
+    let selection: Option<[u64]> = if filter.is_some() { .Some(rows.view_of()) } else { .None }
+    let start = scan.grouped.rows
+    let groups = hash_groups(nodes, plan.keys, input, params, selection, mut scan.index, mut scan.grouped)?
+    let n = if filter.is_some() { rows.len() } else { input.rows }
+    if n > std.i64.MAX.to_u64() - scan.count { fail .Limit("COUNT exceeds BIGINT") }
+    scan.count += n
+    if scan.grouped.rows != start { scan.grow(start, plan.keys.len())? }
+    update_decimal_totals(mut scan.totals, nodes, input, params, groups, selection)?
+    for reduction in mut scan.ordinary {
+        let agg: view Aggregate = plan.aggregates[reduction.output]
+        if plan.keys.is_empty() && agg.kind == .Count && agg.arg.is_none() && agg.filter.is_none() {
+            reduction.states[0].count += n.to_i64()
+            continue
+        }
+        for pos in 0..n {
+            let group: u64 = if groups.is_empty() { 0 } else { groups[pos] }
+            let row = if selection is .Some(ids) { ids[pos] } else { pos }
+            scan.remaining += retained_text(reduction.states[group])
+            accumulate(mut reduction.states[group], agg, nodes, input, row, params)?
+            let bytes = retained_text(reduction.states[group])
+            if bytes > scan.remaining { fail .Limit("GROUP BY strings exceed the materialization limit") }
+            scan.remaining -= bytes
+        }
+    }
+}
+
+priv fn GroupedScan.finish(move scan: GroupedScan, plan: GroupPlan) -> Batch fails { Error } {
+    finish_decimal_totals(scan.totals, plan, mut scan.grouped)?
+    for reduction in scan.ordinary {
+        let values: Vec<Value> = Vec.with_capacity(scan.grouped.rows)
+        for state in reduction.states { values.push(finish_aggregate(state, plan.aggregates[reduction.output])?) }
+        scan.grouped.columns[plan.keys.len() + reduction.output].values = move values
+    }
+    scan.grouped
+}
+
+// A scan has one state per group, including a single implicit group for
+// global aggregates on empty inputs. Input-sized aggregates and requested
+// external grouping continue through the materialized executor.
+priv fn reduce_parquet(
+    nodes: [Expr], q: Query, params: [Value], file: ParquetPlan, options: Options,
+    read_group: (u64, [parquet.Projection]) -> Vec<parquet.Column> fails E,
+) -> Option<Batch> fails { Error, E } {
+    if !allow_vectors(q, options) || !needs_grouping(nodes, q) || q.sources.len() != 1 ||
+        q.receiver.is_some() || !q.subqueries.is_empty() || q.qualify.is_some() || query_has_window(nodes, q) {
         return .None
     }
     for item in q.items {
         if nodes[item.id].kind == .Star { return .None }
     }
     let bound = nodes.to_vec()
+    expand_aliases(mut bound, q, file.schema)?
     if q.filter is .Some(id) {
-        bind_expr(mut bound, id, schema)?
-        let _ = infer(bound, id, schema, params)?
+        if has_window(nodes, id) || aggregate_call(nodes, id) { return .None }
+        bind_expr(mut bound, id, file.schema)?
+        let _ = infer(bound, id, file.schema, params)?
     }
-    let plan = plan_groups(mut bound, q, schema, params)?
-    if plan.calls.is_empty() { return .None }
+    // Match execute_select: HAVING can refer to an implicit output name.
+    let query = q.clone()
+    query.items = expand_stars(mut bound, q.items, file.schema)?
+    let plan = plan_groups(mut bound, query, file.schema, params)?
+    if plan.keys.is_empty() && plan.calls.is_empty() { return .None }
     for agg in plan.aggregates {
         if agg.distinct || agg.kind is .StringAgg | .Quantile { return .None }
     }
-    let grouped = group_schema(bound, plan, schema, params)?
-    grouped.rows = 1
-    let totals = plan_decimal_totals(bound, plan, schema, params, 1)?
-    let decimal_outputs = Vec.filled(plan.aggregates.len(), false)
-    for reduction in totals.reductions {
-        for i in reduction.outputs { decimal_outputs[i] = true }
+    let scan = GroupedScan {
+        grouped: group_schema(bound, plan, file.schema, params)?,
+        totals: plan_decimal_totals(bound, plan, file.schema, params, 0)?,
     }
-    let ordinary: Vec<u64> = []
     for i in 0..plan.aggregates.len() {
-        if !decimal_outputs[i] { ordinary.push(i) }
+        let shared = for reduction in scan.totals.reductions {
+            if reduction.outputs.contains(i) { break true }
+        } else { false }
+        if !shared { scan.ordinary.push(GroupReduction { output: i }) }
     }
-    let states = Vec.filled(ordinary.len(), Accumulator {})
-    .Some(GlobalGroup {
-        nodes: move bound, plan: move plan, grouped: move grouped, totals: move totals,
-        ordinary: move ordinary, states: move states,
-    })
-}
-
-priv fn GlobalGroup.consume(mut group: GlobalGroup, q: Query, input: Batch, params: [Value]) fails { Error } {
-    let rows: Vec<u64> = if q.filter is .Some(id) { select_rows(group.nodes, id, input, params)? } else { [] }
-    let selection: Option<[u64]> = if q.filter.is_some() { .Some(rows.view_of()) } else { .None }
-    let n = if q.filter.is_some() { rows.len() } else { input.rows }
-    if n > std.i64.MAX.to_u64() - group.count { fail .Limit("COUNT exceeds BIGINT") }
-    group.count += n
-    update_decimal_totals(mut group.totals, group.nodes, input, params, [], selection)?
-    for i in 0..group.ordinary.len() {
-        let agg: view Aggregate = group.plan.aggregates[group.ordinary[i]]
-        if agg.kind == .Count && agg.arg.is_none() && agg.filter.is_none() {
-            group.states[i].count += n.to_i64()
-            continue
-        }
-        for pos in 0..n {
-            let row = if selection is .Some(ids) { ids[pos] } else { pos }
-            accumulate(mut group.states[i], agg, group.nodes, input, row, params)?
-        }
+    if plan.keys.is_empty() {
+        scan.grouped.rows = 1
+        scan.grow(0, 0)?
     }
-}
-
-priv fn GlobalGroup.finish(move group: GlobalGroup, q: Query, params: [Value]) -> Batch fails { Error } {
-    finish_decimal_totals(group.totals, group.plan, mut group.grouped)?
-    for i in 0..group.ordinary.len() {
-        let index = group.ordinary[i]
-        group.grouped.columns[index].values.push(finish_aggregate(group.states[i], group.plan.aggregates[index])?)
-    }
-    project_groups(mut group.nodes, group.plan, q, move group.grouped, params)?
-}
-
-priv fn reduce_parquet(
-    nodes: [Expr], q: Query, params: [Value], file: ParquetPlan, read_group: (u64) -> Vec<parquet.Column> fails E,
-) -> Option<Batch> fails { Error, E } {
-    let .Some(group) = plan_global_group(nodes, q, params, file.schema)? else { return .None }
-    visit_parquet(file, read_group) { input => group.consume(q, input, params)? }?
-    .Some(group.finish(q, params)?)
+    let columns = lower_lengths(mut bound, plan, file, q.filter)
+    visit_parquet(file, { rg => read_group(rg, columns)? }) { input =>
+        consume_groups(mut scan, bound, plan, q.filter, input, params)?
+    }?
+    let grouped = scan.finish(plan)?
+    .Some(project_groups(mut bound, plan, query, move grouped, params)?)
 }

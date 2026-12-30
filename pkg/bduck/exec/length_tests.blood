@@ -1,0 +1,82 @@
+namespace bduck
+
+priv fn text_groups(nullable: bool) -> Vec<u8> fails { parquet.Writer.Error } {
+    let writer = parquet.Writer.new([
+        parquet.Field { name: "id", column_type: .Int64 },
+        parquet.Field { name: "note", column_type: .String, nullable: true },
+        parquet.Field { name: "tag", column_type: .String },
+    ])?
+    let bytes: Vec<u8> = []
+    writer.write_row_group([
+        parquet.Column { values: .Int64([1, 2, 3]) },
+        parquet.Column { values: .String(["猫", "é", ""]) },
+        parquet.Column { values: .String(["a", "b", "c"]) },
+    ], mut bytes)?
+    writer.write_row_group([
+        parquet.Column { values: .Int64([4, 5]) },
+        parquet.Column { values: .String(["four", "🦆"]), valid: .Some([!nullable, true]) },
+        parquet.Column { values: .String(["d", "e"]) },
+    ], mut bytes)?
+    writer.finish(mut bytes)?
+    bytes
+}
+
+test "Parquet length vectors use byte counts and restart after a later null" {
+    for nullable in [false, true] {
+        let bytes = text_groups(nullable)?
+        let file = plan_parquet(bytes, ["id", "note"], [])?
+        let p = Parser { tokens: tokenize("SELECT sum(strlen(note)), max(id) FROM 'x.parquet' WHERE strlen(note) > 0")? }
+        let id = parse_query(mut p)?
+        let reads: u64 = 0
+        let result = vector_parquet(p.nodes, p.queries[id], [], file) { rg, columns =>
+            assert columns[0] == .Value(0) && columns[1] == .Utf8ByteLength(1)
+            reads += 1
+            parquet.read_projected_with(bytes.len(), file.meta, rg, columns) { at, n => bytes[at..at + n].to_vec() }?
+        }?
+        assert reads == 2
+        if nullable { assert result.is_none() }
+        else { assert result is .Some(out) && out.columns[0].values[0] is .Int(13) }
+        let reduced = reduce_parquet(p.nodes, p.queries[id], [], file, Options {}) { rg, columns =>
+            assert columns[0] == .Value(0) && columns[1] == .Utf8ByteLength(1)
+            parquet.read_projected_with(bytes.len(), file.meta, rg, columns) { at, n => bytes[at..at + n].to_vec() }?
+        }?
+        let expected: i64 = if nullable { 9 } else { 13 }
+        assert reduced is .Some(batch) && batch.columns[0].values[0] is .Int(n) && n == expected
+        let failed = try vector_parquet(p.nodes, p.queries[id], [], file) { rg, columns =>
+            if rg == 1 { fail Error.Io("second group") }
+            parquet.read_projected_with(bytes.len(), file.meta, rg, columns) { at, n =>
+                bytes[at..at + n].to_vec()
+            } catch { e => fail Error.Invalid("$e") }
+        }
+        assert failed is .Err(.Io)
+    }
+}
+
+test "byte lengths retain SQL names, character counts, filters and mixed text consumers" {
+    for nullable in [false, true] {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.write("/notes.parquet", text_groups(nullable)?)?
+            let db = Database.memory()
+            let _ = db.query("CREATE TEMP VIEW notes AS SELECT * FROM '/notes.parquet'")?
+            let _ = db.query("CREATE TABLE stored AS SELECT * FROM notes")?
+            for (items, tail) in [
+                ("strlen(note), id + strlen(note) AS n", "WHERE id > 0 ORDER BY id"),
+                ("strlen(note) AS bytes, count(*)", "GROUP BY bytes ORDER BY bytes"),
+                ("sum(strlen(note)), sum(octet_length(note)), count(strlen(note))", ""),
+                ("sum(strlen(note)), min(note), sum(length(note)), first(tag)", ""),
+                ("arg_min(tag, strlen(note)), sum(strlen(note)) FILTER (note <> '')", ""),
+                ("sum(strlen(note)) FILTER (strlen(note) > 2), max(tag)", "WHERE strlen(note) >= 0"),
+                ("strlen(t.note) AS n", "t WHERE id < 5 ORDER BY tag DESC LIMIT 2"),
+                ("sum(strlen(b)) AS n", "t(a,b,c) WHERE a > 2 HAVING n > 0"),
+                ("sum(strlen(note))", "WHERE id < 0 AND id % 0 = 1"),
+            ] {
+                let actual = db.query("SELECT $items FROM notes $tail")?
+                let expected = db.query("SELECT $items FROM stored $tail")?
+                check_vector_batch(actual, expected)?
+                for i in 0..actual.columns.len() { assert actual.columns[i].precision == expected.columns[i].precision }
+            }
+            assert (try db.query("SELECT sum(strlen(missing)) FROM notes")) is .Err(.Bind)
+            assert (try db.query("SELECT strlen(x) FROM notes t(x,x,z)")) is .Err(.Bind)
+        }
+    }
+}

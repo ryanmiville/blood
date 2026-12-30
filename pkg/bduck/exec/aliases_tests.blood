@@ -1,0 +1,75 @@
+namespace bduck
+
+test "WHERE resolves chained SELECT aliases in CTEs, values and parameters" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let direct = db.query("WITH t(k) AS (SELECT 1) SELECT k AS a, a AS b FROM t WHERE b>0")?
+        assert direct.rows == 1 && direct.columns[1].values[0] is .Int(1)
+        let q = "WITH t(v) AS (VALUES (1), (2), (NULL)) SELECT v AS first_v, first_v + ? AS second_v FROM t WHERE second_v = ?"
+        let batch = db.query_params(q, [.Int(5), .Int(7)])?
+        assert batch.rows == 1 && batch.columns[0].values[0] is .Int(2)
+        assert batch.columns[1].values[0] is .Int(7)
+        let plain = db.query("SELECT 1 AS a, a AS b, b WHERE b = 1")?
+        assert plain.columns[2].name == "b" && plain.columns[2].values[0] is .Int(1)
+        let nulls = db.query("SELECT v AS x, x AS y FROM (VALUES (1), (NULL)) t(v) WHERE y IS NULL")?
+        assert nulls.rows == 1 && nulls.columns[1].values[0] is .Null
+        let grouped = db.query("SELECT v+1 AS k, count(*) AS n FROM (VALUES (1),(1),(2)) t(v) WHERE k>1 GROUP BY k HAVING n=2")?
+        assert grouped.rows == 1 && grouped.columns[0].values[0] is .Int(2)
+    }
+}
+
+test "input names take precedence and the final duplicate alias supplies unqualified references" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let batch = db.query("SELECT 99 AS a, A AS k FROM (VALUES (7)) t(a) WHERE a=7 AND k=7")?
+        assert batch.rows == 1 && batch.columns[1].values[0] is .Int(7)
+        let duplicate = db.query("SELECT 1 AS x, 2 AS X, x AS y WHERE x=2 AND y=2")?
+        assert duplicate.rows == 1 && duplicate.columns[2].values[0] is .Int(2)
+        let joined = db.query("SELECT a.k+b.k AS total FROM (VALUES (1),(2)) a(k), (VALUES (3)) b(k) WHERE total=5")?
+        assert joined.rows == 1 && joined.columns[0].values[0] is .Int(5)
+        for sql in [
+            "SELECT 1 AS a FROM (VALUES (1)) t(a), (VALUES (2)) s(a) WHERE a=1",
+            "SELECT 1 AS x FROM (VALUES (1)) t(v) WHERE t.x=1",
+            "SELECT a AS b, b AS a WHERE b=1",
+            "SELECT a AS b, 2 AS a WHERE b=2",
+            "SELECT x AS x WHERE x=1",
+            "SELECT 1 AS a, a AS b, 3 AS a WHERE b=3",
+            "SELECT sum(1) AS s WHERE s>0",
+            "SELECT row_number() OVER () AS s WHERE s>0",
+        ] { assert (try db.query(sql)) is .Err(.Bind) }
+    }
+}
+
+test "sequence and Parquet scans bind aliases before vector, top-k, aggregate or streaming execution" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("COPY (SELECT i FROM range(6) t(i)) TO '/nums.parquet'")?
+        for source in ["range(6) t(i)", "read_parquet('/nums.parquet')"] {
+            let sql = "SELECT i AS a, a AS b FROM $source WHERE b>2"
+            let selected = db.query("$sql ORDER BY b DESC LIMIT 2")?
+            assert selected.rows == 2 && selected.columns[1].values[0] is .Int(5)
+            let total = db.query("SELECT i + 1 AS a, a + 1 AS b FROM $source WHERE b=3")?
+            assert total.rows == 1 && total.columns[1].values[0] is .Int(3)
+            assert db.query_batches(sql, [], { batch => batch.num_rows() > 0 })? == 3
+        }
+        let grouped = db.query("SELECT 'yes' AS flag, sum(i) AS s FROM '/nums.parquet' WHERE flag='yes'")?
+        assert grouped.columns[1].values[0] is .Int(15)
+        let groups = db.query("SELECT i % 2 AS k, sum(i) AS s FROM '/nums.parquet' WHERE k=1 GROUP BY k")?
+        assert groups.rows == 1 && groups.columns[1].values[0] is .Int(9)
+    }
+}
+
+test "aliases respect expression depth and repeated alias expansion budgets" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let chain = "SELECT 1 AS a0"
+        let diamond = "SELECT 1 AS a0"
+        for i in 1..=MAX_EXPR_DEPTH {
+            let previous = i - 1
+            chain.push(", a$previous + 1 AS a$i")
+            diamond.push(", a$previous + a$previous AS a$i")
+        }
+        assert (try db.query(chain)) is .Err(.Limit)
+        assert (try db.query(diamond)) is .Err(.Limit)
+    }
+}

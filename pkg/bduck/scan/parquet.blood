@@ -248,10 +248,22 @@ priv fn local_parquet(fd: std.os.Fd, path: str, scan: Scan, source: Source)
     (move file, stat.len)
 }
 
-priv fn read_local_group(file: ParquetPlan, fd: std.os.Fd, size: u64, rg: u64)
+priv fn parquet_columns(file: ParquetPlan, lengths: bool = false) -> Vec<parquet.Projection> {
+    let columns: Vec<parquet.Projection> = Vec.with_capacity(file.indices.len())
+    for i in 0..file.indices.len() {
+        let index = file.indices[i]
+        let leaf: view parquet.LeafColumn = file.meta.leaves[index]
+        if lengths && leaf.phys_type == .ByteArray && leaf.is_utf8 && file.schema.columns[i].ty == .Text {
+            columns.push(.Utf8ByteLength(index))
+        } else { columns.push(.Value(index)) }
+    }
+    columns
+}
+
+priv fn read_local_group(file: ParquetPlan, fd: std.os.Fd, size: u64, rg: u64, columns: [parquet.Projection])
     -> Vec<parquet.Column> needs { std.sys.Fs } fails { Error } {
-    if file.indices.is_empty() { return [] }
-    parquet.read_row_group_with(size, file.meta, rg, file.indices) { at, len =>
+    if columns.is_empty() { return [] }
+    parquet.read_projected_with(size, file.meta, rg, columns) { at, len =>
         std.sys.Fs.read_exact_at(fd, at, len)?
     } catch {
         std.sys.IoError { kind, .. } => fail Error.Io("Reading Parquet row group $rg: $kind"),
@@ -267,6 +279,11 @@ priv fn parquet_batch(file: ParquetPlan, cols: [parquet.Column], at: u64, n: u64
     let remaining = check_batch_size(n, input.columns.len())?
     for i in 0..cols.len() {
         let temporal = file.meta.schema[file.indices[i] + 1].temporal
+        // A projected UTF-8 byte length is an integer slot in the execution
+        // batch. Keep temporal INT64 values in their original logical type.
+        if temporal.is_none() && input.columns[i].ty == .Text && cols[i].values is .Int64 {
+            input.columns[i].ty = .Int
+        }
         input.columns[i].values = Vec.with_capacity(n)
         append_parquet(mut input.columns[i], cols[i], std.iter.range(at, at + n), temporal)?
         if input.columns[i].ty == .Text {
@@ -315,17 +332,18 @@ priv fn scan_parquet_file(
 priv fn execute_parquet_scan(
     fd: std.os.Fd, size: u64, move file: ParquetPlan, nodes: [Expr], q: Query, params: [Value], options: Options,
 ) -> Scanned needs { std.sys.Fs } fails { Error } {
-    let bounded = topk_parquet(nodes, q, params, file, options) { rg => read_local_group(file, fd, size, rg)? }?
+    let columns = parquet_columns(file)
+    let bounded = topk_parquet(nodes, q, params, file, options) { rg => read_local_group(file, fd, size, rg, columns)? }?
     if move bounded is .Some(result) { return .Input(move result) }
     if allow_vectors(q, options) {
-        let projected = vector_parquet(nodes, q, params, file) { rg => read_local_group(file, fd, size, rg)? }?
+        let projected = vector_parquet(nodes, q, params, file) { rg, requested => read_local_group(file, fd, size, rg, requested)? }?
         if move projected is .Some(result) { return .Projected(move result) }
     }
-    let reduced = reduce_parquet(nodes, q, params, file) { rg => read_local_group(file, fd, size, rg)? }?
+    let reduced = reduce_parquet(nodes, q, params, file, options) { rg, requested => read_local_group(file, fd, size, rg, requested)? }?
     if move reduced is .Some(result) { return .Projected(move result) }
     let groups = file.matching_groups()?
     let schema = std.mem.replace(mut file.schema, Batch {})
-    let batch = collect_parquet(file.meta, groups, file.indices, move schema) { rg => read_local_group(file, fd, size, rg)? }?
+    let batch = collect_parquet(file.meta, groups, file.indices, move schema) { rg => read_local_group(file, fd, size, rg, columns)? }?
     .Input(move batch)
 }
 

@@ -1,0 +1,63 @@
+namespace bduck
+
+// The logical expression remains intact through binding, type inference,
+// group matching and naming. Only a direct byte count can consume a length
+// slot. length() and its aliases count Unicode scalar values instead.
+priv fn byte_length_slot(nodes: [Expr], id: u64) -> Option<u64> {
+    let expr: view Expr = nodes[id]
+    if expr.kind != .Call || !(expr.name == "strlen" || expr.name == "octet_length") ||
+        expr.args.len() != 1 || expr.distinct || expr.filtered || expr.window.is_some() || expr.probe.is_some() {
+        return .None
+    }
+    let arg: view Expr = nodes[expr.args[0]]
+    if arg.kind != .Column || arg.args.len() != 1 { return .None }
+    .Some(arg.args[0])
+}
+
+priv struct LengthUses {
+    priv columns: Vec<parquet.Projection>,
+    priv calls: Vec<(u64, u64)> = [],
+    priv seen: Vec<bool>,
+}
+
+// An ordinary use of the same slot anywhere in the input requires its
+// original strings. A call and its argument may be shared by SQL aliases.
+priv fn LengthUses.visit(mut uses: LengthUses, nodes: [Expr], id: u64) {
+    if uses.seen[id] { return }
+    uses.seen[id] = true
+    if byte_length_slot(nodes, id) is .Some(slot) {
+        uses.calls.push((id, slot))
+        return
+    }
+    let expr: view Expr = nodes[id]
+    if expr.kind == .Column {
+        let slot = expr.args[0]
+        if uses.columns[slot] is .Utf8ByteLength(index) { uses.columns[slot] = .Value(index) }
+        return
+    }
+    for child in expr.args { uses.visit(nodes, child) }
+}
+
+priv fn lower_lengths(
+    mut nodes: Vec<Expr>, plan: GroupPlan, file: ParquetPlan, filter: Option<u64>,
+) -> Vec<parquet.Projection> {
+    let columns = parquet_columns(file, true)
+    let eligible = for col in columns {
+        if col is .Utf8ByteLength { break true }
+    } else { false }
+    if !eligible { return move columns }
+    let uses = LengthUses { columns: move columns, seen: Vec.filled(nodes.len(), false) }
+    if filter is .Some(id) { uses.visit(nodes, id) }
+    for id in plan.keys { uses.visit(nodes, id) }
+    for agg in plan.aggregates {
+        for arg in [agg.arg, agg.by, agg.filter] {
+            if arg is .Some(id) { uses.visit(nodes, id) }
+        }
+    }
+    for (id, slot) in uses.calls {
+        if uses.columns[slot] is .Utf8ByteLength {
+            nodes[id] = Expr { kind: .Column, args: [slot] }
+        }
+    }
+    move uses.columns
+}

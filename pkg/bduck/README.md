@@ -87,6 +87,8 @@ EXPORT DATABASE 'snapshot.duckdb' (FORMAT DUCKDB);
 
 The engine handles CTEs, joins, scalar and correlated subqueries, grouped reductions, aggregate `FILTER`, window functions and set operations. Windows support `ROWS`, `GROUPS` and `RANGE` frames with `EXCLUDE CURRENT ROW`, `EXCLUDE GROUP`, `EXCLUDE TIES` and `EXCLUDE NO OTHERS`. Finite `RANGE` offsets require one numeric ordering key. Wide moving frames can take quadratic time. `QUALIFY` filters window results before `DISTINCT`, sorting and limiting. It supports select aliases and grouped queries. Correlated `QUALIFY` and `QUALIFY` with `GROUP BY ALL` are rejected.
 
+Later select items and `WHERE` can reference earlier select aliases. Input columns take precedence over aliases. For example, `SELECT price * qty AS cost, cost * 2 AS doubled FROM sales WHERE doubled > 100` can reuse both names. The engine limits alias expansion to 65,536 expression nodes.
+
 `EXPLAIN` shows the logical plan. Correlated aggregates require equality keys. Correlated queries with explicit grouping, ordering, limits, set operations or windows have restrictions. SQL coverage, type coercion and error behavior differ from upstream.
 
 SQL integers use signed 64-bit storage. Integer `avg` accumulates a signed 128-bit total across batches and workers before converting to double. Integer `sum` can still overflow at 64 bits. Fixed-point values have a 96-bit mantissa and scale up to 28. SQL declarations support precision up to 28. Imported wider decimal metadata and widened sum metadata do not increase arithmetic capacity. Overflow can therefore occur earlier than in upstream DuckDB.
@@ -103,7 +105,9 @@ Set `db.options.scratch` to an existing private directory before setting the fol
 | `join_rows` | Hash buckets, chains and match flags for large joins |
 | `group_rows` | Sorted row IDs and per-row markers for distinct reductions |
 
-Local Parquet scans can compute global aggregates such as `sum`, `avg`, `count`, `min` and `max` across row groups. Eligible queries retain the footer, one projected row group, a vector of SQL values and the aggregate states. The scan can handle an expanded input larger than the batch limit. Grouping keys, aggregate `DISTINCT`, quantiles, string aggregation, windows and ordered results can require materialization.
+Local Parquet scans can compute global and grouped aggregates such as `sum`, `avg`, `count`, `min` and `max` across row groups. Eligible queries retain the footer, one projected row group, a vector of SQL values and state for each distinct group. The hash aggregation path charges group keys, retained strings and reduction states against the batch limit. High cardinality can still exhaust it. Aggregate `DISTINCT`, quantiles, string aggregation, windows and plans that request grouping spill can require materialization.
+
+For eligible integer scans and reductions, `strlen` and `octet_length` can read UTF-8 byte lengths directly. The decoder validates the referenced text and preserves nulls. A query that also needs the original text receives strings for that column. `length` counts Unicode scalar values.
 
 For a single local Parquet source with direct column projections and sort keys, `ORDER BY … LIMIT n OFFSET m` can retain just the best `n + m` rows while scanning. Earlier rows win ties. Computed keys, windows, grouping and `DISTINCT` use the general executor.
 

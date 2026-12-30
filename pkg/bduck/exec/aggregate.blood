@@ -428,15 +428,16 @@ priv fn group_slots(mut plan: GroupPlan, nodes: [Expr], id: u64) fails { Error }
 }
 
 /// Each input row receives one dense group index, shared by every reduction.
+/// Retain the index and grouped keys together across successive input batches.
 /// The implicit global group exists even when the input is empty.
 priv fn hash_groups(
-    nodes: [Expr], keys: [u64], input: Batch, params: [Value], selection: Option<[u64]>, mut grouped: Batch,
+    nodes: [Expr], keys: [u64], input: Batch, params: [Value], selection: Option<[u64]>,
+    mut index: Map<str, u64>, mut grouped: Batch,
 ) -> Vec<u64> fails { Error } {
     if keys.len() == 0 {
         grouped.rows = 1
         return []
     }
-    let index: Map<str, u64> = Map.new()
     let count = if selection is .Some(rows) { rows.len() } else { input.rows }
     let groups: Vec<u64> = Vec.with_capacity(count)
     let values: Vec<Value> = Vec.with_capacity(keys.len())
@@ -502,7 +503,10 @@ priv fn group_schema(nodes: [Expr], plan: GroupPlan, input: Batch, params: [Valu
 priv fn hash_aggregate(nodes: [Expr], plan: GroupPlan, q: Query, input: Batch, params: [Value], selection: Option<[u64]> = .None) -> Batch fails { Error } {
     let grouped = group_schema(nodes, plan, input, params)?
     let count = if selection is .Some(rows) { rows.len() } else { input.rows }
-    let groups = hash_groups(nodes, plan.keys, input, params, selection, mut grouped)?
+    let groups = {
+        let index: Map<str, u64> = Map.new()
+        hash_groups(nodes, plan.keys, input, params, selection, mut index, mut grouped)?
+    }
     if plan.keys.is_empty() && plan.calls.is_empty() && q.having.is_none() {
         // GROUP BY ALL with only constants has no grouping operation.
         grouped.rows = count

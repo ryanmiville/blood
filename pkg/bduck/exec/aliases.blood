@@ -1,0 +1,75 @@
+namespace bduck
+
+// Substitutions share child IDs. Even a small graph can describe an
+// exponential amount of work for later tree walks, so charge every use
+// for the fully expanded size of its target before installing it.
+priv struct SelectAliases {
+    priv targets: Map<str, u64> = Map.new(),
+    priv sizes: Vec<u64> = [],
+    priv remaining: u64 = 65_536,
+    priv text_bytes: u64 = MAX_MATERIALIZED_BYTES,
+}
+
+priv fn expand_aliases(mut nodes: Vec<Expr>, q: Query, input: Batch) fails { Error } {
+    let aliases = SelectAliases {}
+    for i in 0..q.items.len() {
+        let item: view Item = q.items[i]
+        if item.alias.is_empty() || item.implicit { continue }
+        // The final definition wins, including when checking whether a
+        // SELECT item tries to use an alias before its definition.
+        aliases.targets.insert(std.text.ascii_lower_str(item.alias), i)
+    }
+    if aliases.targets.is_empty() { return }
+    for item in q.items {
+        let size = expand_item(mut nodes, item.id, mut aliases, q.items, input)?
+        aliases.sizes.push(size)
+    }
+    if q.filter is .Some(id) {
+        let _ = expand_item(mut nodes, id, mut aliases, q.items, input)?
+        if aggregate_call(nodes, id) || has_window(nodes, id) {
+            fail .Bind("WHERE cannot contain aggregates or window functions")
+        }
+    }
+}
+
+priv fn expand_item(
+    mut nodes: Vec<Expr>, id: u64, mut aliases: SelectAliases, items: [Item], input: Batch,
+) -> u64 fails { Error } {
+    if nodes[id].kind == .Column {
+        if !nodes[id].args.is_empty() || !nodes[id].qualifier.is_empty() { return 1 }
+        let name = std.text.ascii_lower_str(nodes[id].name)
+        let .Some(index) = aliases.targets.get_view(name) else { return 1 }
+        if find_column(input, "", name)?.is_some() { return 1 }
+        if index >= aliases.sizes.len() { fail .Bind("Cannot reference '$name' before it is defined") }
+        let size = aliases.sizes[index]
+        if size > aliases.remaining { fail .Limit("SELECT alias expansion limit exceeded") }
+        aliases.remaining -= size
+        let target = items[index].id
+        let expr: view Expr = nodes[target]
+        let bytes = expr.name.len() + expr.qualifier.len() + if expr.value is .Text(s) { s.len() } else { 0 }
+        if bytes > aliases.text_bytes { fail .Limit("SELECT alias text exceeds the materialization limit") }
+        aliases.text_bytes -= bytes
+        let replacement = nodes[target].clone()
+        nodes[id] = move replacement
+        return size
+    }
+    let size: u64 = 1
+    let height: u64 = 0
+    for i in 0..nodes[id].args.len() {
+        let child = nodes[id].args[i]
+        size += expand_item(mut nodes, child, mut aliases, items, input)?
+        height = std.num.max(height, nodes[child].height)
+    }
+    if nodes[id].window.clone() is .Some(win) {
+        let slots = win.partition.clone()
+        for term in win.order { slots.push(term.id) }
+        for offset in frame_offsets(win) { slots.push(offset) }
+        for child in slots {
+            size += expand_item(mut nodes, child, mut aliases, items, input)?
+            height = std.num.max(height, nodes[child].height)
+        }
+    }
+    if height >= MAX_EXPR_DEPTH { fail .Limit("SQL expression depth exceeded") }
+    nodes[id].height = height + 1
+    size
+}

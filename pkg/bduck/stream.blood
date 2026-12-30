@@ -74,6 +74,7 @@ priv struct Projection {
 }
 
 priv fn bind_projection(mut nodes: Vec<Expr>, q: Query, input: Batch, params: [Value]) -> Projection fails { Error } {
+    expand_aliases(mut nodes, q, input)?
     if q.filter is .Some(id) {
         bind_expr(mut nodes, id, input)?
         let _ = infer(nodes, id, input, params)?
@@ -138,6 +139,7 @@ priv fn stream_parquet(
     let (file, size) = local_parquet(fd, path, scan, source)?
     if expected is .Some(stamp) { check_view_file(fd, path, stamp)? }
     let plan = bind_projection(mut nodes, q, file.schema, params)?
+    let columns = parquet_columns(file)
     for rg in 0..file.meta.row_groups.len() {
         if plan.sent == plan.limit { break }
         let keep = parquet.row_group_can_match(file.meta, rg, file.preds) catch { e => fail Error.Invalid("Parquet: $e") }
@@ -149,7 +151,7 @@ priv fn stream_parquet(
             plan.skip -= at
             if at == rows { continue }
         }
-        let cols = read_local_group(file, fd, size, rg)?
+        let cols = read_local_group(file, fd, size, rg, columns)?
         if expected is .Some(stamp) { check_view_file(fd, path, stamp)? }
         while at < rows {
             let n = std.num.min(rows - at, VECTOR_ROWS)

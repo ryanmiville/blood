@@ -15,9 +15,16 @@ priv struct IntProgram {
     priv ops: Vec<IntOp> = [],
 }
 
-priv fn int_operand(nodes: [Expr], id: u64, params: [Value]) -> Option<IntOperand> fails { Error } {
+priv fn int_operand(nodes: [Expr], id: u64, params: [Value], projection: [parquet.Projection]) -> Option<IntOperand> fails { Error } {
     let expr: view Expr = nodes[id]
-    if expr.kind == .Column { return .Some(.Input(expr.args[0])) }
+    if expr.kind == .Column {
+        let slot = expr.args[0]
+        if !projection.is_empty() && projection[slot] is .Utf8ByteLength { return .None }
+        return .Some(.Input(slot))
+    }
+    if !projection.is_empty() && byte_length_slot(nodes, id) is .Some(slot) && projection[slot] is .Utf8ByteLength {
+        return .Some(.Input(slot))
+    }
     if expr.kind == .Literal && expr.value is .Int(n) { return .Some(.Scalar(n)) }
     if expr.kind == .Param && params[parameter_index(expr, params)?] is .Int(n) { return .Some(.Scalar(n)) }
     if expr.kind == .Unary && expr.name == "-" && nodes[expr.args[0]].kind == .Literal
@@ -27,17 +34,17 @@ priv fn int_operand(nodes: [Expr], id: u64, params: [Value]) -> Option<IntOperan
     .None
 }
 
-priv fn int_program(nodes: [Expr], id: u64, params: [Value]) -> Option<IntProgram> fails { Error } {
+priv fn int_program(nodes: [Expr], id: u64, params: [Value], projection: [parquet.Projection]) -> Option<IntProgram> fails { Error } {
     let expr: view Expr = nodes[id]
-    if int_operand(nodes, id, params)? is .Some(first) { return .Some(IntProgram { first }) }
+    if int_operand(nodes, id, params, projection)? is .Some(first) { return .Some(IntProgram { first }) }
     if !(expr.kind is .Binary | .Unary) { return .None }
-    let .Some(program) = int_program(nodes, expr.args[0], params)? else { return .None }
+    let .Some(program) = int_program(nodes, expr.args[0], params, projection)? else { return .None }
     if expr.kind == .Unary {
         if expr.name == "-" { program.ops.push(.Negate) }
         else if expr.name != "+" { return .None }
         return .Some(move program)
     }
-    let .Some(rhs) = int_operand(nodes, expr.args[1], params)? else { return .None }
+    let .Some(rhs) = int_operand(nodes, expr.args[1], params, projection)? else { return .None }
     match expr.name {
         "+" => program.ops.push(.Add(rhs)),
         "-" => program.ops.push(.Subtract(rhs)),
@@ -113,19 +120,19 @@ priv fn comparison_test(op: str) -> Option<(Ordering, bool)> {
 }
 
 priv fn plan_predicates(
-    nodes: [Expr], id: u64, params: [Value], mut predicates: Vec<IntPredicate>,
+    nodes: [Expr], id: u64, params: [Value], projection: [parquet.Projection], mut predicates: Vec<IntPredicate>,
 ) -> bool fails { Error } {
     let expr: view Expr = nodes[id]
     if expr.kind != .Binary { return false }
     if expr.name == "and" {
         for child in expr.args {
-            if !plan_predicates(nodes, child, params, mut predicates)? { return false }
+            if !plan_predicates(nodes, child, params, projection, mut predicates)? { return false }
         }
         return true
     }
     let .Some((order, invert)) = comparison_test(expr.name) else { return false }
-    let .Some(left) = int_program(nodes, expr.args[0], params)? else { return false }
-    let .Some(right) = int_program(nodes, expr.args[1], params)? else { return false }
+    let .Some(left) = int_program(nodes, expr.args[0], params, projection)? else { return false }
+    let .Some(right) = int_program(nodes, expr.args[1], params, projection)? else { return false }
     predicates.push(IntPredicate { left: move left, right: move right, order, invert })
     true
 }
@@ -176,13 +183,16 @@ priv struct IntPlan {
     priv result: Batch = Batch {},
 }
 
-priv fn plan_vectors(nodes: [Expr], q: Query, schema: Batch, params: [Value]) -> Option<IntPlan> fails { Error } {
+priv fn plan_vectors(
+    nodes: [Expr], q: Query, schema: Batch, params: [Value], projection: [parquet.Projection] = [],
+) -> Option<IntPlan> fails { Error } {
     if q.having.is_some() || q.qualify.is_some() || q.groups.len() > 1 { return .None }
     // The general executor binds outer columns and skips unused EXISTS projections.
     if q.receiver is .Some(receiver) && (q.filter.is_some() || receiver.kind == .Exists) { return .None }
     // A physical INT64 can carry a scaled DECIMAL mantissa.
-    for column in schema.columns {
-        if column.ty != .Int { return .None }
+    for i in 0..schema.columns.len() {
+        if !projection.is_empty() && projection[i] is .Utf8ByteLength { continue }
+        if schema.columns[i].ty != .Int { return .None }
     }
     let plan = IntPlan { grouped: needs_grouping(nodes, q) }
     // The caller still applies OFFSET and LIMIT. Only an unordered projection
@@ -193,9 +203,10 @@ priv fn plan_vectors(nodes: [Expr], q: Query, schema: Batch, params: [Value]) ->
     // Binding can replace aliases or attach projected slots. A declined
     // plan must leave the original expressions intact for the fallback.
     let bound = nodes.to_vec()
+    expand_aliases(mut bound, q, schema)?
     if q.filter is .Some(id) {
         bind_expr(mut bound, id, schema)?
-        if !plan_predicates(bound, id, params, mut plan.predicates)? { return .None }
+        if !plan_predicates(bound, id, params, projection, mut plan.predicates)? { return .None }
     }
     let items = expand_stars(mut bound, q.items, schema)?
     for item in items {
@@ -204,7 +215,7 @@ priv fn plan_vectors(nodes: [Expr], q: Query, schema: Batch, params: [Value]) ->
     let keys = group_keys(mut bound, q, schema)?
     if keys.len() > 1 { return .None }
     if !keys.is_empty() {
-        plan.key = int_program(bound, keys[0], params)?
+        plan.key = int_program(bound, keys[0], params, projection)?
         if plan.key.is_none() { return .None }
     }
     for item in items {
@@ -213,13 +224,13 @@ priv fn plan_vectors(nodes: [Expr], q: Query, schema: Batch, params: [Value]) ->
         let output = IntOutput {}
         let ty: Type = .Int
         if !plan.grouped {
-            let .Some(program) = int_program(bound, id, params)? else { return .None }
+            let .Some(program) = int_program(bound, id, params, projection)? else { return .None }
             output.program = move program
         } else if expr.kind == .Call && expr.window.is_none() && !expr.distinct && !expr.filtered && is_aggregate(expr.name) {
             let agg = plan_aggregate(bound, id, schema, params)?
             if !(agg.kind is .Count | .Sum | .Avg | .Min | .Max) { return .None }
             if agg.arg is .Some(arg) {
-                let .Some(program) = int_program(bound, arg, params)? else { return .None }
+                let .Some(program) = int_program(bound, arg, params, projection)? else { return .None }
                 output.program = move program
             }
             ty = agg.ty
@@ -566,14 +577,18 @@ priv fn vector_stored(
 /// Project and decode one row group at a time. Optional fields can use the
 /// same kernels until a validity mask shows that a nullable plan is needed.
 priv fn vector_parquet(
-    nodes: [Expr], q: Query, params: [Value], scan: ParquetPlan, read_group: (u64) -> Vec<parquet.Column> fails E,
+    nodes: [Expr], q: Query, params: [Value], scan: ParquetPlan,
+    read_group: (u64, [parquet.Projection]) -> Vec<parquet.Column> fails E,
 ) -> Option<Batch> fails { Error, E } {
     if !supports_vector_scan(nodes, q) || scan.indices.is_empty() { return .None }
-    for index in scan.indices {
-        let leaf: view parquet.LeafColumn = scan.meta.leaves[index]
-        if leaf.phys_type != .Int64 || leaf.is_unsigned { return .None }
+    let projection = parquet_columns(scan, true)
+    for column in projection {
+        if column is .Value(index) {
+            let leaf: view parquet.LeafColumn = scan.meta.leaves[index]
+            if leaf.phys_type != .Int64 || leaf.is_unsigned { return .None }
+        }
     }
-    let .Some(plan) = plan_vectors(nodes, q, scan.schema, params)? else { return .None }
+    let .Some(plan) = plan_vectors(nodes, q, scan.schema, params, projection)? else { return .None }
     let groups = initial_groups(mut plan)
     // A wide schema need not allocate a full vector per column for a tiny
     // file. Bound scratch independently of the row group's decoded storage.
@@ -584,7 +599,7 @@ priv fn vector_parquet(
         if plan.full() { break }
         let keep = parquet.row_group_can_match(scan.meta, rg, scan.preds) catch { e => fail .Invalid("Parquet: $e") }
         if !keep { continue }
-        let columns = read_group(rg)?
+        let columns = read_group(rg, projection)?
         let values: Vec<Vec<i64>> = []
         for column in move columns {
             if column.valid is .Some(mask) && mask.contains(false) { return .None }
