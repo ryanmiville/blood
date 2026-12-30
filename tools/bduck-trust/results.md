@@ -546,6 +546,19 @@ Use the full-file tie-breakers above and replace `hits` directly with `read_parq
 
 The same 5,873,746-byte release matched all 43 queries on the first million rows with four threads, 1,000 differential cases with seed 20261229 and all 88 shared-Parquet TPC-H queries at scales 0.001, 0.01, 0.1 and 1.
 
+### Fewer intermediate runs
+
+The Q35 profile above the disk-backed group limit showed 44,615 samples in the merge out of 71,110 after excluding `__ulock_wait2`. Of those merge samples, 15,212 were in page body reads and 6,128 in page body writes. These stack counts include I/O waits. The merge now stops writing intermediate runs as soon as the remaining inputs and the newly written runs fit in one final pass. For example, five runs with four readers require merging only two runs before the last pass.
+
+Two alternating pairs used the same full-file Q35 settings and the same [baseline](https://github.com/ryanmiville/blood/commit/be0e30736). All four outputs matched DuckDB byte for byte, and every scratch directory was empty on exit. Mean elapsed time fell 3.9% from 78.61 to 75.58 seconds. Peak RSS varied in both directions. The revised CLI was 5,873,748 bytes, two bytes larger.
+
+| First build | Baseline seconds | Revised seconds | Baseline MiB | Revised MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline | 79.04 | 76.89 | 685 | 656 |
+| Revised | 78.18 | 74.26 | 653 | 717 |
+
+One full-file Q34 run with the revised merge matched the same DuckDB reference in 68.16 seconds at 633 MiB peak RSS and left scratch empty.
+
 ### TPC-DS follow-up
 
 The [December 30 follow-up](https://github.com/ryanmiville/blood/commit/52d15cf2b) used the same TPC-DS method described above. Each time column sums medians over queries with exact output. Other local builds were running during the comparison, so timing differences between releases are indicative.

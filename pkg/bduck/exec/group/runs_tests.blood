@@ -44,6 +44,30 @@ test "group runs merge more than two levels of single-row runs and uneven pages 
     }
 }
 
+test "one run over the merge budget rewrites only two runs and streams the rest" {
+    provide { std.sys.MemFs } {
+        with_scratch("/") { fd =>
+            let runs = GroupRuns { rows_per_run: 5, order: [0, 1], page_limit: GROUP_MERGE_BYTES / 4 }
+            push_group_rows(mut runs, fd, group_run_input(0, 25))?
+            assert runs.count == 4
+            let last = runs.end
+            let seen: Vec<i64> = []
+            visit_group_runs(move runs, fd) { page =>
+                for value in page.columns[1].values {
+                    let .Int(n) = value else { fail Error.Invalid("Missing ordinal") }
+                    seen.push(n)
+                }
+            }?
+            let end = std.sys.Fs.size(fd)?
+            let fifth = read_group_extent(fd, last, end)?
+            let merged = read_group_extent(fd, fifth.end, end)?
+            assert merged.remaining == 10 && merged.end == end
+            assert seen == [0,17,1,18,2,19,3,20,4,21,5,22,6,23,7,24,8,9,10,11,12,13,14,15,16]
+        }?
+        assert std.sys.Fs.list("/")?.is_empty()
+    }
+}
+
 test "transient text pages bound the decoded working set without constructing dictionaries" {
     provide { std.sys.MemFs } {
         with_scratch("/") { fd =>

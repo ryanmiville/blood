@@ -302,13 +302,21 @@ priv fn sift_group_runs(mut heap: Vec<GroupCursor>, runs: GroupRuns, start: u64)
 // reduction operator and never writes a fully sorted copy of the input.
 priv fn merge_group_pass(
     runs: GroupRuns, fd: std.os.Fd, first: u64, fan: u64, final_pass: bool, visit: (Batch) -> () fails E,
-) -> (u64, u64) needs { std.sys.Fs } fails { Error, std.sys.IoError, E } {
+) -> (u64, u64, u64) needs { std.sys.Fs } fails { Error, std.sys.IoError, E } {
     let pos = first
     let dest = runs.end
     let left = runs.count
     let count: u64 = 0
     while left != 0 {
         let width = std.num.min(left, fan)
+        // Unread runs are adjacent to the merged runs appended at runs.end.
+        // Merge only enough to fit both in the final reader budget. Each
+        // merge of k runs frees k - 1 readers.
+        if !final_pass && count < fan {
+            let available = fan - count
+            if left <= available { break }
+            width = std.num.min(width, left - available + 1)
+        }
         let heap: Vec<GroupCursor> = Vec.with_capacity(width)
         for _ in 0..width {
             let reader = read_group_extent(fd, pos, runs.end)?
@@ -353,8 +361,10 @@ priv fn merge_group_pass(
         count += 1
         left -= width
     }
+    let next = pos
+    for _ in 0..left { pos = read_group_extent(fd, pos, runs.end)?.end }
     if pos != runs.end { fail Error.Io("Unexpected trailing GROUP BY data") }
-    (count, dest)
+    (count + left, next, dest)
 }
 
 // Keep at most two passes in one private file. Moving from a higher offset
@@ -384,11 +394,11 @@ priv fn visit_group_runs(move runs: GroupRuns, fd: std.os.Fd, visit: (Batch) -> 
     let fan = GROUP_MERGE_BYTES / runs.page_limit
     let first: u64 = 0
     while runs.count > fan {
-        let (count, end) = merge_group_pass(runs, fd, first, fan, false, visit)?
+        let (count, next, end) = merge_group_pass(runs, fd, first, fan, false, visit)?
         runs.count = count
         if count <= fan {
             // The last pass only reads. Leave these runs in place.
-            first = runs.end
+            first = next
             runs.end = end
         } else {
             compact_group_pass(fd, runs.end, end)?
