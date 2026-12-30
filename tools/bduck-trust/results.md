@@ -458,6 +458,12 @@ DuckDB won all 22 queries. The sum of Blood medians was 18.6 times DuckDB's. The
 
 In a separate comparison on the same files, [compact integer keys](https://github.com/ryanmiville/blood/commit/276302a18) reduced Q21 peak resident memory from 1,952 to 498 MiB. The default join path keeps only the lowest and highest non-null inequality values for each integer equality key. With an explicit join budget, the existing ordered fallback remains available. The new release matched all 88 results across the four scales and all 22 at scale 0.01 with a 17-row join budget. The table above predates this change.
 
+### Date and decimal ranges
+
+On the same scale 1 data, [batch comparisons](https://github.com/ryanmiville/blood/commit/be36e5905) cut Q6 from 810 to 140 ms with the original SQL and eight temporary views. The two Blood releases ran seven times each in alternating order. Median instructions retired fell from 27.31 billion to 4.23 billion. The CLI grew from 5,840,570 to 5,857,082 bytes.
+
+For a separate four-worker test, replace the `lineitem` view in Q6 with a direct call to `read_parquet('lineitem.parquet')`. Use `--threads 4` for Blood and `SET threads=4` for DuckDB. After one warmup per engine, the median of six alternating runs was about 40 ms for Blood and 30 ms for DuckDB. Median peak RSS was 31.5 and 79.2 MiB respectively. These short runs include process startup and use the 10 ms resolution of macOS `/usr/bin/time -l`. Every output matched the original reference.
+
 ### TPC-DS follow-up
 
 The [December 30 follow-up](https://github.com/ryanmiville/blood/commit/52d15cf2b) used the same TPC-DS method described above. Each time column sums medians over queries with exact output. Other local builds were running during the comparison, so timing differences between releases are indicative.
