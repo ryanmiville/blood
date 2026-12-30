@@ -1,6 +1,6 @@
 # Sales report in Blood
 
-This standalone application writes orders in one transaction with `bduck.Database`, then opens the same catalog with `sql.duckdb.Open`. The report uses a bound SQL parameter and decodes a row into a Blood struct. The example runs in `std.sys.MemFs`, so every run starts with an empty filesystem.
+This standalone application writes orders in one transaction with `bduck.Database`, then opens the same catalog with `sql.duckdb.Open`. The report runs in a read-only transaction, binds an SQL parameter and decodes a row into a Blood struct. The example runs in `std.sys.MemFs`, so every run starts with an empty filesystem.
 
 ## Run the example
 
@@ -23,7 +23,7 @@ The program prints `West  2 orders  42 total`. The test also looks up a name con
 For direct columnar queries add the engine to an existing Blood project.
 
 ```sh
-rev=dce7af79d56cd0a85b3bdb9462563107a3f61007
+rev=c1edf5319626ffb39a7f52d997143af5e778242b
 blood pkg add "github:ryanmiville/blood@$rev" --path pkg/bduck --name bduck --caps Fs,Scheduler
 ```
 
