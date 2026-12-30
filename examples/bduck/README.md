@@ -16,14 +16,14 @@ blood build --frozen -o sales
 ./sales
 ```
 
-The program prints `West  2 orders  42 total`. The tests look up a name containing an apostrophe, bind a `sql.duckdb.HugeInt` sum larger than `i64.MAX` into another query and round-trip `1969-12-31 23:59:59.999999999` through a `TIMESTAMP_NS` column using `sql.duckdb.Temporal`. See [main.blood](main.blood) for both database interfaces.
+The program prints `West  2 orders  42 total`. The tests look up a name containing an apostrophe, bind a `sql.duckdb.HugeInt` sum larger than `i64.MAX` into another query and round-trip `1969-12-31 23:59:59.999999999` through a `TIMESTAMP_NS` column using `sql.duckdb.Temporal`. A fourth test deletes a sales row, checkpoints the database and reads the surviving row by its `rowid` into an `i16`. Row IDs are local to a table and can change when data are reorganized. See [main.blood](main.blood) for both database interfaces.
 
 ## Use your own project
 
 The example pins all dependencies to the revision below. For direct columnar queries, add the engine to an existing Blood project.
 
 ```sh
-rev=a6a1137e0320d53d400a96355b4b2f33ff4ca784
+rev=c068ac4f8838cf3055aee79e46cdfe3f17dcd4f0
 blood pkg add "github:ryanmiville/blood@$rev" --path pkg/bduck --name bduck --caps Fs,Scheduler
 ```
 
