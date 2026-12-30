@@ -69,6 +69,15 @@ test "parallel Parquet reductions merge disjoint pruned partitions in scan order
         check_vector_batch(selected, db.query_params(distinct, params)?)?
         db.options.group_rows = 1
         assert (try db.query_parallel(ordered, [], 3)) is .Err(.Unsupported)
+        for query in [
+            "$ordered LIMIT 3 OFFSET 1",
+            "SELECT k,count(DISTINCT x) AS n FROM hits GROUP BY k ORDER BY n DESC,k LIMIT 4",
+            "SELECT k,x%3 AS b,count(*) FROM hits WHERE k>0 GROUP BY k,b LIMIT 3 OFFSET 1",
+            "SELECT k,count(*) FROM hits WHERE k>10000 GROUP BY k LIMIT 2",
+        ] {
+            let expected = db.query(query)?
+            for workers in [1u64, 2, 7] { check_vector_batch(db.query_parallel(query, [], workers)?, expected)? }
+        }
         std.sys.Fs.write(path, [1, 2])?
         assert (try db.query_parallel("SELECT count(*) FROM hits", [], 3)) is .Err(.Io)
     }

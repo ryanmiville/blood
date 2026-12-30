@@ -919,7 +919,8 @@ pub fn query_parallel(sql: str, params: [Value], threads: u64) -> Batch needs { 
 /// Ordered Parquet limits can keep local candidates in each partition.
 /// Other projections run serially to preserve input order.
 /// NULL keys form one group. Aggregates skip NULL arguments. Unsupported
-/// plans and external grouping return Unsupported.
+/// plans return Unsupported. For external grouping, one local Parquet file
+/// and LIMIT allow parallel decoding into an ordered scratch writer.
 pub fn Database.query_parallel(db: Database, sql: str, params: [Value], threads: u64)
     -> Batch needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     parallel_select(.Some(db), sql, params, threads)?
@@ -945,9 +946,12 @@ priv fn run_parallel_query(db: Option<view Database>, mut p: Parser, id: u64, pa
         fail .Unsupported("Expected one source without nested queries")
     }
     let options = if db is .Some(session) { session.options.clone() } else { Options {} }
-    if !allow_vectors(q, options) { fail .Unsupported("Parallel grouping requires in-memory groups") }
     let hidden = add_sort_keys(p.nodes, mut q)?
-    let result = if plan_sequence(p.nodes, q, params)? is .Some((plan, seq)) {
+    let result = if !allow_vectors(q, options) {
+        let .Some(session) = db else { fail Error.Unsupported("External grouping requires a database connection") }
+        if !can_spill_groups(q, options) { fail Error.Unsupported("Parallel external grouping requires a Parquet file and LIMIT") }
+        parallel_parquet(session, p.nodes, q, params, threads)?
+    } else if plan_sequence(p.nodes, q, params)? is .Some((plan, seq)) {
         let source = VectorSource.Sequence { start: seq.start, step: seq.step }
         finish_partition(scan_partitions(move plan, source, seq.count, threads)?)?
     } else if db is .Some(session) {
@@ -981,13 +985,16 @@ priv fn parallel_parquet(db: Database, nodes: [Expr], q: Query, params: [Value],
         fail .Unsupported("Expected an integer sequence, local Parquet file or temporary Parquet view")
     }
     if !single_parquet_file(files, nodes, q, source, params)? {
+        if !allow_vectors(q, db.options) { fail .Unsupported("Parallel external grouping requires a single Parquet file") }
         return parallel_parquet_files(nodes, q, params, files, threads)?
     }
     let path: view str = files.paths[0]
     with_parquet_file<Batch>(path, files.expected) { fd =>
         let (file, size) = local_parquet(fd, path, source, files.binary_as_string) { _ => parquet_scan_projection(nodes, q, source, params)? }?
         let groups = matching_parquet_groups(file)?
-        if plan_parquet_vectors(nodes, q, params, file)? is .Some((plan, columns)) {
+        if !allow_vectors(q, db.options) {
+            parallel_group_runs(nodes, q, params, db.options, file, fd, size, groups, threads)?
+        } else if plan_parquet_vectors(nodes, q, params, file)? is .Some((plan, columns)) {
             let input = VectorSource.Parquet { file, fd, size, columns, groups }
             finish_partition(scan_partitions(move plan, input, groups.len(), threads)?)?
         } else if plan_parquet_top(nodes, q, params, file, db.options)? is .Some(prepared) {

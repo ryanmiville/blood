@@ -88,6 +88,34 @@ priv fn spill_parquet_groups(
     .Some(finish_group_output(move output))
 }
 
+// Decode at most one row group per worker. Drain the results in file
+// order so the common scratch writer assigns stable encounter ordinals.
+priv fn parallel_group_runs(
+    nodes: [Expr], q: Query, params: [Value], options: Options, file: ParquetPlan, source: std.os.Fd, size: u64,
+    selected: [u64], threads: u64,
+) -> Batch needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let width = std.num.max(1, partition_count(threads, selected.len()))
+    let result = build_group_runs(nodes, q, params, file.schema, options, .None, .Some(file)) { bound, columns, fd, mut writer =>
+        let start: u64 = 0
+        while start < selected.len() {
+            let n = std.num.min(width, selected.len() - start)
+            let parts = std.tasks.run_workers<std.Result<Vec<parquet.Column>, Error>>(n) { worker =>
+                try read_local_group(file, source, size, selected[start + worker], columns)
+            }
+            for part in move parts {
+                let data = part?
+                let rows = file.meta.row_groups[selected[start]].num_rows.to_u64()
+                visit_group_vectors(file, rows, mut data, []) { input =>
+                    writer.push(fd, bound, q.filter, input, params)?
+                }?
+                start += 1
+            }
+        }
+    }?
+    let .Some(output) = move result else { fail Error.Unsupported("Expected a bounded Parquet grouping with scratch storage") }
+    finish_group_output(move output)
+}
+
 priv fn can_spill_groups(q: Query, options: Options) -> bool {
     options.group_rows > 0 && !options.scratch.is_empty() && q.limit.is_some() && !q.distinct && q.compound.is_none()
 }
