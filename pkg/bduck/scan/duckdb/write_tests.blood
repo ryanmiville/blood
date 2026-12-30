@@ -39,7 +39,7 @@ test "DuckDB export supports empty tables" {
     assert result.columns[0].ty is .Int
 }
 
-test "DuckDB checkpoint export rejects empty and null nested columns before publication" {
+test "DuckDB checkpoint export rejects fixed ARRAY before publication even when empty or null" {
     provide { std.sys.MemFs } {
         let db = Database.memory()
         let _ = db.query("CREATE TABLE nested(l INT[], a VARCHAR[2])")?
@@ -47,12 +47,40 @@ test "DuckDB checkpoint export rejects empty and null nested columns before publ
         assert (try db.query("EXPORT DATABASE '/empty.duckdb' (FORMAT DUCKDB)")) is .Err(.Unsupported)
         assert !std.sys.Fs.exists("/empty.duckdb")?
         let _ = db.query("INSERT INTO nested VALUES (NULL,NULL)")?
-        for name in ["l", "a"] {
-            assert (try encode_duckdb(db.query("SELECT $name FROM nested")?, "t")) is .Err(.Unsupported)
-            assert (try db.query("COPY (SELECT $name FROM nested) TO '/$name.duckdb' (FORMAT DUCKDB)")) is .Err(.Unsupported)
-            assert !std.sys.Fs.exists("/$name.duckdb")?
+        assert (try encode_duckdb(db.query("SELECT a FROM nested")?, "t")) is .Err(.Unsupported)
+        assert (try db.query("COPY (SELECT a FROM nested) TO '/a.duckdb' (FORMAT DUCKDB)")) is .Err(.Unsupported)
+        assert !std.sys.Fs.exists("/a.duckdb")?
+    }
+}
+
+test "DuckDB LIST offsets continue across segments and restart at each row group" {
+    let ty = ListType.new(.Int)?
+    let many = Vec.filled<Value>(33000, .Null)
+    many[0] = .Int(4)
+    many[32999] = .Int(8)
+    let entries = Vec.filled<Value>(DUCK_GROUP_ROWS + 2, .Null)
+    entries[0] = .List(ListValue.new(ty, move many)?)
+    entries[32767] = .List(ListValue.new(ty, [.Int(1), .Null])?)
+    entries[DUCK_GROUP_ROWS - 1] = .List(ListValue.new(ty, [])?)
+    entries[DUCK_GROUP_ROWS] = .List(ListValue.new(ty, [.Int(7)])?)
+    let source = Batch { rows: entries.len(), columns: [
+        Column { name: "items", ty: .List(move ty), values: move entries },
+    ] }
+    let bytes = encode_duckdb(source, "items")?
+    check_vector_batch(read_duckdb(bytes, "items")?, source)?
+}
+
+test "DuckDB checkpoint rejects unsupported descendants even without rows" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        for ty in ["STRUCT(i INTEGER[2])", "JSON[]", "MAP(INTEGER,INTEGER)[]"] {
+            let cols = db.query("SELECT CAST(NULL AS $ty) AS x WHERE false")?
+            assert (try encode_duckdb(cols, "t")) is .Err(.Unsupported)
         }
     }
+    let empty = StructType.new([])?
+    let source = Batch { columns: [Column { name: "s", ty: .Struct(move empty) }] }
+    assert (try encode_duckdb(source, "t")) is .Err(.Unsupported)
 }
 
 test "DuckDB export crosses data blocks and row groups" {

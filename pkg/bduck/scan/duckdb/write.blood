@@ -175,13 +175,16 @@ priv fn duckdb_precision(column: Column) -> u64 fails { Error } {
     precision.to_u64()
 }
 
-priv fn MetadataWriter.column(mut w: MetadataWriter, column: Column) fails { Error } {
+priv fn MetadataWriter.column(mut w: MetadataWriter, column: Column, checkpoint: bool) fails { Error } {
     if column.name.contains("\0") { fail .Invalid("NUL in DuckDB column name") }
     if column.name.len() > 4096 { fail .Limit("DuckDB column name exceeds 4096 bytes") }
     w.field(100)
     w.text(column.name)
     w.field(101)
-    w.logical_type(column)?
+    if checkpoint && column.ty is .List | .Struct {
+        let remaining: u64 = 65536
+        w.checkpoint_type(column.ty, column.precision, mut remaining)?
+    } else { w.logical_type(column)? }
     w.property(103, 0)
     w.property(104, 0)
     w.end()
@@ -212,7 +215,7 @@ pub fn MetadataWriter.logical_type(mut w: MetadataWriter, column: Column) fails 
             w.end()
         },
         .Blob => w.property(100, 26),
-        .Json | .List | .Struct | .Map => fail .Unsupported("DuckDB checkpoint export does not support JSON, LIST, ARRAY, STRUCT or MAP"),
+        .Json | .List | .Struct | .Map => fail .Unsupported("Expected a supported scalar DuckDB type"),
         .Interval => w.property(100, 27),
         .Temporal(unit) => {
             let kind: u64 = match unit {
@@ -266,22 +269,24 @@ priv fn duckdb_catalog(tables: u64) -> MetadataWriter fails { Error } {
     w
 }
 
-priv fn write_table_definition(mut w: MetadataWriter, batch: Batch, table: str, capacity: u64) fails { Error } {
+priv fn write_table_definition(mut w: MetadataWriter, batch: Batch, table: str, capacity: u64,
+    checkpoint: bool = false) -> u64 fails { Error } {
     if table.is_empty() || table.contains("\0") { fail .Invalid("Invalid DuckDB table name") }
     if table.len() > 4096 { fail .Limit("DuckDB table name exceeds 4096 bytes") }
     if batch.columns.len() > 256 { fail .Limit("DuckDB export exceeds 256 columns") }
-    let _ = check_table(batch)?
+    let used = check_table(batch)?
     w.create_info(1, ["", "main", table.clone()])
     w.field(200)
     w.text(table)
     w.field(201)
     w.property(100, batch.columns.len())
     for column in batch.columns {
-        w.column(column)?
+        w.column(column, checkpoint)?
         if w.bytes.len() > capacity { fail .Limit("DuckDB export exceeds $MAX_CATALOG_BYTES bytes") }
     }
     w.end()
     w.end()
+    used
 }
 
 priv fn MetadataWriter.add_table(mut w: MetadataWriter, mut db: CheckpointWriter, batch: Batch, table: str) fails { Error } {
@@ -289,9 +294,9 @@ priv fn MetadataWriter.add_table(mut w: MetadataWriter, mut db: CheckpointWriter
     let blocks = db.metadata_blocks.len() + (DUCK_MAX_BLOCKS - db.references.len())
     let capacity = DUCK_PAGE_DATA * (blocks * DUCK_METADATA_PAGES - db.pages)
     w.catalog_entry(1)
-    write_table_definition(mut w, batch, table, capacity)?
+    let used = write_table_definition(mut w, batch, table, capacity, true)?
     w.field(101)
-    let table_page = db.table(batch)?
+    let table_page = db.table(batch, MAX_MATERIALIZED_BYTES - used)?
     w.pointer(db.page_id(table_page), 0)
     w.property(102, batch.rows)
     w.property(103, 0)
@@ -300,17 +305,27 @@ priv fn MetadataWriter.add_table(mut w: MetadataWriter, mut db: CheckpointWriter
     w.end()
 }
 
-// Preserve exact validity. The numeric bounds, VARCHAR prefix bounds
-// and distinct-count sketches are optional. Leave them unknown.
-priv fn MetadataWriter.statistics(mut w: MetadataWriter, ty: Type, values: [Value], validity: bool) {
+priv fn duckdb_null_count(values: [Value]) -> u64 {
     let nulls: u64 = 0
     for value in values { if value is .Null { nulls += 1 } }
-    w.property(100, if nulls > 0 { 1 } else { 0 })
-    w.property(101, if nulls < values.len() { 1 } else { 0 })
+    nulls
+}
+
+// Preserve exact validity per segment. Child summaries conservatively
+// allow either nullability. Bounds and distinct counts stay unknown.
+priv fn MetadataWriter.statistics(mut w: MetadataWriter, ty: Type, has_null: bool, has_value: bool, validity: bool) {
+    w.property(100, if has_null { 1 } else { 0 })
+    w.property(101, if has_value { 1 } else { 0 })
     w.property(102, 0)
     w.field(103)
     if !validity {
-        if text_type(ty) || ty is .Blob | .Null {
+        if ty is .List(list) {
+            w.field(200)
+            w.statistics(list.element(), true, true, false)
+        } else if ty is .Struct(record) {
+            w.property(200, record.fields().len())
+            for field in record.fields() { w.statistics(field.ty, true, true, false) }
+        } else if text_type(ty) || ty is .Blob | .Null {
             w.property(206, 0)
         } else {
             for field in [200u16, 201u16] {
@@ -324,9 +339,10 @@ priv fn MetadataWriter.statistics(mut w: MetadataWriter, ty: Type, values: [Valu
     w.end()
 }
 
-priv fn MetadataWriter.segment(mut w: MetadataWriter, mut db: CheckpointWriter, data: [u8], ty: Type, values: [Value], validity: bool, overflow: [u64]) fails { Error } {
+priv fn MetadataWriter.segment(mut w: MetadataWriter, mut db: CheckpointWriter, data: [u8], ty: Type,
+    rows: u64, nulls: u64, validity: bool, overflow: [u64]) fails { Error } {
     let (block, offset) = db.payload(data)?
-    w.property(101, values.len())
+    w.property(101, rows)
     w.field(102)
     w.field(100)
     binfmt.push_sleb128(mut w.bytes, block.to_i64())
@@ -334,7 +350,7 @@ priv fn MetadataWriter.segment(mut w: MetadataWriter, mut db: CheckpointWriter, 
     w.end()
     w.property(103, 1)
     w.field(104)
-    w.statistics(ty, values, validity)
+    w.statistics(ty, nulls > 0, nulls < rows, validity)
     if !overflow.is_empty() {
         w.property(105, 1)
         w.property(1, overflow.len())
@@ -486,12 +502,38 @@ priv fn duckdb_fixed_segment(column: Column, values: [Value]) -> (Vec<u8>, u64) 
 
 // Checkpoints pad each mask to a vector boundary. WAL masks end on a word.
 priv fn duckdb_validity(values: [Value], alignment: u64) -> Vec<u8> {
-    let size = (values.len() + alignment - 1) / alignment * (alignment / 8)
+    let (valid, _) = duckdb_mask(values.len(), alignment) { i => values[i] is .Null }
+    move valid
+}
+
+priv fn duckdb_mask(rows: u64, alignment: u64, missing: (u64) -> bool) -> (Vec<u8>, u64) {
+    let size = (rows + alignment - 1) / alignment * (alignment / 8)
     let valid: Vec<u8> = Vec.filled(size, 255)
-    for i in 0..values.len() {
-        if values[i] is .Null { valid[i / 8] ^= 1u8 << (i % 8).to_u8() }
+    let nulls: u64 = 0
+    for i in 0..rows {
+        if missing(i) {
+            valid[i / 8] ^= 1u8 << (i % 8).to_u8()
+            nulls += 1
+        }
     }
-    valid
+    (move valid, nulls)
+}
+
+// A LIST child can exceed the parent row group's row count. Split long
+// masks on vector boundaries and omit data pointers for empty children.
+priv fn MetadataWriter.checkpoint_validity(mut w: MetadataWriter, mut db: CheckpointWriter,
+    ty: Type, rows: u64, missing: (u64) -> bool) fails { Error } {
+    let limit = (DUCK_BLOCK - 8) / 256 * 2048
+    w.field(101)
+    if rows > 0 { w.property(100, (rows + limit - 1) / limit) }
+    let at: u64 = 0
+    while at < rows {
+        let n = std.num.min(rows - at, limit)
+        let (bits, nulls) = duckdb_mask(n, 2048) { i => missing(at + i) }
+        w.segment(mut db, bits, ty, n, nulls, true, [])?
+        at += n
+    }
+    w.end()
 }
 
 priv fn MetadataWriter.column_data(mut w: MetadataWriter, mut db: CheckpointWriter, column: Column, values: [Value]) fails { Error } {
@@ -506,21 +548,101 @@ priv fn MetadataWriter.column_data(mut w: MetadataWriter, mut db: CheckpointWrit
         } else {
             duckdb_fixed_segment(column, remaining)?
         }
-        segments.segment(mut db, data, column.ty, remaining[0..n], false, overflow.blocks)?
+        segments.segment(mut db, data, column.ty, n, duckdb_null_count(remaining[0..n]), false, overflow.blocks)?
         at += n
         count += 1
     }
-    let valid = duckdb_validity(values, 2048)
-    w.property(100, count)
+    if count > 0 { w.property(100, count) }
     w.bytes.push_bytes(segments.bytes)
-    w.field(101)
-    w.property(100, 1)
-    w.segment(mut db, valid, column.ty, values, true, [])?
+    w.checkpoint_validity(mut db, column.ty, values.len()) { i => values[i] is .Null }?
+    w.end()
+}
+
+// DuckDB 2.0.1 serialize_types.cpp. The extra type info owns a single
+// logical type for LIST and an ordered list of (name, type) for STRUCT.
+// Only a checkpoint can describe these types. WAL vectors stay scalar.
+priv fn MetadataWriter.checkpoint_type(mut w: MetadataWriter, ty: Type, precision: Option<u8>,
+    mut remaining: u64) fails { Error } {
+    if ty is .List(list) {
+        if list.length().is_some() { fail .Unsupported("DuckDB export cannot preserve fixed ARRAY length") }
+        if remaining == 0 { fail .Limit("DuckDB nested column exceeds 65536 descendants") }
+        remaining -= 1
+        w.property(100, 101)
+        w.property(101, 1)
+        w.property(100, 4)
+        w.field(200)
+        w.checkpoint_type(list.element(), list.precision(), mut remaining)?
+    } else if ty is .Struct(record) {
+        let fields = record.fields()
+        if fields.is_empty() { fail .Unsupported("DuckDB export requires nonempty STRUCT fields") }
+        if fields.len() > remaining { fail .Limit("DuckDB nested column exceeds 65536 descendants") }
+        remaining -= fields.len()
+        w.property(100, 100)
+        w.property(101, 1)
+        w.property(100, 5)
+        w.property(200, fields.len())
+        for field in fields {
+            if field.name.len() > 4096 { fail .Limit("DuckDB STRUCT field name exceeds 4096 bytes") }
+            w.field(0)
+            w.text(field.name)
+            w.field(1)
+            w.checkpoint_type(field.ty, field.precision, mut remaining)?
+            w.end()
+            if w.bytes.len() > MAX_CATALOG_BYTES { fail .Limit("DuckDB schema exceeds $MAX_CATALOG_BYTES bytes") }
+        }
+    } else {
+        w.logical_type(Column { name: "", ty: ty.clone(), precision })?
+        return
+    }
     w.end()
     w.end()
 }
 
-priv fn MetadataWriter.row_group(mut w: MetadataWriter, mut db: CheckpointWriter, batch: Batch, start: u64, count: u64) fails { Error } {
+// PersistentColumnData in storage/table/column_data.cpp. Parent masks
+// and children follow the data pointers inline. STRUCT has no payload.
+priv fn MetadataWriter.nested_data(mut w: MetadataWriter, mut db: CheckpointWriter,
+    mut nodes: [NestedBuffers], index: u64, ty: Type, mut padding: u64) fails { Error } {
+    let node = std.mem.replace(mut nodes[index], NestedBuffers {})
+    if node.shape is .Leaf {
+        w.column_data(mut db, node.column, node.column.values)?
+        return
+    }
+    let mask = node.nulls.finish()
+    let rows = mask.len()
+    if ty is .List && rows > 0 {
+        // The reader materializes one offset slot per parent, including
+        // nulls. Offsets are cumulative within this group, across segments.
+        charge_child_slots(mut padding, rows, 1)?
+        let limit = (DUCK_BLOCK - 8) / 8
+        w.property(100, (rows + limit - 1) / limit)
+        let at: u64 = 0
+        while at < rows {
+            let n = std.num.min(rows - at, limit)
+            let data: Vec<u8> = Vec.with_capacity(n * 8)
+            let nulls: u64 = 0
+            for i in at..at + n {
+                if mask.is_null(i) { nulls += 1 }
+                data.push_u64_le(std.bytes.load_u32_le(node.offsets, (i + 1) * 4).to_u64())
+            }
+            w.segment(mut db, data, ty, n, nulls, false, [])?
+            at += n
+        }
+    }
+    w.checkpoint_validity(mut db, ty, rows) { i => mask.is_null(i) }?
+    if ty is .List(list) {
+        w.field(102)
+        w.nested_data(mut db, mut nodes, node.children[0], list.element(), mut padding)?
+    } else if ty is .Struct(record) {
+        w.property(102, node.children.len())
+        for i in 0..node.children.len() {
+            w.nested_data(mut db, mut nodes, node.children[i], record.fields()[i].ty, mut padding)?
+        }
+    } else { fail .Invalid("Unexpected nested DuckDB storage type") }
+    w.end()
+}
+
+priv fn MetadataWriter.row_group(mut w: MetadataWriter, mut db: CheckpointWriter, batch: Batch, start: u64, count: u64,
+    mut padding: u64) fails { Error } {
     let columns = MetadataWriter {}
     w.property(100, start)
     w.property(101, count)
@@ -528,7 +650,13 @@ priv fn MetadataWriter.row_group(mut w: MetadataWriter, mut db: CheckpointWriter
     let offsets: Vec<u64> = []
     for column in batch.columns {
         offsets.push(columns.bytes.len())
-        columns.column_data(mut db, column, column.values[start..start + count])?
+        let values: [Value] = column.values[start..start + count]
+        if column.ty is .List | .Struct {
+            let nodes: Vec<NestedBuffers> = []
+            let root = nested_buffers(mut nodes, column.name, column.ty, column.precision)
+            for value in values { append_nested(mut nodes, root, value, mut padding)? }
+            columns.nested_data(mut db, mut nodes, root, column.ty, mut padding)?
+        } else { columns.column_data(mut db, column, values)? }
     }
     let first = db.metadata(columns.bytes)?
     for offset in offsets {
@@ -539,13 +667,15 @@ priv fn MetadataWriter.row_group(mut w: MetadataWriter, mut db: CheckpointWriter
     w.end()
 }
 
-priv fn CheckpointWriter.table(mut db: CheckpointWriter, batch: Batch) -> u64 fails { Error } {
+priv fn CheckpointWriter.table(mut db: CheckpointWriter, batch: Batch, available: u64) -> u64 fails { Error } {
+    let padding = available
     let w = MetadataWriter {}
     w.property(100, batch.columns.len())
     for column in batch.columns {
         w.bytes.push(1)
         w.field(100)
-        w.statistics(column.ty, column.values, false)
+        let nulls = duckdb_null_count(column.values)
+        w.statistics(column.ty, nulls > 0, nulls < batch.rows, false)
         w.end()
     }
     w.end()
@@ -553,7 +683,7 @@ priv fn CheckpointWriter.table(mut db: CheckpointWriter, batch: Batch) -> u64 fa
     let start: u64 = 0
     while start < batch.rows {
         let count = std.num.min(DUCK_GROUP_ROWS, batch.rows - start)
-        w.row_group(mut db, batch, start, count)?
+        w.row_group(mut db, batch, start, count, mut padding)?
         start += count
     }
     db.metadata(w.bytes)?
@@ -564,7 +694,9 @@ priv fn CheckpointWriter.table(mut db: CheckpointWriter, batch: Batch) -> u64 fa
 /// Preserves FLOAT, DOUBLE and signed and unsigned integer widths through
 /// 128 bits. Supports INTERVAL, dates, times and timestamps at their original precision,
 /// explicit DECIMAL precision through 38, up to 256 columns, overflow VARCHAR
-/// and BLOB, VARCHAR COLLATE NOCASE and 4096-byte names. JSON, LIST, ARRAY, STRUCT and MAP are unsupported.
+/// and BLOB, VARCHAR COLLATE NOCASE and 4096-byte names. LIST and named
+/// STRUCT columns support up to 64 levels and 65536 descendants per column.
+/// JSON, ARRAY, MAP and empty STRUCT are unsupported.
 /// The 256 MiB file limit includes headers, metadata
 /// and table data. Identical checkpoints carry
 /// the same database ID. Only publish to a new path without WAL files.

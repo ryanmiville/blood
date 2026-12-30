@@ -92,14 +92,20 @@ test "DuckDB nested columns reject bad definitions, inconsistent list offsets an
     assert (try read_duckdb(data, "t")) is .Err(.Invalid("Inconsistent DuckDB LIST offsets"))
 }
 
-test "DuckDB nested checkpoint tables remain read only" {
+test "DuckDB nested checkpoint tables roundtrip independently of WAL edits" {
     let bytes = duckdb_nested_sample()?
-    assert (try encode_duckdb(read_duckdb(bytes, "t")?, "x")) is .Err(.Unsupported)
+    for table in ["t", "empty", "blank"] {
+        let source = read_duckdb(bytes, table)?
+        let encoded = encode_duckdb(source, table)?
+        check_vector_batch(read_duckdb(encoded, table)?, source)?
+    }
     assert (try encode_duckdb_wal(bytes, [.Delete { table: "t", row_ids: [1] }])) is .Err(.Unsupported)
     provide { std.sys.Fs.Empty } {
         let tx = DuckdbTransaction.from_checkpoint(bytes)?
         assert tx.query("SELECT count(items) FROM t")?.columns[0].values[0] is .Int(3)
         assert (try tx.query("UPDATE t SET tail=55")) is .Err(.Unsupported)
+        assert (try tx.query("CREATE TABLE nested(items STRUCT(i INT))")) is .Err(.Unsupported)
+        assert (try tx.query("CREATE TABLE nested(items INT[])")) is .Err(.Unsupported)
         assert tx.wal()? is .None
     }
 }

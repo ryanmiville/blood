@@ -342,7 +342,7 @@ COPY (SELECT id, amount FROM orders WHERE amount > 0)
 EXPORT DATABASE 'snapshot.duckdb' (FORMAT DUCKDB);
 ```
 
-`encode_duckdb(batch, table)` and `db.encode_duckdb()` produce the corresponding bytes in memory. Identical snapshots share a deterministic database ID. The writer supports BOOLEAN, signed and unsigned integers through 128 bits, FLOAT, DOUBLE, VARCHAR, BLOB, INTERVAL, the seven unzoned temporal types below and fixed decimals with explicit precision through 38. Untyped NULL columns become nullable VARCHAR. Identifiers may be up to 4,096 bytes. Each table is limited to 256 columns. Catalog metadata and table data share a 256 MiB file limit.
+`encode_duckdb(batch, table)` and `db.encode_duckdb()` produce the corresponding bytes in memory. Identical snapshots share a deterministic database ID. The writer supports BOOLEAN, signed and unsigned integers through 128 bits, FLOAT, DOUBLE, VARCHAR, BLOB, INTERVAL, the seven unzoned temporal types below and fixed decimals with explicit precision through 38. The writer also supports LIST and named STRUCT up to 64 levels with at most 65,536 descendants per column. JSON, fixed-size ARRAY, MAP, empty STRUCT and nested WAL edits remain unsupported. Untyped NULL columns become nullable VARCHAR. Identifiers may be up to 4,096 bytes. Each table is limited to 256 columns. Catalog metadata and table data share a 256 MiB file limit.
 
 The writer stores VARCHAR and BLOB values of 4,096 bytes or more in linked overflow blocks. The reader supports uncompressed VARCHAR and BLOB values and ZSTD frames spanning multiple blocks. It limits cumulative ZSTD input to 256 MiB. Decoded text and binary payloads share the 512 MiB materialization budget with the other columns.
 
