@@ -1,0 +1,276 @@
+namespace bduck
+
+priv struct ParquetFiles {
+    priv paths: Vec<str> = [],
+    priv binary_as_string: bool = false,
+    priv union_by_name: bool = false,
+    priv filename: str = "",
+    priv expected: Option<std.sys.Stat> = .None,
+}
+
+priv fn parquet_function(source: Source) -> bool {
+    source.function && (source.name == "read_parquet" || source.name == "parquet_scan")
+}
+
+// Local paths are literal. Preserve list order and duplicate entries.
+priv fn parquet_files(nodes: [Expr], source: Source, params: [Value]) -> ParquetFiles fails { Error } {
+    if source.args.is_empty() { fail .Bind("Expected a Parquet path or list of paths") }
+    let files = ParquetFiles {}
+    let unit = Batch { rows: 1 }
+    let arg = eval(nodes, source.args[0], unit, 0, params)?
+    match move arg {
+        .Text(path) => files.paths.push(move path),
+        .List(list) => {
+            if list.values().is_empty() { fail .Bind("Expected at least one Parquet file") }
+            if list.values().len() > 4096 { fail .Limit("Parquet scan exceeds 4096 files") }
+            for value in list.values() {
+                let .Text(path) = value else { fail .Bind("Expected non-null text paths in a Parquet list") }
+                files.paths.push(path.clone())
+            }
+        },
+        _ => fail .Bind("Expected a Parquet path or list of paths"),
+    }
+    for path in files.paths {
+        if path.is_empty() || path.contains("\0") { fail .Bind("Invalid Parquet path") }
+    }
+    let seen: Set<str> = Set.new()
+    for i in 1..source.args.len() {
+        let (name, id) = scan_assignment(nodes, source.args[i])?
+        if !seen.insert(name.clone()) { fail .Bind("Duplicate Parquet option '$name'") }
+        if !(name is "binary_as_string" | "union_by_name" | "filename") {
+            fail .Unsupported("Unknown Parquet option '$name'")
+        }
+        let value = eval(nodes, id, unit, 0, params)?
+        if name == "filename" && value is .Text(label) {
+            if label.is_empty() || label.contains("\0") { fail .Bind("Invalid Parquet filename column name") }
+            files.filename = label.clone()
+            continue
+        }
+        let .Bool(enabled) = value else { fail .Unsupported("Expected $name = true or false") }
+        if name == "binary_as_string" { files.binary_as_string = enabled }
+        else if name == "union_by_name" { files.union_by_name = enabled }
+        else if enabled { files.filename = "filename" }
+    }
+    files
+}
+
+// SELECT * in a temporary view never captures an implicit filename.
+// Direct references and USING keys can request it even with filename=false.
+priv fn single_parquet_file(files: ParquetFiles, nodes: [Expr], q: Query, source: Source, params: [Value])
+    -> bool fails { Error } {
+    if files.expected.is_some() { return true }
+    if files.paths.len() != 1 || !files.filename.is_empty() { return false }
+    !parquet_scan_projection(nodes, q, source, params)?.filename
+}
+
+priv struct ParquetLayout {
+    priv schema: Batch,
+    // Original physical names in projected SQL order. An optional filename
+    // column comes last in schema and has no physical name.
+    priv names: Vec<str>,
+    priv filters: Vec<ScanFilter>,
+    priv stamps: Vec<std.sys.Stat>,
+}
+
+// The first file supplies the default schema. With union_by_name all
+// headers contribute, retaining first spelling and widening shared fields.
+// Defer unsupported types until star edits and projection select a field.
+priv fn parquet_files_layout(files: ParquetFiles, mut nodes: Vec<Expr>, q: Query, source: Source, params: [Value])
+    -> (ParquetLayout, ExpandedSelect) needs { std.sys.Fs } fails { Error } {
+    let fields = Batch {}
+    let indices: Map<str, u64> = Map.new()
+    let unsupported: Map<str, Error> = Map.new()
+    let stamps: Vec<std.sys.Stat> = []
+    let budget = ColumnBudget {}
+    for path in files.paths {
+        let fd = open_parquet(path, .None)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let (meta, stamp) = parquet_footer(fd, path, files.binary_as_string)?
+        stamps.push(stamp)
+        // Validate every requested file before returning any rows, even
+        // if LIMIT or cancellation avoids decoding later data pages.
+        if !files.union_by_name && stamps.len() > 1 { continue }
+        let seen: Set<str> = Set.new()
+        for field in meta.fields {
+            let name = std.text.ascii_lower_str(meta.schema[field.schema_index].name)
+            if !seen.insert(name.clone()) { fail .Bind("Duplicate Parquet field '$name'") }
+            let column = parquet_field_column(meta, field) catch {
+                err => {
+                    unsupported.insert(name.clone(), move err)
+                    parquet_star_column(meta, field)
+                }
+            }
+            charge_columns(mut budget, column.name.len() + nested_type_bytes(column.ty))?
+            if indices.lookup(name) is .Some(i) {
+                let (ty, precision) = set_column_type(fields.columns[i], column)
+                fields.columns[i].ty = move ty
+                fields.columns[i].precision = precision
+            } else {
+                indices.insert(move name, fields.columns.len())
+                fields.columns.push(move column)
+            }
+        }
+    }
+    let original = fields.columns.map { col => col.name.clone() }
+    let qualifier = if source.alias.is_empty() { source.name.clone() } else { source.alias.clone() }
+    if !files.filename.is_empty() {
+        if indices.contains(std.text.ascii_lower_str(files.filename)) {
+            fail .Bind("Parquet file already contains column '${files.filename}'")
+        }
+        fields.columns.push(Column { name: files.filename.clone(), ty: .Text })
+    }
+    qualify(mut fields, qualifier, source.columns)?
+    let initial = parquet_scan_projection(nodes, q, source, params)?
+    if files.filename.is_empty() && initial.filename && find_column(fields, "", "filename")?.is_none() {
+        fields.columns.push(Column { name: "filename", qualifier: move qualifier, ty: .Text, hidden: true })
+    }
+    let expanded = ExpandedSelect {}
+    let first = nodes.len()
+    let scan = if q.sources.len() == 1 && modified_stars(nodes, q) {
+        expand_parquet_scan(mut nodes, q, fields, params, mut expanded)?
+    } else { move initial }
+    let (schema, slots) = flat_projection(fields, scan.names, scan.all)
+    remap_parquet_scan(mut nodes, first, fields.columns.len(), slots)?
+    let names: Vec<str> = []
+    for slot in slots {
+        if slot >= original.len() { continue }
+        if unsupported.lookup(std.text.ascii_lower_str(original[slot])) is .Some(err) { fail move err }
+        names.push(original[slot].clone())
+    }
+    let layout = ParquetLayout { schema: move schema, names: move names, filters: move scan.filters, stamps: move stamps }
+    (move layout, move expanded)
+}
+
+@derive(Copy)
+priv struct ParquetRange {
+    priv skip: u64 = 0,
+    priv left: u64 = std.u64.MAX,
+}
+
+// One cursor spans file and row-group boundaries. A stopped consumer
+// prevents further decoding, including the next file's data pages.
+priv fn visit_parquet_vectors(
+    file: ParquetPlan, fd: std.os.Fd, size: u64, path: str, expected: Option<std.sys.Stat>,
+    mut rows: ParquetRange, visit: (move Batch) -> bool fails E,
+) -> bool needs { std.sys.Fs } fails { Error, E } {
+    let columns = parquet_columns(file)
+    for rg in 0..file.meta.row_groups.len() {
+        if rows.left == 0 { return false }
+        let keep = parquet.row_group_can_match(file.meta, rg, file.preds) catch { e => fail Error.Invalid("Parquet: $e") }
+        if !keep { continue }
+        let count = file.meta.row_groups[rg].num_rows.to_u64()
+        let at = std.num.min(count, rows.skip)
+        rows.skip -= at
+        if at == count { continue }
+        let cols = read_local_group(file, fd, size, rg, columns)?
+        if expected is .Some(stamp) { check_view_file(fd, path, stamp)? }
+        while at < count {
+            let n = std.num.min(std.num.min(count - at, VECTOR_ROWS), rows.left)
+            rows.left -= n
+            if !visit(parquet_batch(file, mut cols, at, n)?)? || rows.left == 0 { return false }
+            at += n
+        }
+    }
+    true
+}
+
+priv fn parquet_file_slots(mut file: ParquetPlan, files: ParquetFiles, layout: ParquetLayout, path: str)
+    -> Vec<Option<u64>> fails { Error } {
+    let indices: Map<str, u64> = Map.new()
+    for i in 0..file.schema.columns.len() {
+        let key = std.text.ascii_lower_str(file.schema.columns[i].name)
+        if indices.contains(key) { fail .Bind("Duplicate Parquet field '$key'") }
+        indices.insert(move key, i)
+    }
+    let slots: Vec<Option<u64>> = []
+    for i in 0..layout.names.len() {
+        let name = layout.names[i]
+        let slot = indices.lookup(std.text.ascii_lower_str(name))
+        slots.push(slot)
+        let .Some(j) = slot else {
+            if !files.union_by_name { fail .Invalid("Missing column '$name' in '$path'. Try union_by_name=true") }
+            continue
+        }
+        // Statistics describe physical values, before the combination cast.
+        let out: view Column = layout.schema.columns[i]
+        if out.ty != file.schema.columns[j].ty || out.precision != file.schema.columns[j].precision { continue }
+        let .Scalar(leaf) = file.meta.fields[file.indices[j]].kind else { continue }
+        for filter in layout.filters {
+            if !std.text.eq_ignore_ascii_case(filter.name, out.name) { continue }
+            if parquet_predicate(filter, file.meta.leaves[leaf], out.ty) is .Some(pred) { file.preds.push(move pred) }
+        }
+    }
+    slots
+}
+
+priv fn align_parquet_batch(move input: Batch, layout: ParquetLayout, slots: [Option<u64>], path: str)
+    -> Batch fails { Error } {
+    let remaining = check_batch_size(input.rows, layout.schema.columns.len())?
+    let out = empty_like(layout.schema)
+    out.rows = input.rows
+    for i in 0..slots.len() {
+        if slots[i] is .Some(j) {
+            promote_column(mut input.columns[j], out.columns[i].ty, out.columns[i].precision)?
+            for value in input.columns[j].values {
+                remaining = remaining.checked_sub(payload_bytes(value)) ?? fail .Limit("Parquet exceeds the materialization limit")
+            }
+            out.columns[i].values = std.mem.take(mut input.columns[j].values)
+        } else { out.columns[i].values = Vec.filled(out.rows, .Null) }
+    }
+    if slots.len() < out.columns.len() {
+        if out.rows > 0 && path.len() > remaining / out.rows { fail .Limit("Parquet filenames exceed the materialization limit") }
+        out.columns[slots.len()].values = Vec.from_fn(out.rows) { _ => Value.Text(path.clone()) }
+    }
+    out
+}
+
+priv fn visit_parquet_files(
+    files: ParquetFiles, layout: ParquetLayout, requested: ParquetRange, visit: (move Batch) -> bool fails E,
+) needs { std.sys.Fs } fails { Error, E } {
+    let rows = requested
+    for i in 0..files.paths.len() {
+        if rows.left == 0 { break }
+        let path = files.paths[i]
+        let fd = open_parquet(path, .None)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let (meta, stamp) = parquet_footer(fd, path, files.binary_as_string)?
+        if layout.stamps[i] != stamp { fail .Io("Parquet file '$path' changed during scan") }
+        let file = if layout.names.is_empty() {
+            ParquetPlan { meta: move meta, schema: Batch {}, indices: [], preds: [] }
+        } else { parquet_projection(move meta, layout.names, [])? }
+        let slots = parquet_file_slots(mut file, files, layout, path)?
+        let more = visit_parquet_vectors(file, fd, stamp.len, path, .None, mut rows) { move input =>
+            visit(align_parquet_batch(move input, layout, slots, path)?)?
+        }?
+        if !more { break }
+    }
+}
+
+priv fn scan_parquet_files(files: ParquetFiles, mut nodes: Vec<Expr>, q: Query, source: Source, params: [Value], options: Options)
+    -> Scanned needs { std.sys.Fs } fails { Error } {
+    let (layout, expanded) = parquet_files_layout(files, mut nodes, q, source, params)?
+    if q.sources.len() == 1 && allow_vectors(q, options) {
+        let candidate = prepare_reduction(nodes, q, params, layout.schema, options.group_rows == 0)?
+        if move candidate is .Some(reduction) {
+            let scan = group_scan(reduction.bound, reduction.plan, layout.schema, params)?
+            visit_parquet_files(files, layout, ParquetRange {}) { move batch =>
+                consume_groups(mut scan, reduction.bound, reduction.plan, reduction.query.filter, batch, params)?
+                true
+            }?
+            return .Projected(project_reduction(move reduction, move scan, params)?)
+        }
+    }
+    let rows = ParquetRange {}
+    if q.receiver.is_none() && q.filter.is_none() && q.limit is .Some(limit) && stream_projection(nodes, q) {
+        rows.left = if limit == 0 { 0 } else { q.offset.saturating_add(limit) }
+    }
+    let out = empty_like(layout.schema)
+    let remaining = MAX_MATERIALIZED_BYTES
+    visit_parquet_files(files, layout, rows) { move batch =>
+        let _ = check_batch_size(out.rows + batch.rows, out.columns.len())?
+        remaining = remaining.checked_sub(validate_batch(batch)?) ?? fail Error.Limit("Parquet exceeds the materialization limit")
+        append_union(mut out, move batch)
+        true
+    }?
+    if expanded.items.is_empty() { .Input(move out) } else { .Expanded(move out, move expanded) }
+}

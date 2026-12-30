@@ -61,9 +61,10 @@ priv fn create_parquet_view(mut db: Database, mut p: Parser, params: [Value]) ->
         fail .Unsupported("Expected SELECT * FROM read_parquet(path) with a literal or bound path")
     }
     if db.tables.contains(name) || db.parquet_views.contains(name) { fail .Bind("Table or view '$name' already exists") }
-    let input = scan_path(p.nodes, source, params)?
-    let binary_as_string = scan_flag(p.nodes, source, params, "binary_as_string")?
-    let path = std.sys.Fs.resolve(input) catch { e => fail Error.Io("$e") }
+    let files = parquet_files(p.nodes, source, params)?
+    if files.paths.len() != 1 || !files.filename.is_empty() { fail .Unsupported("Expected a single-file Parquet view without a filename column") }
+    let binary_as_string = files.binary_as_string
+    let path = std.sys.Fs.resolve(files.paths[0]) catch { e => fail Error.Io("$e") }
     let (fd, stamp) = open_view_file(path)?
     defer std.sys.Fs.close_quiet(move fd)
     let (file, _) = local_parquet(fd, path, source, binary_as_string) { _ => Scan { all: true } }?

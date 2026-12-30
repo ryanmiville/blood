@@ -337,26 +337,34 @@ priv fn parquet_scan_plan(
             for field in meta.fields { schema.columns.push(parquet_star_column(meta, field)) }
             let qualifier = if source.alias.is_empty() { source.name.clone() } else { source.alias.clone() }
             qualify(mut schema, qualifier, source.columns)?
-            let query = q.clone()
-            expanded.hidden = expand_select_list(mut nodes, mut query, schema, params)?
-            let scan = scan_projection(nodes, query, params)?
-            expanded.items = move query.items
-            expanded.filter = query.filter
-            expanded.order = move query.order
-            scan
+            expand_parquet_scan(mut nodes, q, schema, params, mut expanded)?
         }
     }?
-    if first != nodes.len() && file.indices.len() != file.meta.fields.len() {
-        let slots = Vec.filled(file.meta.fields.len(), std.u64.MAX)
-        for i in 0..file.indices.len() { slots[file.indices[i]] = i }
-        for i in first..nodes.len() {
-            if nodes[i].kind != .Column || nodes[i].args.is_empty() { continue }
-            let original = nodes[i].args[0]
-            if slots[original] == std.u64.MAX { fail .Invalid("Missing projected Parquet column") }
-            nodes[i].args[0] = slots[original]
-        }
-    }
+    remap_parquet_scan(mut nodes, first, file.meta.fields.len(), file.indices)?
     (move file, size, move expanded)
+}
+
+priv fn expand_parquet_scan(mut nodes: Vec<Expr>, q: Query, schema: Batch, params: [Value], mut expanded: ExpandedSelect)
+    -> Scan fails { Error } {
+    let query = q.clone()
+    expanded.hidden = expand_select_list(mut nodes, mut query, schema, params)?
+    let scan = scan_projection(nodes, query, params)?
+    expanded.items = move query.items
+    expanded.filter = query.filter
+    expanded.order = move query.order
+    scan
+}
+
+priv fn remap_parquet_scan(mut nodes: Vec<Expr>, first: u64, width: u64, indices: [u64]) fails { Error } {
+    if first == nodes.len() || indices.len() == width { return }
+    let slots = Vec.filled(width, std.u64.MAX)
+    for i in 0..indices.len() { slots[indices[i]] = i }
+    for i in first..nodes.len() {
+        if nodes[i].kind != .Column || nodes[i].args.is_empty() { continue }
+        let original = nodes[i].args[0]
+        if original >= width || slots[original] == std.u64.MAX { fail .Invalid("Missing projected Parquet column") }
+        nodes[i].args[0] = slots[original]
+    }
 }
 
 // Both streaming and materialized scans keep the same descriptor open for
@@ -364,6 +372,19 @@ priv fn parquet_scan_plan(
 priv fn local_parquet(fd: std.os.Fd, path: str, source: Source, binary_as_string: bool,
     plan: (parquet.FileMetaData) -> Scan fails E)
     -> (ParquetPlan, u64) needs { std.sys.Fs } fails { Error, E } {
+    let (meta, stat) = parquet_footer(fd, path, binary_as_string)?
+    let qualifier = if source.alias.is_empty() { source.name.clone() } else { source.alias.clone() }
+    if source.columns.len() > meta.fields.len() { fail Error.Bind("Too many aliases for '$qualifier'") }
+    let scan = plan(meta)?
+    let file = if !scan.all && scan.names.is_empty() {
+        ParquetPlan { meta: move meta, schema: Batch {}, indices: [], preds: [] }
+    } else { parquet_projection(move meta, scan.names, scan.filters, source.columns)? }
+    qualify(mut file.schema, qualifier, [])?
+    (move file, stat.len)
+}
+
+priv fn parquet_footer(fd: std.os.Fd, path: str, binary_as_string: bool)
+    -> (parquet.FileMetaData, std.sys.Stat) needs { std.sys.Fs } fails { Error } {
     let stat = std.sys.Fs.stat_fd(fd) catch { e => fail Error.Io("$e") }
     if !(stat.kind is .File) { fail Error.Io("Expected a regular file at $path") }
     let meta = parquet.read_metadata_with(stat.len) { at, len =>
@@ -379,14 +400,7 @@ priv fn local_parquet(fd: std.os.Fd, path: str, source: Source, binary_as_string
             if meta.schema[leaf.schema_index].is_unannotated_binary { leaf.is_utf8 = true }
         }
     }
-    let qualifier = if source.alias.is_empty() { source.name.clone() } else { source.alias.clone() }
-    if source.columns.len() > meta.fields.len() { fail Error.Bind("Too many aliases for '$qualifier'") }
-    let scan = plan(meta)?
-    let file = if !scan.all && scan.names.is_empty() {
-        ParquetPlan { meta: move meta, schema: Batch {}, indices: [], preds: [] }
-    } else { parquet_projection(move meta, scan.names, scan.filters, source.columns)? }
-    qualify(mut file.schema, qualifier, [])?
-    (move file, stat.len)
+    (move meta, stat)
 }
 
 priv fn parquet_columns(file: ParquetPlan, lengths: bool = false) -> Vec<parquet.Projection> {

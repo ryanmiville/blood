@@ -101,6 +101,7 @@ priv struct Scan {
     priv filters: Vec<ScanFilter> = [],
     priv all: bool = false,
     priv rowid: bool = false,
+    priv filename: bool = false,
     priv qualifier: str = "",
 }
 
@@ -108,6 +109,12 @@ priv fn needs_rowid(nodes: [Expr], id: u64) -> bool {
     let scan = Scan { all: true }
     collect_names(nodes, id, mut scan)
     scan.rowid
+}
+
+priv fn needs_hidden_sort_key(nodes: [Expr], id: u64) -> bool {
+    let scan = Scan { all: true }
+    collect_names(nodes, id, mut scan)
+    scan.rowid || scan.filename
 }
 
 // Call after physical aliases are bound. A selection must provide its
@@ -139,9 +146,9 @@ priv fn collect_names(nodes: [Expr], id: u64, mut scan: Scan) {
     }
     if e.kind == .Call && e.name == "columns" { scan.all = true }
     if e.kind == .Column {
-        if std.text.eq_ignore_ascii_case(e.name, "rowid") && (scan.qualifier.is_empty() ||
-            e.qualifier.is_empty() || std.text.eq_ignore_ascii_case(e.qualifier, scan.qualifier)) {
-            scan.rowid = true
+        if scan.qualifier.is_empty() || e.qualifier.is_empty() || std.text.eq_ignore_ascii_case(e.qualifier, scan.qualifier) {
+            if std.text.eq_ignore_ascii_case(e.name, "rowid") { scan.rowid = true }
+            if std.text.eq_ignore_ascii_case(e.name, "filename") { scan.filename = true }
         }
         if scan.all { return }
         if e.qualifier.is_empty() {
@@ -284,6 +291,7 @@ priv fn scan_projection(nodes: [Expr], q: Query, params: [Value], qualifier: str
         if relation.on is .Some(id) { collect_names(nodes, id, mut scan) }
         for name in relation.using {
             if std.text.eq_ignore_ascii_case(name, "rowid") { scan.rowid = true }
+            if std.text.eq_ignore_ascii_case(name, "filename") { scan.filename = true }
             if !scan.all { scan.names.push(name.clone()) }
         }
     }
@@ -350,7 +358,7 @@ priv fn scan_table(
 
 priv fn scan_path(nodes: [Expr], source: Source, params: [Value]) -> str fails { Error } {
     let option = json_source(source.name) || source.name == "read_csv" || source.name == "read_csv_auto" ||
-        source.name == "read_parquet" || source.name == "parquet_scan" || source.name == "delta_scan"
+        source.name == "delta_scan"
     let table = source.name == "read_duckdb"
     if table && source.args.len() != 2 && source.args.len() != 3 {
         fail .Bind("Expected read_duckdb(path, table_name [, immutable = true])")
@@ -366,19 +374,34 @@ priv fn scan_path(nodes: [Expr], source: Source, params: [Value]) -> str fails {
 // A temporary view carries the identity and decoder options captured at
 // creation. Callers must resolve CTE shadowing before looking up the view.
 priv fn parquet_source(db: Database, nodes: [Expr], source: Source, params: [Value])
-    -> Option<(str, Option<std.sys.Stat>, bool)> fails { Error } {
+    -> Option<ParquetFiles> fails { Error } {
     if source.query.is_some() || !source.values.is_empty() { return .None }
     if source.function {
-        if source.name != "read_parquet" && source.name != "parquet_scan" { return .None }
-        return .Some((scan_path(nodes, source, params)?, .None, scan_flag(nodes, source, params, "binary_as_string")?))
+        if !parquet_function(source) { return .None }
+        return .Some(parquet_files(nodes, source, params)?)
     }
     if !(source.catalog is .Any | .Temp) { return .None }
     let .Some(v) = db.parquet_views.get_view(std.text.ascii_lower_str(source.name)) else { return .None }
-    .Some((v.path.clone(), .Some(v.stamp), v.binary_as_string))
+    .Some(ParquetFiles { paths: [v.path.clone()], expected: .Some(v.stamp), binary_as_string: v.binary_as_string })
+}
+
+priv fn single_parquet_source(db: Database, nodes: [Expr], q: Query, params: [Value])
+    -> Option<(str, Option<std.sys.Stat>, bool)> fails { Error } {
+    let source: view Source = q.sources[0]
+    let .Some(files) = parquet_source(db, nodes, source, params)? else { return .None }
+    if !single_parquet_file(files, nodes, q, source, params)? { return .None }
+    .Some((files.paths[0].clone(), files.expected, files.binary_as_string))
 }
 
 priv fn scan_file(mut nodes: Vec<Expr>, q: Query, source: Source, params: [Value], options: Options)
     -> Scanned needs { std.sys.Fs } fails { Error } {
+    if parquet_function(source) {
+        let files = parquet_files(nodes, source, params)?
+        if single_parquet_file(files, nodes, q, source, params)? {
+            return scan_parquet_file(files.paths[0], mut nodes, q, source, params, options, .None, files.binary_as_string)?
+        }
+        return scan_parquet_files(files, mut nodes, q, source, params, options)?
+    }
     let table = source.name == "read_duckdb"
     let metadata = source.name == "duckdb_file_columns"
     let path = scan_path(nodes, source, params)?
@@ -392,10 +415,6 @@ priv fn scan_file(mut nodes: Vec<Expr>, q: Query, source: Source, params: [Value
         return .Input(read_delta(path, delta_version(version)?)?)
     }
     if source.name == "iceberg_scan" { return .Input(read_iceberg(path)?) }
-    if source.name == "read_parquet" || source.name == "parquet_scan" {
-        let strings = scan_flag(nodes, source, params, "binary_as_string")?
-        return scan_parquet_file(path, mut nodes, q, source, params, options, .None, strings)?
-    }
     if table || metadata {
         let immutable = immutable_checkpoint_option(nodes, source, if table { 2 } else { 1 })?
         if metadata {

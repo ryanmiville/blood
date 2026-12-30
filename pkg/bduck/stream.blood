@@ -28,8 +28,11 @@ priv fn run_query_batches(
     if stream_projection(p.nodes, q) {
         let source: view Source = q.sources[0]
         if is_sequence(source) { return stream_sequence(mut p.nodes, q, params, consume)? }
-        if parquet_source(db, p.nodes, source, params)? is .Some((path, expected, strings)) {
-            return stream_parquet(mut p.nodes, q, params, path, expected, strings, consume)?
+        if parquet_source(db, p.nodes, source, params)? is .Some(files) {
+            if single_parquet_file(files, p.nodes, q, source, params)? {
+                return stream_parquet(mut p.nodes, q, params, files.paths[0], files.expected, files.binary_as_string, consume)?
+            }
+            return stream_parquet_files(files, mut p.nodes, q, params, consume)?
         }
     }
     let sent: u64 = 0
@@ -109,7 +112,7 @@ priv fn Projection.emit(
     consume(out.to_arrow()?)? && plan.sent < plan.limit
 }
 
-priv fn Projection.finish(move plan: Projection, consume: (arrow.RecordBatch) -> bool fails E) -> u64 fails { Error, E } {
+priv fn Projection.finish(plan: Projection, consume: (arrow.RecordBatch) -> bool fails E) -> u64 fails { Error, E } {
     if plan.sent == 0 { let _ = consume(plan.schema.to_arrow()?)? }
     plan.sent
 }
@@ -147,33 +150,38 @@ priv fn stream_parquet(
     defer std.sys.Fs.close_quiet(move fd)
     let (file, size, expanded) = parquet_scan_plan(fd, path, binary_as_string, mut nodes, q, source, params)?
     if expected is .Some(stamp) { check_view_file(fd, path, stamp)? }
-    let plan = if expanded.items.is_empty() { bind_projection(mut nodes, q, file.schema, params)? } else {
-        let query = q.clone()
-        query.items = move expanded.items
-        query.filter = expanded.filter
-        bind_projection(mut nodes, query, file.schema, params)?
-    }
-    let columns = parquet_columns(file)
-    for rg in 0..file.meta.row_groups.len() {
-        if plan.sent == plan.limit { break }
-        let keep = parquet.row_group_can_match(file.meta, rg, file.preds) catch { e => fail Error.Invalid("Parquet: $e") }
-        if !keep { continue }
-        let rows = file.meta.row_groups[rg].num_rows.to_u64()
-        let at: u64 = 0
-        if plan.filter.is_none() {
-            at = std.num.min(rows, plan.skip)
-            plan.skip -= at
-            if at == rows { continue }
-        }
-        let cols = read_local_group(file, fd, size, rg, columns)?
-        if expected is .Some(stamp) { check_view_file(fd, path, stamp)? }
-        while at < rows {
-            let n = std.num.min(rows - at, VECTOR_ROWS)
-            if plan.filter.is_none() { n = std.num.min(n, plan.limit - plan.sent) }
-            let input = parquet_batch(file, mut cols, at, n)?
-            if !plan.emit(nodes, move input, params, consume)? { return plan.sent }
-            at += n
-        }
-    }
+    let plan = parquet_stream_projection(mut nodes, q, file.schema, params, move expanded)?
+    let rows = parquet_row_range(mut plan)
+    let _ = visit_parquet_vectors(file, fd, size, path, expected, mut rows) { move input =>
+        plan.emit(nodes, move input, params) { batch => consume(batch)? }?
+    }?
     plan.finish(consume)?
+}
+
+priv fn parquet_stream_projection(mut nodes: Vec<Expr>, q: Query, schema: Batch, params: [Value], move expanded: ExpandedSelect)
+    -> Projection fails { Error } {
+    if expanded.items.is_empty() { return bind_projection(mut nodes, q, schema, params)? }
+    let query = q.clone()
+    query.items = move expanded.items
+    query.filter = expanded.filter
+    bind_projection(mut nodes, query, schema, params)?
+}
+
+priv fn stream_parquet_files(
+    files: ParquetFiles, mut nodes: Vec<Expr>, q: Query, params: [Value], consume: (arrow.RecordBatch) -> bool fails E,
+) -> u64 needs { std.sys.Fs } fails { Error, E } {
+    let (layout, expanded) = parquet_files_layout(files, mut nodes, q, q.sources[0], params)?
+    let plan = parquet_stream_projection(mut nodes, q, layout.schema, params, move expanded)?
+    let rows = parquet_row_range(mut plan)
+    visit_parquet_files(files, layout, rows) { move input =>
+        plan.emit(nodes, move input, params) { batch => consume(batch)? }?
+    }?
+    plan.finish(consume)?
+}
+
+// Only an unfiltered projection can seek over entire groups. For filtered
+// projections emit applies the offset and limit to qualifying rows instead.
+priv fn parquet_row_range(mut plan: Projection) -> ParquetRange {
+    if plan.filter.is_some() && plan.limit != 0 { return ParquetRange {} }
+    ParquetRange { skip: std.mem.replace(mut plan.skip, 0), left: plan.limit }
 }

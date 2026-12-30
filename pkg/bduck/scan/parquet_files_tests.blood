@@ -1,0 +1,176 @@
+namespace bduck
+
+// DuckDB 2.0.1. The second file has reversed fields, a wider integer,
+// a differently cased name and an additional column.
+priv fn write_parquet_parts(mut db: Database) needs { std.sys.Fs } fails { Error } {
+    let _ = db.query("""
+        COPY (SELECT 1 AS a, 'aa' AS b) TO '/a.parquet';
+        COPY (SELECT 'bb' AS b, 2::BIGINT AS A, 7 AS c) TO '/b.parquet';
+        COPY (SELECT 3 AS c, 'cc' AS b) TO '/c.parquet';
+        COPY (SELECT 4::BIGINT AS a, 'f' AS filename) TO '/d.parquet'
+        """)?
+}
+
+test "Parquet lists preserve input order and first-file types by default" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        write_parquet_parts(mut db)?
+        let source = "read_parquet(['/a.parquet','/b.parquet','/a.parquet'])"
+        let t = db.query("FROM $source")?
+        assert t.rows == 3 && t.columns.len() == 2
+        assert t.columns[0].name == "a" && t.columns[0].ty == .Integer && t.columns[1].name == "b"
+        assert t.columns[0].values[0] is .Int(1) && t.columns[0].values[1] is .Int(2) && t.columns[0].values[2] is .Int(1)
+        assert t.columns[1].values[1] is .Text("bb")
+        let by_name = db.query("SELECT filename,* FROM $source ORDER BY filename")?
+        assert by_name.columns.len() == 3 && by_name.columns[0].values[2] is .Text("/b.parquet")
+        let hidden = db.query("SELECT * FROM $source ORDER BY filename DESC")?
+        assert hidden.columns.len() == 2 && hidden.columns[1].values[0] is .Text("bb")
+        let mixed = "parquet_scan(['/a.parquet','/c.parquet'])"
+        assert (try db.query("FROM $mixed")) is .Err(.Invalid)
+        assert db.query("SELECT b FROM $mixed")?.columns[0].values[1] is .Text("cc")
+        assert db.query("SELECT * EXCLUDE a FROM $mixed")?.columns[0].values[1] is .Text("cc")
+        assert db.query("SELECT count(*) FROM $mixed")?.columns[0].values[0] is .Int(2)
+        let grouped = db.query("SELECT filename,sum(a) s FROM $source GROUP BY filename ORDER BY filename")?
+        assert grouped.rows == 2 && grouped.columns[1].values[0].format() == "2"
+        let single = db.query("SELECT filename,* FROM '/a.parquet'")?
+        assert single.columns.len() == 3 && single.columns[0].values[0] is .Text("/a.parquet")
+        assert db.query("SELECT filename FROM '/d.parquet'")?.columns[0].values[0] is .Text("f")
+    }
+}
+
+test "Parquet union_by_name merges headers before projection and casts each vector" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        write_parquet_parts(mut db)?
+        let source = "read_parquet(['/a.parquet','/b.parquet','/c.parquet'], union_by_name=true, filename='src')"
+        let t = db.query("FROM $source")?
+        assert t.rows == 3 && t.columns.len() == 4
+        assert t.columns[0].name == "a" && t.columns[0].ty == .Int
+        assert t.columns[0].values[1] is .Int(2) && t.columns[0].values[2] is .Null
+        assert t.columns[2].name == "c" && t.columns[2].values[0] is .Null && t.columns[2].values[2] is .Int(3)
+        assert t.columns[3].name == "src" && t.columns[3].values[1] is .Text("/b.parquet")
+        let edited = db.query("SELECT * EXCLUDE (label, origin) FROM $source t(x,label,z,origin) WHERE z IS NOT NULL")?
+        assert edited.rows == 2 && edited.columns.len() == 2 && edited.columns[0].name == "x"
+        assert edited.columns[0].values[0] is .Int(2) && edited.columns[1].values[1] is .Int(3)
+        let totals = db.query("SELECT count(a),count(b),count(c),count(DISTINCT src),sum(c) FROM $source")?
+        assert totals.columns[0].values[0] is .Int(2) && totals.columns[1].values[0] is .Int(3)
+        assert totals.columns[2].values[0] is .Int(2) && totals.columns[3].values[0] is .Int(3)
+        assert totals.columns[4].values[0].format() == "10"
+        let args = ListValue.new(ListType.new(.Text)?, [.Text("/a.parquet"), .Text("/b.parquet")])?
+        let from_param = db.query_params("FROM parquet_scan(?,filename:=true,UNION_BY_NAME=>?)", [.List(move args),.Bool(true)])?
+        assert from_param.columns.len() == 4 && from_param.columns[3].name == "filename"
+        assert from_param.columns[3].values[1] is .Text("/b.parquet")
+    }
+}
+
+test "Parquet batch limit and offset span files and stop before later data reads" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        write_parquet_parts(mut db)?
+        let source = "read_parquet(['/a.parquet','/b.parquet','/c.parquet'],filename=true,union_by_name=true)"
+        let seen: Vec<str> = []
+        assert db.query_batches("SELECT * EXCLUDE b FROM $source LIMIT 2 OFFSET 1", []) { batch =>
+            let t = Batch.from_arrow(batch)?
+            assert t.columns.len() == 3 && t.columns[0].ty == .Int && t.columns[1].name == "c"
+            seen.push(t.columns[2].values[0].format())
+            true
+        }? == 2
+        assert seen == ["/b.parquet", "/c.parquet"]
+        assert db.query_batches("SELECT c FROM $source WHERE c IS NOT NULL LIMIT 1 OFFSET 1", []) { batch =>
+            assert Batch.from_arrow(batch)?.columns[0].values[0] is .Int(3)
+            true
+        }? == 1
+        let calls: u64 = 0
+        assert db.query_batches("SELECT * FROM $source WHERE c > 50", []) { batch =>
+            calls += 1
+            assert batch.num_rows() == 0 && batch.schema().fields.len() == 4
+            true
+        }? == 0
+        assert calls == 1
+        let missing = "read_parquet(['/a.parquet','/missing.parquet'])"
+        assert (try db.query("FROM $missing LIMIT 0")) is .Err(.Io)
+        assert (try db.query_batches("FROM $missing LIMIT 1", [], { _ => true })) is .Err(.Io)
+        let bytes = std.sys.Fs.read("/b.parquet")?
+        let meta = parquet.read_metadata_slice(bytes)?
+        let .Some(chunk) = meta.row_groups[0].columns[0].meta_data else { fail Error.Invalid("Missing chunk") }
+        bytes[chunk.data_page_offset.to_u64()] = 0
+        std.sys.Fs.write("/broken.parquet", bytes)?
+        let later = "read_parquet(['/a.parquet','/broken.parquet'])"
+        assert db.query_batches("FROM $later", [], { _ => false })? == 1
+        assert db.query_batches("FROM $later LIMIT 1", [], { _ => true })? == 1
+        assert (try db.query_batches("FROM $later", [], { _ => true })) is .Err(.Invalid)
+        assert db.query("FROM $later LIMIT 1")?.rows == 1
+    }
+}
+
+test "Parquet list binding rejects missing paths, conflicting options and unsafe casts" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        write_parquet_parts(mut db)?
+        for args in [
+            "[]", "[NULL]", "['/a.parquet',NULL]", "[1,2]", "''",
+            "'/a.parquet',filename=true,FILENAME=false", "'/a.parquet',union_by_name=1",
+            "'/a.parquet',filename='A'", "'/d.parquet',filename=true",
+            "'/a.parquet',unknown=true", "'/a.parquet','/b.parquet'",
+        ] {
+            assert (try db.query("FROM read_parquet($args)")) is .Err
+        }
+        let _ = db.query("COPY (SELECT 2147483648::BIGINT AS a) TO '/wide.parquet'")?
+        let files = "['/a.parquet','/wide.parquet']"
+        assert (try db.query("SELECT a FROM read_parquet($files)")) is .Err(.Invalid)
+        let wide = db.query("SELECT a FROM read_parquet($files,union_by_name=true) WHERE a>2")?
+        assert wide.rows == 1 && wide.columns[0].values[0] is .Int(2147483648)
+        let _ = db.query("COPY (SELECT NULL AS a) TO '/null.parquet'")?
+        let nullable = "['/null.parquet','/a.parquet']"
+        assert (try db.query("FROM read_parquet($nullable)")) is .Err(.Invalid)
+        let restored = db.query("SELECT a FROM read_parquet($nullable,union_by_name=true)")?
+        assert restored.columns[0].values[0] is .Null && restored.columns[0].values[1] is .Int(1)
+    }
+}
+
+test "Parquet lists align nested siblings, preserve missing columns and prune damaged roots" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let bytes = nested_parquet_bytes()?
+        std.sys.Fs.write("/nested.parquet", bytes)?
+        let _ = db.query("COPY (SELECT 104 AS tail, 4 AS id) TO '/narrow.parquet'")?
+        let files = "['/narrow.parquet','/nested.parquet']"
+        let source = "read_parquet($files,binary_as_string=true,union_by_name=true,filename='path')"
+        let input = db.query("SELECT id,chain,path FROM $source WHERE tail >= 103")?
+        assert input.rows == 2 && input.columns[0].values[0] is .Int(4)
+        assert input.columns[1].values[0] is .Null && input.columns[2].values[0] is .Text("/narrow.parquet")
+        let .List(list) = input.columns[1].values[1] else { fail Error.Invalid("Expected a LIST") }
+        let .Struct(item) = list.values()[0] else { fail Error.Invalid("Expected a STRUCT") }
+        assert item.values()[1] is .Text("abc")
+        let meta = parquet.read_metadata_slice(bytes)?
+        let .Some(chunk) = meta.row_groups[0].columns[2].meta_data else { fail Error.Invalid("Missing chunk") }
+        bytes[chunk.data_page_offset.to_u64()] = 0
+        std.sys.Fs.write("/nested.parquet", bytes)?
+        assert (try db.query("SELECT chain FROM $source")) is .Err(.Invalid)
+        assert db.query_batches("SELECT * EXCLUDE (chain,pair,path) FROM $source WHERE tail=103", []) { batch =>
+            let rows = Batch.from_arrow(batch)?
+            assert rows.columns[0].values[0] is .Int(103) && rows.columns[1].values[0] is .Int(3)
+            true
+        }? == 1
+        assert db.query_batches("SELECT chain FROM $source", [], { _ => false })? == 1
+    }
+}
+
+test "Parquet header discovery detects replacement before reopening the next file" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        write_parquet_parts(mut db)?
+        let source = "read_parquet(['/a.parquet','/b.parquet'],union_by_name=true)"
+        let changed = try db.query_batches("FROM $source", []) { _ =>
+            let bytes = std.sys.Fs.read("/c.parquet") catch { e => fail Error.Io("$e") }
+            std.sys.Fs.write("/b.parquet", bytes) catch { e => fail Error.Io("$e") }
+            true
+        }
+        assert changed is .Err(.Io)
+        let rows = db.query("SELECT a FROM '/a.parquet' JOIN (VALUES ('/a.parquet')) paths(filename) USING(filename)")?
+        assert rows.rows == 1 && rows.columns[0].values[0] is .Int(1)
+        let p = Parser { tokens: tokenize("SELECT sum(a) FROM read_parquet(['/a.parquet'],filename=false)")? }
+        let id = parse_query(mut p)?
+        assert single_parquet_source(db, p.nodes, p.queries[id], [])?.is_some()
+    }
+}
