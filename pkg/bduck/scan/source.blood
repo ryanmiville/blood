@@ -149,15 +149,27 @@ priv fn scan_projection(nodes: [Expr], q: Query, params: [Value]) -> Scan fails 
 priv fn scan_table(
     db: Database, nodes: [Expr], q: Query, source: Source, name: str, params: [Value],
 ) -> Scanned fails { Error } {
-    if q.sources.len() == 1 && allow_vectors(q, db.options) && db.tables.get_view(name) is .Some(table)
+    if q.sources.len() == 1 && db.tables.get_view(name) is .Some(table)
         && table.data is .Stored { at, len, layout } {
         // Stored scans can apply aliases to the full schema before projection.
         let scan = scan_projection(nodes, q, params)?
         let bytes = db.snapshot.view_of()[at..at + len]
-        if vector_stored(nodes, q, params, bytes, layout, name, scan)? is .Some(result) {
+        let fields = arrow_columns(layout.schema(), 0)?
+        let qualifier = if source.alias.is_empty() { name.clone() } else { source.alias.clone() }
+        qualify(mut fields, qualifier, source.columns)?
+        if allow_vectors(q, db.options) && vector_stored(nodes, q, params, bytes, layout, fields, scan)? is .Some(result) {
             return .Projected(move result)
         }
-        if source.columns.is_empty() { return .Input(get_table(db, name, scan)?) }
+        if source.columns.is_empty() {
+            if q.receiver.is_none() && q.filter is .Some(id) {
+                let selection = StoredSelection {}
+                let _ = prune_stored(nodes, id, params, fields, bytes, layout, mut selection)?
+                if selection.filtered {
+                    return .Input(load_stored(bytes, layout, scan.names, .Some(selection.rows.view_of()))?)
+                }
+            }
+            return .Input(get_table(db, name, scan)?)
+        }
     }
     .Input(get_table(db, name, scan_plan(nodes, q, source, params)?)?)
 }

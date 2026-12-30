@@ -1,0 +1,68 @@
+namespace bduck
+
+test "stored text ranges gather physical rows before decoding all projected types" {
+    provide { std.sys.MemFs } {
+        let first = Database.open("/journal")?
+        let _ = first.query("""
+            CREATE TABLE sales(d, qty, price, flag, ratio, missing) AS VALUES
+            ('1993-12-31', 3, 1.25, true,  1e0, NULL),
+            ('1994-01-01', 2, 3.75, false, 2e0, NULL),
+            ('1995-01-01', 7, 4.50, true,  3e0, NULL),
+            (NULL,         9, NULL, NULL, NULL, NULL),
+            ('1994-06-25', 5, 6.50, NULL,  5e0, NULL),
+            ('1994-06-25', 5, 6.50, NULL,  5e0, NULL)
+            """)?
+        let db = Database.open("/journal")?
+        let filter = "FROM sales s WHERE S.d >= CAST(? AS DATE) AND d < CAST('1995-01-01' AS DATE)"
+        let params: Vec<Value> = [.Text("1994-01-01")]
+        let .Input(batch) = stored_scan(db, "SELECT * $filter", params)? else { fail Error.Invalid("Expected stored input") }
+        assert batch.rows == 4 && batch.columns.len() == 6
+        assert batch.columns[0].values[1] is .Null
+        assert batch.columns[1].values[0] is .Int(2) && batch.columns[1].values[3] is .Int(5)
+        for sql in ["SELECT * $filter", "SELECT sum(price * qty) $filter AND qty < 4", "SELECT count(*) $filter"] {
+            check_vector_batch(db.query_params(sql, params)?, first.query_params(sql, params)?)?
+        }
+        db.options = Options { group_rows: 1, scratch: "/" }
+        let sql = "SELECT d, sum(qty) $filter GROUP BY d ORDER BY d"
+        check_vector_batch(db.query_params(sql, params)?, first.query_params(sql, params)?)?
+    }
+}
+
+test "stored comparisons preserve empty and UTF-8 text and stop before fallible expressions" {
+    provide { std.sys.MemFs } {
+        let first = Database.open("/journal")?
+        let _ = first.query("CREATE TABLE t(k, v) AS VALUES ('', 'bad'), ('a','1'), ('é','2'), ('雪','3')")?
+        let db = Database.open("/journal")?
+        for op in ["=", "<>", "<", ">", ">=", "<="] {
+            for value in ["", "é", "雪", "zz"] {
+                let sql = "SELECT * FROM t WHERE k $op ?"
+                let params: Vec<Value> = [.Text(value.clone())]
+                check_vector_batch(db.query_params(sql, params)?, first.query_params(sql, params)?)?
+            }
+        }
+        for sql in [
+            "SELECT * FROM t WHERE k <> '' AND CAST(v AS INT) > 1",
+            "SELECT * FROM t WHERE k = 'z' AND CAST('bad' AS DATE) = k",
+            "SELECT * FROM t WHERE k = 'a' OR v = '2'",
+            "SELECT * FROM t z(v, k) WHERE k = '1'",
+            "SELECT * FROM t WHERE k >= ''",
+        ] {
+            check_vector_batch(db.query(sql)?, first.query(sql)?)?
+        }
+        for sql in [
+            "SELECT * FROM t WHERE CAST(v AS INT) = 1 AND k = 'z'",
+            "SELECT * FROM t WHERE k >= '' AND CAST(v AS INT) = 1 AND k = 'z'",
+            "SELECT * FROM t WHERE k = CAST('bad' AS DATE) AND k = 'z'",
+            "SELECT * FROM t x WHERE t.k = 'z'",
+            "SELECT missing FROM t WHERE k = 'z'",
+        ] {
+            assert (try first.query(sql)).is_err()
+            assert (try db.query(sql)).is_err()
+        }
+        let _ = first.query("INSERT INTO t VALUES (NULL, 'bad')")?
+        let reopened = Database.open("/journal")?
+        let sql = "SELECT * FROM t WHERE k = 'z' AND CAST(v AS INT) > 0"
+        assert (try first.query(sql)).is_err()
+        assert (try reopened.query(sql)).is_err()
+    }
+}

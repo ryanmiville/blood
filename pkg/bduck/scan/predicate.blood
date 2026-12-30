@@ -1,0 +1,61 @@
+namespace bduck
+
+// An unfiltered scan needs no row index. Once a predicate rejects a row,
+// retain the surviving physical offsets in source order for all columns.
+priv struct StoredSelection {
+    priv filtered: bool = false,
+    priv rows: Vec<u64> = [],
+}
+
+priv fn StoredSelection.filter_text(
+    mut selection: StoredSelection, data: arrow.BinaryView, value: str, order: Ordering, invert: bool,
+) {
+    let dense = !selection.filtered
+    let count = if dense { data.len() } else { selection.rows.len() }
+    let kept: u64 = 0
+    for i in 0..count {
+        let row = if dense { i } else { selection.rows[i] }
+        // NULL AND expr must still evaluate expr. Only FALSE short-circuits.
+        if data.is_valid(row) && (std.bytes.cmp(data.bytes_at(row), value) == order) == invert {
+            if !selection.filtered {
+                for prior in 0..i { selection.rows.push(prior) }
+                selection.filtered = true
+            }
+            continue
+        }
+        if !dense { selection.rows[kept] = row }
+        else if selection.filtered { selection.rows.push(row) }
+        kept += 1
+    }
+    if !dense { selection.rows.truncate(kept) }
+}
+
+// Stop at the first unsupported expression. Pushing a later predicate past
+// a failing expression would hide errors. The executor still binds the full
+// WHERE and checks every survivor, even when the scan found no candidates.
+priv fn prune_stored(
+    nodes: [Expr], id: u64, params: [Value], fields: Batch, bytes: [u8], layout: arrow.BatchLayout,
+    mut selection: StoredSelection,
+) -> bool fails { Error } {
+    let expr: view Expr = nodes[id]
+    if expr.kind != .Binary { return false }
+    if expr.name == "and" {
+        for child in expr.args {
+            if !prune_stored(nodes, child, params, fields, bytes, layout, mut selection)? { return false }
+        }
+        return true
+    }
+    let .Some((order, invert)) = comparison_test(expr.name) else { return false }
+    let left: view Expr = nodes[expr.args[0]]
+    if left.kind != .Column || !left.args.is_empty() { return false }
+    let column = resolve_column(fields, left) ?? return false
+    if fields.columns[column].ty != .Text { return false }
+    let right: view Expr = nodes[expr.args[1]]
+    if !(right.kind is .Literal | .Param) &&
+        !(right.kind == .Cast && (nodes[right.args[0]].kind is .Literal | .Param)) { return false }
+    let value = eval(nodes, expr.args[1], Batch { rows: 1 }, 0, params) ?? Value.Null
+    let .Text(text) = value else { return false }
+    let data = layout.binary_view(bytes, column) catch { e => fail arrow_error(e) }
+    selection.filter_text(data, text, order, invert)
+    true
+}

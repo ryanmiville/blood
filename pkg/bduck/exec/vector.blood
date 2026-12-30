@@ -102,6 +102,16 @@ priv struct IntPredicate {
     priv invert: bool,
 }
 
+priv fn comparison_test(op: str) -> Option<(Ordering, bool)> {
+    let order: Ordering = match op {
+        "=" | "<>" => .Equal,
+        "<" | ">=" => .Less,
+        ">" | "<=" => .Greater,
+        _ => return .None,
+    }
+    .Some((order, op == "<>" || op == ">=" || op == "<="))
+}
+
 priv fn plan_predicates(
     nodes: [Expr], id: u64, params: [Value], mut predicates: Vec<IntPredicate>,
 ) -> bool fails { Error } {
@@ -113,13 +123,7 @@ priv fn plan_predicates(
         }
         return true
     }
-    let order: Ordering = match expr.name {
-        "=" | "<>" => .Equal,
-        "<" | ">=" => .Less,
-        ">" | "<=" => .Greater,
-        _ => return false,
-    }
-    let invert = expr.name == "<>" || expr.name == ">=" || expr.name == "<="
+    let .Some((order, invert)) = comparison_test(expr.name) else { return false }
     let .Some(left) = int_program(nodes, expr.args[0], params)? else { return false }
     let .Some(right) = int_program(nodes, expr.args[1], params)? else { return false }
     predicates.push(IntPredicate { left: move left, right: move right, order, invert })
@@ -518,13 +522,9 @@ priv fn vector_inputs(columns: u64, lanes: u64) -> Vec<Vec<i64>> {
 /// Borrow the projected Arrow columns from a validated journal snapshot.
 /// Only the current vector is copied into writable lanes for compaction.
 priv fn vector_stored(
-    nodes: [Expr], q: Query, params: [Value], bytes: [u8], layout: arrow.BatchLayout, name: str, scan: Scan,
+    nodes: [Expr], q: Query, params: [Value], bytes: [u8], layout: arrow.BatchLayout, fields: Batch, scan: Scan,
 ) -> Option<Batch> fails { Error } {
     if !supports_vector_scan(nodes, q) { return .None }
-    let source: view Source = q.sources[0]
-    let fields = arrow_columns(layout.schema(), 0)?
-    let qualifier = if source.alias.is_empty() { name.clone() } else { source.alias.clone() }
-    qualify(mut fields, qualifier, source.columns)?
     let selected = projected_names(scan.names)
     let schema = Batch {}
     let columns: Vec<arrow.PrimitiveView> = []

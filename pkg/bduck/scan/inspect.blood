@@ -39,9 +39,9 @@ priv fn inspect_arrow(bytes: [u8]) -> (arrow.BatchLayout, u64) fails { Error } {
 
 // Only native tables reach this path. The journal owns the bytes for as
 // long as the layout is visible, including across a concurrent checkpoint.
-priv fn load_stored(bytes: [u8], layout: arrow.BatchLayout, names: [str]) -> Batch fails { Error } {
+priv fn load_stored(bytes: [u8], layout: arrow.BatchLayout, names: [str], selection: Option<[u64]> = .None) -> Batch fails { Error } {
     let selected = projected_names(names)
-    let out = Batch { rows: layout.num_rows() }
+    let out = Batch { rows: if selection is .Some(rows) { rows.len() } else { layout.num_rows() } }
     for i in 0..layout.num_columns() {
         let field: view arrow.Field = layout.schema().fields[i]
         if !names.is_empty() && !selected.contains(std.text.ascii_lower_str(field.name)) { continue }
@@ -51,13 +51,15 @@ priv fn load_stored(bytes: [u8], layout: arrow.BatchLayout, names: [str]) -> Bat
             .Null => for _ in 0..out.rows { values.push(.Null) },
             .Bool => {
                 let bits = layout.bool_view(bytes, i) catch { e => fail arrow_error(e) }
-                for row in 0..out.rows {
+                for pos in 0..out.rows {
+                    let row = if selection is .Some(rows) { rows[pos] } else { pos }
                     values.push(if bits.is_valid(row) { Value.Bool(bits.value(row)) } else { Value.Null })
                 }
             },
             .Text => {
                 let text = layout.binary_view(bytes, i) catch { e => fail arrow_error(e) }
-                for row in 0..out.rows {
+                for pos in 0..out.rows {
+                    let row = if selection is .Some(rows) { rows[pos] } else { pos }
                     if !text.is_valid(row) { values.push(.Null); continue }
                     let s = std.text.from_utf8_slice(text.bytes_at(row)) catch { e => fail .Invalid("Invalid stored UTF-8") }
                     values.push(.Text(move s))
@@ -65,7 +67,8 @@ priv fn load_stored(bytes: [u8], layout: arrow.BatchLayout, names: [str]) -> Bat
             },
             .Int | .Real | .Decimal => {
                 let data = layout.primitive_view(bytes, i) catch { e => fail arrow_error(e) }
-                for row in 0..out.rows {
+                for pos in 0..out.rows {
+                    let row = if selection is .Some(rows) { rows[pos] } else { pos }
                     if !data.is_valid(row) { values.push(.Null); continue }
                     if ty == .Int { values.push(.Int(data.i64_at(row))) }
                     else if ty == .Real { values.push(.Real(data.f64_at(row))) }
