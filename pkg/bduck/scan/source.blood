@@ -110,8 +110,9 @@ priv fn needs_rowid(nodes: [Expr], id: u64) -> bool {
     scan.rowid
 }
 
-// Call after physical aliases are bound, before any filtering or pagination.
-priv fn append_rowid(mut input: Batch, ids: RowIds) fails { Error } {
+// Call after physical aliases are bound. A selection must provide its
+// original physical positions so gaps and pending IDs remain visible.
+priv fn append_rowid(mut input: Batch, ids: RowIds, positions: [u64] = []) fails { Error } {
     for col in input.columns {
         if std.text.eq_ignore_ascii_case(col.name, "rowid") { return }
     }
@@ -121,7 +122,10 @@ priv fn append_rowid(mut input: Batch, ids: RowIds) fails { Error } {
     }
     let qualifier = if input.columns.is_empty() { "" } else { input.columns[0].qualifier.clone() }
     let values: Vec<Value> = Vec.with_capacity(input.rows)
-    for row in 0..input.rows { values.push(.Int(row_id(ids, row))) }
+    for row in 0..input.rows {
+        let position = if positions.is_empty() { row } else { positions[row] }
+        values.push(.Int(row_id(ids, position)))
+    }
     input.columns.push(Column { name: "rowid", qualifier: move qualifier, ty: .Int, hidden: true, values: move values })
 }
 

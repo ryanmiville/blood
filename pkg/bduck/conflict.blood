@@ -1,0 +1,148 @@
+namespace bduck
+
+@derive(Copy, Eq)
+priv enum InsertMode { Plain, Ignore }
+
+priv struct Conflict {
+    priv keys: Vec<u64>,
+    priv update: Option<Change>,
+    priv returning: bool = false,
+    // BY NAME binds keys and excluded against the supplied columns.
+    // A positional column list instead exposes the full defaulted row.
+    priv by_name: Vec<Option<u64>> = [],
+}
+
+priv fn parse_conflict(mut p: Parser, table: Batch, constraints: [Constraint], mode: InsertMode) -> Option<Conflict> fails { Error } {
+    let target: Set<u64> = Set.new()
+    let update: Option<Change> = .None
+    if eat(mut p, "on") {
+        if mode == .Ignore { fail .Syntax("OR IGNORE conflicts with ON CONFLICT") }
+        expect(mut p, "conflict")?
+        if eat(mut p, "(") {
+            for name in parse_names(mut p)? { let _ = target.insert(column_index(table, "", name)?) }
+        }
+        expect(mut p, "do")?
+        if !eat(mut p, "nothing") {
+            expect(mut p, "update")?
+            update = .Some(parse_change(mut p, table, "update")?)
+        }
+    } else if mode == .Plain { return .None }
+    let keys: Vec<u64> = []
+    for i in 0..constraints.len() {
+        let rule: view Constraint = constraints[i]
+        if !(rule.kind is .PrimaryKey | .Unique) { continue }
+        if !target.is_empty() {
+            if rule.slots.len() != target.len() { continue }
+            let missing = for slot in rule.slots {
+                if !target.contains(slot) { break true }
+            } else { false }
+            if missing { continue }
+        }
+        keys.push(i)
+    }
+    if keys.is_empty() { fail .Bind("ON CONFLICT requires a matching PRIMARY KEY or UNIQUE constraint") }
+    if update.is_some() && target.is_empty() && keys.len() != 1 {
+        fail .Bind("ON CONFLICT DO UPDATE requires a target when the table has multiple keys")
+    }
+    .Some(Conflict { keys: move keys, update: move update })
+}
+
+@derive(Copy)
+priv enum Candidate { Insert, Match(u64), Duplicate }
+
+// Resolve against the statement snapshot. Duplicates within the source
+// participate only once, even if the first candidate matches a stored row.
+priv fn classify_candidates(table: Batch, start: u64, constraints: [Constraint], keys: [u64]) -> Vec<Candidate> fails { Error } {
+    let candidates = Vec.filled<Candidate>(table.rows - start, .Insert)
+    for key in keys {
+        visit_duplicate_keys(table, constraints[key].slots) { group =>
+            let first = group[0].to_u64()
+            let seen = false
+            for index in group {
+                let row = index.to_u64()
+                if row < start || candidates[row - start] is .Duplicate { continue }
+                if seen { candidates[row - start] = .Duplicate }
+                else if first < start { candidates[row - start] = .Match(first) }
+                seen = true
+            }
+        }?
+    }
+    candidates
+}
+
+priv fn assigns_key(change: Change, constraints: [Constraint]) -> bool {
+    for rule in constraints {
+        if !(rule.kind is .PrimaryKey | .Unique) { continue }
+        for slot in rule.slots {
+            if change.assignments[slot].is_some() { return true }
+        }
+    }
+    false
+}
+
+// Return the start of the fresh ID range and the number of affected rows.
+// DuckDB replaces updated rows for RETURNING or a key assignment. Otherwise
+// the update stays in place, and only the new inserts consume IDs.
+priv fn resolve_conflicts(nodes: [Expr], move action: Conflict, constraints: [Constraint], start: u64,
+    mut table: Batch, mut ids: RowIds, params: [Value], defaults: [Value]) -> (u64, u64) fails { Error } {
+    let _ = validate_batch(table)?
+    if !action.by_name.is_empty() {
+        for key in action.keys {
+            for slot in constraints[key].slots {
+                if action.by_name[slot].is_none() {
+                    fail .Bind("Missing conflict column '${table.columns[slot].name}' in BY NAME source")
+                }
+            }
+        }
+    }
+    let candidates = classify_candidates(table, start, constraints, action.keys)?
+    let targets: Vec<u64> = []
+    let sources: Vec<u64> = []
+    let inserts: Vec<u64> = []
+    for i in 0..candidates.len() {
+        match candidates[i] {
+            .Insert => inserts.push(start + i),
+            .Match(row) => {
+                targets.push(row)
+                sources.push(start + i)
+            },
+            .Duplicate => (),
+        }
+    }
+    let updated: Vec<u64> = []
+    let changed = inserts.len()
+    if move action.update is .Some(change) {
+        let original = take_rows(table, targets)
+        if change.with_id { append_rowid(mut original, ids, targets)? }
+        let excluded = take_rows(table, sources)
+        let slot: u64 = 0
+        for column in move excluded.columns {
+            let supplied = action.by_name.is_empty() || action.by_name[slot].is_some()
+            slot += 1
+            if !supplied { continue }
+            column.qualifier = "excluded"
+            column.qualified_only = true
+            original.columns.push(move column)
+        }
+        let _ = validate_batch(original)?
+        let selected = change_selection(nodes, change, original, params)?
+        for i in selected { updated.push(targets[i]) }
+        if selected.len() != original.rows { original = take_rows(original, selected) }
+        apply_assignments(nodes, change, original, updated, params, defaults, mut table)?
+        changed += updated.len()
+        if !action.returning && !assigns_key(change, constraints) { updated.clear() }
+    }
+    if updated.is_empty() && inserts.len() == table.rows - start { return (start, changed) }
+    let removed = Vec.filled(start, false)
+    for row in updated { removed[row] = true }
+    let rows: Vec<u64> = []
+    for row in 0..start {
+        if !removed[row] { rows.push(row) }
+    }
+    retain_ids(mut ids, start, rows)?
+    let kept = rows.len()
+    rows.append_move(move updated)
+    rows.append_move(move inserts)
+    table = take_rows(table, rows)
+    (kept, changed)
+}

@@ -72,6 +72,16 @@ UPDATE items SET label = DEFAULT WHERE id = 11;
 
 An omitted column receives its default, including in `INSERT BY NAME`. Use `INSERT INTO t DEFAULT VALUES` for one row of defaults. In a direct `VALUES` list or `UPDATE SET` assignment, `DEFAULT` must occupy the whole expression. A column without a default receives NULL. An explicit NULL stays NULL. Constraints apply after these substitutions.
 
+Use `INSERT OR IGNORE` or `ON CONFLICT DO NOTHING` to skip rows that collide with a primary or unique key. To update an existing row, name the key and refer to incoming values through `excluded`. The key list is optional when there is only one key.
+
+```sql
+INSERT INTO items(tenant, id, label) VALUES (1, 11, 'shipped')
+ON CONFLICT (tenant, id) DO UPDATE SET label = excluded.label
+WHERE items.label = 'new' RETURNING id, label;
+```
+
+With `BY NAME`, supply every target key column. Only supplied columns are visible through `excluded`. The first candidate for each matching key participates. Updates with `RETURNING` or a key assignment receive fresh row IDs. Partial index predicates, `ON CONSTRAINT` and `INSERT OR REPLACE` are unsupported.
+
 Each write checks the entire proposed table before publication. A violation rejects the statement and leaves earlier changes in place. Duplicate keys raise `Error.UniqueViolation` and missing required values raise `Error.NotNullViolation`. Open and refresh validate stored rows in new or changed constrained tables. Each key check sorts a temporary row permutation. There is no persistent index. `CREATE TABLE AS` copies data without constraints.
 
 The journal tags constrained tables, including those with defaults. Readers that predate constraints reject journals containing any tagged entry. Readers that recognize keys but predate defaults reject tables with a default. After dropping all constrained tables, run `CHECKPOINT` to remove their history before using an older reader. Unconstrained tables retain their existing format.

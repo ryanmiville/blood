@@ -24,6 +24,10 @@ priv fn mutate(mut db: Database, mut p: Parser, params: [Value]) -> Batch
     }
     let command = peek(p)
     p.at += 1
+    let mode = if command == "insert" && eat(mut p, "or") {
+        expect(mut p, "ignore")?
+        InsertMode.Ignore
+    } else { InsertMode.Plain }
     match command {
         "insert" => expect(mut p, "into")?,
         "delete" => expect(mut p, "from")?,
@@ -34,19 +38,17 @@ priv fn mutate(mut db: Database, mut p: Parser, params: [Value]) -> Batch
     let name = std.text.ascii_lower_str(identifier(mut p)?)
     require_table_target(db, name)?
     let table = get_table(db, name)?
-    let ids = lookup_table(db, name)?.ids.clone()
+    let stored = lookup_table(db, name)?
+    let ids = stored.ids.clone()
     let defaults = if command == "insert" || command == "update" {
-        column_defaults(table, lookup_table(db, name)?.constraints)?
+        column_defaults(table, stored.constraints)?
     } else { [] }
     let alias = if command != "truncate" && eat(mut p, "as") { identifier(mut p)? } else { name.clone() }
     qualify(mut table, alias, [])?
     // Stage values and row IDs together so a failing expression or RETURNING
     // clause cannot consume an ID or leave a gap in the published table.
     let result = if command == "insert" {
-        let before = table.rows
-        let inserted = insert_rows(db, mut p, mut table, params, move defaults)?
-        append_ids(mut ids, before, inserted.changed, db.in_transaction())?
-        move inserted
+        insert_rows(db, mut p, mut table, mut ids, params, defaults, stored.constraints, mode)?
     } else if command == "truncate" {
         end_statement(p)?
         let count = table.rows
@@ -58,7 +60,7 @@ priv fn mutate(mut db: Database, mut p: Parser, params: [Value]) -> Batch
     }
     if result.changed != 0 {
         qualify(mut table, "", [])?
-        let constraints = lookup_table(db, name)?.constraints.clone()
+        let constraints = stored.constraints.clone()
         put_table(mut db, name, .Some(move table), move ids, move constraints)?
     }
     result
@@ -154,7 +156,8 @@ priv fn insert_values_query(p: Parser, root: u64) -> Option<u64> {
     }
 }
 
-priv fn insert_rows(db: Database, mut p: Parser, mut table: Batch, params: [Value], move defaults: Vec<Value>) -> Batch
+priv fn insert_rows(db: Database, mut p: Parser, mut table: Batch, mut ids: RowIds,
+    params: [Value], defaults: [Value], constraints: [Constraint], mode: InsertMode) -> Batch
     needs { std.sys.Fs } fails { Error } {
     let names: Vec<str> = if !starts_insert_values(mut p) && eat(mut p, "(") { parse_names(mut p)? } else { [] }
     let by_name = eat(mut p, "by") && !eat(mut p, "position")
@@ -171,6 +174,7 @@ priv fn insert_rows(db: Database, mut p: Parser, mut table: Batch, params: [Valu
     } else {
         .Some(parse_query(mut p)?)
     }
+    let conflict = parse_conflict(mut p, table, constraints, mode)?
     let returning = parse_returning(mut p)?
     let items = expand_stars(mut p.nodes, returning, table)?
     let slots: Vec<Option<u64>> = if by_name { [] } else { insert_slots(table, names)? }
@@ -183,7 +187,7 @@ priv fn insert_rows(db: Database, mut p: Parser, mut table: Batch, params: [Valu
             if slots[i] is .Some(j) {
                 targets[j] = InsertTarget {
                     ty: table.columns[i].ty, precision: table.columns[i].precision,
-                    fallback: std.mem.replace(mut defaults[i], .Null),
+                    fallback: defaults[i].clone(),
                 }
             }
         }
@@ -209,22 +213,34 @@ priv fn insert_rows(db: Database, mut p: Parser, mut table: Batch, params: [Valu
         if query.is_none() || slots[i].is_none() { charge_default(mut remaining, defaults[i], source.rows)? }
         for row in 0..source.rows {
             let value: Value = if query.is_some() && slots[i] is .Some(j) {
-                cast_result(source.columns[j].values[row], ty, .None, source.columns[j].ty)?
+                cast_result(source.columns[j].values[row], ty, table.columns[i].precision, source.columns[j].ty)?
             } else { defaults[i].clone() }
             table.columns[i].values.push(move value)
         }
     }
-    let start = table.rows
+    let before = table.rows
     table.rows += source.rows
-    if items.is_empty() { return Batch { changed: source.rows } }
+    let (start, changed) = if move conflict is .Some(action) {
+        action.returning = !items.is_empty()
+        if by_name { action.by_name = move slots }
+        resolve_conflicts(p.nodes, move action, constraints, before, mut table, mut ids, params, defaults)?
+    } else { (before, source.rows) }
+    append_ids(mut ids, start, table.rows - start, db.in_transaction())?
+    if items.is_empty() { return Batch { changed } }
     let rows: Vec<u64> = []
     for row in start..table.rows { rows.push(row) }
     let result = project(p.nodes, items, take_rows(table, rows), params)?
-    result.changed = source.rows
+    result.changed = changed
     result
 }
 
-priv fn change_rows(mut p: Parser, mut table: Batch, mut ids: RowIds, command: str, params: [Value], defaults: [Value]) -> Batch fails { Error } {
+priv struct Change {
+    priv assignments: Vec<Option<u64>>,
+    priv filter: Option<u64>,
+    priv with_id: bool,
+}
+
+priv fn parse_change(mut p: Parser, table: Batch, command: str) -> Change fails { Error } {
     // Resolve targets against the physical schema.
     // An actual column named rowid remains an ordinary writable column.
     let width = table.columns.len()
@@ -244,25 +260,52 @@ priv fn change_rows(mut p: Parser, mut table: Batch, mut ids: RowIds, command: s
         }
     }
     let filter: Option<u64> = if eat(mut p, "where") { .Some(parse_expr(mut p)?) } else { .None }
-    let returning = parse_returning(mut p)?
     if filter is .Some(id) && needs_rowid(p.nodes, id) { with_id = true }
-    if command == "delete" {
-        for item in returning {
-            if needs_rowid(p.nodes, item.id) { with_id = true }
+    Change { assignments: move assignments, filter, with_id }
+}
+
+priv fn change_selection(nodes: [Expr], change: Change, input: Batch, params: [Value]) -> Vec<u64> fails { Error } {
+    for assignment in change.assignments {
+        if assignment is .Some(id) && nodes[id].kind != .Default { let _ = infer(nodes, id, input, params)? }
+    }
+    if change.filter is .Some(id) { return select_rows(nodes, id, input, params)? }
+    let rows: Vec<u64> = []
+    for row in 0..input.rows { rows.push(row) }
+    rows
+}
+
+priv fn apply_assignments(nodes: [Expr], change: Change, original: Batch, rows: [u64],
+    params: [Value], defaults: [Value], mut table: Batch) fails { Error } {
+    let remaining = check_batch_size(table.rows, table.columns.len())?
+    for i in 0..change.assignments.len() {
+        let .Some(id) = change.assignments[i] else { continue }
+        if nodes[id].kind == .Default {
+            charge_default(mut remaining, defaults[i], rows.len())?
+            for row in rows { table.columns[i].values[row] = defaults[i].clone() }
+            continue
+        }
+        let ty = table.columns[i].ty
+        let source = if ty == .Text { infer(nodes, id, original, params)? } else { Type.Null }
+        for j in 0..rows.len() {
+            let value = eval(nodes, id, original, j, params)?
+            table.columns[i].values[rows[j]] = cast_result(value, ty, table.columns[i].precision, source)?
         }
     }
-    if with_id { append_rowid(mut table, ids)? }
+}
+
+priv fn change_rows(mut p: Parser, mut table: Batch, mut ids: RowIds, command: str, params: [Value], defaults: [Value]) -> Batch fails { Error } {
+    let width = table.columns.len()
+    let change = parse_change(mut p, table, command)?
+    let returning = parse_returning(mut p)?
+    if command == "delete" {
+        for item in returning {
+            if needs_rowid(p.nodes, item.id) { change.with_id = true }
+        }
+    }
+    if change.with_id { append_rowid(mut table, ids)? }
     // The virtual column supplies the explicit label but stays hidden from stars.
     let items = expand_stars(mut p.nodes, returning, table)?
-    for assignment in assignments {
-        if assignment is .Some(id) && p.nodes[id].kind != .Default { let _ = infer(p.nodes, id, table, params)? }
-    }
-    let rows: Vec<u64> = []
-    if filter is .Some(id) {
-        rows = select_rows(p.nodes, id, table, params)?
-    } else {
-        for row in 0..table.rows { rows.push(row) }
-    }
+    let rows = change_selection(p.nodes, change, table, params)?
     let result = Batch {}
     if command == "delete" {
         if !items.is_empty() { result = project(p.nodes, items, take_rows(table, rows), params)? }
@@ -279,21 +322,7 @@ priv fn change_rows(mut p: Parser, mut table: Batch, mut ids: RowIds, command: s
         let original = take_rows(table, rows)
         // UPDATE RETURNING sees only the newly written physical columns.
         table.columns.truncate(width)
-        let remaining = check_batch_size(table.rows, width)?
-        for i in 0..assignments.len() {
-            let .Some(id) = assignments[i] else { continue }
-            if p.nodes[id].kind == .Default {
-                charge_default(mut remaining, defaults[i], rows.len())?
-                for row in rows { table.columns[i].values[row] = defaults[i].clone() }
-                continue
-            }
-            let ty = table.columns[i].ty
-            let source = if ty == .Text { infer(p.nodes, id, original, params)? } else { Type.Null }
-            for j in 0..rows.len() {
-                let value = eval(p.nodes, id, original, j, params)?
-                table.columns[i].values[rows[j]] = cast_result(value, ty, .None, source)?
-            }
-        }
+        apply_assignments(p.nodes, change, original, rows, params, defaults, mut table)?
         if !items.is_empty() { result = project(p.nodes, items, take_rows(table, rows), params)? }
     }
     result.changed = rows.len()

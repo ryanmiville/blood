@@ -52,22 +52,33 @@ priv fn check_constraints(batch: Batch, constraints: [Constraint]) fails { Error
             }
         }
         if rule.kind == .NotNull || batch.rows < 2 { continue }
-        // The same SQL comparator as GROUP BY handles NaN, signed zero,
-        // wide numbers and strings without constructing a key per row.
-        let rows = sort_group_run(rule.slots, .None, batch)?
-        for i in 1..rows.len() {
-            let row = rows[i].to_u64()
-            if compare_group_rows(rule.slots, batch, rows[i - 1].to_u64(), batch, row)? != .Equal { continue }
-            // A nullable UNIQUE tuple conflicts only when every part is present.
-            let missing = for slot in rule.slots {
-                if batch.columns[slot].values[row] is .Null { break true }
-            } else { false }
-            if missing { continue }
+        visit_duplicate_keys(batch, rule.slots) { _ =>
             let names: Vec<str> = []
             for slot in rule.slots { names.push(batch.columns[slot].name.clone()) }
             let kind = if rule.kind == .Unique { "UNIQUE" } else { "PRIMARY KEY" }
-            fail .UniqueViolation("Duplicate key violates $kind (${std.text.join(names, ", ")})")
+            fail Error.UniqueViolation("Duplicate key violates $kind (${std.text.join(names, ", ")})")
+        }?
+    }
+}
+
+// Stable SQL order keeps stored rows ahead of candidates and preserves
+// source order within a key. A nullable tuple requires every part present.
+priv fn visit_duplicate_keys(batch: Batch, slots: [u64], visit: ([u32]) -> () fails E) fails { Error, E } {
+    let rows = sort_group_run(slots, .None, batch)?
+    let start: u64 = 0
+    while start < rows.len() {
+        let first = rows[start].to_u64()
+        let end = start + 1
+        while end < rows.len() && compare_group_rows(slots, batch, first, batch, rows[end].to_u64())? == .Equal {
+            end += 1
         }
+        if end > start + 1 {
+            let missing = for slot in slots {
+                if batch.columns[slot].values[first] is .Null { break true }
+            } else { false }
+            if !missing { visit(rows[start..end])? }
+        }
+        start = end
     }
 }
 

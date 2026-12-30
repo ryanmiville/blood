@@ -1,0 +1,187 @@
+namespace bduck
+
+test "OR IGNORE and DO NOTHING keep the first candidate for each non-null key" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE t(id INT PRIMARY KEY, tenant INT, code VARCHAR, n INT DEFAULT 8 NOT NULL, UNIQUE(tenant,code));
+            INSERT INTO t VALUES (1,1,'a',10)
+            """)?
+        let rows = db.query("""
+            INSERT OR IGNORE INTO t VALUES
+                (1,2,'b',NULL), (2,1,'a',20), (3,1,'b',DEFAULT), (3,1,'c',30),
+                (4,1,NULL,40), (5,1,NULL,50), (6,1,'b',60)
+            RETURNING id,n
+            """)?
+        assert rows.changed == 3 && rows.rows == 3
+        assert rows.columns[0].values[0] is .Int(3) && rows.columns[1].values[0] is .Int(8)
+        assert rows.columns[0].values[1] is .Int(4) && rows.columns[0].values[2] is .Int(5)
+        let skipped = db.query("INSERT INTO t SELECT * FROM t ON CONFLICT DO NOTHING RETURNING *")?
+        assert skipped.changed == 0 && skipped.rows == 0 && skipped.columns.len() == 4
+        let by_name = db.query("INSERT INTO t BY NAME SELECT 7 AS id ON CONFLICT(id) DO NOTHING RETURNING n")?
+        assert by_name.changed == 1 && by_name.columns[0].values[0] is .Int(8)
+        let ids = db.query("SELECT rowid FROM t ORDER BY id")?
+        assert ids.rows == 5
+        for i in 0..ids.rows { assert ids.columns[0].values[i] is .Int(id) && id == i.to_i64() }
+    }
+}
+
+test "ON CONFLICT uses original and excluded values, defaults, filters and replacement IDs" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/items")?
+        let _ = db.query("""
+            CREATE TABLE items(tenant INT, id INT, n INT DEFAULT 3 NOT NULL, label VARCHAR DEFAULT 'new',
+                PRIMARY KEY (tenant,id), UNIQUE (tenant,label));
+            INSERT INTO items VALUES (1,1,10,'one'),(1,2,20,'two'),(2,1,30,'three')
+            """)?
+        let changes = db.query_params("""
+            INSERT INTO items AS dst VALUES (1,1,?,'a'),(1,1,6,'b'),(1,2,8,'c'),(1,3,5,'d')
+            ON CONFLICT(id,TENANT) DO UPDATE SET n=dst.n+excluded.n, label=DEFAULT
+            WHERE n < ? RETURNING dst.*, n+1 AS result
+            """, [.Int(4),.Int(20)])?
+        assert changes.changed == 2 && changes.rows == 2 && changes.columns.len() == 5
+        assert changes.columns[2].values[0] is .Int(14)
+        assert changes.columns[3].values[0] is .Text("new")
+        assert changes.columns[4].values[0] is .Int(15)
+        assert changes.columns[1].values[1] is .Int(3) && changes.columns[3].values[1] is .Text("d")
+        let updated = db.query("""
+            INSERT INTO items(tenant,id) VALUES (2,1)
+            ON CONFLICT(tenant,id) DO UPDATE SET n=excluded.n+rowid, label=CAST(n AS VARCHAR)
+            RETURNING n,label
+            """)?
+        assert updated.changed == 1 && updated.columns[0].values[0] is .Int(5)
+        assert updated.columns[1].values[0] is .Text("30")
+        let reopened = Database.open("/items")?
+        let ids = reopened.query("SELECT rowid,n FROM items ORDER BY rowid")?
+        assert ids.rows == 4
+        assert ids.columns[0].values[0] is .Int(1) && ids.columns[1].values[0] is .Int(20)
+        assert ids.columns[0].values[1] is .Int(3) && ids.columns[1].values[1] is .Int(14)
+        assert ids.columns[0].values[2] is .Int(4) && ids.columns[1].values[2] is .Int(5)
+        assert ids.columns[0].values[3] is .Int(5) && ids.columns[1].values[3] is .Int(5)
+    }
+}
+
+test "conflict errors discard the whole write including fresh and replacement IDs" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE t(i INT PRIMARY KEY, v INT UNIQUE, n INT NOT NULL);
+            INSERT INTO t VALUES(1,10,1),(2,20,2)
+            """)?
+        assert (try db.query("INSERT INTO t VALUES(3,30,3),(4,10,4) ON CONFLICT(i) DO NOTHING")) is .Err(.UniqueViolation)
+        assert (try db.query("INSERT INTO t VALUES(3,30,3),(1,20,4) ON CONFLICT(i) DO UPDATE SET v=excluded.v")) is .Err(.UniqueViolation)
+        assert (try db.query("INSERT INTO t VALUES(3,30,3),(1,40,NULL) ON CONFLICT(i) DO UPDATE SET n=excluded.n")) is .Err(.NotNullViolation)
+        assert (try db.query("INSERT OR IGNORE INTO t VALUES(1,10,1),(3,30,NULL)")) is .Err(.NotNullViolation)
+        assert (try db.query("INSERT OR IGNORE INTO t VALUES(NULL,40,4)")) is .Err(.NotNullViolation)
+        assert (try db.query("INSERT INTO t VALUES(1,40,4) ON CONFLICT(i) DO UPDATE SET n=4 RETURNING CAST('bad' AS INT)")) is .Err(.Invalid)
+        let _ = db.query("INSERT INTO t VALUES(3,30,3)")?
+        let rows = db.query("SELECT rowid,n FROM t ORDER BY i")?
+        assert rows.rows == 3
+        for i in 0..3 {
+            assert rows.columns[0].values[i] is .Int(id) && id == i.to_i64()
+            assert rows.columns[1].values[i] is .Int(n) && n == i.to_i64() + 1
+        }
+    }
+}
+
+test "conflict targets and update expressions bind even with no matching rows" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE plain(i INT); CREATE TABLE t(i INT PRIMARY KEY, v INT UNIQUE, n INT)")?
+        for sql in [
+            "INSERT OR IGNORE INTO plain VALUES (1)",
+            "INSERT INTO plain VALUES (1) ON CONFLICT DO NOTHING",
+            "INSERT INTO t VALUES(1,2,3) ON CONFLICT DO UPDATE SET n=1",
+            "INSERT INTO t VALUES(1,2,3) ON CONFLICT(i,v) DO NOTHING",
+            "INSERT INTO t VALUES(1,2,3) ON CONFLICT(n) DO NOTHING",
+            "INSERT INTO t VALUES(1,2,3) ON CONFLICT(i) DO UPDATE SET n=excluded.missing",
+            "INSERT INTO t VALUES(1,2,3) ON CONFLICT(i) DO UPDATE SET n=excluded.rowid",
+            "INSERT INTO t VALUES(1,2,3) ON CONFLICT(i) DO UPDATE SET n=1 WHERE unknown",
+            "INSERT INTO t VALUES(1,2,3) ON CONFLICT(i) DO UPDATE SET n=1,n=2",
+            "INSERT INTO t VALUES(1,2,3) ON CONFLICT(i) DO UPDATE SET n=1 RETURNING excluded.n",
+            "INSERT INTO t VALUES(1,2,3) ON CONFLICT(i) DO NOTHING RETURNING rowid",
+            "INSERT OR IGNORE INTO t BY NAME SELECT 1 AS i",
+            "INSERT INTO t BY NAME SELECT 1 AS i ON CONFLICT(i) DO UPDATE SET n=excluded.n",
+        ] {
+            assert (try db.query(sql)) is .Err(.Bind)
+        }
+        assert (try db.query("INSERT OR IGNORE INTO t VALUES (1,2,3) ON CONFLICT DO NOTHING")) is .Err(.Syntax)
+        assert db.query("FROM t")?.rows == 0
+    }
+}
+
+test "targetless updates use one nullable UNIQUE key and transaction-local IDs" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE t(k DOUBLE UNIQUE, v INT DEFAULT 9);
+            INSERT INTO t VALUES (0,1), ('NaN',2);
+            BEGIN
+            """)?
+        let rows = db.query("""
+            INSERT INTO t VALUES (-0.0,3),('NaN',4),(NULL,5),(NULL,6)
+            ON CONFLICT DO UPDATE SET v=excluded.v RETURNING v
+            """)?
+        assert rows.rows == 4 && rows.changed == 4
+        let pending = db.query("SELECT rowid,v FROM t ORDER BY v")?
+        for i in 0..4 {
+            assert pending.columns[0].values[i] is .Int(id) && id == (LOCAL_ROW_ID+i).to_i64()
+            assert pending.columns[1].values[i] is .Int(v) && v == i.to_i64()+3
+        }
+        let _ = db.query("ROLLBACK; INSERT INTO t DEFAULT VALUES ON CONFLICT DO NOTHING")?
+        let restored = db.query("SELECT rowid,v FROM t ORDER BY rowid")?
+        assert restored.rows == 3
+        assert restored.columns[0].values[2] is .Int(2) && restored.columns[1].values[2] is .Int(9)
+    }
+}
+
+test "conflict updates bind BY NAME columns and validate only the final keys" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE t(id INT PRIMARY KEY, v INT UNIQUE, n DECIMAL(4,2) DEFAULT 5);
+            INSERT INTO t VALUES(1,10,1),(2,20,2)
+            """)?
+        let changes = db.query("""
+            INSERT INTO t BY NAME SELECT 30-v AS v, id FROM t
+            ON CONFLICT(id) DO UPDATE SET v=excluded.v, n=DEFAULT RETURNING *
+            """)?
+        assert changes.changed == 2
+        let swapped = db.query("SELECT * FROM t ORDER BY id")?
+        assert swapped.columns[1].values[0] is .Int(20) && swapped.columns[1].values[1] is .Int(10)
+        assert swapped.columns[2].values[0].format() == "5.00"
+        let filtered = db.query("""
+            INSERT INTO t VALUES(1,99,6) ON CONFLICT(id) DO UPDATE
+            SET n=excluded.n WHERE excluded.n < n RETURNING *
+            """)?
+        assert filtered.changed == 0 && filtered.columns.len() == 3
+        assert (try db.query("INSERT INTO t SELECT 1,10,120 ON CONFLICT(id) DO NOTHING")) is .Err(.Invalid)
+        let named = db.query("INSERT INTO t VALUES(1,10,3) ON CONFLICT(v) DO UPDATE SET n=excluded.n RETURNING id")?
+        assert named.changed == 1 && named.columns[0].values[0] is .Int(2)
+    }
+}
+
+test "without RETURNING only assignments to a key replace a matched row" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE t(k INT PRIMARY KEY, v INT UNIQUE, n INT);
+            INSERT INTO t VALUES(1,10,100),(2,20,200)
+            """)?
+        let in_place = db.query("""
+            INSERT INTO t VALUES(1,11,111),(3,30,300),(3,31,301)
+            ON CONFLICT(k) DO UPDATE SET n=excluded.n
+            """)?
+        assert in_place.changed == 2 && in_place.rows == 0
+        let first = db.query("SELECT rowid,v,n FROM t ORDER BY k")?
+        assert first.rows == 3
+        assert first.columns[0].values[0] is .Int(0) && first.columns[1].values[0] is .Int(10)
+        assert first.columns[2].values[0] is .Int(111)
+        assert first.columns[0].values[2] is .Int(2) && first.columns[2].values[2] is .Int(300)
+        let replaced = db.query("INSERT INTO t VALUES(1,11,112) ON CONFLICT(k) DO UPDATE SET v=excluded.v")?
+        assert replaced.changed == 1
+        let last = db.query("SELECT rowid,v,n FROM t WHERE k=1")?
+        assert last.columns[0].values[0] is .Int(3) && last.columns[1].values[0] is .Int(11)
+        assert last.columns[2].values[0] is .Int(111)
+    }
+}
