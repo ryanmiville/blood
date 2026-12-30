@@ -1,5 +1,13 @@
 namespace bduck
 
+// Qualified sources can be read, but mutation targets always belong to
+// the local catalog. Reject the qualifier before looking up any local name.
+priv fn mutation_name(mut p: Parser) -> str fails { Error } {
+    let name = identifier(mut p)?
+    if peek(p) == "." { fail .Unsupported("Qualified write targets are not supported") }
+    std.text.ascii_lower_str(name)
+}
+
 priv fn mutate(mut db: Database, mut p: Parser, params: [Value]) -> Batch
     needs { std.sys.Fs } fails { Error } {
     require_writable(db)?
@@ -13,7 +21,7 @@ priv fn mutate(mut db: Database, mut p: Parser, params: [Value]) -> Batch
         expect(mut p, "table")?
         let optional = eat(mut p, "if")
         if optional { expect(mut p, "exists")? }
-        let name = std.text.ascii_lower_str(identifier(mut p)?)
+        let name = mutation_name(mut p)?
         end_statement(p)?
         require_table_target(db, name)?
         if db.tables.contains(name) {
@@ -37,7 +45,7 @@ priv fn mutate(mut db: Database, mut p: Parser, params: [Value]) -> Batch
         "update" => (),
         _ => fail .Unsupported("Unsupported statement '$command'"),
     }
-    let name = std.text.ascii_lower_str(identifier(mut p)?)
+    let name = mutation_name(mut p)?
     require_table_target(db, name)?
     let stored = lookup_table(db, name)?
     let (table, ids) = mutation_base(db, name, stored)?
@@ -92,7 +100,7 @@ priv fn autocommit_inputs(db: Database, p: Parser) -> Option<Set<str>> {
     for q in p.queries {
         for source in q.sources {
             if source.query.is_some() || !source.values.is_empty() || is_sequence(source) { continue }
-            if source.function || source.name.is_empty() { return .None }
+            if source.function || source.name.is_empty() || source.catalog is .Attached | .Temp { return .None }
             let name = std.text.ascii_lower_str(source.name)
             if db.parquet_views.contains(name) || (!db.tables.contains(name) && !ctes.contains(name)) { return .None }
             let _ = inputs.insert(move name)
@@ -112,7 +120,7 @@ priv fn create_table(mut db: Database, mut p: Parser, params: [Value]) -> Batch
         expect(mut p, "not")?
         expect(mut p, "exists")?
     }
-    let name = std.text.ascii_lower_str(identifier(mut p)?)
+    let name = mutation_name(mut p)?
     let table = Batch {}
     let constraints: Vec<Constraint> = []
     let aliases: Vec<str> = []

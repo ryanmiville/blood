@@ -8,6 +8,7 @@ pub struct Database {
     pub options: Options = Options {},
     priv tables: Map<str, Table> = Map.new(),
     priv parquet_views: Map<str, ParquetView> = Map.new(),
+    priv attachments: Map<str, Database> = Map.new(),
     priv snapshot: Vec<u8> = [],
     priv file: Option<Backing> = .None,
     priv transaction: Transaction = .Idle,
@@ -62,6 +63,10 @@ pub fn Database.memory() -> Database { Database {} }
 /// The file is limited to 256 MiB, expanded values, text and binary payloads, row ID
 /// metadata and constraints together to 512 MiB.
 pub fn Database.open(path: str) -> Database needs { std.sys.Fs } fails { Error } {
+    open_database(path, .ReadWrite)?
+}
+
+priv fn open_database(path: str, access: AccessMode) -> Database needs { std.sys.Fs } fails { Error } {
     if std.text.eq_ignore_ascii_case(std.path.extension(path) ?? "", "duckdb") {
         return Database.open_duckdb(path)?
     }
@@ -72,7 +77,11 @@ pub fn Database.open(path: str) -> Database needs { std.sys.Fs } fails { Error }
         std.sys.IoError { kind, .. } => fail .Io("Cannot open '$path': $kind"),
         _ => ?,
     }
-    if !missing { return move db }
+    if !missing {
+        db.read_only = access == .ReadOnly
+        return move db
+    }
+    if access == .ReadOnly { fail .Io("Cannot attach missing database '$path'") }
     let (bytes, checksum) = encode_record(db, .Checkpoint, std.crypto.sha256(CATALOG_MAGIC))?
     publish_file(path, bytes, .CreateSynced) catch {
         e => {
@@ -168,6 +177,7 @@ priv fn load_catalog(mut db: Database, path: str) needs { std.sys.Fs } fails { E
             let next = decode_catalog(path, move bytes, identity)?
             check_view_conflicts(db, next.tables)?
             next.parquet_views = std.mem.take(mut db.parquet_views)
+            next.attachments = std.mem.take(mut db.attachments)
             next.options = db.options.clone()
             db = move next
         },

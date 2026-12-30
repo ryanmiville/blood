@@ -284,6 +284,12 @@ Given an immutable copy of a closed storage 69 checkpoint and its matching versi
 
 Replay accepts complete transactions with ordinary table definitions, inserts, deletes and scalar updates across tables. All table definitions must precede row changes within a transaction. Each chunk holds up to 2,048 rows. Update and delete IDs must increase within a chunk and span at most 2,048 positions. Read-only replay also accepts bulk row groups stored as constants or in complete, checksummed blocks appended to the database file. Keep the entire database file with its WAL. The reader rejects reused checkpoint blocks and overlapping ranges. Writable continuation of a log containing bulk groups is unsupported. Other schema changes and incomplete tails are rejected. The WAL limit is 64 MiB and 65,536 records. Loaded tables and staged edits share a 512 MiB expansion budget.
 
+### Querying another database
+
+Use `db.attach_read_only("history.duckdb", "archive")?` or `ATTACH 'history.duckdb' AS archive (READ_ONLY)` to query an existing database through `archive.orders` or `archive.main.orders`. You can join its tables to native tables or other attached snapshots. Name resolution for unqualified tables stays local.
+
+`db.detach("archive")?` and `DETACH archive` release the pinned snapshot. Detach and attach again to see later commits. Use session SQL outside a transaction to change attachments. A .duckdb path requires a closed, supported DuckDB checkpoint.
+
 ### Editing a DuckDB checkpoint in Blood
 
 To change a closed, unencrypted storage 69 database with no outstanding sidecars, open a `DuckdbTransaction`. This example stores one transaction in a new `sales.duckdb.wal` beside the original file.

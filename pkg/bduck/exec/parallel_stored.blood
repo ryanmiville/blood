@@ -122,13 +122,14 @@ priv fn parallel_stored(db: Database, nodes: [Expr], q: Query, params: [Value], 
     let source: view Source = q.sources[0]
     if source.function { return .None }
     let name = std.text.ascii_lower_str(source.name)
-    if db.parquet_views.get_view(name).is_some() { return .None }
-    let .Some(table) = db.tables.get_view(name) else { return .None }
+    if source.catalog == .Temp || (source.catalog == .Any && db.parquet_views.get_view(name).is_some()) { return .None }
+    let catalog: view Database = catalog_database(db, source.catalog)?
+    let .Some(table) = catalog.tables.get_view(name) else { return .None }
     let .Stored { at, len, layout: stored } = table.data else { fail .Unsupported("Expected a stored native table") }
     let .Flat(layout) = stored else { fail .Unsupported("Expected a flat native table") }
     let projected = table_projection(nodes, q, source, name, params)?
     if projected.rowid { fail .Unsupported("Parallel scans do not support rowid") }
-    let bytes = db.snapshot.view_of()[at..at + len]
+    let bytes = catalog.snapshot.view_of()[at..at + len]
     let (fields, input, slots) = stored_projection(layout, projected, source)?
     if plan_stored_vectors(nodes, q, params, bytes, layout, input, slots)? is .Some((plan, columns)) {
         if !plan.grouped { fail .Unsupported("Expected a native GROUP BY or aggregate") }

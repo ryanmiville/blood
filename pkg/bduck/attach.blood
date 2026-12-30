@@ -1,0 +1,49 @@
+namespace bduck
+
+/// Pin a read-only snapshot of an existing native file or closed .duckdb
+/// checkpoint under a session alias. Query it as alias.table or
+/// alias.main.table. Unqualified names always use the local database.
+/// Attachments do not refresh with the local file. Detach and reattach to
+/// observe later commits. Change bindings only outside transactions.
+pub fn Database.attach_read_only(mut db: Database, path: str, alias: str) needs { std.sys.Fs } fails { Error } {
+    if db.in_transaction() { fail .Invalid("Cannot attach a database inside a transaction") }
+    let .Attached(key) = catalog_scope(alias) else { fail .Bind("Reserved database alias '$alias'") }
+    if key.is_empty() || key.contains("\0") { fail .Bind("Invalid database alias '$alias'") }
+    if db.attachments.contains(key) { fail .Bind("Database alias '$alias' is already attached") }
+    if path.is_empty() || path.contains("\0") { fail .Invalid("Expected a database path") }
+    let snapshot = open_database(path, .ReadOnly)?
+    db.attachments.insert(move key, move snapshot)
+}
+
+/// Release a pinned snapshot outside a transaction. This does not modify
+/// the attached file.
+pub fn Database.detach(mut db: Database, alias: str) fails { Error } {
+    if db.in_transaction() { fail .Invalid("Cannot detach a database inside a transaction") }
+    if db.attachments.remove(std.text.ascii_lower_str(alias)).is_none() {
+        fail .Bind("Unknown attached database '$alias'")
+    }
+}
+
+priv fn attachment_statement(mut db: Database, mut p: Parser) -> Batch needs { std.sys.Fs } fails { Error } {
+    let attach = eat(mut p, "attach")
+    if !attach { expect(mut p, "detach")? }
+    let _ = eat(mut p, "database")
+    if attach {
+        if peek(p) != "<string>" { fail .Syntax("Expected a quoted database path") }
+        let path = p.tokens[p.at].text.clone()
+        p.at += 1
+        expect(mut p, "as")?
+        let alias = identifier(mut p)?
+        if !eat(mut p, "(") || !eat(mut p, "read_only") {
+            fail .Unsupported("ATTACH requires (READ_ONLY)")
+        }
+        expect(mut p, ")")?
+        end_statement(p)?
+        db.attach_read_only(path, alias)?
+    } else {
+        let alias = identifier(mut p)?
+        end_statement(p)?
+        db.detach(alias)?
+    }
+    Batch {}
+}

@@ -1,0 +1,164 @@
+namespace bduck
+
+test "parallel and prepared queries select the attached snapshot even when names collide" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let archive = Database.open("/archive.bduck")?
+        let _ = archive.query("CREATE TABLE sales AS SELECT i AS units FROM range(10000) t(i)")?
+        let local = Database.open("/local.bduck")?
+        let _ = local.query("CREATE TABLE sales AS SELECT 0::BIGINT AS units")?
+        let db = Database.open("/local.bduck")?
+        db.attach_read_only("/archive.bduck", "older")?
+        let _ = db.query("CREATE TABLE stores(id INT PRIMARY KEY)")?
+        assert (try db.query("CREATE TABLE wrong(id INT REFERENCES older.stores(id))")).is_err()
+        let _ = db.query("CREATE TABLE right_target(id INT REFERENCES main.Stores(id))")?
+        let query = "SELECT sum(units) FROM older.main.sales"
+        let plan = prepare(query)?
+        assert db.query_parallel(query, [], 3)?.columns[0].values[0].format() == "49995000"
+        assert plan.query(db)?.columns[0].values[0].format() == "49995000"
+        assert db.query_parallel("SELECT sum(units) FROM main.sales", [], 3)?.columns[0].values[0].format() == "0"
+        db.detach("older")?
+        assert (try plan.query(db)).is_err()
+        assert (try db.query_parallel(query, [], 3)).is_err()
+    }
+}
+
+test "read-only attachments join native and DuckDB snapshots and expose qualified catalog metadata" {
+    provide { std.sys.MemFs } {
+        let other = Database.open("/native.bduck")?
+        let _ = other.query("""
+            CREATE TABLE t(id INTEGER PRIMARY KEY, amount INTEGER DEFAULT 13);
+            INSERT INTO t VALUES (1,11),(2,22);
+            COPY (SELECT 2 AS id, 5 AS v) TO '/other.duckdb' (FORMAT DUCKDB, TABLE t)
+        """)?
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE t AS SELECT 2 AS id;
+            ATTACH DATABASE '/native.bduck' AS Sales (READ_ONLY);
+            ATTACH '/other.duckdb' AS "prior.year" (READ_ONLY)
+        """)?
+        let rows = db.query_params("""
+            SELECT s.amount, h.v, s.rowid FROM main.t m
+            JOIN SALES.t s ON s.id=m.id
+            JOIN "prior.year".main.t h ON h.id=s.id WHERE s.id=?
+        """, [.Int(2)])?
+        assert rows.rows == 1 && rows.columns[0].values[0] is .Int(22)
+        assert rows.columns[1].values[0] is .Int(5) && rows.columns[2].values[0] is .Int(1)
+        assert db.query("SHOW TABLES")?.rows == 1
+        assert db.query("SHOW TABLES FROM sales.main")?.rows == 1
+        assert db.query("DESC sales.T")?.columns[3].values[0] is .Text(k) && k == "PRI"
+        let info = db.query("PRAGMA table_info('Sales.main.t')")?
+        assert info.columns[4].values[1] is .Text(d) && d == "13"
+        assert db.query("DESC \"prior.year\".main.t")?.rows == 2
+        assert lookup_table(catalog_database(db, .Attached("sales"))?, "t")?.data is .Stored
+        assert lookup_table(catalog_database(db, .Attached("prior.year"))?, "t")?.data is .Duckdb
+        assert catalog_database(db, .Attached("sales"))?.is_read_only()
+        let checkpoint = Database.open("/other.duckdb")?
+        checkpoint.attach_read_only("/native.bduck", "native")?
+        assert checkpoint.query("SELECT t.id FROM t JOIN native.t n ON n.id=t.id")?.rows == 1
+        std.sys.Fs.write("/other.duckdb.wal", b"busy")?
+        assert (try db.attach_read_only("/other.duckdb", "busy")) is .Err(.Unsupported)
+        assert db.query("FROM \"prior.year\".t")?.rows == 1
+        let _ = db.query("DETACH DATABASE SALES; DETACH \"prior.year\"")?
+        assert (try db.query("FROM sales.t")) is .Err(.Bind)
+        assert db.query("FROM t")?.rows == 1
+    }
+}
+
+test "attached snapshots pin generations across refresh, rollback and autocommit conflicts" {
+    provide { std.sys.MemFs } {
+        let writer = Database.open("/source")?
+        let _ = writer.query("CREATE TABLE t AS SELECT 1 AS k")?
+        let local = Database.open("/local")?
+        let _ = local.query("CREATE TABLE t AS SELECT 3 AS k; CREATE TABLE sink(k INT)")?
+        let db = Database.open("/local")?
+        db.attach_read_only("/source", "Remote")?
+        let _ = db.query("BEGIN; INSERT INTO sink SELECT k FROM remote.t")?
+        assert (try db.detach("remote")) is .Err(.Invalid)
+        assert (try db.attach_read_only("/local", "x")) is .Err(.Invalid)
+        let _ = writer.query("UPDATE t SET k=2; CHECKPOINT")?
+        assert db.query("FROM remote.t")?.columns[0].values[0] is .Int(1)
+        db.rollback()?
+        assert db.query("FROM sink")?.rows == 0
+        let _ = local.query("CREATE TABLE unrelated(i INT)")?
+        assert (try db.query("INSERT INTO sink SELECT k FROM remote.t")) is .Err(.Io)
+        assert db.query("FROM sink")?.rows == 0
+        let _ = local.query("CHECKPOINT")?
+        db.refresh()?
+        assert db.query("FROM remote.t")?.columns[0].values[0] is .Int(1)
+        assert db.query("INSERT INTO sink SELECT k FROM remote.t")?.changed == 1
+        db.detach("REMOTE")?
+        db.attach_read_only("/source", "remote")?
+        let _ = db.query("BEGIN READ ONLY")?
+        assert db.query("FROM remote.main.t")?.columns[0].values[0] is .Int(2)
+        assert (try db.query("DETACH remote")) is .Err(.Invalid)
+        db.commit()?
+        let reopened = Database.open("/local")?
+        assert reopened.query("FROM sink")?.columns[0].values[0] is .Int(1)
+        assert (try reopened.query("FROM remote.t")) is .Err(.Bind)
+    }
+}
+
+test "qualified scans bypass CTEs and same-named temporary views including streaming and joins" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/view", view_fixture()?)?
+        let remote = Database.open("/store")?
+        let _ = remote.query("CREATE TABLE hits AS SELECT 3 AS k; CREATE TABLE \"a.b\" AS SELECT 9 AS k")?
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TEMP VIEW hits AS SELECT * FROM read_parquet('/view');
+            CREATE TABLE "r.hits" AS SELECT 5 AS k;
+            CREATE TABLE dim AS SELECT 2 AS k;
+            ATTACH '/store' AS r (READ_ONLY)
+        """)?
+        assert db.query("FROM hits")?.rows == 4 && db.query("FROM temp.hits")?.rows == 4
+        assert db.query("FROM r.hits")?.rows == 1
+        assert db.query("FROM \"r.hits\"")?.columns[0].values[0] is .Int(5)
+        assert db.query("FROM r.main.\"a.b\"")?.columns[0].values[0] is .Int(9)
+        assert (try db.query("FROM main.hits")) is .Err(.Bind)
+        assert (try db.query("FROM temp.dim")) is .Err(.Bind)
+        let cte = db.query("WITH hits AS (SELECT 8 AS k) SELECT x.k,y.k FROM hits x CROSS JOIN r.hits y")?
+        assert cte.columns[0].values[0] is .Int(8) && cte.columns[1].values[0] is .Int(3)
+        assert db.query_batches("SELECT * FROM r.hits", []) { batch =>
+            assert Batch.from_arrow(batch)?.columns[0].values[0] is .Int(3)
+            true
+        }? == 1
+        let joined = db.query("SELECT count(*) FROM hits p JOIN r.hits h ON p.k=h.k")?
+        assert joined.columns[0].values[0] is .Int(1)
+    }
+}
+
+test "attachment errors never create files or replace bindings and qualified writes fail closed" {
+    provide { std.sys.MemFs } {
+        let source = Database.open("/source")?
+        let _ = source.query("CREATE TABLE t AS SELECT 42 AS k")?
+        let before = std.sys.Fs.read("/source")?
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE r AS SELECT 0 AS k; CREATE TABLE t AS SELECT 7 AS k")?
+        std.sys.Fs.write("/broken", b"not a catalog")?
+        assert (try db.attach_read_only("/broken", "r")).is_err()
+        assert (try db.query_params("ATTACH '/source' AS r (READ_ONLY)", [])) is .Err(.Unsupported)
+        for sql in [
+            "ATTACH '/missing' AS r (READ_ONLY)", "ATTACH '/source' AS r",
+            "ATTACH '/source' AS r (READ_WRITE)", "ATTACH '/source' AS r (READ_ONLY false)",
+            "ATTACH '/source' AS r (READ_ONLY) extra", "ATTACH '/source' AS temp (READ_ONLY)",
+            "ATTACH '/source' AS main (READ_ONLY)", "DETACH r",
+        ] {
+            assert (try db.query(sql)).is_err() && db.attachments.is_empty()
+        }
+        assert !std.sys.Fs.exists("/missing")?
+        let _ = db.query("ATTACH '/source' AS r (READ_ONLY)")?
+        assert (try db.query_params("DETACH r", [])) is .Err(.Unsupported)
+        for sql in [
+            "ATTACH '/source' AS R (READ_ONLY)", "DETACH r extra", "FROM r.temp.t", "FROM r.main.no",
+            "INSERT INTO r.t VALUES(1)", "UPDATE r.main.t SET k=1", "DELETE FROM r.t", "TRUNCATE r.t",
+            "DROP TABLE r.main.t", "CREATE OR REPLACE TABLE r.t AS SELECT 1", "ALTER TABLE r.t DROP COLUMN k",
+            "ALTER TABLE IF EXISTS r.main.t RENAME TO changed", "ALTER TABLE absent.t RENAME TO changed",
+        ] {
+            assert (try db.query(sql)).is_err()
+        }
+        assert db.query("FROM r.t")?.columns[0].values[0] is .Int(42)
+        assert db.query("FROM r")?.columns[0].values[0] is .Int(0)
+        assert db.query("FROM t")?.columns[0].values[0] is .Int(7)
+        assert std.sys.Fs.read("/source")? == before
+    }
+}

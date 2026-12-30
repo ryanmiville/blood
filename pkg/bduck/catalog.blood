@@ -1,7 +1,7 @@
 namespace bduck
 
-@derive(Copy, Eq)
-priv enum CatalogScope { Any, Main, Temp }
+@derive(Eq)
+priv enum CatalogScope { Any, Main, Temp, Attached(str) }
 
 priv enum CatalogQuery {
     Tables(CatalogScope),
@@ -12,24 +12,42 @@ priv fn is_catalog_query(command: str) -> bool {
     command == "show" || command == "describe" || command == "desc" || command == "pragma"
 }
 
-priv fn catalog_scope(name: str) -> CatalogScope fails { Error } {
-    match std.text.ascii_lower_str(name) {
+priv fn catalog_scope(name: str) -> CatalogScope {
+    let key = std.text.ascii_lower_str(name)
+    match key {
         "main" => .Main,
         "temp" => .Temp,
-        _ => fail .Bind("Unknown schema '$name'"),
+        _ => .Attached(move key),
     }
 }
 
+priv fn catalog_database(db: Database, scope: CatalogScope) -> view Database from { db } fails { Error } {
+    let .Attached(alias) = scope else { return db }
+    let .Some(snapshot) = db.attachments.get_view(alias) else { fail .Bind("Unknown database '$alias'") }
+    snapshot
+}
+
+priv fn check_schema(scope: CatalogScope, schema: str) fails { Error } {
+    if !(scope is .Attached) || !std.text.eq_ignore_ascii_case(schema, "main") {
+        fail .Bind("Unknown schema '$schema'")
+    }
+}
+
+// Parse identifier components separately so a quoted dot is never a separator.
 priv fn catalog_name(mut p: Parser) -> (CatalogScope, str) fails { Error } {
     let first = identifier(mut p)?
-    if !eat(mut p, ".") { return (.Any, std.text.ascii_lower_str(first)) }
-    (catalog_scope(first)?, std.text.ascii_lower_str(identifier(mut p)?))
+    if !eat(mut p, ".") { return (.Any, move first) }
+    let scope = catalog_scope(first)
+    let second = identifier(mut p)?
+    if !eat(mut p, ".") { return (move scope, move second) }
+    check_schema(scope, second)?
+    (move scope, identifier(mut p)?)
 }
 
 // A PRAGMA string may contain a qualified name, including quoted parts.
 // Keep bare strings intact so spaces and punctuation can be part of a name.
 priv fn pragma_name(text: str) -> (CatalogScope, str) fails { Error } {
-    if !text.contains(".") && !text.contains("\"") { return (.Any, std.text.ascii_lower_str(text)) }
+    if !text.contains(".") && !text.contains("\"") { return (.Any, text.clone()) }
     let p = Parser { tokens: tokenize(text)? }
     let name = catalog_name(mut p)?
     if p.at != p.tokens.len() { fail .Syntax("Expected a single table name") }
@@ -42,10 +60,12 @@ priv fn parse_catalog(mut p: Parser) -> CatalogQuery fails { Error } {
     if command == "show" || (command == "pragma" && eat(mut p, "show_tables")) {
         if command == "show" { expect(mut p, "tables")? }
         let scope: CatalogScope = if command == "show" && eat(mut p, "from") {
-            catalog_scope(identifier(mut p)?)?
+            let target = catalog_scope(identifier(mut p)?)
+            if eat(mut p, ".") { check_schema(target, identifier(mut p)?)? }
+            move target
         } else { .Any }
         end_statement(p)?
-        return .Tables(scope)
+        return .Tables(move scope)
     }
     let pragma = command == "pragma"
     if pragma {
@@ -55,11 +75,11 @@ priv fn parse_catalog(mut p: Parser) -> CatalogQuery fails { Error } {
     let (scope, name) = if peek(p) == "<string>" {
         let text = p.tokens[p.at].text.clone()
         p.at += 1
-        if pragma { pragma_name(text)? } else { (CatalogScope.Any, std.text.ascii_lower_str(text)) }
+        if pragma { pragma_name(text)? } else { (CatalogScope.Any, move text) }
     } else { catalog_name(mut p)? }
     if pragma { expect(mut p, ")")? }
     end_statement(p)?
-    .Columns { scope, name: move name, pragma }
+    .Columns { scope: move scope, name: std.text.ascii_lower_str(name), pragma }
 }
 
 priv fn show_tables(db: Database, scope: CatalogScope) -> Batch fails { Error } {
@@ -71,7 +91,7 @@ priv fn show_tables(db: Database, scope: CatalogScope) -> Batch fails { Error } 
             else { names.push(name.clone()) }
         }
     }
-    if scope != .Main {
+    if scope is .Any | .Temp {
         for name in db.parquet_views.keys_view() { names.push(name.clone()) }
     }
     names.sort()
@@ -127,7 +147,7 @@ priv fn catalog_columns(columns: [Column], constraints: [Constraint]) -> Vec<Cat
 // A temporary view still checks the file identity around its footer read.
 priv fn relation_columns(db: Database, scope: CatalogScope, name: str) -> Vec<CatalogColumn>
     needs { std.sys.Fs } fails { Error } {
-    if scope != .Main && db.parquet_views.get_view(name) is .Some(v) {
+    if (scope is .Any | .Temp) && db.parquet_views.get_view(name) is .Some(v) {
         let fd = open_parquet(v.path, .Some(v.stamp))?
         defer std.sys.Fs.close_quiet(move fd)
         let (file, _) = local_parquet(fd, v.path, Source {}, v.binary_as_string) { _ => Scan { all: true } }?
@@ -152,9 +172,9 @@ priv fn relation_columns(db: Database, scope: CatalogScope, name: str) -> Vec<Ca
 }
 
 priv fn catalog_result(db: Database, query: CatalogQuery) -> Batch needs { std.sys.Fs } fails { Error } {
-    if query is .Tables(scope) { return show_tables(db, scope)? }
+    if query is .Tables(scope) { return show_tables(catalog_database(db, scope)?, scope)? }
     let .Columns { scope, name, pragma } = query else { fail .Invalid("Expected catalog columns") }
-    let fields = relation_columns(db, scope, name)?
+    let fields = relation_columns(catalog_database(db, scope)?, scope, name)?
     let result = Batch { rows: fields.len(), columns: if pragma { [
         Column { name: "cid", ty: .Integer }, Column { name: "name", ty: .Text },
         Column { name: "type", ty: .Text }, Column { name: "notnull", ty: .Bool },

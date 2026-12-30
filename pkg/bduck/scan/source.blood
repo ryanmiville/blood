@@ -308,11 +308,13 @@ priv fn stored_selection(
 priv fn scan_table(
     db: Database, nodes: [Expr], q: Query, source: Source, name: str, params: [Value],
 ) -> Scanned fails { Error } {
-    let table = lookup_table(db, name)?
+    if source.catalog == .Temp { fail .Bind("Unknown temporary view '$name'") }
+    let catalog: view Database = catalog_database(db, source.catalog)?
+    let table = lookup_table(catalog, name)?
     let scan = table_projection(nodes, q, source, name, params)?
     // Row identifiers need the original slots. Stored pruning would renumber them.
     if !scan.rowid && q.sources.len() == 1 && table.data is .Stored { at, len, layout: stored } && stored is .Flat(layout) {
-        let bytes = db.snapshot.view_of()[at..at + len]
+        let bytes = catalog.snapshot.view_of()[at..at + len]
         let (fields, input, slots) = stored_projection(layout, scan, source)?
         let vectors = allow_vectors(q, db.options)
         if vectors && vector_stored(nodes, q, params, bytes, layout, input, slots)? is .Some(result) {
@@ -329,7 +331,7 @@ priv fn scan_table(
         scan.all = true
         scan.names.clear()
     }
-    let input = get_table(db, name, scan, source.columns)?
+    let input = get_table(catalog, name, scan, source.columns)?
     .Input(move input)
 }
 
@@ -355,6 +357,7 @@ priv fn parquet_source(db: Database, nodes: [Expr], source: Source, params: [Val
         if source.name != "read_parquet" && source.name != "parquet_scan" { return .None }
         return .Some((scan_path(nodes, source, params)?, .None, scan_flag(nodes, source, params, "binary_as_string")?))
     }
+    if !(source.catalog is .Any | .Temp) { return .None }
     let .Some(v) = db.parquet_views.get_view(std.text.ascii_lower_str(source.name)) else { return .None }
     .Some((v.path.clone(), .Some(v.stamp), v.binary_as_string))
 }
