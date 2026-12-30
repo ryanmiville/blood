@@ -1,0 +1,104 @@
+namespace bduck
+
+test "CSV columns load checked scalar and nested fields from a single pass" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        std.sys.write_text("/typed.csv", """
+            heading;enabled;amount;day;nums;obj;raw
+            001;yes;1.245;2024-02-29;[1,NULL,3];{x:42};[1,2]
+            002;0;NA;2001-01-01;[];{x:4};null
+            """)?
+        let sql = """
+            FROM read_csv_auto('/typed.csv',header=true,delim=';',nullstr='NA',
+                columns={'id':'VARCHAR','ok':'BOOLEAN','price':'DECIMAL(6,2)','day':'DATE',
+                    'nums':'INTEGER[]','obj':'STRUCT(x INTEGER)','raw':'JSON'})
+            """
+        provide { SingleCsvPass() } {
+            let rows = db.query(sql)?
+            assert rows.rows == 2
+            assert rows.columns[0].name == "id" && rows.columns[0].values[0] is .Text("001")
+            assert rows.columns[1].values[0] is .Bool(true) && rows.columns[1].values[1] is .Bool(false)
+            assert rows.columns[2].ty == .Decimal(2) && rows.columns[2].precision is .Some(6)
+            assert rows.columns[2].values[0].format() == "1.25" && rows.columns[2].values[1] is .Null
+            assert rows.columns[3].ty == .Temporal(.Date) && rows.columns[3].values[0].format() == "2024-02-29"
+            assert rows.columns[4].values[0] is .List(xs) && xs.values()[1] is .Null
+            assert rows.columns[5].values[0] is .Struct(obj) && obj.values()[0] is .Int(42)
+            assert rows.columns[6].ty == .Json && rows.columns[6].values[0] is .Text("[1,2]")
+        }
+        std.sys.write_text("/noheader.csv", "1,x\n2,y")?
+        let inferred = db.query("FROM read_csv('/noheader.csv',columns={'i':'INT','s':'VARCHAR'})")?
+        assert inferred.rows == 2 && inferred.columns[0].ty == .Integer
+    }
+}
+
+test "CSV type overrides bind before projection and leave remaining fields to inference" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let data = "i,code,n\n"
+        data.push("1,001,2\n".repeat(3000))
+        data.push("2,002,0.5\n")
+        std.sys.write_text("/mixed.csv", data)?
+        let source = "read_csv('/mixed.csv',header=true,names=['id'],types={'ID':'SMALLINT','code':'VARCHAR'})"
+        let rows = db.query("SELECT r.c,sum(r.x) FROM $source r(i,c,x) WHERE r.i>0 GROUP BY 1 ORDER BY 1")?
+        assert rows.rows == 2 && rows.columns[0].values[0] is .Text("001")
+        assert rows.columns[1].ty == .Real && rows.columns[1].values[1] is .Real(amount) && amount == 0.5
+        provide { SingleCsvPass() } {
+            let selected = db.query("SELECT id,code FROM $source")?
+            assert selected.rows == 3001 && selected.columns[0].ty == .SmallInt
+        }
+        for option in ["types", "dtypes", "column_types"] {
+            let sql = "FROM read_csv('/mixed.csv',header=true,$option=['UTINYINT','VARCHAR'],all_varchar=true) LIMIT 1"
+            let page = db.query(sql)?
+            assert page.columns[0].ty == .UTinyInt
+            assert page.columns[1].values[0] is .Text("001") && page.columns[2].values[0] is .Text("2")
+        }
+        let q = prepare("FROM read_csv(?,header=true,types={'i':?}) LIMIT 1")?
+        assert q.query(db, [.Text("/mixed.csv"),.Text("SMALLINT")])?.columns[0].ty == .SmallInt
+        assert q.query(db, [.Text("/mixed.csv"),.Text("VARCHAR")])?.columns[0].values[0] is .Text("1")
+    }
+}
+
+test "CSV typed batches stop at cancellation and validate only selected values" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let data = "skip me\n"
+        data.push("7|1\n".repeat(25000))
+        data.push("9|128\n")
+        std.sys.write_text("/stream.csv", data)?
+        let source = "read_csv('/stream.csv',skip=1,sep='|',header=false,columns={'i':'INTEGER','v':'TINYINT'})"
+        provide { FirstCsvChunk } {
+            assert db.query("SELECT v FROM $source LIMIT 1")?.columns[0].values[0] is .Int(1)
+            let n = db.query_batches("FROM $source", []) { batch =>
+                let page = Batch.from_arrow(batch)?
+                assert page.columns[0].ty == .Integer && page.columns[1].ty == .TinyInt
+                false
+            }?
+            assert n == VECTOR_ROWS
+        }
+        provide { SingleCsvPass() } {
+            assert db.query("SELECT max(i) FROM $source")?.columns[0].values[0] is .Int(9)
+        }
+        assert (try db.query("SELECT v FROM $source")) is .Err(.Invalid(message)) && message.contains("'v'")
+        std.sys.write_text("/empty.csv", "i,v\n")?
+        let empty = db.query("FROM read_csv('/empty.csv',header=true,columns={'n':'INT','x':'DECIMAL(5,3)'})")?
+        assert empty.rows == 0 && empty.columns[1].precision is .Some(5)
+    }
+}
+
+test "CSV schemas reject conflicting declarations and invalid conversions" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        std.sys.write_text("/bad.csv", "a,b\n1,invalid\n")?
+        for option in [
+            "columns=['INT','TEXT']", "columns={}", "columns={'a':'INT'}", "columns={'a':NULL,'b':'TEXT'}",
+            "columns={'a':'INT','b':'TEXT'},names=['a','b']", "columns={'a':'INT','b':'TEXT'},types=['BIGINT','TEXT']",
+            "types='INT'", "types=[]", "types=[NULL,'TEXT']", "types=['INT','TEXT','DATE']",
+            "types=['INT; SELECT 1']", "types={'missing':'INT'}", "dtypes=['INT'],types=['INT']",
+            "types={'b':'BOOL'}", "types={'b':'JSON'}", "types={'b':'TIMESTAMP'}", "types={'b':'DOUBLE'}",
+        ] {
+            assert (try db.query("FROM read_csv('/bad.csv',header=true,$option)")).is_err()
+        }
+        std.sys.write_text("/amount.csv", "x\n100.00")?
+        assert (try db.query("FROM read_csv('/amount.csv',header=true,types=['DECIMAL(4,2)'])")) is .Err(.Invalid)
+    }
+}

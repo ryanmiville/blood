@@ -6,11 +6,13 @@ priv struct CsvNulls {
 }
 
 priv struct CsvOptions {
-    priv header: bool = true,
+    priv header: Option<bool> = .None,
     priv delimiter: u8 = ',',
     priv skip: u64 = 0,
     priv all_varchar: bool = false,
     priv names: Vec<str> = [],
+    priv columns: Vec<Column> = [],
+    priv types: Vec<Column> = [],
     priv nulls: CsvNulls = CsvNulls {},
 }
 
@@ -33,6 +35,32 @@ priv fn csv_strings(value: Value, name: str) -> Vec<str> fails { Error } {
     strings
 }
 
+// Type strings use the same grammar, precision and nesting limits as CREATE
+// TABLE. A positional types list has no names until the file header is read.
+priv fn csv_declared_type(name: str, value: Value, mut budget: ColumnBudget) -> Column fails { Error } {
+    let .Text(spec) = value else { fail .Bind("Expected a CSV type name") }
+    let p = Parser { tokens: tokenize(spec)? }
+    let (ty, precision) = parse_column_type(mut p)?
+    if p.at != p.tokens.len() { fail .Bind("Invalid CSV type '$spec'") }
+    charge_columns(mut budget, std.mem.size_of<Column>() + name.len() + nested_type_bytes(ty))?
+    Column { name: name.clone(), ty: move ty, precision }
+}
+
+priv fn csv_types(value: Value, positional: bool) -> Vec<Column> fails { Error } {
+    let out: Vec<Column> = []
+    let budget = ColumnBudget {}
+    if value is .Struct(record) {
+        for i in 0..record.values().len() {
+            out.push(csv_declared_type(record.ty().fields()[i].name, record.values()[i], mut budget)?)
+        }
+    } else if positional && value is .List(list) {
+        for item in list.values() { out.push(csv_declared_type("", item, mut budget)?) }
+    } else if positional { fail .Bind("Expected CSV types as a STRUCT or LIST") }
+    else { fail .Bind("Expected CSV columns as a STRUCT") }
+    if out.is_empty() { fail .Bind("Expected at least one CSV type") }
+    out
+}
+
 priv fn csv_options(nodes: [Expr], source: Source, params: [Value]) -> CsvOptions fails { Error } {
     let options = CsvOptions {}
     let seen: Set<str> = Set.new()
@@ -40,13 +68,14 @@ priv fn csv_options(nodes: [Expr], source: Source, params: [Value]) -> CsvOption
         let (name, id) = scan_assignment(nodes, source.args[i])?
         if name is "delim" | "sep" | "separator" { name = "delimiter" }
         if name == "column_names" { name = "names" }
+        if name is "dtypes" | "column_types" { name = "types" }
         if !seen.insert(name.clone()) { fail .Bind("Duplicate CSV option '$name'") }
         let value = eval(nodes, id, Batch { rows: 1 }, 0, params)?
         match name {
             "all_varchar" | "header" | "allow_quoted_nulls" => {
                 let .Bool(enabled) = cast(value, .Bool)? else { fail .Bind("Expected true or false for CSV $name") }
                 if name == "all_varchar" { options.all_varchar = enabled }
-                else if name == "header" { options.header = enabled }
+                else if name == "header" { options.header = .Some(enabled) }
                 else { options.nulls.quoted = enabled }
             },
             "skip" => { options.skip = value.to_u64()? },
@@ -55,6 +84,8 @@ priv fn csv_options(nodes: [Expr], source: Source, params: [Value]) -> CsvOption
                 options.delimiter = csv_delimiter(s)?
             },
             "names" => { options.names = csv_strings(value, name)? },
+            "columns" => { options.columns = csv_types(value, false)? },
+            "types" => { options.types = csv_types(value, true)? },
             "nullstr" => {
                 if value is .Text(s) { options.nulls.markers.push(s.clone()) }
                 else { options.nulls.markers = csv_strings(value, name)? }
@@ -62,6 +93,18 @@ priv fn csv_options(nodes: [Expr], source: Source, params: [Value]) -> CsvOption
                 if !seen.contains("allow_quoted_nulls") { options.nulls.quoted = true }
             },
             _ => fail .Unsupported("Unknown CSV option '$name'"),
+        }
+    }
+    if !options.columns.is_empty() {
+        if seen.contains("names") { fail .Bind("CSV columns already specify column names") }
+        if !options.types.is_empty() {
+            if options.types.len() != options.columns.len() { fail .Bind("CSV types and columns differ in length") }
+            for i in 0..options.types.len() {
+                let col: view Column = options.columns[i]
+                if col.ty != options.types[i].ty || col.precision != options.types[i].precision {
+                    fail .Bind("Conflicting CSV type for '${col.name}'")
+                }
+            }
         }
     }
     for marker in options.nulls.markers {

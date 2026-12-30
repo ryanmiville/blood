@@ -32,31 +32,31 @@ priv fn csv_type(bytes: [u8]) -> Type {
     .Text
 }
 
-priv fn csv_value(data: [u8], field: csv.FieldSpan, ty: Type, nulls: CsvNulls = CsvNulls {}) -> Value fails { Error } {
+priv fn csv_value(data: [u8], field: csv.FieldSpan, ty: Type, nulls: CsvNulls = CsvNulls {},
+    precision: Option<u8> = .None) -> Value fails { Error } {
     let bytes = field.slice(data)
     if csv_null(nulls, bytes, field.quoting) { return .Null }
-    match ty {
-        .Null => .Null
-        .List | .Struct | .Map => fail .Unsupported("CSV input does not infer nested columns")
-        .Bool => .Bool(std.bytes.eq_ignore_ascii_case(bytes, 0, bytes.len(), "true"))
-        .Int => .Int(std.num.parse_i64_bytes(bytes) catch { e => fail .Invalid("invalid CSV integer") })
-        .Real => .Real(std.num.parse_f64_bytes(bytes) catch { e => fail .Invalid("invalid CSV number") })
-        .Json | .TinyInt | .SmallInt | .Integer | .Float | .Decimal | .HugeInt | .Temporal | .Blob | .Interval |
-        .UTinyInt | .USmallInt | .UInteger | .UBigInt | .UHugeInt => cast(.Text(csv_text(data, field)?), ty)?
-        .Text | .NoCaseText => .Text(csv_text(data, field)?)
+    if ty is .Null { return .Null }
+    if ty is .Int {
+        let number: Option<i64> = try std.num.parse_i64_bytes(bytes)
+        if number is .Some(n) { return .Int(n) }
     }
+    if ty is .Real && (try std.num.parse_f64_bytes(bytes)) is .Ok(x) { return .Real(x) }
+    let text = csv_text(data, field)?
+    if ty is .Text | .NoCaseText { return .Text(move text) }
+    cast_result(.Text(move text), ty, precision, .Text)?
 }
 
-// COPY already knows its target schema. If HEADER is unspecified, a first
-// record that fits the non-string fields is data. Text-only targets default
-// to a header, as does a normal CSV scan without a target.
-priv fn csv_header(data: [u8], fields: [csv.FieldSpan], columns: [Column]) -> bool fails { Error } {
+// COPY targets and explicit CSV columns supply a complete schema. If HEADER
+// is unspecified, a first record that fits the non-string fields is data.
+// Text-only targets and scans without a schema default to a header.
+priv fn csv_header(data: [u8], fields: [csv.FieldSpan], columns: [Column], nulls: CsvNulls) -> bool fails { Error } {
     let typed = false
     for i in 0..columns.len() {
         let column: view Column = columns[i]
         if text_type(column.ty) { continue }
         typed = true
-        let cell = csv_value(data, fields[i], .Text)?
+        let cell = csv_value(data, fields[i], .Text, nulls)?
         if (try cast_result(cell, column.ty, column.precision, .Text)).is_err() { return true }
     }
     !typed
@@ -69,32 +69,52 @@ priv struct CsvLayout {
     priv header: bool,
     priv skip: u64 = 0,
     priv nulls: CsvNulls = CsvNulls {},
+    priv fixed: Vec<bool> = [],
 }
 
-priv fn csv_layout(data: [u8], fields: [csv.FieldSpan], all_varchar: bool, projection: [str], all: bool,
-    columns: [Column] = [], header: Option<bool> = .None, overrides: [str] = []) -> CsvLayout fails { Error } {
-    if fields.is_empty() && !(header is .Some(false)) { fail .Invalid("empty CSV header") }
+priv fn csv_layout(data: [u8], fields: [csv.FieldSpan], options: CsvOptions, projection: [str], all: bool,
+    target: [Column] = []) -> CsvLayout fails { Error } {
+    if fields.is_empty() && !(options.header is .Some(false)) { fail .Invalid("empty CSV header") }
     let out = Batch {}
-    let names = std.BTreeSet.new<str>()
+    let names = std.BTreeMap.new<str, u64>()
     let width = std.num.max(1, fields.len())
-    if overrides.len() > width { fail .Bind("More CSV column names than fields") }
+    if options.names.len() > width { fail .Bind("More CSV column names than fields") }
+    if options.types.len() > width { fail .Bind("More CSV column types than fields") }
+    let columns = if target.is_empty() { options.columns.view_of() } else { target }
     if !columns.is_empty() && width != columns.len() {
         fail .Bind("Expected ${columns.len()} CSV columns but got $width")
     }
-    let has_header = if header is .Some(flag) { flag } else { csv_header(data, fields, columns)? }
+    let has_header = if options.header is .Some(flag) { flag } else { csv_header(data, fields, columns, options.nulls)? }
     let digits = "${width-1}".len()
     for i in 0..width {
-        let name = if i < overrides.len() { overrides[i].clone() }
+        if !options.columns.is_empty() {
+            out.columns.push(options.columns[i].clone())
+            continue
+        }
+        let name = if i < options.names.len() { options.names[i].clone() }
             else if columns.is_empty() && has_header { csv_text(data, fields[i])? } else { "" }
         if name.is_empty() {
             name = "column"
             name.push_u64_pad_start(i, digits, std.text.Char(48))
         }
-        if !names.insert(std.text.ascii_lower_str(name)) { fail .Invalid("duplicate CSV column: $name") }
-        out.columns.push(Column { name: move name, ty: if all_varchar { .Text } else { .Null } })
+        let key = std.text.ascii_lower_str(name)
+        if names.contains(key) { fail .Invalid("duplicate CSV column: $name") }
+        names.insert(move key, i)
+        out.columns.push(Column { name: move name, ty: if options.all_varchar { .Text } else { .Null } })
+    }
+    if options.columns.is_empty() {
+        for i in 0..options.types.len() {
+            let spec: view Column = options.types[i]
+            let slot = if spec.name.is_empty() { i } else {
+                names.get_cloned(std.text.ascii_lower_str(spec.name)) ?? fail .Bind("Unknown CSV column '${spec.name}'")
+            }
+            out.columns[slot].ty = spec.ty.clone()
+            out.columns[slot].precision = spec.precision
+        }
     }
     let (schema, indices) = flat_projection(out, projection, all)
-    CsvLayout { schema: move schema, indices: move indices, width, header: has_header }
+    let fixed = schema.columns.map { col => !(col.ty is .Null) }
+    CsvLayout { schema: move schema, indices: move indices, width, header: has_header, fixed: move fixed }
 }
 
 priv fn CsvLayout.accept(layout: CsvLayout, fields: [csv.FieldSpan], row: u64) -> bool fails { Error } {
@@ -112,7 +132,7 @@ priv fn CsvLayout.observe(mut layout: CsvLayout, data: [u8], fields: [csv.FieldS
     if fields.is_empty() { return }
     for i in 0..layout.indices.len() {
         let current: view Type = layout.schema.columns[i].ty
-        if current == .Text { continue }
+        if layout.fixed[i] || current is .Text { continue }
         let field = fields[layout.indices[i]]
         let bytes = field.slice(data)
         if csv_null(layout.nulls, bytes, field.quoting) { continue }
@@ -135,10 +155,14 @@ priv fn append_csv_row(data: [u8], fields: [csv.FieldSpan], indices: [u64], null
     fails { Error } {
     remaining = remaining.checked_sub(indices.len() * std.mem.size_of<Value>()) ?? fail .Limit("CSV exceeds the materialization limit")
     for i in 0..indices.len() {
-        let value = if fields.is_empty() { Value.Null } else { csv_value(data, fields[indices[i]], out.columns[i].ty, nulls)? }
-        if value is .Text(s) {
-            remaining = remaining.checked_sub(s.len()) ?? fail .Limit("CSV exceeds the materialization limit")
+        let column: view Column = out.columns[i]
+        let value = if fields.is_empty() { Value.Null } else {
+            csv_value(data, fields[indices[i]], column.ty, nulls, column.precision) catch {
+                Error.Invalid(message) => fail .Invalid("CSV column '${column.name}': $message"),
+                _ => ?,
+            }
         }
+        remaining = remaining.checked_sub(payload_bytes(value)) ?? fail .Limit("CSV exceeds the materialization limit")
         out.columns[i].values.push(move value)
     }
     out.rows += 1
@@ -151,7 +175,8 @@ priv fn read_csv(data: [u8], all_varchar: bool = false, projection: [str] = [],
     let fields: Vec<csv.FieldSpan> = []
     let record = cursor.next_row(data, options, mut fields) catch { e => fail .Invalid("CSV header: $e") }
     let .Some(first) = record else { fail .Invalid("empty CSV") }
-    let layout = csv_layout(data, fields, all_varchar, projection, projection.is_empty(), columns, header)?
+    let settings = CsvOptions { all_varchar, header, delimiter }
+    let layout = csv_layout(data, fields, settings, projection, projection.is_empty(), columns)?
     let start = if layout.header { csv.Cursor.new(first.next, first.line) } else { csv.Cursor.new(csv.bom_len(data), 1) }
     cursor = start.clone()
     let negative = Vec.filled(layout.indices.len(), false)
@@ -222,7 +247,7 @@ priv struct CsvScan {
     priv delimiter: u8,
 }
 
-// Keep the same open file description for both passes. A text-only scan
+// Keep the same open file description for both passes. A fully typed scan
 // or a row count can continue immediately after the header.
 priv fn open_csv(path: str, nodes: [Expr], q: Query, source: Source, params: [Value])
     -> (std.os.Fd, CsvScan) needs { std.sys.Fs } fails { Error } {
@@ -234,9 +259,8 @@ priv fn open_csv(path: str, nodes: [Expr], q: Query, source: Source, params: [Va
     if !(stamp.kind is .File) { fail .Io("CSV input must be a regular file: '$path'") }
     let records = csv_records(fd, stamp.len, options.delimiter, options.skip)?
     let found = records.next(fd, stamp.len)?
-    if !found && options.header { fail .Invalid("empty CSV") }
-    let layout = csv_layout(records.reader.buffer(), records.fields, options.all_varchar,
-        scan.names, scan.all, [], .Some(options.header), options.names)?
+    if !found && !(options.header is .Some(false)) { fail .Invalid("empty CSV") }
+    let layout = csv_layout(records.reader.buffer(), records.fields, options, scan.names, scan.all)?
     layout.nulls = move options.nulls
     layout.skip = options.skip
     // A headerless scan learns its width from the first data record.
@@ -252,7 +276,8 @@ priv fn open_csv(path: str, nodes: [Expr], q: Query, source: Source, params: [Va
 // until the entire input confirms that every projected field is integral.
 priv fn csv_integer_plan(nodes: [Expr], q: Query, params: [Value], schema: Batch, options: Options)
     -> Option<IntPartition> {
-    if schema.columns.is_empty() || !(schema.columns[0].ty is .Null) { return .None }
+    if schema.columns.is_empty() { return .None }
+    for col in schema.columns { if !(col.ty is .Null) { return .None } }
     let input = empty_like(schema)
     for col in mut input.columns { col.ty = .Int }
     let .Some(reduction) = prepare_reduction(nodes, q, params, input, options.group_rows == 0) ?? .None else { return .None }
@@ -318,7 +343,7 @@ priv fn reduce_csv_integers(fd: std.os.Fd, mut file: CsvScan, move state: IntPar
 
 priv fn infer_csv(fd: std.os.Fd, mut file: CsvScan, move candidate: Option<IntPartition> = .None)
     -> Option<Batch> needs { std.sys.Fs } fails { Error } {
-    if file.layout.indices.is_empty() || file.layout.schema.columns[0].ty is .Text { return .None }
+    if !file.layout.fixed.contains(false) { return .None }
     let rows: u64 = 0
     let negative = Vec.filled(file.layout.indices.len(), false)
     if move candidate is .Some(state) {
