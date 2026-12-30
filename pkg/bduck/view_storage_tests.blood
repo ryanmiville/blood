@@ -1,0 +1,140 @@
+namespace bduck
+
+test "catalog views survive append, refresh, checkpoint and table or view replacement" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/db")?
+        let reader = Database.open("/db")?
+        let _ = db.query("""
+            BEGIN;
+            CREATE TABLE t AS SELECT 7 AS i;
+            CREATE VIEW v(x) AS SELECT i FROM t;
+            CREATE VIEW w AS SELECT x FROM v;
+            COMMIT
+        """)?
+        reader.refresh()?
+        assert reader.query("SELECT x FROM w")?.columns[0].values[0] is .Int(7)
+        let _ = reader.query("CREATE TEMP VIEW session_v AS SELECT x FROM w")?
+        let _ = db.query("INSERT INTO t VALUES (8)")?
+        db.checkpoint()?
+        reader.refresh()?
+        assert reader.query("FROM session_v")?.rows == 2
+        let other = Database.open("/db")?
+        assert other.query("FROM w")?.rows == 2 && other.temp_views.is_empty()
+        let _ = db.query("BEGIN; DROP VIEW w; CREATE TABLE w AS SELECT 3 AS y; ROLLBACK")?
+        assert db.query("FROM w")?.rows == 2 && db.views.contains("w")
+        let _ = db.query("BEGIN; DROP VIEW w; CREATE TABLE w AS SELECT 3 AS y; COMMIT")?
+        other.refresh()?
+        assert other.tables.contains("w") && !other.views.contains("w")
+        let _ = db.query("BEGIN; DROP TABLE w; CREATE VIEW w AS SELECT x FROM v; COMMIT")?
+        other.refresh()?
+        assert !other.tables.contains("w") && other.query("FROM w")?.rows == 2
+    }
+}
+
+test "catalog view conflicts cover transitive generations and newly introduced dependencies" {
+    provide { std.sys.MemFs } {
+        let owner = Database.open("/db")?
+        let _ = owner.query("CREATE TABLE t AS SELECT 1 AS i; CREATE VIEW v AS SELECT i FROM t")?
+        let pending = Database.open("/db")?
+        let _ = pending.query("BEGIN; CREATE VIEW w AS SELECT * FROM v")?
+        let _ = owner.query("UPDATE t SET i=2; UPDATE t SET i=1")?
+        assert (try pending.commit()) is .Err(.Io)
+        assert pending.in_transaction() && pending.views.contains("w")
+        pending.rollback()?
+        assert !pending.views.contains("w")
+        pending.refresh()?
+        let _ = pending.query("BEGIN; DROP VIEW v")?
+        let _ = owner.query("CREATE VIEW dependent AS SELECT i FROM v")?
+        assert (try pending.commit()) is .Err(.Io)
+        pending.rollback()?
+        pending.refresh()?
+        let _ = pending.query("BEGIN; CREATE VIEW mine AS SELECT i FROM v")?
+        let _ = owner.query("CREATE VIEW theirs AS SELECT i FROM v")?
+        pending.commit()?
+        assert pending.views.contains("mine") && pending.views.contains("theirs")
+        let _ = owner.query("BEGIN; CREATE VIEW mine AS SELECT i FROM v")?
+        assert (try owner.commit()) is .Err(.Io)
+        owner.rollback()?
+        assert !owner.views.contains("mine")
+    }
+}
+
+test "catalog view recovery requires the entire commit marker and preserves failed snapshots" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/db")?
+        let before = std.sys.Fs.read("/db")?.len()
+        let _ = db.query("CREATE VIEW v AS SELECT 1 AS x")?
+        let image = std.sys.Fs.read("/db")?
+        for n in before..image.len() {
+            let recovered = decode_catalog("/db", image.slice(0, n))?
+            assert recovered.views.is_empty()
+        }
+        let _ = db.query("BEGIN; DROP VIEW v")?
+        provide { CatalogFault(.ShortMarker) } { assert (try db.commit()) is .Err(.Io) }
+        assert db.in_transaction() && !db.views.contains("v")
+        db.rollback()?
+        assert db.views.contains("v")
+        provide { CatalogFault(.Ordered) } { assert (try db.query("DROP VIEW v")) is .Err(.Io) }
+        assert db.views.contains("v") && Database.open("/db")?.views.contains("v")
+        provide { CatalogFault(.AfterMarker) } { assert (try db.query("DROP VIEW v")) is .Err(.Io) }
+        assert db.uncertain && db.views.is_empty() && Database.open("/db")?.views.is_empty()
+    }
+}
+
+test "catalog view markers reject earlier readers and malformed definitions never run" {
+    let db = Database.memory()
+    db.views.insert("v", SqlView { sql: "SELECT 1", aliases: ["n"] })
+    let (image, _) = encode_record(db, .Checkpoint, std.crypto.sha256(CATALOG_MAGIC))?
+    let reader = bind.reader(image)?
+    bind.expect_header(image, mut reader, CATALOG_MAGIC, CATALOG_VERSION)?
+    reader.at += RECORD_HEADER
+    let count: u64 = bind.Pack.unpack(image, mut reader)?
+    assert count == 1
+    for _ in 0..2 {
+        let marker: str = bind.Pack.unpack(image, mut reader)?
+        assert marker.is_empty() && (try check_table_name(marker)) is .Err(.Invalid)
+    }
+    assert decode_catalog("/db", move image)?.views.contains("v")
+    for sql in ["DROP TABLE t", "SELECT 1 ; SELECT 2", "SELECT * FROM missing", "SELECT * FROM v",
+        "SELECT * FROM read_csv ( '/private' )"] {
+        db.views.insert("v", SqlView { sql: sql.clone(), aliases: [] })
+        let (bad, _) = encode_record(db, .Checkpoint, std.crypto.sha256(CATALOG_MAGIC))?
+        assert (try decode_catalog("/db", move bad)) is .Err(.Invalid)
+    }
+}
+
+test "view budgets include relation names, temporary definitions and subsequent table writes" {
+    provide { std.sys.MemFs } {
+        for temporary in [false, true] {
+            let db = Database.memory()
+            let item = SqlView { sql: "SELECT 1", aliases: [] }
+            // Charge a synthetic table exactly to the boundary without
+            // allocating a half-gigabyte fixture.
+            let used = MAX_MATERIALIZED_BYTES - view_bytes(item) - 1
+            db.tables.insert("base", Table { data: .Loaded(sample_table(1)), used })
+            if temporary { db.temp_views.insert("v", move item) }
+            else { db.views.insert("v", move item) }
+            check_view_budget(db)?
+            db.begin()?
+            assert (try put_table(mut db, "other", .Some(sample_table(2)))) is .Err(.Limit)
+            assert !db.tables.contains("other") && db.transaction is .Reading
+            db.rollback()?
+        }
+    }
+}
+
+test "view refresh rejects a temporary name collision without losing the old snapshot" {
+    provide { std.sys.MemFs } {
+        let writer = Database.open("/db")?
+        let reader = Database.open("/db")?
+        let _ = reader.query("CREATE TEMP VIEW local_v AS SELECT 1 AS x")?
+        let _ = writer.query("CREATE VIEW local_v AS SELECT 2 AS x")?
+        assert (try reader.refresh()) is .Err(.Bind)
+        assert reader.query("FROM local_v")?.columns[0].values[0] is .Int(1)
+        writer.checkpoint()?
+        assert (try reader.refresh()) is .Err(.Bind)
+        let _ = reader.query("DROP VIEW local_v")?
+        reader.refresh()?
+        assert reader.query("FROM local_v")?.columns[0].values[0] is .Int(2)
+    }
+}

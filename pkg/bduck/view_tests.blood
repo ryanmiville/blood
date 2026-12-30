@@ -1,0 +1,144 @@
+namespace bduck
+
+test "SQL views rebind nested projections and prepared queries to each transaction snapshot" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/db")?
+        let _ = db.query("""
+            CREATE TABLE facts(k INT, amount INT);
+            INSERT INTO facts VALUES (1,4),(2,7),(1,5);
+            CREATE VIEW totals(bucket, total) AS
+                WITH base AS (SELECT k, amount FROM main.facts WHERE amount > 0)
+                SELECT k, sum(amount) FROM (SELECT * FROM base) AS t GROUP BY k;
+            CREATE TEMP VIEW visible AS SELECT * FROM totals WHERE total > 8
+        """)?
+        let query = prepare("SELECT v.total FROM temp.visible v WHERE v.bucket=?")?
+        assert query.query(db, [.Int(1)])?.columns[0].values[0].format() == "9"
+        assert db.query("SHOW TABLES FROM main")?.rows == 2
+        assert db.query("SHOW TABLES FROM temp")?.rows == 1
+        assert db.query("PRAGMA table_info('totals')")?.columns[1].values[0] is .Text(t) && t == "bucket"
+        assert db.query("DESCRIBE temp.visible")?.rows == 2
+        let _ = db.query("BEGIN; INSERT INTO facts VALUES (1,10)")?
+        assert query.query(db, [.Int(1)])?.columns[0].values[0].format() == "19"
+        db.rollback()?
+        assert query.query(db, [.Int(1)])?.columns[0].values[0].format() == "9"
+        let _ = db.query("CREATE OR REPLACE TEMP VIEW visible AS SELECT * FROM totals WHERE total=7")?
+        assert query.query(db, [.Int(1)])?.rows == 0
+        let _ = db.query("DROP VIEW visible; CREATE OR REPLACE VIEW totals AS SELECT 12 AS n")?
+        assert db.query("FROM totals")?.columns[0].values[0] is .Int(12)
+        let _ = db.query("CREATE VIEW IF NOT EXISTS totals AS SELECT 13 AS n")?
+        assert db.query("FROM totals")?.columns[0].values[0] is .Int(12)
+    }
+}
+
+test "view definitions isolate CTE names and keep quoted names and strings through recovery" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/db")?
+        let _ = db.query("""
+            CREATE TABLE t AS SELECT 7 AS i;
+            CREATE VIEW "quoted.view" AS SELECT "a""b", 'it''s λ;--' AS label FROM (SELECT i AS "a""b" FROM t) d;
+            CREATE VIEW w AS WITH t AS (SELECT 1 AS i) SELECT i FROM t UNION ALL SELECT i FROM main.t
+        """)?
+        let reader = Database.memory()
+        let _ = reader.query("CREATE TABLE t AS SELECT 99 AS i")?
+        reader.attach_read_only("/db", "archive")?
+        let result = reader.query("SELECT * FROM archive.\"quoted.view\"")?
+        assert result.columns[0].name == "a\"b" && result.columns[0].values[0] is .Int(7)
+        assert result.columns[1].values[0] is .Text(s) && s == "it's λ;--"
+        let rows = db.query("WITH t AS (SELECT 9 AS i) SELECT i FROM w ORDER BY i")?
+        assert rows.rows == 2 && rows.columns[0].values[0] is .Int(1) && rows.columns[0].values[1] is .Int(7)
+        let _ = db.query("DROP VIEW \"quoted.view\"")?
+        assert (try db.query("DROP TABLE t")) is .Err(.Bind)
+    }
+}
+
+test "view dependencies protect table and view schemas and reject mutation targets" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE t(i INTEGER);
+            INSERT INTO t VALUES (3);
+            CREATE VIEW v AS SELECT i FROM t;
+            CREATE VIEW topv AS SELECT i FROM v WHERE i IN (SELECT i FROM t)
+        """)?
+        for sql in [
+            "DROP TABLE t", "ALTER TABLE t RENAME TO other", "ALTER TABLE t DROP COLUMN i",
+            "CREATE OR REPLACE TABLE t AS SELECT 2 AS i", "DROP VIEW v", "CREATE OR REPLACE VIEW v AS SELECT * FROM topv",
+            "CREATE OR REPLACE VIEW t AS SELECT 1", "CREATE TABLE v(i INT)", "DROP TABLE v",
+            "INSERT INTO v VALUES (4)", "DELETE FROM v", "UPDATE v SET i=2", "TRUNCATE v",
+        ] { assert (try db.query(sql)).is_err() }
+        assert (try db.register("t", db.query("FROM v")?.to_arrow()?)).is_err()
+        let result = db.query("SELECT v.i, t.i FROM v JOIN t USING (i)")?
+        assert result.rows == 1 && result.columns[0].values[0] is .Int(3)
+        assert db.query("FROM topv")?.rows == 1
+        let _ = db.query("DROP VIEW topv; DROP VIEW v; DROP TABLE t; DROP VIEW IF EXISTS v")?
+        assert db.query("SHOW TABLES")?.rows == 0
+    }
+}
+
+test "views reject ambient macros, external scans, parameters and expansion bombs" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TEMP VIEW tv AS SELECT 2 AS i; CREATE TEMP MACRO inc(x) AS x+1")?
+        for sql in [
+            "CREATE VIEW v AS SELECT * FROM '/untrusted.parquet'",
+            "CREATE VIEW v AS SELECT * FROM (SELECT * FROM read_csv('/x')) d",
+            "CREATE VIEW v AS SELECT (SELECT count(*) FROM read_json('/x'))",
+            "CREATE VIEW v AS SELECT inc(2)", "CREATE VIEW v AS SELECT * FROM tv",
+            "CREATE VIEW v AS SELECT * FROM temp.tv", "CREATE VIEW v AS SELECT * FROM other.main.t",
+            "CREATE VIEW v AS SELECT * FROM v", "CREATE VIEW v AS SELECT 1 AS i UNION SELECT * FROM missing",
+            "CREATE VIEW v(a,b) AS SELECT 1", "CREATE VIEW v AS SELECT bad_column",
+        ] { assert (try db.query(sql)).is_err() }
+        assert (try db.query_params("CREATE VIEW v AS SELECT ? AS i", [.Int(1)])) is .Err(.Bind)
+        assert db.query("SHOW TABLES")?.rows == 1
+        let _ = db.query("CREATE VIEW v0 AS SELECT 1 AS n")?
+        for i in 1..10 {
+            let previous = i - 1
+            let _ = db.query("CREATE VIEW v$i AS SELECT x.n FROM v$previous x CROSS JOIN v$previous y")?
+        }
+        assert (try db.query("CREATE VIEW too_many AS SELECT x.n FROM v9 x CROSS JOIN v9 y")) is .Err(.Limit)
+        let nested = "SELECT * FROM (".repeat(MAX_EXPR_DEPTH / 2)
+        let close = ")".repeat(MAX_EXPR_DEPTH / 2)
+        let _ = db.query("CREATE VIEW deep AS ${nested}SELECT 1 AS n$close")?
+        assert (try db.query("${nested}SELECT * FROM deep$close")) is .Err(.Limit)
+    }
+}
+
+test "SQL temporary views keep Parquet identity checks and respect dependent replacement" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/hits", view_fixture()?)?
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TEMP VIEW raw AS SELECT * FROM read_parquet('/hits');
+            CREATE TEMP VIEW small AS SELECT k FROM raw WHERE k < 3
+        """)?
+        assert db.query("SELECT count(*) FROM small")?.columns[0].values[0] is .Int(2)
+        assert (try db.query("CREATE OR REPLACE TEMP VIEW raw AS SELECT 1 AS k")) is .Err(.Bind)
+        std.sys.Fs.remove("/hits")?
+        assert (try db.query("FROM small")) is .Err(.Io)
+        let _ = db.query("DROP VIEW small; CREATE OR REPLACE TEMP VIEW raw AS SELECT 1 AS k")?
+        assert db.query("FROM raw")?.rows == 1
+    }
+}
+
+test "durable views ignore session macro shadowing and guard autocommit reads" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/db")?
+        let _ = db.query("""
+            CREATE TABLE source(i INTEGER);
+            INSERT INTO source VALUES (-3);
+            CREATE TABLE target(i INTEGER);
+            CREATE VIEW v AS SELECT abs(i) AS x FROM source
+        """)?
+        let reader = Database.open("/db")?
+        let _ = reader.query("CREATE TEMP MACRO abs(i) AS i+100")?
+        assert reader.query("FROM v")?.columns[0].values[0] is .Int(3)
+        assert reader.query("SELECT abs(i) FROM source")?.columns[0].values[0] is .Int(97)
+        let _ = db.query("UPDATE source SET i=-5")?
+        assert (try reader.query("INSERT INTO target SELECT x FROM v")) is .Err(.Io)
+        assert reader.query("FROM target")?.rows == 0
+        reader.refresh()?
+        let _ = reader.query("INSERT INTO target SELECT x FROM v")?
+        assert reader.query("FROM target")?.columns[0].values[0] is .Int(5)
+        assert (try reader.encode_duckdb()) is .Err(.Unsupported)
+    }
+}

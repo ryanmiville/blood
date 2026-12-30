@@ -1,0 +1,164 @@
+namespace bduck
+
+// A persisted view carries SQL and output aliases. Rebuild the dependency
+// list on decode, without binding expressions or reading any relations.
+priv const MAX_VIEW_BYTES: u64 = 64 * 1024
+priv const MAX_VIEW_ALIASES: u64 = 1024
+priv const MAX_VIEWS: u64 = 4096
+priv const MAX_VIEW_DEPTH: u64 = 16
+priv const MAX_VIEW_EXPANSIONS: u64 = 1024
+
+priv struct SqlView {
+    priv sql: str,
+    priv aliases: Vec<str>,
+    priv dependencies: Vec<str> = [],
+}
+
+priv fn has_view(db: Database, name: str) -> bool {
+    db.views.contains(name) || db.temp_views.contains(name) || db.parquet_views.contains(name)
+}
+
+priv fn sql_view(db: Database, scope: CatalogScope, name: str) -> Option<view SqlView> from { db } {
+    if scope == .Temp { return db.temp_views.get_view(name) }
+    if scope == .Any && db.temp_views.get_view(name) is .Some(v) { return .Some(v) }
+    db.views.get_view(name)
+}
+
+priv fn view_bytes(v: SqlView) -> u64 {
+    let bytes = v.sql.len() + std.mem.size_of<SqlView>()
+    for name in v.aliases { bytes += name.len() + std.mem.size_of<str>() }
+    for name in v.dependencies { bytes += name.len() + std.mem.size_of<str>() }
+    bytes
+}
+
+// Walk scopes in execution order. A CTE is visible after its definition,
+// and never hides a qualified main relation. Keep repeated references to
+// count the cost of expanding a diamond of views, even without cycles.
+priv fn view_dependencies(queries: [Query], id: u64, mut scope: Vec<str>, mut out: Vec<str>, depth: u64) fails { Error } {
+    if depth >= MAX_EXPR_DEPTH { fail .Limit("View query nesting depth exceeded") }
+    let q: view Query = queries[id]
+    if q.reshape.is_some() { fail .Unsupported("Views require a fixed projection") }
+    let start = scope.len()
+    for cte in q.ctes {
+        if cte.recursive { fail .Unsupported("Recursive CTE in a view") }
+        view_dependencies(queries, cte.query, mut scope, mut out, depth + 1)?
+        scope.push(std.text.ascii_lower_str(cte.name))
+    }
+    for sub in q.subqueries { view_dependencies(queries, sub.query, mut scope, mut out, depth + 1)? }
+    for source in q.sources {
+        if source.query is .Some(child) {
+            view_dependencies(queries, child, mut scope, mut out, depth + 1)?
+            continue
+        }
+        if !source.values.is_empty() { continue }
+        if source.function || source.catalog is .Attached | .Temp {
+            fail .Unsupported("Views require local named relations")
+        }
+        let name = std.text.ascii_lower_str(source.name)
+        if source.catalog == .Any && scope.contains(name) { continue }
+        out.push(move name)
+    }
+    if q.compound is .Some(op) { view_dependencies(queries, op.right, mut scope, mut out, depth + 1)? }
+    scope.truncate(start)
+}
+
+priv fn decode_view(sql: str, aliases: [str]) -> SqlView fails { Error } {
+    if sql.len() > MAX_VIEW_BYTES || aliases.len() > MAX_VIEW_ALIASES { fail .Limit("View definition is too large") }
+    for alias in aliases {
+        if alias.is_empty() || alias.contains("\0") { fail .Invalid("Invalid view column name") }
+    }
+    let p = Parser { tokens: tokenize(sql)? }
+    if stored_sql(p.tokens, MAX_VIEW_BYTES, "View query")? != sql { fail .Invalid("Noncanonical view query") }
+    let id = parse_query(mut p)?
+    if p.at != p.tokens.len() { fail .Invalid("Expected exactly one view query") }
+    let definition = SqlView { sql: sql.clone(), aliases: aliases.to_vec() }
+    let scope: Vec<str> = []
+    view_dependencies(p.queries, id, mut scope, mut definition.dependencies, 0)?
+    if view_bytes(definition) > MAX_VIEW_BYTES { fail .Limit("View definition exceeds 64 KiB") }
+    definition
+}
+
+priv fn add_view_inputs(views: Map<str, SqlView>, name: str, mut guarded: Set<str>) {
+    let .Some(definition) = views.get_view(name) else { return }
+    for dep in definition.dependencies {
+        if guarded.insert(dep.clone()) { add_view_inputs(views, dep, mut guarded) }
+    }
+}
+
+priv fn guard_view_dependencies(db: Database, name: str) fails { Error } {
+    for v in db.views.values_view() {
+        if v.dependencies.contains(name) { fail .Bind("A view depends on '$name'") }
+    }
+    for v in db.temp_views.values_view() {
+        if v.dependencies.contains(name) { fail .Bind("A temporary view depends on '$name'") }
+    }
+}
+
+// Memoize only within this catalog check. Both depth and expansion count
+// matter because each reference gets an independent binding at query time.
+@derive(Copy)
+priv struct ViewCost {
+    priv depth: u64,
+    priv expansions: u64,
+}
+
+priv fn view_cost(db: Database, name: str, v: SqlView, scope: CatalogScope, mut path: Vec<str>, mut costs: Map<str, ViewCost>)
+    -> ViewCost fails { Error } {
+    if costs.lookup(name) is .Some(cost) { return cost }
+    if path.contains(name) { fail .Bind("Recursive view '$name'") }
+    if path.len() >= MAX_VIEW_DEPTH { fail .Limit("Too many nested views") }
+    path.push(name.clone())
+    let depth: u64 = 1
+    let expansions: u64 = 1
+    for dep in v.dependencies {
+        if db.tables.contains(dep) { continue }
+        if scope == .Any && db.parquet_views.contains(dep) { continue }
+        let .Some(child) = sql_view(db, scope, dep) else {
+            fail .Bind("View '$name' references missing relation '$dep'")
+        }
+        let target = if db.views.contains(dep) { CatalogScope.Main } else { CatalogScope.Any }
+        let cost = view_cost(db, dep, child, target, mut path, mut costs)?
+        depth = std.num.max(depth, 1 + cost.depth)
+        expansions += cost.expansions
+        if depth > MAX_VIEW_DEPTH || expansions > MAX_VIEW_EXPANSIONS { fail .Limit("View expansion limit exceeded") }
+    }
+    path.truncate(path.len() - 1)
+    let cost = ViewCost { depth, expansions }
+    costs.insert(name.clone(), cost)
+    cost
+}
+
+priv fn check_view_budget(db: Database) fails { Error } {
+    if db.views.len() + db.temp_views.len() > MAX_VIEWS { fail .Limit("Too many views") }
+    if db.views.is_empty() && db.temp_views.is_empty() { return }
+    let remaining = MAX_MATERIALIZED_BYTES
+    for table in db.tables.values_view() { charge_catalog(mut remaining, table.used)? }
+    for i in 0..db.views.len() {
+        charge_catalog(mut remaining, view_bytes(db.views.values_view()[i]) + db.views.keys_view()[i].len())?
+    }
+    for i in 0..db.temp_views.len() {
+        charge_catalog(mut remaining, view_bytes(db.temp_views.values_view()[i]) + db.temp_views.keys_view()[i].len())?
+    }
+}
+
+priv fn validate_views(db: Database) fails { Error } {
+    check_view_budget(db)?
+    for name in db.parquet_views.keys_view() {
+        if db.tables.contains(name) || db.views.contains(name) || db.temp_views.contains(name) {
+            fail .Bind("Relation '$name' conflicts with a temporary view")
+        }
+    }
+    if db.views.is_empty() && db.temp_views.is_empty() { return }
+    let path: Vec<str> = []
+    let costs: Map<str, ViewCost> = Map.new()
+    for name in db.views.keys_view() {
+        if db.tables.contains(name) || db.temp_views.contains(name) { fail .Bind("Conflicting view '$name'") }
+        let .Some(v) = db.views.get_view(name) else { fail .Invalid("Missing SQL view") }
+        let _ = view_cost(db, name, v, .Main, mut path, mut costs)?
+    }
+    for name in db.temp_views.keys_view() {
+        if db.tables.contains(name) { fail .Bind("Conflicting temporary view '$name'") }
+        let .Some(v) = db.temp_views.get_view(name) else { fail .Invalid("Missing temporary view") }
+        let _ = view_cost(db, name, v, .Any, mut path, mut costs)?
+    }
+}

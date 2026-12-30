@@ -10,15 +10,7 @@ priv struct ParquetView {
 }
 
 priv fn require_table_target(db: Database, name: str) fails { Error } {
-    if db.parquet_views.contains(name) {
-        fail .Bind("'$name' is a temporary Parquet view. Use DROP VIEW to remove it")
-    }
-}
-
-priv fn check_view_conflicts(db: Database, tables: Map<str, Table>) fails { Error } {
-    for name in db.parquet_views.keys_view() {
-        if tables.contains(name) { fail .Bind("New table '$name' conflicts with a temporary view") }
-    }
+    if has_view(db, name) { fail .Bind("'$name' is a view. Use DROP VIEW to remove it") }
 }
 
 priv fn open_view_file(path: str) -> (std.os.Fd, std.sys.Stat) needs { std.sys.Fs } fails { Error } {
@@ -45,12 +37,15 @@ priv fn open_parquet(path: str, expected: Option<std.sys.Stat>) -> std.os.Fd nee
     move fd
 }
 
-priv fn create_parquet_view(mut db: Database, mut p: Parser, params: [Value]) -> Batch needs { std.sys.Fs } fails { Error } {
-    if db.in_transaction() { fail .Invalid("Cannot create a temporary view inside a transaction") }
-    expect(mut p, "view")?
-    let name = std.text.ascii_lower_str(identifier(mut p)?)
-    check_table_name(name)?
-    expect(mut p, "as")?
+priv fn parquet_view_schema(v: ParquetView) -> Batch needs { std.sys.Fs } fails { Error } {
+    let fd = open_parquet(v.path, .Some(v.stamp))?
+    defer std.sys.Fs.close_quiet(move fd)
+    let (file, _) = local_parquet(fd, v.path, Source {}, v.binary_as_string) { _ => Scan { all: true } }?
+    check_view_file(fd, v.path, v.stamp)?
+    move file.schema
+}
+
+priv fn bind_parquet_view(mut p: Parser, params: [Value]) -> ParquetView needs { std.sys.Fs } fails { Error } {
     expect(mut p, "select")?
     expect(mut p, "*")?
     expect(mut p, "from")?
@@ -60,7 +55,6 @@ priv fn create_parquet_view(mut db: Database, mut p: Parser, params: [Value]) ->
         !source.alias.is_empty() || source.args.is_empty() || source.args.len() > 2 || !(p.nodes[source.args[0]].kind is .Literal | .Param) {
         fail .Unsupported("Expected SELECT * FROM read_parquet(path) with a literal or bound path")
     }
-    if db.tables.contains(name) || db.parquet_views.contains(name) { fail .Bind("Table or view '$name' already exists") }
     let files = parquet_files(p.nodes, source, params)?
     if files.paths.len() != 1 || !files.filename.is_empty() { fail .Unsupported("Expected a single-file Parquet view without a filename column") }
     let binary_as_string = files.binary_as_string
@@ -70,17 +64,5 @@ priv fn create_parquet_view(mut db: Database, mut p: Parser, params: [Value]) ->
     let (file, _) = local_parquet(fd, path, source, binary_as_string) { _ => Scan { all: true } }?
     let _ = check_table(file.schema)?
     check_view_file(fd, path, stamp)?
-    db.parquet_views.insert(move name, ParquetView { path: move path, stamp, binary_as_string })
-    Batch {}
-}
-
-priv fn drop_parquet_view(mut db: Database, mut p: Parser) -> Batch fails { Error } {
-    if db.in_transaction() { fail .Invalid("Cannot drop a temporary view inside a transaction") }
-    let optional = eat(mut p, "if")
-    if optional { expect(mut p, "exists")? }
-    let name = std.text.ascii_lower_str(identifier(mut p)?)
-    end_statement(p)?
-    if db.tables.contains(name) { fail .Bind("'$name' is a table. Use DROP TABLE to remove it") }
-    if db.parquet_views.remove(name).is_none() && !optional { fail .Bind("Unknown view '$name'") }
-    Batch {}
+    ParquetView { path: move path, stamp, binary_as_string }
 }

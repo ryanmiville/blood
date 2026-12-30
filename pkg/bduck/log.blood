@@ -6,7 +6,10 @@ namespace bduck
 // The payload is a packed count and (name, IPC file) pairs. The reserved
 // empty name before a real name requires a nonempty constraint list in
 // that IPC schema. Readers unaware of constraints reject the empty name.
-// An untagged empty IPC file in a transaction drops the named table.
+// A second empty name marks a view definition, so readers unaware of
+// views reject the record as an invalid table name. The view payload
+// contains packed SELECT text and aliases. Dependencies are derived on
+// read. An untagged empty payload in a transaction drops either kind.
 priv const CATALOG_MAGIC: [u8; 5] = ['B', 'D', 'U', 'C', 'K']
 priv const CATALOG_VERSION: u8 = 2
 priv const MAX_CATALOG_BYTES: u64 = arrow.DEFAULT_MAX_DECOMPRESSED_BYTES
@@ -20,6 +23,23 @@ priv struct Journal {
     priv checksum: [u8; 32],
     priv end: u64,
     priv entries: Map<str, (u64, u64, bool)> = Map.new(),
+    priv views: Map<str, SqlView> = Map.new(),
+}
+
+priv fn validate_stored_views(db: Database) fails { Error } {
+    validate_views(db) catch {
+        Error.Bind | Error.Unsupported | Error.Syntax => fail .Invalid("Invalid stored view dependencies"),
+        _ => ?,
+    }
+}
+
+// Keep the original handle intact if a new table or view conflicts with
+// an existing temporary view, or if a temporary dependency disappears.
+priv fn inherit_session_views(db: Database, mut next: Database) fails { Error } {
+    if db.temp_views.is_empty() && db.parquet_views.is_empty() { return }
+    next.temp_views = db.temp_views.clone()
+    next.parquet_views = db.parquet_views.clone()
+    validate_views(next)?
 }
 
 priv fn decode_catalog(path: str, move bytes: Vec<u8>, identity: Option<std.sys.FileId> = .None)
@@ -27,6 +47,8 @@ priv fn decode_catalog(path: str, move bytes: Vec<u8>, identity: Option<std.sys.
     let journal = recover(bytes)?
     let db = Database { file: .Some(Backing { path: path.clone(), end: journal.end, checksum: journal.checksum, identity }) }
     db.tables = inspect_tables(bytes, journal, db.tables)?
+    db.views = move journal.views
+    validate_stored_views(db)?
     // Keep only the verified prefix. A torn suffix must never qualify as
     // an unchanged journal on the next commit or refresh.
     bytes.truncate(journal.end)
@@ -40,7 +62,7 @@ priv fn decode_catalog(path: str, move bytes: Vec<u8>, identity: Option<std.sys.
 priv fn extend_catalog(mut db: Database, move image: Vec<u8>) fails { Error } {
     let .Some(file) = db.file else { fail .Invalid("Missing catalog backing") }
     let start = db.snapshot.len()
-    let prefix = Journal { end: start, checksum: file.checksum }
+    let prefix = Journal { end: start, checksum: file.checksum, views: db.views.clone() }
     for i in 0..db.tables.len() {
         let table: view Table = db.tables.values_view()[i]
         let .Stored { at, len, .. } = table.data else {
@@ -51,8 +73,11 @@ priv fn extend_catalog(mut db: Database, move image: Vec<u8>) fails { Error } {
     let journal = recover(image, .Some(move prefix))?
     if journal.end == start { return }
     let tables = inspect_tables(image, journal, db.tables)?
-    check_view_conflicts(db, tables)?
-    db.tables = move tables
+    let next = Database { tables: move tables, views: move journal.views }
+    validate_stored_views(next)?
+    inherit_session_views(db, mut next)?
+    db.tables = move next.tables
+    db.views = move next.views
     image.truncate(journal.end)
     db.snapshot = move image
     db.file = .Some(Backing { path: file.path.clone(), end: journal.end, checksum: journal.checksum, identity: file.identity })
@@ -61,6 +86,9 @@ priv fn extend_catalog(mut db: Database, move image: Vec<u8>) fails { Error } {
 priv fn inspect_tables(bytes: [u8], journal: Journal, previous: Map<str, Table>) -> Map<str, Table> fails { Error } {
     let tables: Map<str, Table> = Map.new()
     let remaining = MAX_MATERIALIZED_BYTES
+    for i in 0..journal.views.len() {
+        charge_catalog(mut remaining, view_bytes(journal.views.values_view()[i]) + journal.views.keys_view()[i].len())?
+    }
     for i in 0..journal.entries.len() {
         let (at, len, constrained) = journal.entries.values_view()[i]
         let name = journal.entries.keys_view()[i]
@@ -160,24 +188,62 @@ priv fn apply_record(bytes: [u8], mut reader: bind.Reader, mut journal: Journal,
     let seen: Set<str> = Set.new()
     for _ in 0..count {
         let name: str = bind.Pack.unpack(bytes, mut reader)?
-        let constrained = name.is_empty()
-        if constrained { name = bind.Pack.unpack(bytes, mut reader)? }
+        let tagged = name.is_empty()
+        if tagged { name = bind.Pack.unpack(bytes, mut reader)? }
+        let definition = name.is_empty()
+        if definition { name = bind.Pack.unpack(bytes, mut reader)? }
         check_table_name(name)?
-        if !seen.insert(name.clone()) { fail .Invalid("Duplicate table '$name'") }
-        // Every committed mention advances the table generation, even if
+        if !seen.insert(name.clone()) { fail .Invalid("Duplicate relation '$name'") }
+        // Every committed mention advances the relation generation, even if
         // a drop and recreate eventually restore the original bytes.
         if writes.contains(name) || (inputs is .Some(reads) && reads.contains(name)) {
-            fail .Io("Table '$name' changed since this snapshot. Roll back any active transaction and refresh")
+            fail .Io("Relation '$name' changed since this snapshot. Roll back any active transaction and refresh")
         }
         let (at, len) = bind.unpack_u8_span(bytes, mut reader)?
-        if len == 0 {
-            if constrained || kind is .Checkpoint { fail .Invalid("Invalid table drop") }
+        if definition {
+            if journal.views.len() >= MAX_VIEWS && !journal.views.contains(name) {
+                fail .Limit("Catalog exceeds $MAX_VIEWS views")
+            }
+            let item = unpack_view(bytes[at..at + len])?
             let _ = journal.entries.remove(name)
+            journal.views.insert(move name, move item)
         } else {
-            journal.entries.insert(move name, (at, len, constrained))
+            let _ = journal.views.remove(name)
+            if len == 0 {
+                if tagged || kind is .Checkpoint { fail .Invalid("Invalid relation drop") }
+                let _ = journal.entries.remove(name)
+            } else {
+                journal.entries.insert(move name, (at, len, tagged))
+            }
         }
     }
     bind.finished(bytes, reader)?
+}
+
+priv fn unpack_view(bytes: [u8]) -> SqlView fails { Error, std.Malformed } {
+    // Reserve room for the length prefixes of SQL, alias count and aliases.
+    let limit = MAX_VIEW_BYTES + (MAX_VIEW_ALIASES + 2) * bind.varint_len(MAX_VIEW_BYTES)
+    let reader = bind.reader_with_limit(bytes, limit) catch { bind.TooLarge => fail .Limit("View definition too large") }
+    let sql: str = bind.Pack.unpack(bytes, mut reader)?
+    let count: u64 = bind.Pack.unpack(bytes, mut reader)?
+    if count > MAX_VIEW_ALIASES { fail .Limit("Too many stored view aliases") }
+    let aliases: Vec<str> = []
+    for _ in 0..count { aliases.push(bind.Pack.unpack(bytes, mut reader)?) }
+    bind.finished(bytes, reader)?
+    decode_view(sql, aliases) catch {
+        Error.Bind | Error.Unsupported | Error.Syntax => fail .Invalid("Invalid stored view definition"),
+        _ => ?,
+    }
+}
+
+priv fn append_view(mut bytes: Vec<u8>, name: str, item: SqlView) fails { Error } {
+    bind.Pack.pack("", mut bytes.items)
+    bind.Pack.pack("", mut bytes.items)
+    bind.Pack.pack(name, mut bytes.items)
+    let definition: Vec<u8> = []
+    bind.Pack.pack(item.sql, mut definition.items)
+    bind.Pack.pack(item.aliases, mut definition.items)
+    append_catalog_payload(mut bytes, definition)?
 }
 
 priv fn encode_record(db: Database, kind: RecordKind, previous: [u8; 32])
@@ -191,7 +257,8 @@ priv fn encode_record(db: Database, kind: RecordKind, previous: [u8; 32])
     bytes.push_bytes(previous)
     bytes.items.push_le(0, 8)
     let names = if kind is .Checkpoint { db.tables.keys_view() } else { db.changed.items_view() }
-    bind.Pack.pack(names.len(), mut bytes.items)
+    let count = if kind is .Checkpoint { names.len() + db.views.len() } else { names.len() }
+    bind.Pack.pack(count, mut bytes.items)
     let remaining = MAX_MATERIALIZED_BYTES
     for table in db.tables.values_view() { charge_catalog(mut remaining, table.used)? }
     for name in names {
@@ -200,19 +267,27 @@ priv fn encode_record(db: Database, kind: RecordKind, previous: [u8; 32])
             bind.Pack.pack(name, mut bytes.items)
             match table.data {
                 .Duckdb => fail .Unsupported("Cannot append to a DuckDB checkpoint"),
-                .Stored { at, len, .. } => append_ipc(mut bytes, db.snapshot[at..at + len])?,
+                .Stored { at, len, .. } => append_catalog_payload(mut bytes, db.snapshot[at..at + len])?,
                 .Loaded(batch) => {
                     let metadata: Vec<arrow.MetadataEntry> = []
                     if !table.constraints.is_empty() { metadata.push(constraint_metadata(table.constraints)) }
                     let ipc = encode_arrow(batch, .Native, table.ids.gaps, move metadata)?
                     let _ = inspect_arrow(ipc)?
-                    append_ipc(mut bytes, ipc)?
+                    append_catalog_payload(mut bytes, ipc)?
                 },
             }
-        } else {
+        } else if !db.views.contains(name) {
             bind.Pack.pack(name, mut bytes.items)
             bind.pack_u8_vec([], mut bytes.items)
         }
+    }
+    // Drop old definitions first so replacing a full catalog never needs
+    // more than MAX_VIEWS slots while replaying one transaction.
+    for i in 0..db.views.len() {
+        let item: view SqlView = db.views.values_view()[i]
+        let name = db.views.keys_view()[i]
+        charge_catalog(mut remaining, view_bytes(item) + name.len())?
+        if kind is .Checkpoint || db.changed.contains(name) { append_view(mut bytes, name, item)? }
     }
     if bytes.len() + DIGEST_SIZE > MAX_CATALOG_BYTES { fail .Limit("Catalog exceeds $MAX_CATALOG_BYTES bytes") }
     let size = bytes.len() - start - RECORD_HEADER
@@ -224,12 +299,12 @@ priv fn encode_record(db: Database, kind: RecordKind, previous: [u8; 32])
     (move bytes, digest)
 }
 
-priv fn append_ipc(mut bytes: Vec<u8>, ipc: [u8]) fails { Error } {
-    if bytes.len() + ipc.len() + bind.varint_len(ipc.len()) + DIGEST_SIZE > MAX_CATALOG_BYTES {
+priv fn append_catalog_payload(mut bytes: Vec<u8>, payload: [u8]) fails { Error } {
+    if bytes.len() + payload.len() + bind.varint_len(payload.len()) + DIGEST_SIZE > MAX_CATALOG_BYTES {
         fail .Limit("Catalog exceeds $MAX_CATALOG_BYTES bytes")
     }
-    bind.Pack.pack(ipc.len(), mut bytes.items)
-    bytes.push_bytes(ipc)
+    bind.Pack.pack(payload.len(), mut bytes.items)
+    bytes.push_bytes(payload)
 }
 
 // This failure crosses the publication boundary. A caller must never restore
@@ -284,14 +359,14 @@ priv fn persist(mut db: Database, file: Backing, kind: RecordKind, inputs: Optio
         fail .Io("Database changed since opening '${file.path}'. Refresh or reopen before writing")
     }
     if !merging { return publish_catalog(db, file, kind, fd, size)? }
-    let guarded = foreign_dependencies(db.tables, db.changed)
+    let guarded = catalog_dependencies(db)
     let journal = recover(current, .Some(move prefix), guarded, inputs)?
     if journal.end == file.end { return publish_catalog(db, file, kind, fd, size)? }
 
     // Keep the transaction and its rollback image intact until publication.
     // The merged tables and their backing bytes must always move together.
     let head = Backing { path: file.path.clone(), end: journal.end, checksum: journal.checksum, identity: file.identity }
-    let merged = merge_catalog(db, current.into_vec(), journal, guarded)?
+    let merged = merge_catalog(db, current.into_vec(), move journal, guarded)?
     let next = publish_catalog(merged, head, kind, fd, size) catch {
         Uncertain { cause } => {
             install_merge(mut db, move merged)
@@ -303,11 +378,26 @@ priv fn persist(mut db: Database, file: Backing, kind: RecordKind, inputs: Optio
     next
 }
 
-priv fn merge_catalog(db: Database, move image: Vec<u8>, journal: Journal, guarded: Set<str>) -> Database fails { Error } {
+// Guard the full input chain of a written view. Conversely a concurrent
+// view cannot start referring to a name this transaction may drop or alter.
+priv fn catalog_dependencies(db: Database) -> Set<str> {
+    let guarded = foreign_dependencies(db.tables, db.changed)
+    for name in db.changed.items_view() { add_view_inputs(db.views, name, mut guarded) }
+    for i in 0..db.views.len() {
+        let name = db.views.keys_view()[i]
+        for input in db.views.values_view()[i].dependencies {
+            if db.changed.contains(input) { let _ = guarded.insert(name.clone()); break }
+        }
+    }
+    guarded
+}
+
+priv fn merge_catalog(db: Database, move image: Vec<u8>, move journal: Journal, guarded: Set<str>) -> Database fails { Error } {
     image.truncate(journal.end)
     let merged = Database { snapshot: move image, changed: db.changed.clone() }
     merged.tables = inspect_tables(merged.snapshot, journal, merged.tables)?
-    check_view_conflicts(db, merged.tables)?
+    merged.views = move journal.views
+    validate_stored_views(merged)?
     for name in db.changed.items_view() {
         if db.tables.get_view(name) is .Some(table) {
             // put_table stores local writes as owned batches. Stored spans
@@ -317,15 +407,20 @@ priv fn merge_catalog(db: Database, move image: Vec<u8>, journal: Journal, guard
         } else {
             let _ = merged.tables.shift_remove(name)
         }
+        if db.views.get_view(name) is .Some(item) { merged.views.insert(name.clone(), item.to_owned()) }
+        else { let _ = merged.views.shift_remove(name) }
     }
-    for name in foreign_dependencies(merged.tables, db.changed).items_view() {
-        if !guarded.contains(name) { fail .Io("Foreign key dependency '$name' changed since this snapshot") }
+    for name in catalog_dependencies(merged).items_view() {
+        if !guarded.contains(name) { fail .Io("Dependency '$name' changed since this snapshot") }
     }
+    validate_views(merged)?
+    inherit_session_views(db, mut merged)?
     merged
 }
 
 priv fn install_merge(mut db: Database, move merged: Database) {
     db.tables = move merged.tables
+    db.views = move merged.views
     db.snapshot = move merged.snapshot
 }
 

@@ -5,10 +5,10 @@ namespace bduck
 // strings. Spaces prevent adjacent operators becoming comments on reparse.
 priv const MAX_CHECK_BYTES: u64 = 16 * 1024
 
-priv fn check_sql(tokens: [Token]) -> str fails { Error } {
+priv fn stored_sql(tokens: [Token], limit: u64, kind: str) -> str fails { Error } {
     let out = ""
     for token in tokens {
-        if token.text.len() > MAX_CHECK_BYTES { fail .Limit("CHECK expression exceeds 16 KiB") }
+        if token.text.len() > limit { fail .Limit("$kind exceeds $limit bytes") }
         if !out.is_empty() { out.push(" ") }
         match token.kind {
             .Quoted => {
@@ -18,9 +18,9 @@ priv fn check_sql(tokens: [Token]) -> str fails { Error } {
             },
             .String => out.push(quoted_text(token.text)),
             .Word | .Symbol | .Number => out.push(token.text),
-            .Parameter => fail .Bind("CHECK constraints cannot use parameters"),
+            .Parameter => fail .Bind("$kind cannot use parameters"),
         }
-        if out.len() > MAX_CHECK_BYTES { fail .Limit("CHECK expression exceeds 16 KiB") }
+        if out.len() > limit { fail .Limit("$kind exceeds $limit bytes") }
     }
     out
 }
@@ -41,7 +41,7 @@ priv fn rename_check_column(sql: str, old: str, target: str) -> str fails { Erro
             p.tokens[at] = Token { kind: .Quoted, text: target.clone() }
         }
     }
-    check_sql(p.tokens)?
+    stored_sql(p.tokens, MAX_CHECK_BYTES, "CHECK expression")?
 }
 
 priv struct BoundCheck {
@@ -56,7 +56,7 @@ priv fn bind_check(table: Batch, sql: str) -> BoundCheck fails { Error } {
     if sql.len() > MAX_CHECK_BYTES { fail .Limit("CHECK expression exceeds 16 KiB") }
     let p = Parser { tokens: tokenize(sql)? }
     let root = parse_check(mut p)?
-    if check_sql(p.tokens)? != sql { fail .Invalid("Noncanonical CHECK expression") }
+    if stored_sql(p.tokens, MAX_CHECK_BYTES, "CHECK expression")? != sql { fail .Invalid("Noncanonical CHECK expression") }
     for node in p.nodes {
         match node.kind {
             .Call => {

@@ -12,10 +12,11 @@ priv fn run_query(db: Database, mut p: Parser, id: u64, params: [Value]) -> Batc
     run_general_query(db, mut p, id, params)?
 }
 
-priv fn run_general_query(db: Database, mut p: Parser, id: u64, params: [Value]) -> Batch needs { std.sys.Fs } fails { Error } {
+priv fn run_general_query(db: Database, mut p: Parser, id: u64, params: [Value], depth: u64 = 0)
+    -> Batch needs { std.sys.Fs } fails { Error } {
     let scope: Vec<Relation> = []
     p.recursive_steps = 0
-    execute_query(db, mut p, id, params, mut scope, 0)?
+    execute_query(db, mut p, id, params, mut scope, depth)?
 }
 
 priv fn read_source(db: Database, mut p: Parser, q: Query, source: Source, params: [Value], mut scope: Vec<Relation>,
@@ -66,7 +67,10 @@ priv fn read_source(db: Database, mut p: Parser, q: Query, source: Source, param
             if (source.catalog is .Any | .Temp) && db.parquet_views.get_view(name) is .Some(v) {
                 return scan_parquet_file(v.path, mut p.nodes, q, source, params, db.options, .Some(v.stamp), v.binary_as_string)?
             }
-            let scan = scan_table(db, p.nodes, q, source, name, params)?
+            let catalog = catalog_database(db, source.catalog)?
+            let scan = if sql_view(catalog, source.catalog, name) is .Some(definition) {
+                Scanned.Input(run_view(catalog, definition, depth + 1)?)
+            } else { scan_table(db, p.nodes, q, source, name, params)? }
             match move scan {
                 .Input(input) => move input,
                 .Expanded(input, items) => return .Expanded(move input, move items),

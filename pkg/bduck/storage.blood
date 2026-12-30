@@ -7,6 +7,9 @@ namespace bduck
 pub struct Database {
     pub options: Options = Options {},
     priv tables: Map<str, Table> = Map.new(),
+    priv views: Map<str, SqlView> = Map.new(),
+    priv temp_views: Map<str, SqlView> = Map.new(),
+    priv original_views: Map<str, SqlView> = Map.new(),
     priv parquet_views: Map<str, ParquetView> = Map.new(),
     priv macros: Map<str, ScalarMacro> = Map.new(),
     priv attachments: Map<str, Database> = Map.new(),
@@ -58,11 +61,12 @@ pub fn Database.memory() -> Database { Database {} }
 /// transaction and request a stable file sync. Creation and checkpoints also
 /// sync the parent directory. Durability depends on the filesystem and device.
 /// An incomplete final transaction is ignored and removed by the next writer.
-/// Opening verifies the journal and inspects the currently visible IPC tables.
+/// Opening verifies the journal, inspects visible IPC tables and parses stored
+/// view definitions without executing them. Temporary views stay session-local.
 /// Constrained tables are checked on open. Other SQL values materialize on demand.
 /// Nested tables decode the Arrow buffers for inspection and again on read.
 /// The file is limited to 256 MiB, expanded values, text and binary payloads, row ID
-/// metadata and constraints together to 512 MiB.
+/// metadata, constraints and view definitions together to 512 MiB.
 pub fn Database.open(path: str) -> Database needs { std.sys.Fs } fails { Error } {
     open_database(path, .ReadWrite)?
 }
@@ -176,8 +180,7 @@ priv fn load_catalog(mut db: Database, path: str) needs { std.sys.Fs } fails { E
         .Appended(image) => extend_catalog(mut db, move image)?,
         .Full { bytes, identity } => {
             let next = decode_catalog(path, move bytes, identity)?
-            check_view_conflicts(db, next.tables)?
-            next.parquet_views = std.mem.take(mut db.parquet_views)
+            inherit_session_views(db, mut next)?
             next.macros = std.mem.take(mut db.macros)
             next.attachments = std.mem.take(mut db.attachments)
             next.options = db.options.clone()
@@ -261,8 +264,9 @@ pub fn Database.begin(mut db: Database, access: AccessMode = .ReadWrite) fails {
     db.transaction = if access == .ReadOnly { .ReadOnly } else { .Reading }
 }
 
-/// Native transactions merge intervening commits to other tables. A write
-/// to any of the same table names or a replaced file requires a fresh snapshot.
+/// Native transactions merge intervening commits to unrelated relations.
+/// A write to the same name, a changed dependency of a written view or a
+/// replaced file requires a fresh snapshot.
 /// Failures before publication leave the transaction active. If the commit
 /// was published but its final sync failed, the transaction ends and further
 /// writes require reopening. Check the committed state before retrying.
@@ -271,7 +275,12 @@ pub fn Database.commit(mut db: Database) needs { std.sys.Fs } fails { Error } {
     let writing = db.transaction is .Writing
     // A retryable error must leave provisional IDs visible to this transaction.
     // Both success and uncertain publication end the transaction.
-    defer { if writing && !db.in_transaction() { commit_ids(mut db.tables) } }
+    defer {
+        if writing && !db.in_transaction() {
+            commit_ids(mut db.tables)
+            db.original_views.clear()
+        }
+    }
     if writing { save_catalog(mut db, .Commit)? }
     db.changed.clear()
     db.transaction = .Idle
@@ -283,7 +292,10 @@ pub fn Database.rollback(mut db: Database) fails { Error } {
     match move previous {
         .Idle => fail .Invalid("No transaction to roll back"),
         .Reading | .ReadOnly => (),
-        .Writing(tables) => db.tables = move tables,
+        .Writing(tables) => {
+            db.tables = move tables
+            db.views = std.mem.take(mut db.original_views)
+        },
     }
 }
 
@@ -331,12 +343,49 @@ priv fn scan_loaded(batch: Batch, scan: Scan) -> Batch {
     move result
 }
 
+// A single rollback boundary covers tables and their persistent views even
+// when a transaction drops one kind and recreates the name as the other.
+priv fn begin_catalog_write(mut db: Database) -> bool {
+    if !(db.transaction is .Reading) { return false }
+    db.transaction = .Writing(db.tables.clone())
+    db.original_views = db.views.clone()
+    true
+}
+
+priv fn cancel_first_write(mut db: Database) {
+    db.transaction = .Reading
+    db.original_views.clear()
+}
+
+priv fn put_view(mut db: Database, name: str, move replacement: Option<SqlView>) needs { std.sys.Fs } fails { Error } {
+    require_writable(db)?
+    check_table_name(name)?
+    if db.tables.contains(name) { fail .Bind("'$name' is a table") }
+    let first = begin_catalog_write(mut db)
+    let previous = match move replacement {
+        .Some(next) => db.views.replace(name.clone(), move next),
+        .None => db.views.shift_remove(name),
+    }
+    errdefer {
+        if !db.uncertain {
+            match move previous {
+                .Some(old) => db.views.insert(name.clone(), move old),
+                .None => { let _ = db.views.remove(name) },
+            }
+            if first { cancel_first_write(mut db) }
+        }
+    }
+    validate_views(db)?
+    publish(mut db, name, .None)?
+}
+
 priv fn put_table(mut db: Database, name: str, move table: Option<Batch>, move ids: RowIds = RowIds {},
     move constraints: Vec<Constraint> = [], rename_to: Option<str> = .None, inputs: Option<Set<str>> = .None)
     needs { std.sys.Fs } fails { Error } {
     require_writable(db)?
     check_table_name(name)?
     require_table_target(db, name)?
+    if rename_to.is_some() || table.is_none() { guard_view_dependencies(db, name)? }
     if rename_to is .Some(target) {
         check_table_name(target)?
         require_table_target(db, target)?
@@ -353,43 +402,46 @@ priv fn put_table(mut db: Database, name: str, move table: Option<Batch>, move i
         .None => .None,
     }
     check_foreign_write(db, name, replacement, rename_to)?
-    if db.transaction is .Reading { db.transaction = .Writing(db.tables.clone()) }
+    let first = begin_catalog_write(mut db)
     let previous = match move replacement {
         .Some(next) => {
             // A rename writes both names in one journal record and guards
             // both against intervening commits during transaction merge.
             if rename_to is .Some(target) {
                 db.tables.insert(target.clone(), move next)
-                if db.file.is_some() { let _ = db.changed.insert(target.clone()) }
                 db.tables.shift_remove(name)
             } else { db.tables.replace(name.clone(), move next) }
         },
         .None => db.tables.shift_remove(name),
     }
-    if db.file.is_some() { let _ = db.changed.insert(name.clone()) }
-    publish(mut db, inputs) catch {
-        e => {
-            if db.uncertain { fail e }
+    errdefer {
+        if !db.uncertain {
             if rename_to is .Some(target) { let _ = db.tables.remove(target) }
             match move previous {
                 .Some(old) => db.tables.insert(name.clone(), move old),
                 .None => { let _ = db.tables.remove(name) },
             }
-            fail e
-        },
+            if first { cancel_first_write(mut db) }
+        }
     }
+    if !db.views.is_empty() || !db.temp_views.is_empty() { check_view_budget(db)? }
+    publish(mut db, name, inputs, rename_to)?
 }
 
 // Only row mutations supply a complete input set, possibly empty.
 // Other autocommits require a current snapshot. Explicit transactions
 // check their writes together in Database.commit.
-priv fn publish(mut db: Database, inputs: Option<Set<str>>) needs { std.sys.Fs } fails { Error } {
+priv fn publish(mut db: Database, name: str, inputs: Option<Set<str>>, rename_to: Option<str> = .None)
+    needs { std.sys.Fs } fails { Error } {
+    if db.file.is_none() { return }
+    if rename_to is .Some(target) { let _ = db.changed.insert(target.clone()) }
+    let _ = db.changed.insert(name.clone())
     if db.in_transaction() { return }
     defer db.changed.clear()
     save_catalog(mut db, .Commit, inputs)?
 }
 
-/// Replaces the file with one complete checkpoint of the committed tables.
+/// Replaces the file with one checkpoint of committed tables and views.
 /// Requires a persistent database outside a transaction.
 pub fn Database.checkpoint(mut db: Database) needs { std.sys.Fs } fails { Error } {
     require_writable(db)?

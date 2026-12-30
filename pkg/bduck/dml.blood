@@ -20,15 +20,13 @@ priv fn mutate(mut db: Database, mut p: Parser, params: [Value]) -> Batch
             if !temporary { fail .Unsupported("Only temporary scalar macros are supported") }
             return create_macro(mut db, mut p, replace)?
         }
-        if temporary {
-            if replace { fail .Unsupported("OR REPLACE requires a table or temporary macro") }
-            return create_parquet_view(mut db, mut p, params)?
-        }
+        if eat(mut p, "view") { return create_view(mut db, mut p, params, temporary, replace)? }
+        if temporary { fail .Unsupported("Expected a temporary view or macro") }
         return create_table(mut db, mut p, params, replace)?
     }
     if eat(mut p, "drop") {
         if eat(mut p, "macro") { return drop_macro(mut db, mut p)? }
-        if eat(mut p, "view") { return drop_parquet_view(mut db, mut p)? }
+        if eat(mut p, "view") { return drop_view(mut db, mut p)? }
         expect(mut p, "table")?
         let optional = eat(mut p, "if")
         if optional { expect(mut p, "exists")? }
@@ -115,7 +113,7 @@ priv fn autocommit_inputs(db: Database, p: Parser) -> Option<Set<str>> {
             if source.query.is_some() || !source.values.is_empty() || is_sequence(source) { continue }
             if source.function || source.name.is_empty() || source.catalog is .Attached | .Temp { return .None }
             let name = std.text.ascii_lower_str(source.name)
-            if db.parquet_views.contains(name) || (!db.tables.contains(name) && !ctes.contains(name)) { return .None }
+            if has_view(db, name) || (!db.tables.contains(name) && !ctes.contains(name)) { return .None }
             let _ = inputs.insert(move name)
         }
     }
@@ -153,6 +151,7 @@ priv fn create_table(mut db: Database, mut p: Parser, params: [Value], replace: 
     if db.tables.contains(name) {
         if optional { return Batch {} }
         if !replace { fail .Bind("Table '$name' already exists") }
+        guard_view_dependencies(db, name)?
         require_unreferenced(db.tables, name)?
     }
     if query is .Some(id) {
