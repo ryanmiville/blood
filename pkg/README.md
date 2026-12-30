@@ -78,7 +78,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `bitmap` (early): Roaring bitmaps
 - `blas`, `blas.cblas` (early): vector and matrix routines, in Blood or on Accelerate and OpenBLAS
 - `cache` (early): bounded LRU/TinyLFU caches with TTL/TTI and single-flight loading
-- `decimal` (early): exact decimal arithmetic for money
+- `decimal` (early): exact decimal arithmetic for money and 38-digit fixed-point values
 - `graph` (early): graphs, traversals and shortest paths
 - `kmeans`: k-means clustering
 - `math`: 2D and 3D vectors, matrices and quaternions

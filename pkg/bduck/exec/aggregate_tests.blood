@@ -190,6 +190,10 @@ test "decimal sum and average retain every cent through cancellation" {
         assert out.columns[5].values[0].format() == "9007199254740992.10"
         let daily = db.query("SELECT avg(x) FROM (VALUES (0.15), (0.00), (0.00)) t(x)")?
         assert daily.columns[0].values[0] is .Real(n) && n == 0.15 / 3.0
+        let grouped = db.query("SELECT avg(x) FROM (VALUES (0.15), (0.00), (0.00)) t(x) GROUP BY x IS NULL")?
+        assert grouped.columns[0].values[0] is .Real(n) && n == 0.05
+        let shared = db.query("SELECT avg(x), sum(x) FROM (VALUES (0.15), (0.00), (0.00)) t(x) GROUP BY x IS NULL")?
+        assert shared.columns[0].values[0] is .Real(n) && n == 0.15 / 3.0
     }
 }
 
@@ -236,15 +240,74 @@ test "decimal grouping keeps declared widths and widens only the sum" {
 
 test "decimal accumulation refuses overflow and type mismatches" {
     let input = Batch { rows: 2, columns: [
-        Column { name: "x", ty: .Decimal(0), values: [.Decimal(decimal.Decimal.MAX), .Decimal(decimal.Decimal.ONE)] }
+        Column { name: "x", ty: .Decimal(0), values: [.Decimal(decimal.Decimal128.MAX), .Decimal(decimal.Decimal128.ONE)] }
     ] }
     assert (try grouped_query("select sum(x)", input)) is .Err(.Invalid)
     assert (try grouped_query("select avg(x)", input)) is .Err(.Invalid)
+    assert (try grouped_query("select avg(x), count(x) group by x is null", input)) is .Err(.Invalid)
+    for sql in [
+        "select avg(x) group by x is null", "select avg(distinct x)",
+        "select avg(x) filter (x is not null)", "select avg(x order by x)",
+    ] {
+        let mean = grouped_query(sql, input)?
+        assert mean.columns[0].values[0] is .Real(n) && n == 5e37
+    }
     assert (try grouped_query("select bool_and(x)", input)) is .Err(.Bind)
     assert (try grouped_query("select count_if(x)", input)) is .Err(.Bind)
     assert (try grouped_query("select avg('abc')", input)) is .Err(.Bind)
     let out = grouped_query("select avg(x), sum(x), median(x)", empty_like(input))?
     for column in out.columns { assert column.values[0] is .Null }
+}
+
+test "decimal totals allow 39 digit intermediates up to the signed accumulator limit" {
+    let max = decimal.Decimal128.MAX
+    let one = decimal.Decimal128.ONE
+    let input = Batch { rows: 3, columns: [
+        Column { name: "x", ty: .Decimal(0), precision: .Some(38), values: [.Decimal(max), .Decimal(one), .Decimal(one.neg())] }
+    ] }
+    let out = grouped_query("SELECT sum(x), avg(x), sum(DISTINCT x), sum(x) FILTER (x IS NOT NULL)", input)?
+    for i in [0u64, 2, 3] {
+        assert out.columns[i].precision == .Some(38)
+        assert out.columns[i].values[0] is .Decimal(n) && n.exact_eq(max)
+    }
+    assert out.columns[1].values[0] is .Real(n) && n == 1e38 / 3.0
+    for limit in [max, max.neg()] {
+        input.columns[0].values = [.Decimal(limit), .Decimal(limit), .Decimal(limit.neg())]
+        for term in ["sum(x)", "avg(x)", "sum(x) FILTER (x IS NOT NULL)"] {
+            assert (try grouped_query("SELECT $term", input)) is .Err(.Invalid)
+        }
+    }
+}
+
+test "decimal quantiles keep exact ranks and interpolate across the full signed range" {
+    let input = Batch { rows: 2, columns: [
+        Column { name: "x", ty: .Decimal(0), precision: .Some(38), values: [
+            .Decimal(decimal.Decimal128.MAX), .Decimal(decimal.Decimal128.MIN)
+        ] }
+    ] }
+    let out = grouped_query("SELECT median(x), quantile_cont(x, 0.25), quantile_cont(x, 0.75)", input)?
+    assert out.columns[0].values[0].format() == "0"
+    assert out.columns[1].values[0].format() == "-49999999999999999999999999999999999999"
+    assert out.columns[2].values[0].format() == "49999999999999999999999999999999999999"
+    input.columns[0].values.push(.Decimal(decimal.Decimal128.ZERO))
+    input.rows += 1
+    let rank = grouped_query("SELECT quantile_cont(x, '0.99999999999999999999999999999999999999'::decimal(38,38))", input)?
+    assert rank.columns[0].values[0].format() == "99999999999999999999999999999999999997"
+}
+
+test "decimal reductions enforce expression widths before widening totals" {
+    let input = Batch { rows: 1, columns: [
+        Column { name: "x", ty: .Decimal(0), precision: .Some(18), values: [
+            .Decimal(decimal.Decimal128.from_i64(999999999999999999))
+        ] }
+    ] }
+    for term in ["sum(x*2)", "avg(x*2)", "min(x*2)", "sum(x*2) FILTER (x > 0)", "sum((x*2)-x)"] {
+        assert (try grouped_query("SELECT $term", input)) is .Err(.Invalid)
+    }
+    let out = grouped_query("SELECT sum(x+1), min(x+1), sum(x::decimal(38,0)*2)", input)?
+    assert out.columns[0].values[0].format() == "1000000000000000000"
+    assert out.columns[1].precision == .Some(19)
+    assert out.columns[2].values[0].format() == "1999999999999999998"
 }
 
 test "decimal products retain their full scale across groups and running windows" {

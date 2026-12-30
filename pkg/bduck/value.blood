@@ -200,21 +200,10 @@ priv fn in_integer_range(x: f64) -> bool {
     x >= std.i64.MIN.to_f64() && x < 9223372036854775808.0
 }
 
-priv fn decimal_scale(x: decimal.Decimal, scale: u8) -> decimal.Decimal fails { Error } {
+priv fn decimal_scale(x: decimal.Decimal128, scale: u8) -> decimal.Decimal128 fails { Error } {
     x.rescale(scale, .HalfAwayFromZero) catch {
-        decimal.InvalidScale { .. } => fail .Invalid("DECIMAL scale $scale exceeds 28")
+        decimal.InvalidScale { .. } => fail .Invalid("DECIMAL scale $scale exceeds 38")
         std.Overflow => fail .Invalid("DECIMAL out of range")
-    }
-}
-
-priv fn decimal_integer(x: decimal.Decimal) -> uint.I128 fails { Error } {
-    let (lo, hi) = decimal_words(decimal_scale(x, 0)?)
-    uint.I128 { lo, hi: hi.to_i64() }
-}
-
-priv fn decimal_from_mantissa(whole: decimal.Decimal, scale: u8) -> decimal.Decimal fails { Error } {
-    decimal.Decimal.from_parts(whole.mantissa_lo(), whole.mantissa_hi(), whole.is_negative(), scale) catch {
-        decimal.InvalidScale { .. } => fail .Invalid("invalid DECIMAL scale $scale")
     }
 }
 
@@ -231,11 +220,9 @@ priv fn integer_magnitude(trimmed: str) -> uint.U128 fails { Error } {
         let start: u64 = if s.starts_with("-") || s.starts_with("+") { 1 } else { 0 }
         return uint.U128.parse_dec(s[start..s.len()]) ?? fail .Invalid("invalid integer '$trimmed'")
     }
-    let d = decimal.Decimal.parse_exact(s) catch {
-        decimal.Inexact | std.Overflow => return rounded_magnitude(s, 0)?
-        std.Malformed { .. } => fail .Invalid("invalid integer '$trimmed'")
-    }
-    decimal_integer(d)?.magnitude()
+    // A signed or unsigned 128-bit integer can have 39 decimal digits.
+    // Round directly to its unsigned magnitude without a DECIMAL intermediate.
+    decimal.rounded_magnitude(s, 0, .HalfAwayFromZero) ?? fail .Invalid("invalid integer '$trimmed'")
 }
 
 priv fn parse_huge_integer(text: str) -> uint.I128 fails { Error } {
@@ -257,69 +244,41 @@ priv fn parse_uhuge_integer(text: str) -> uint.U128 fails { Error } {
     integer_magnitude(trimmed)?
 }
 
-priv fn parse_decimal(s: str, scale: u8) -> decimal.Decimal fails { Error } {
-    let d = decimal.Decimal.parse_exact(s) catch {
-        decimal.Inexact => {
-            let whole = uint.I128.from_magnitude(rounded_magnitude(s, scale)?, s.starts_with("-")) ?? fail .Invalid("DECIMAL out of range")
-            return decimal_from_words(whole.lo, whole.hi, scale)?
-        }
+priv fn parse_decimal(s: str, scale: u8) -> decimal.Decimal128 fails { Error } {
+    decimal.Decimal128.parse_scaled(s, scale, .HalfAwayFromZero) catch {
+        decimal.InvalidScale { .. } => fail .Invalid("DECIMAL scale $scale exceeds 38")
         std.Malformed { .. } => fail .Invalid("cannot cast '$s' to DECIMAL")
         std.Overflow => fail .Invalid("DECIMAL out of range")
     }
-    decimal_scale(d, scale)?
 }
 
-// The standard parser validated the syntax but the input exceeds its
-// precision. Shift the decimal point before rounding so an intermediate
-// rounding at scale 28 cannot turn an almost-half into a tie.
-priv fn rounded_magnitude(s: str, scale: u8) -> uint.U128 fails { Error } {
-    let end = std.num.min(s.find("e") ?? s.len(), s.find("E") ?? s.len())
-    let exponent: i64 = if end == s.len() { 0 } else {
-        std.num.parse_i64(s[end + 1..s.len()]) catch { _ => fail .Invalid("DECIMAL exponent out of range") }
-    }
-    let point = (s.find(".") ?? end).to_i64().saturating_add(exponent).saturating_add(scale.to_i64())
-    let sign: i64 = if s.starts_with("-") || s.starts_with("+") { 1 } else { 0 }
-    if point < sign { return uint.U128.ZERO }
-    let mantissa: view str = s[0..end]
-    let digits = mantissa.to_owned().replace(".", "")
-    let at = point.to_u64()
-    if at > digits.len() {
-        // A nonzero 128-bit magnitude has at most 39 decimal digits.
-        if at - digits.len() > 38 { fail .Invalid("Number out of range") }
-        digits.push("0".repeat(at - digits.len()))
-    }
-    let whole = if point == sign { uint.U128.ZERO } else {
-        uint.U128.parse_dec(digits[sign.to_u64()..at]) ?? fail .Invalid("Number out of range")
-    }
-    if at < digits.len() && digits.byte(at) >= '5' {
-        whole = whole.checked_add(uint.U128.ONE) ?? fail .Invalid("Number out of range")
-    }
-    whole
+priv fn decimal_power(exp: u8) -> uint.U128 fails { Error } {
+    uint.U128.from_u64(10).checked_pow(exp.to_u64()) ?? fail .Invalid("DECIMAL scale out of range")
 }
 
-priv fn decimal_from_real(x: f64, scale: u8) -> decimal.Decimal fails { Error } {
-    // DuckDB rounds the scaled binary value, so 1.005::DOUBLE becomes
-    // 1.00 at scale two, while the exact decimal 1.005 rounds to 1.01.
-    let scaled = (x * 10.0f64.pow(scale.to_f64())).round()
-    if in_integer_range(scaled) {
-        return decimal.Decimal.from_i64_scale(scaled.to_i64(), scale) catch { _ => fail .Invalid("invalid DECIMAL scale $scale") }
+priv fn decimal_from_real(x: f64, scale: u8, precision: u8) -> decimal.Decimal128 fails { Error } {
+    if precision == 0 || precision > decimal.Decimal128.MAX_PRECISION || scale > precision {
+        fail .Invalid("Invalid DECIMAL precision or scale")
     }
+    // DuckDB rounds and bounds the scaled binary value. A binary64 10^38
+    // is slightly below the exact integer limit but still out of range.
+    let scaled = (x * decimal_power(scale)?.to_f64()).round()
+    if scaled.abs() >= decimal_power(precision)?.to_f64() { fail .Invalid("DECIMAL out of range") }
     let whole = uint.I128.from_f64_trunc(scaled) ?? fail .Invalid("DECIMAL out of range")
-    decimal_from_words(whole.lo, whole.hi, scale)?
+    decimal.Decimal128.from_i128_scale(whole, scale) ?? fail .Invalid("DECIMAL out of range")
 }
 
-priv fn cast_decimal(v: Value, scale: u8) -> decimal.Decimal fails { Error } {
+priv fn cast_decimal(v: Value, scale: u8) -> decimal.Decimal128 fails { Error } {
     match v {
         .Null => fail .Invalid("cannot convert NULL to a decimal value")
-        .Bool(b) => decimal_scale(if b { decimal.Decimal.ONE } else { decimal.Decimal.ZERO }, scale)?
-        .Int(i) => decimal_scale(decimal.Decimal.from_i64(i), scale)?
-        .HugeInt(i) => decimal_scale(decimal_from_words(i.lo, i.hi, 0)?, scale)?
-        .UInt(i) => decimal_scale(decimal_from_words(i, 0, 0)?, scale)?
-        .UHugeInt(i) => {
-            let signed = i.to_i128() ?? fail .Invalid("DECIMAL out of range")
-            decimal_scale(decimal_from_words(signed.lo, signed.hi, 0)?, scale)?
+        .Bool(b) => decimal_scale(if b { decimal.Decimal128.ONE } else { decimal.Decimal128.ZERO }, scale)?
+        .Int(i) => decimal_scale(decimal.Decimal128.from_i64(i), scale)?
+        .UInt(i) => decimal_scale(decimal.Decimal128.from_u64(i), scale)?
+        .HugeInt(_) | .UHugeInt(_) => {
+            let whole = decimal.Decimal128.from_i128_scale(cast_huge_integer(v)?, 0) ?? fail .Invalid("DECIMAL out of range")
+            decimal_scale(whole, scale)?
         }
-        .Real(x) => decimal_from_real(x, scale)?
+        .Real(x) => decimal_from_real(x, scale, decimal.Decimal128.MAX_PRECISION)?
         .Decimal(d) => decimal_scale(d, scale)?
         .Text(s) => parse_decimal(numeric_text(s.trim(), 10)?, scale)?
         .Temporal(t) => fail .Invalid("cannot cast ${temporal_name(t.unit())} to DECIMAL")
@@ -335,7 +294,7 @@ priv fn cast_huge_integer(v: Value) -> uint.I128 fails { Error } {
         .UInt(n) => uint.I128.from_u64(n)
         .UHugeInt(n) => n.to_i128() ?? fail .Invalid("HUGEINT out of range")
         .Real(x) => uint.I128.from_f64_trunc(x.round_ties_even()) ?? fail .Invalid("HUGEINT out of range")
-        .Decimal(d) => decimal_integer(d)?
+        .Decimal(d) => decimal_scale(d, 0)?.coefficient()
         .Text(s) => parse_huge_integer(s)?
         .Temporal(t) => fail .Invalid("cannot cast ${temporal_name(t.unit())} to an integer")
     }
@@ -399,9 +358,9 @@ pub fn cast(v: Value, ty: Type) -> Value fails { Error } {
     }
 }
 
-// Decimal.cmp compares unaligned mantissas without overflowing. Only text
-// needs to be rounded to the other operand's scale.
-priv fn comparison_decimal(v: Value, scale: u8) -> decimal.Decimal fails { Error } {
+// Decimal128.cmp compares unaligned coefficients without overflowing.
+// Only text needs to be rounded to the other operand's scale.
+priv fn comparison_decimal(v: Value, scale: u8) -> decimal.Decimal128 fails { Error } {
     if v is .Decimal(d) { return d }
     cast_decimal(v, if v is .Text { scale } else { 0 })?
 }
@@ -496,7 +455,9 @@ priv fn format_real(x: f64) -> str {
 }
 
 /// The SQL display text for one value, with NULL written as `NULL`.
-pub fn Value.format(v: Value) -> str {
+/// Pass the column precision to match DuckDB's leading decimal point
+/// for DECIMAL(p,p). A standalone decimal includes the leading zero.
+pub fn Value.format(v: Value, precision: Option<u8> = .None) -> str {
     match v {
         .Null => "NULL"
         .Bool(b) => if b { "true" } else { "false" }
@@ -505,7 +466,14 @@ pub fn Value.format(v: Value) -> str {
         .UInt(i) => "$i"
         .UHugeInt(i) => "$i"
         .Real(x) => format_real(x)
-        .Decimal(d) => d.to_str()
+        .Decimal(d) => {
+            let text = d.to_str()
+            if d.scale() > 0 && precision == .Some(d.scale()) {
+                if text.starts_with("0.") { return text[1..text.len()].clone() }
+                if text.starts_with("-0.") { return "-${text[2..text.len()]}" }
+            }
+            move text
+        }
         .Text(s) => s.clone()
         .Temporal(t) => t.format()
     }

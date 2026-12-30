@@ -1,0 +1,113 @@
+namespace decimal
+
+// Keep the largest written scale that fits both the precision and
+// scale limits. An integer part wider than 38 digits cannot be rescaled.
+priv fn natural_scale(number: DecimalDigits) -> u8 fails { std.Overflow } {
+    let whole = if number.count == 0 { 0i64 } else { std.num.max(0i64, number.count - number.scale) }
+    if whole > 38 { fail std.Overflow {} }
+    std.num.clamp(number.scale, 0, 38 - whole).to_u8()
+}
+
+// The cut includes any zero padding required by a positive exponent.
+// Decide rounding once at the final scale, before checking the width.
+priv fn scaled_magnitude(number: DecimalDigits, scale: u8, rounding: Rounding)
+    -> (uint.U128, bool) fails { std.Malformed, std.Overflow } {
+    if number.count == 0 { return (uint.U128.ZERO, false) }
+    let keep = number.count - number.scale + scale.to_i64()
+    if keep > 39 { fail std.Overflow {} }
+    let magnitude = uint.U128.ZERO
+    if keep > 0 {
+        let count = std.num.min(number.count, keep)
+        magnitude = uint.U128.parse_bytes_radix(number.digits[0..count.to_u64()], 10)?
+        if keep > count { magnitude = magnitude.checked_mul(power10((keep - count).to_u8()))? }
+    }
+    let (guard, sticky) = decimal_tail(number, keep)
+    let exact = guard == 0 && !sticky
+    let half: Ordering = if guard < 5 { .Less } else if guard > 5 || sticky { .Greater } else { .Equal }
+    if should_round_up(number.negative, magnitude.is_odd(), exact, half, rounding) {
+        magnitude = magnitude.checked_add(uint.U128.ONE)?
+    }
+    (magnitude, !exact)
+}
+
+/// Parse signed decimal or scientific text and return the magnitude of
+/// the coefficient rounded at the requested scale (0 through 38). The sign
+/// affects directed rounding. All 128 unsigned bits are available.
+pub fn rounded_magnitude(s: str, scale: u8, rounding: Rounding) -> uint.U128
+    fails { std.Malformed, std.Overflow, InvalidScale } {
+    validate_scale(scale)?
+    let (n, _) = scaled_magnitude(scan_decimal(s)?, scale, rounding)?
+    n
+}
+
+/// Preserve the written scale when possible. Excess fractional zeros
+/// may be dropped, but discarding any nonzero digit fails with Inexact.
+pub fn Decimal128.parse_exact(s: str) -> Decimal128 fails { std.Malformed, std.Overflow, Inexact } {
+    let number = scan_decimal(s)?
+    let scale = natural_scale(number)?
+    let (n, lost) = scaled_magnitude(number, scale, .TowardZero)?
+    if lost { fail Inexact {} }
+    from_magnitude(n, number.negative, scale)?
+}
+
+/// Parse plain or scientific notation, rounding directly to scale.
+/// Overflow includes a carry beyond 38 digits at the requested scale.
+pub fn Decimal128.parse_scaled(s: str, scale: u8, rounding: Rounding) -> Decimal128
+    fails { std.Malformed, std.Overflow, InvalidScale } {
+    validate_scale(scale)?
+    let number = scan_decimal(s)?
+    let (n, _) = scaled_magnitude(number, scale, rounding)?
+    from_magnitude(n, number.negative, scale)?
+}
+
+/// Convert the shortest round-tripping decimal spelling of a finite
+/// binary64 value. Fractional digits beyond scale 38 round half to even.
+pub fn Decimal128.from_f64(x: f64) -> Decimal128 fails { std.Malformed, std.Overflow } {
+    if !x.is_finite() { fail std.Malformed { at: 0 } }
+    if x == 0.0 { return Decimal128.ZERO }
+    let buf: [u8; 40] = [0; 40]
+    let at: u64 = 0
+    std.json.put_f64(mut buf, mut at, x)
+    let number = scan_decimal(buf[0..at])?
+    let scale = natural_scale(number)?
+    let (n, _) = scaled_magnitude(number, scale, .HalfEven)?
+    from_magnitude(n, number.negative, scale)?
+}
+
+// Sign, leading zero, decimal point and 38 fractional digits.
+priv fn format_wide(x: Decimal128, mut out: [u8]) -> u64 requires out.len() >= 41 {
+    let digits: [u8; 39] = [0; 39]
+    let .Ok(n) = try x.coefficient().magnitude().format_dec_into(mut digits) else { assert false; return 0 }
+    let .Ok(size) = try format_scaled_digits(digits[0..n], x.is_negative(), x.scale().to_u64(), mut out)
+        else { assert false; return 0 }
+    size
+}
+
+/// Plain decimal notation with all fractional zeros preserved.
+pub fn Decimal128.to_str(x: Decimal128) -> str {
+    let buf: [u8; 41] = [0; 41]
+    let size = format_wide(x, mut buf)
+    let .Ok(text) = try std.text.from_utf8_slice(buf[0..size]) else { assert false; return "" }
+    text
+}
+
+impl std.Show for Decimal128 {
+    fn show(x: Self, mut s: str) {
+        let buf: [u8; 41] = [0; 41]
+        let n = format_wide(x, mut buf)
+        for i in 0..n {
+            let b = buf[i]
+            if b < 128 { s.push_byte(b) } else { assert false }
+        }
+    }
+}
+
+/// Round once to binary64. Converting a wide coefficient and its scale
+/// factor independently to floating point can move a result by one ULP.
+pub fn Decimal128.to_f64(x: Decimal128) -> f64 {
+    if x.scale() == 0 { return x.coefficient().to_f64() }
+    let buf: [u8; 41] = [0; 41]
+    let size = format_wide(x, mut buf)
+    let .Ok(value) = try std.num.parse_f64_bytes(buf[0..size]) else { assert false; return 0.0 }
+    value
+}

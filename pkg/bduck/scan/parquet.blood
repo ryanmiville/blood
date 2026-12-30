@@ -49,7 +49,8 @@ priv fn parquet_column(leaf: parquet.LeafColumn, schema: parquet.SchemaElement) 
     if !schema.is_decimal { return Column { name: leaf.name.clone(), ty: parquet_type(leaf, schema)? } }
     let precision = schema.precision ?? fail .Invalid("Missing Parquet decimal precision")
     let scale = schema.scale ?? fail .Invalid("Missing Parquet decimal scale")
-    if precision > 38 || scale > decimal.Decimal.MAX_SCALE.to_i32() {
+    if precision < 1 || scale < 0 || scale > precision { fail .Invalid("Invalid Parquet DECIMAL($precision,$scale)") }
+    if precision > decimal.Decimal128.MAX_PRECISION.to_i32() {
         fail .Unsupported("Parquet DECIMAL($precision,$scale)")
     }
     Column { name: leaf.name.clone(), ty: .Decimal(scale.to_u8()), precision: .Some(precision.to_u8()) }
@@ -211,6 +212,7 @@ priv fn parquet_projection(move meta: parquet.FileMetaData, names: [str], filter
 /// the requested byte range. The combined result must fit the batch limit.
 /// Integer annotations preserve signedness and width. Unsigned 64-bit
 /// columns return Value.UInt with all 64 bits, including the high bit.
+/// DECIMAL retains the declared scale and precision through 38 digits.
 /// Millisecond timestamps become microsecond TIMESTAMP values. Both this
 /// reader and Parquet COPY reject finite values outside that range and
 /// preserve DuckDB's positive and negative infinity sentinels.

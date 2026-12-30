@@ -19,12 +19,11 @@ priv fn validate_batch(batch: Batch) -> u64 fails { Error } {
     let remaining = check_batch_size(batch.rows, batch.columns.len())?
     for column in batch.columns {
         if column.name.is_empty() { fail .Invalid("empty column name") }
-        let bound: Option<decimal.Decimal> = .None
+        let precision = column.precision ?? decimal.Decimal128.MAX_PRECISION
         if column.ty is .Decimal(scale) {
-            if scale > decimal.Decimal.MAX_SCALE { fail .Invalid("Decimal scale $scale exceeds ${decimal.Decimal.MAX_SCALE}") }
-            if column.precision is .Some(p) {
-                if p > 38 { fail .Invalid("Invalid DECIMAL($p,$scale)") }
-                bound = decimal_limit(p, scale)?
+            // Check the schema even if no non-null values are present.
+            if precision == 0 || precision > decimal.Decimal128.MAX_PRECISION || scale > precision {
+                fail .Invalid("Invalid DECIMAL($precision,$scale)")
             }
         } else if column.precision.is_some() {
             fail .Invalid("Unexpected precision for ${column.name}")
@@ -36,7 +35,7 @@ priv fn validate_batch(batch: Batch) -> u64 fails { Error } {
             } else if !(value is .Null) && type_of(value) != column.ty {
                 fail .Invalid("wrong value type for ${column.name}")
             }
-            if value is .Decimal(d) { check_decimal_magnitude(d, bound)? }
+            if value is .Decimal(d) { check_decimal_precision(d, precision)? }
             if value is .Text(s) {
                 if s.len() > remaining { fail .Limit("batch exceeds the materialization limit") }
                 remaining -= s.len()
@@ -116,8 +115,8 @@ priv fn arrow_type(ty: arrow.DataType, hugeint: Option<Type>) -> (Type, Option<u
         .UInt64 => (.UBigInt, .None),
         .Float32 | .Float64 => (.Real, .None),
         .Decimal128 { scale, precision } => {
-            if scale < 0 || scale > decimal.Decimal.MAX_SCALE.to_i8() {
-                fail .Unsupported("Arrow Decimal128 scale $scale is outside 0..${decimal.Decimal.MAX_SCALE}")
+            if scale < 0 || scale > decimal.Decimal128.MAX_SCALE.to_i8() {
+                fail .Unsupported("Arrow Decimal128 scale $scale is outside 0..${decimal.Decimal128.MAX_SCALE}")
             }
             if scale.to_u8() > precision { fail .Unsupported("Arrow Decimal128 scale $scale exceeds precision $precision") }
             (.Decimal(scale.to_u8()), .Some(precision))
@@ -130,33 +129,24 @@ priv fn arrow_type(ty: arrow.DataType, hugeint: Option<Type>) -> (Type, Option<u
     }
 }
 
-// Arrow stores a signed two's-complement integer. Decimal stores sign and magnitude.
-priv fn negate_decimal_words(lo: u64, hi: u64) -> (u64, u64) {
-    let (low, borrow) = std.u64.borrowing_sub(0, lo, false)
-    let (high, _) = std.u64.borrowing_sub(0, hi, borrow)
-    (low, high)
-}
-
-priv fn decimal_from_words(lo: u64, hi: i64, scale: u8) -> decimal.Decimal fails { Error } {
-    let (low, high) = if hi < 0 { negate_decimal_words(lo, hi.to_u64()) } else { (lo, hi.to_u64()) }
-    decimal.Decimal.from_u128_scale(low, high, hi < 0, scale) catch {
-        std.Overflow => fail .Invalid("Decimal mantissa exceeds 96 bits"),
+priv fn decimal_from_words(lo: u64, hi: i64, scale: u8) -> decimal.Decimal128 fails { Error } {
+    decimal.Decimal128.from_i128_scale(uint.I128 { hi, lo }, scale) catch {
+        std.Overflow => fail .Invalid("Decimal coefficient exceeds 38 digits"),
         decimal.InvalidScale { .. } => fail .Unsupported("Decimal scale $scale"),
     }
 }
 
-/// Decode a signed two's-complement 128-bit mantissa with a declared SQL
-/// precision and scale. The magnitude must fit the native 96-bit decimal.
+/// Interpret the signed two's-complement coefficient at its declared scale.
+/// Reject values outside DECIMAL(precision, scale) without rounding.
 pub fn Value.from_decimal_words(lo: u64, hi: i64, scale: u8, precision: u8) -> Value fails { Error } {
-    if precision > 38 { fail .Invalid("Invalid DECIMAL($precision,$scale)") }
     let d = decimal_from_words(lo, hi, scale)?
     check_decimal_precision(d, precision)?
     .Decimal(d)
 }
 
-priv fn decimal_words(d: decimal.Decimal) -> (u64, u64) {
-    let (lo, hi, negative, _) = d.to_parts()
-    if negative { negate_decimal_words(lo, hi.to_u64()) } else { (lo, hi.to_u64()) }
+priv fn decimal_words(d: decimal.Decimal128) -> (u64, u64) {
+    let n = d.coefficient()
+    (n.lo, n.hi.to_u64())
 }
 
 priv fn arrow_temporal_unit(ty: arrow.DataType) -> TemporalUnit fails { Error } {
@@ -451,8 +441,7 @@ priv fn arrow_array(column: Column, encoding: ArrowEncoding) -> arrow.Array fail
             }
             builder.finish()
         },
-        // The largest 96-bit mantissa has 29 decimal digits.
-        .Decimal(scale) => decimal_array(column.values, scale, column.precision ?? 29)?,
+        .Decimal(scale) => decimal_array(column.values, scale, column.precision ?? decimal.Decimal128.MAX_PRECISION)?,
         .Temporal(unit) => temporal_array(column.values, unit, encoding)?,
         .Text => {
             let builder = arrow.StringBuilder.with_capacity(n, 0)

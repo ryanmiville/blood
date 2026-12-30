@@ -378,41 +378,35 @@ test "Arrow rejects inconsistent batches, mismatched unsigned cells, and oversiz
     assert (try read_arrow("bad stream")).is_err()
 }
 
-test "Arrow Decimal128 retains signed 96-bit mantissas, precision, scale, and nulls" {
-    let negative = decimal.Decimal.from_parts(0, 1, true, 28)?
-    let zero = decimal.Decimal.from_i64_scale(0, 28)?
-    let input = Batch {
-        rows: 3,
-        columns: [
-            Column { name: "balance", ty: .Decimal(0), values: [
-                .Decimal(decimal.Decimal.MAX), .Decimal(decimal.Decimal.MIN), .Null,
-            ] },
-            Column { name: "rate", ty: .Decimal(28), precision: .Some(38), values: [
-                .Decimal(negative), .Decimal(zero), .Null,
-            ] },
-        ],
+test "Arrow Decimal128 preserves both 38-digit endpoints and nulls at every SQL scale" {
+    for scale in 0u8..=38u8 {
+        let high = decimal.Decimal128.from_i128_scale(decimal.Decimal128.MAX.coefficient(), scale)?
+        let low = decimal.Decimal128.from_i128_scale(decimal.Decimal128.MIN.coefficient(), scale)?
+        let zero = decimal.Decimal128.from_i64_scale(0, scale)?
+        let input = Batch { rows: 4, columns: [Column {
+            name: "x", ty: .Decimal(scale), values: [.Decimal(high), .Decimal(low), .Decimal(zero), .Null],
+        }] }
+        let record = input.to_arrow()?
+        assert record.schema().fields[0].data_type == arrow.DataType.Decimal128 { precision: 38, scale: scale.to_i8() }
+        let .Primitive(data) = record.column(0) else { assert false }
+        // Two's-complement words of 10^38 - 1 and its negative.
+        assert data.decimal128_at(0) == (0x098a_223f_ffff_ffffu64, 5_421_010_862_427_522_170i64)
+        assert data.decimal128_at(1) == (0xf675_ddc0_0000_0001u64, -5_421_010_862_427_522_171i64)
+        assert !data.is_valid(3)
+        let stream = arrow.write_stream(record.schema(), [record.clone()])?
+        for restored in [read_arrow(stream)?, read_arrow(encode_arrow(input)?)?] {
+            let column: view Column = restored.columns[0]
+            assert column.precision == .Some(38) && column.ty == .Decimal(scale)
+            assert column.values[0] is .Decimal(x) && x.exact_eq(high)
+            assert column.values[1] is .Decimal(x) && x.exact_eq(low)
+            assert column.values[2] is .Decimal(x) && x.exact_eq(zero)
+            assert column.values[3] is .Null
+        }
     }
-    let record = input.to_arrow()?
-    assert record.schema().fields[0].data_type == arrow.DataType.Decimal128 { precision: 29, scale: 0 }
-    assert record.schema().fields[1].data_type == arrow.DataType.Decimal128 { precision: 38, scale: 28 }
-    let .Primitive(balance) = record.column(0) else { assert false }
-    assert balance.decimal128_at(0) == (std.u64.MAX, 4_294_967_295i64)
-    assert balance.decimal128_at(1) == (1u64, -4_294_967_296i64)
-    assert !balance.is_valid(2)
-    let .Primitive(rate) = record.column(1) else { assert false }
-    assert rate.decimal128_at(0) == (0u64, -1i64)
-    let restored = read_arrow(encode_arrow(input)?)?
-    assert restored.columns[1].precision == .Some(38)
-    assert restored.columns[1].ty == .Decimal(28)
-    assert restored.columns[0].values[0] is .Decimal(x) && x.exact_eq(decimal.Decimal.MAX)
-    assert restored.columns[0].values[1] is .Decimal(x) && x.exact_eq(decimal.Decimal.MIN)
-    assert restored.columns[1].values[0] is .Decimal(x) && x.exact_eq(negative)
-    assert restored.columns[1].values[1] is .Decimal(x) && x.exact_eq(zero)
-    assert restored.columns[1].values[2] is .Null
 }
 
 test "Arrow rejects unsupported scales and mantissas outside the declared or physical range" {
-    for scale in [-1i8, 29i8] {
+    for scale in [-1i8, 39i8] {
         let ty = arrow.DataType.Decimal128 { precision: 38, scale }
         let schema = arrow.Schema.new([arrow.Field.new("x", move ty, true)])
         let data = arrow.write_stream(schema, [])?
@@ -421,12 +415,12 @@ test "Arrow rejects unsupported scales and mantissas outside the declared or phy
     let ty = arrow.DataType.Decimal128 { precision: 38, scale: 2 }
     let bytes = std.bytes.Bytes.new()
     bytes.push_u64_le(0)
-    bytes.push_u64_le(4_294_967_296)
+    bytes.push_u64_le(std.i64.MIN.to_u64())
     let values = arrow.PrimitiveArray.from_parts(ty.clone(), arrow.Buffer.from_bytes(move bytes), arrow.NullBuffer.new_valid(1), 0, 1)?
     let schema = arrow.Schema.new([arrow.Field.new("x", move ty, true)])
     let record = arrow.RecordBatch.new(move schema, [.Primitive(move values)])?
     assert (try Batch.from_arrow(record)) is .Err(.Invalid(_))
-    let d = decimal.Decimal.from_i64_scale(123, 2)?
+    let d = decimal.Decimal128.from_i64_scale(123, 2)?
     let invalid = Batch { rows: 1, columns: [Column {
         name: "x", ty: .Decimal(2), precision: .Some(2), values: [.Decimal(d)],
     }] }
@@ -434,4 +428,14 @@ test "Arrow rejects unsupported scales and mantissas outside the declared or phy
     invalid.columns[0].precision = .Some(3)
     invalid.columns[0].ty = .Decimal(1)
     assert (try invalid.to_arrow()) is .Err(.Invalid(_))
+}
+
+test "empty and all-null decimal columns validate precision and scale" {
+    for (precision, scale) in [(0u8, 0u8), (39, 0), (29, 30), (38, 39)] {
+        let invalid = Batch { columns: [Column { name: "x", ty: .Decimal(scale), precision: .Some(precision) }] }
+        assert (try invalid.to_arrow()) is .Err(.Invalid)
+        invalid.rows = 1
+        invalid.columns[0].values.push(.Null)
+        assert (try encode_arrow(invalid, .Native)) is .Err(.Invalid)
+    }
 }

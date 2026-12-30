@@ -14,7 +14,7 @@ The reader follows the Avro manifest list and data manifests. It skips removed
 files and checks the live Parquet files against the declared sizes, row counts,
 field IDs, names, order and types. An empty snapshot retains its schema.
 Supported types are boolean, int, long, float, double, string and decimal.
-Decimal values must fit a 96-bit mantissa and scale 28.
+Decimals preserve the declared precision and scale through 38 digits.
 
 Use an immutable local table directory. The reader rebases absolute paths under
 the declared table location onto the supplied root, so a complete local copy

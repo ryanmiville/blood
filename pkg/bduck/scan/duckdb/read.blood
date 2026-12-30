@@ -230,6 +230,11 @@ priv fn stored_type_name(kind: u64) -> str fails { Error } {
     }
 }
 
+// Both catalog reads and fixed-width writes use DuckDB's signed integer storage.
+priv fn duckdb_decimal_kind(width: u64) -> u64 {
+    if width <= 4 { 12 } else if width <= 9 { 13 } else if width <= 18 { 14 } else { 50 }
+}
+
 pub fn Metadata.column_type(mut r: Metadata, move name: str) -> StoredColumn fails { Error } {
     let kind = r.property(100)?
     if kind != 21 { return StoredColumn { name: move name, kind, sql_type: stored_type_name(kind)? } }
@@ -240,10 +245,8 @@ pub fn Metadata.column_type(mut r: Metadata, move name: str) -> StoredColumn fai
     let scale: u64 = if r.optional(201)? { r.number()? } else { 0 }
     r.end()?
     if width == 0 || width > 38 || scale > width { fail .Invalid("Invalid DuckDB decimal width or scale") }
-    // DECIMAL uses a signed physical integer, with precision supplied by the catalog.
-    let storage: u64 = if width <= 4 { 12 } else if width <= 9 { 13 } else if width <= 18 { 14 } else { 50 }
     StoredColumn {
-        name: move name, kind: storage, sql_type: "DECIMAL($width,$scale)",
+        name: move name, kind: duckdb_decimal_kind(width), sql_type: "DECIMAL($width,$scale)",
         precision: .Some(width.to_u8()), scale: scale.to_u8(),
     }
 }
@@ -892,7 +895,7 @@ priv fn scan_checkpoint(mut db: Checkpoint, bytes: [u8], table: StoredTable, sca
             30 => .UInteger,
             31 => .UBigInt,
             49 => .UHugeInt,
-            50 if column.precision.is_none() => .HugeInt,
+            50 => .HugeInt,
             22 | 23 => .Real,
             15 => .Temporal(.Date),
             16 => .Temporal(.Time),
@@ -938,20 +941,23 @@ priv fn finish_duckdb_values(column: StoredColumn, ty: Type, mut values: Vec<Val
         }
     }
     let .Some(precision) = column.precision else { return }
-    let bound = decimal_limit(precision, column.scale)?
     for row in start..values.len() {
-        if values[row] is .Int(raw) {
-            let value = decimal.Decimal.from_i64_scale(raw, column.scale) ?? fail .Invalid("Invalid DuckDB decimal scale")
-            check_decimal_magnitude(value, bound)?
-            values[row] = .Decimal(value)
+        let coefficient = match values[row] {
+            .Null => continue
+            .Int(raw) => uint.I128.from_i64(raw)
+            .HugeInt(raw) => raw
+            _ => fail .Invalid("Invalid DuckDB decimal storage")
         }
+        let value = decimal.Decimal128.from_i128_scale(coefficient, column.scale) ?? fail .Invalid("Invalid DuckDB decimal")
+        check_decimal_precision(value, precision)?
+        values[row] = .Decimal(value)
     }
 }
 
 /// Reads a main-schema table from a closed DuckDB checkpoint (storage 64–69).
 /// Preserves signed and unsigned integer widths through 128 bits for plain,
 /// constant, RLE and bit-packed data. Reads Roaring validity and BOOLEAN
-/// data, DECIMAL through precision 18, dates, times and timestamps without time zones,
+/// data, DECIMAL through precision 38, dates, times and timestamps without time zones,
 /// and plain, dictionary or FSST-compressed VARCHAR. The file and cumulative
 /// metadata reads are each limited to 256 MiB, expanded data to 512 MiB.
 /// Does not replay WAL, apply deletes, or bind views. Catalog limits match

@@ -1,0 +1,117 @@
+namespace bduck
+
+// DuckDB v2.0.1 checkpoint and matching WAL.
+// ATTACH 'wide.duckdb' AS fixture (BLOCK_SIZE 65536);
+// USE fixture;
+// CREATE TABLE wide(a DECIMAL(38,0), b DECIMAL(38,38), c DECIMAL(19,2));
+// INSERT INTO wide VALUES
+//  ('99999999999999999999999999999999999999','-0.99999999999999999999999999999999999999','-99999999999999999.99'),
+//  ('-99999999999999999999999999999999999999','0.00000000000000000000000000000000000001','99999999999999999.99'),
+//  (NULL,NULL,NULL);
+// CHECKPOINT;
+// CREATE TABLE seq AS SELECT
+//  '-0.12345678901234567890123456789012345678'::DECIMAL(38,38) AS z
+//  FROM range(2048) t(i);
+// CHECKPOINT;
+// PRAGMA disable_checkpoint_on_shutdown;
+// INSERT INTO wide VALUES ('-9223372036854775809',NULL,'-0.01'),(NULL,'0.01234567890123456789012345678901234567','0.00');
+priv fn wide_decimal_snapshot() -> Vec<u8> fails { std.Malformed, std.compress.gzip.Error } {
+    let data = ""
+    data.push("H4sIAAAAAAACA+3aTYhVVRwA8HPfG220zYgfpBBEobgoc0JwyrIgW4QVGETQQtB5942jaDQ2WpI5LcyPhSnVYvCzKAhqIWmMtJAW")
+    data.push("ijMouDAj0GhKw9CGIMwJRW/vvvfm+8OZREL8/Ri4957zPx/v3Hvu+z+Y45s6q2te/uClBa88u/BCNozImsdmzZ5VPXR9TW5uTXX1")
+    data.push("nPjx2cP3s2hxS8Okmaf2XTp3+fSO+R0rAgAAAHBbTJxaOevs9cbPosGrM5nu03JEZenwnKUDAACAO8aPc6ffu2LO7k8yfYu7/hNg")
+    data.push("jN//AAAAcOdbuuDApRNzXpyelOVCpjZkciEqnNSH8HooHCtWLqlfFUr1tWlN+leoXBmKp4WIfCjGJEkc7snXv/VmY0OcBqets10F")
+    data.push("xYiKtfW5QlVrKJ60pfWFPpbEhZPJcXHQ1jAjbVoXwrIQ0vlES/vWtg0IqO0TMLEtZHoHpNKAprIoDp9mkyQfsqWI+pBNQzwK3IV6")
+    data.push("9n1hX2Tz6Y5Ot052WSiWRPkQ6kJr6WJj5/kvr1786teDG95LN9Khzm+vFILbSpVXN+/8fuPHp3YfL3V5bPPRcaWel4fo4dIO7B4h")
+    data.push("DrPTQaI+g5RjmzIDJhSH/Zn/Nqn0www5h/bM6CbRXjHkJApjt+9v2duyq7Fn6CTZe7K1vfXc1uHmsH3MCOaQLb5kS/WZW7wbxbdk")
+    data.push("tjiB9HUZh2cGeyqiIS+GeoJGP8Wue3PzGUU3n8RIZzSSGzWyJeq9ONkRTajYbzpgd2mhpDU0VRVnWy7MhVAcOdvnC6syfQx6XTdH")
+    data.push("/Qr2ZMpfeNHydF1Hvu/73+Su49hB1vyffm2AO/X7Pns78/zs6viNNM1Pj22l5tG6YfP4/ml6RRw+itI0vamqK09P35R+f8At5vlN")
+    data.push("VWn6uSF9RjPLSilHn3T2j+bOZPsvH55Z83Xzrm1//b3zzLzubGmwqnLCOq07ux2y/3LkhO65FLdvqTq6leGLm+9Eeejhsraxo12y")
+    data.push("kWdt5aF7vcAqR5mUwW3a96PJ84/K8wEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    data.push("AAAAAAAYwv1bfn7+8O9Txs8sXycFTz+4ddy6I++/9sUL8xZGhbLvfmq8snHe25+/euDIwShkinHXkrtb13oNXJ++rFf/9bpvzbWz")
+    data.push("NY09NRe2VDx0bKv16subCQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    data.push("AACA/0MuLI1DJh+qFi1uiRomzTwV7YsuReeiy9HpaEc0vyNaURcySTKlHH7+yV21zXMPr86FqXWFtpmKlUvqV1Wsrc/FScEP5agJ")
+    data.push("fx46Wbn+4vhcmBanUXHI5sLkOESF89YwIw3tfd02oGhiWzpokuTThlEcKq8nJfnwQPlsQ/mY9PtATWlHaZMbPU36h2xauPedVdue")
+    data.push("eOSbPfl3fzvSEdImoafrZIiuQ6l0TPnqwo31DY92PLU4F3JJ8i96aAiASDECAA==")
+    std.compress.gzip.decompress(std.enc.base64_decode_vec(data, .Standard)?, 143688)?
+}
+
+test "DuckDB checkpoint and WAL preserve 38-digit decimal coefficients and scales" {
+    let bytes = wide_decimal_snapshot()?
+    let db = bytes[0..143360]
+    let wide = read_duckdb(db, "wide")?
+    assert wide.rows == 3
+    let expected: Vec<Vec<str>> = [
+        ["99999999999999999999999999999999999999", "-0.99999999999999999999999999999999999999", "-99999999999999999.99"],
+        ["-99999999999999999999999999999999999999", "0.00000000000000000000000000000000000001", "99999999999999999.99"],
+    ]
+    let widths: Vec<u8> = [38, 38, 19]
+    let scales: Vec<u8> = [0, 38, 2]
+    for i in 0..3 {
+        let column = wide.columns[i]
+        assert column.ty == .Decimal(scales[i])
+        assert column.precision == .Some(widths[i])
+        for row in 0..2 {
+            assert column.values[row] is .Decimal(d) && d.to_str() == expected[row][i]
+        }
+        assert column.values[2] is .Null
+    }
+    let result = read_duckdb_snapshot(db, bytes[143360..143688], "wide")?
+    assert result.rows == 5
+    assert result.columns[0].values[3].format() == "-9223372036854775809"
+    assert result.columns[0].values[4] is .Null
+    assert result.columns[1].values[3] is .Null
+    assert result.columns[1].values[4].format() == "0.01234567890123456789012345678901234567"
+    assert result.columns[2].values[3].format() == "-0.01"
+    assert result.columns[2].values[4].format() == "0.00"
+    let seq = read_duckdb(db, "seq")?
+    assert seq.rows == 2048
+    for value in seq.columns[0].values {
+        assert value is .Decimal(d) && d.to_str() == "-0.12345678901234567890123456789012345678"
+    }
+}
+
+test "DuckDB wide decimal export preserves signed high words, nulls and segment boundaries" {
+    let negative = decimal.Decimal128.parse_exact("-99999999999999999999.999999999999999999")?
+    let positive = negative.neg()
+    let source = Batch { rows: 16400, columns: [Column { name: "d", ty: .Decimal(18), precision: .Some(38) }] }
+    for i in 0..source.rows {
+        let value: Value = match i % 3 {
+            0 => .Decimal(negative)
+            1 => .Decimal(positive)
+            _ => .Null
+        }
+        source.columns[0].values.push(move value)
+    }
+    let bytes = encode_duckdb(source, "wide")?
+    let result = read_duckdb(bytes, "wide")?
+    assert result.rows == source.rows
+    let column = result.columns[0]
+    assert column.ty == .Decimal(18)
+    assert column.precision == .Some(38)
+    for i in 0..result.rows {
+        if source.columns[0].values[i] is .Decimal(expected) {
+            assert column.values[i] is .Decimal(d) && d.exact_eq(expected)
+        } else { assert column.values[i] is .Null }
+    }
+}
+
+test "DuckDB rejects decimal coefficients outside the declared precision after validity" {
+    let d = decimal.Decimal128.parse_exact("9999999999999999999")?
+    let source = Batch { rows: 2, columns: [
+        Column { name: "d", ty: .Decimal(0), precision: .Some(19), values: [.Decimal(d), .Null] },
+    ] }
+    let data = 12288 + DUCK_BLOCK
+    let bytes = encode_duckdb(source, "wide")?
+    // The invalid coefficient in the null slot must be ignored.
+    bytes.put_u64_le(data + 24, std.u64.MAX)
+    bytes.put_u64_le(data + 32, 0x7fff_ffff_ffff_ffff)
+    seal_duckdb_block(mut bytes, data, DUCK_BLOCK)
+    assert read_duckdb(bytes, "wide")?.columns[0].values[1] is .Null
+    // A valid signed 128-bit value with 20 digits exceeds DECIMAL(19,0).
+    bytes.put_u64_le(data + 8, 10000000000000000000)
+    seal_duckdb_block(mut bytes, data, DUCK_BLOCK)
+    assert (try read_duckdb(bytes, "wide")) is .Err(.Invalid)
+    source.columns[0].values[0] = .Decimal(decimal.Decimal128.parse_exact("10000000000000000000")?)
+    assert (try encode_duckdb(source, "wide")) is .Err(.Invalid)
+}

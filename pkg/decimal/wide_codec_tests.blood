@@ -1,0 +1,127 @@
+namespace decimal
+
+test "Decimal128 preserves scale and both 38 digit endpoints in plain and scientific notation" {
+    let max = "99999999999999999999999999999999999999"
+    assert Decimal128.parse_exact(max)?.exact_eq(Decimal128.MAX)
+    assert Decimal128.parse_exact("-$max")?.exact_eq(Decimal128.MIN)
+    assert Decimal128.parse_exact("$max.0000")?.exact_eq(Decimal128.MAX)
+    assert Decimal128.parse_exact("${max}000e-3")?.exact_eq(Decimal128.MAX)
+    for (text, expected) in [
+        ("00123.400", "123.400"), ("-.123e+2", "-12.3"), ("-0.000", "0.000"),
+        ("+0123.", "123"), ("0.25E+4", "2500"), ("1.00e-2", "0.0100"),
+        ("100.001200e+3", "100001.200"), ("1e37", "10000000000000000000000000000000000000"),
+        ("-1e-38", "-0.00000000000000000000000000000000000001"),
+        ("0e-9999", "0.00000000000000000000000000000000000000"),
+        ("0e9999", "0"), ("10e-39", "0.00000000000000000000000000000000000001"),
+    ] {
+        let x = Decimal128.parse_exact(text)?
+        assert x.to_str() == expected
+        assert std.text.show(x) == expected
+        assert Decimal128.parse_exact(x.to_str())?.exact_eq(x)
+    }
+    for s in ["1e-39", "1e-999999999999999999999", "$max.1", "0.000000000000000000000000000000000000001"] {
+        assert try { let _ = Decimal128.parse_exact(s)?; false } catch { Inexact => true, _ => ? }
+    }
+    for s in ["1e38", "1e999999999999999999999", "-1e38", "${max}0"] {
+        assert try { let _ = Decimal128.parse_exact(s)?; false } catch { std.Overflow => true, _ => ? }
+    }
+}
+
+test "plain and scientific decimal scanners validate the entire input before rounding" {
+    for s in [
+        "", "+", "-", ".", ".e1", "1.2.", "1x", "1e", "1e+", "1e-", "--1", "5_000", " 1", "2 ", "１２",
+        "1e-9999999999999999999!", "0e0e0", "1e 1", "0.00000000000000000000000000000000000000000000x",
+    ] {
+        assert try { let _ = Decimal128.parse_exact(s)?; false } catch { std.Malformed => true, _ => ? }
+        assert try { let _ = Decimal128.parse_scaled(s, 0, .TowardZero)?; false } catch {
+            std.Malformed => true, _ => ?,
+        }
+        assert try { let _ = Decimal.parse_exact(s)?; false } catch { std.Malformed => true, _ => ? }
+    }
+    assert try { let _ = Decimal128.parse_exact("-1.000e+3Z")?; false } catch {
+        std.Malformed { at } => at == 9, _ => ?,
+    }
+    assert try { let _ = Decimal128.parse_scaled("1", 39, .HalfEven)?; false } catch { InvalidScale => true, _ => ? }
+    assert try { let _ = rounded_magnitude("1", 255, .Floor)?; false } catch { InvalidScale => true, _ => ? }
+}
+
+test "Decimal128 rounds directly to the requested scale for every rounding rule" {
+    let modes: Vec<Rounding> = [
+        .HalfEven, .HalfAwayFromZero, .HalfTowardZero, .TowardZero, .AwayFromZero, .Ceiling, .Floor,
+    ]
+    let positive = ["2.4", "2.5", "2.4", "2.4", "2.5", "2.5", "2.4"]
+    let negative = ["-2.4", "-2.5", "-2.4", "-2.4", "-2.5", "-2.4", "-2.5"]
+    for i in 0..modes.len() {
+        assert Decimal128.parse_scaled("2.45", 1, modes[i])?.to_str() == positive[i]
+        assert Decimal128.parse_scaled("-245e-2", 1, modes[i])?.to_str() == negative[i]
+        assert Decimal128.parse_scaled("0.024e2", 1, modes[i])?.to_str() == "2.4"
+    }
+    assert Decimal128.parse_scaled("2.55", 1, .HalfEven)?.to_str() == "2.6"
+    assert Decimal128.parse_scaled("1.234e+3", 2, .HalfAwayFromZero)?.to_str() == "1234.00"
+    assert Decimal128.parse_scaled("1234567890123456789012345678901234567.45", 1, .HalfAwayFromZero)?.to_str() ==
+        "1234567890123456789012345678901234567.5"
+    let zeros = "0".repeat(2048)
+    assert Decimal128.parse_scaled("2.5${zeros}1", 0, .HalfEven)?.to_str() == "3"
+    assert Decimal128.parse_scaled("2.5$zeros", 0, .HalfEven)?.to_str() == "2"
+    assert Decimal128.parse_scaled("2.4${"9".repeat(2048)}", 0, .HalfAwayFromZero)?.to_str() == "2"
+    assert Decimal128.parse_scaled("-1e-9999", 0, .Floor)?.to_str() == "-1"
+    assert Decimal128.parse_scaled("1e-9999", 0, .Ceiling)?.to_str() == "1"
+    assert Decimal128.parse_scaled("-1e-9999", 2, .Ceiling)?.to_str() == "0.00"
+    assert Decimal128.parse_scaled("9.999", 2, .HalfEven)?.to_str() == "10.00"
+    assert Decimal128.parse_scaled("0.5", 38, .HalfEven)?.scale() == 38
+    assert try { let _ = Decimal128.parse_scaled("1", 38, .TowardZero)?; false } catch { std.Overflow => true, _ => ? }
+    assert try {
+        let _ = Decimal128.parse_scaled("99999999999999999999999999999999999999.5", 0, .HalfEven)?
+        false
+    } catch { std.Overflow => true, _ => ? }
+}
+
+test "scientific parsing agrees with exact coefficient rescaling across every Decimal128 scale" {
+    for text in ["12345678901234567890123456789012345675e-38", "-5e-38", "99999999999999999999999999999999999999e-38"] {
+        let x = Decimal128.parse_exact(text)?
+        for scale in 0u8..=38 {
+            for mode in [Rounding.HalfEven, .HalfAwayFromZero, .HalfTowardZero, .TowardZero, .AwayFromZero, .Ceiling, .Floor] {
+                let expected = x.rescale(scale, mode)?
+                assert Decimal128.parse_scaled(text, scale, mode)?.exact_eq(expected)
+                assert Decimal128.parse_exact(expected.to_str())?.exact_eq(expected)
+            }
+        }
+    }
+}
+
+test "unsigned rounded magnitude spans 39 digits and checks carry at the endpoint" {
+    let max = "340282366920938463463374607431768211455"
+    assert rounded_magnitude("3.40282366920938463463374607431768211455e38", 0, .HalfEven)? == uint.U128.MAX
+    assert rounded_magnitude(max, 0, .TowardZero)? == uint.U128.MAX
+    assert rounded_magnitude("-$max.5", 0, .Ceiling)? == uint.U128.MAX
+    assert rounded_magnitude("$max.499999", 0, .HalfAwayFromZero)? == uint.U128.MAX
+    assert try { let _ = rounded_magnitude("$max.5", 0, .HalfEven)?; false } catch { std.Overflow => true, _ => ? }
+    assert try { let _ = rounded_magnitude("-$max.1", 0, .Floor)?; false } catch { std.Overflow => true, _ => ? }
+    assert try {
+        let _ = rounded_magnitude("340282366920938463463374607431768211456", 0, .TowardZero)?
+        false
+    } catch { std.Overflow => true, _ => ? }
+    assert rounded_magnitude("1.234", 2, .HalfEven)? == uint.U128.from_u64(123)
+    assert rounded_magnitude("1e-9999", 0, .HalfAwayFromZero)? == uint.U128.ZERO
+    assert rounded_magnitude("1e38", 0, .TowardZero)? == power10(38)
+}
+
+test "Decimal128 converts finite binary64 values and rounds once at precision boundaries" {
+    assert Decimal128.from_f64(-0.0)?.exact_eq(Decimal128.ZERO)
+    assert Decimal128.from_f64(5e-39)?.is_zero()
+    assert Decimal128.from_f64(6e-39)?.exact_eq(Decimal128.parse_exact("1e-38")?)
+    assert Decimal128.from_f64(5e-324)?.is_zero()
+    for value in [std.f64.NAN, 1.0 / 0.0, -1.0 / 0.0] {
+        assert try { let _ = Decimal128.from_f64(value)?; false } catch { std.Malformed => true, _ => ? }
+    }
+    assert try { let _ = Decimal128.from_f64(1e38)?; false } catch { std.Overflow => true, _ => ? }
+    for x in [1e-38f64, -12345.678, 1.0, 0.125, 1e37, 0.49999999999999994] {
+        assert Decimal128.from_f64(x)?.to_f64() == x
+    }
+    for s in ["99999999999999999999999999999999999999", "12345678901234567890.123456789012345678",
+              "9007199254740993.00000000000000000001", "0.49999999999999997224442438437108648941",
+              "0.49999999999999997224442438437108648940", "9007199254740993", "-1e-38"] {
+        let parsed = Decimal128.parse_exact(s)?
+        assert parsed.to_f64().to_bits() == std.num.parse_f64(s)?.to_bits()
+    }
+}

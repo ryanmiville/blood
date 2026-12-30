@@ -220,6 +220,29 @@ test "Parquet sign extends short fixed decimals and rejects unrelated binary ann
     assert (try plan_parquet(file, ["token"], [])) is .Err(.Unsupported)
 }
 
+test "Parquet DECIMAL checks the signed 38-digit boundary after sign extension" {
+    // Big-endian two's-complement coefficients for ±(10^38 - 1), padded to 17 bytes.
+    let pos = std.enc.hex_decode_vec("004b3b4ca85a86c47a098a223fffffffff")?
+    let neg = std.enc.hex_decode_vec("ffb4c4b357a5793b85f675ddc000000001")?
+    let file = parquet.encode([
+        parquet.Field { name: "d", column_type: .DecimalFixed { len: 17, precision: 38, scale: 0 } },
+    ], [parquet.Column { values: .Binary([move pos, move neg]) }])?
+    let result = load_parquet(file, plan_parquet(file, [], [])?)?
+    assert result.columns[0].values[0] is .Decimal(d) && d.exact_eq(decimal.Decimal128.MAX)
+    assert result.columns[0].values[1] is .Decimal(d) && d.exact_eq(decimal.Decimal128.MIN)
+    for hex in [
+        "4b3b4ca85a86c47a098a224000000000", "b4c4b357a5793b85f675ddc000000000",
+        "00b4c4b357a5793b85f675ddc000000001", "ff4b3b4ca85a86c47a098a223fffffffff",
+    ] {
+        let raw = std.enc.hex_decode_vec(hex)?
+        assert (try parquet_decimal(raw, 38, 38)) is .Err(.Invalid)
+    }
+    let too_wide = parquet.encode([
+        parquet.Field { name: "d", column_type: .DecimalFixed { len: 17, precision: 39, scale: 38 } },
+    ], [parquet.Column { values: .Binary([Vec.filled(17, 0u8)]) }])?
+    assert (try plan_parquet(too_wide, [], [])) is .Err(.Unsupported)
+}
+
 test "Parquet projection prunes only impossible row groups and keeps nulls" {
     let schema = [
         parquet.Field { name: "id", column_type: .Int64 },

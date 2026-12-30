@@ -14,6 +14,22 @@ provide { sql.duckdb.Memory } {
 
 `Memory` gives each scope a fresh catalog and disables filesystem access. For a persistent catalog, provide `sql.duckdb.Open(path)` under `std.sys.Fs`. SQL on that connection can access files through the supplied filesystem. Use trusted statement text and bind values separately. Each connection sees its own snapshot. Reopen to see changes from another writer.
 
+## Exact decimals
+
+Use `sql.duckdb.Decimal` to bind a [`decimal.Decimal128`](../../decimal/README.md) as a SQL `DECIMAL`. The wrapper works in scalar results and fields of an `@derive(sql.Row)` struct. Use `Option<sql.duckdb.Decimal>` for nullable fields.
+
+```blood
+provide { sql.duckdb.Memory } {
+    let amount = sql.duckdb.Decimal {
+        value: decimal.Decimal128.parse_exact("-1234567890123456789012345678901234.5600")?,
+    }
+    let result = sql"SELECT $amount".scalar<sql.duckdb.Decimal>()?
+    assert result.value.exact_eq(amount.value)
+}
+```
+
+Bindings retain the signed coefficient and scale, up to 38 digits. Decimal result cells contain exact text with trailing fractional zeros, so `.scalar<str>()` also works. The wrapper accepts any text that `Decimal128.parse_exact` can represent, including numeric `VARCHAR` results. Malformed text, overflow and loss of nonzero digits return `sql.Error.Decode`.
+
 ## Unsigned integers
 
 Use `sql.duckdb.UBigInt` for the full `UBIGINT` range and `sql.duckdb.UHugeInt` for `UHUGEINT`. These wrappers keep the unsigned type when binding parameters, even for zero. Their `value` fields hold `u64` and [`uint.U128`](../../uint/README.md), respectively. Both work in scalar results, derived rows and nullable fields.
@@ -37,7 +53,6 @@ Above `i64.MAX`, results use a binary `sql.Val.Ext` cell specific to their unsig
 - Signed integer results through `BIGINT` decode into `i8`, `i16`, `i32` and `i64` with range checks. Plain integer parameters bind as `BIGINT`. Use `?::INTEGER` to enforce a signed 32-bit parameter or supply a day offset.
 - Dates, times and timestamps use `sql.duckdb.Temporal` in scalar results and derived rows. Its `value` holds a `bduck.Temporal` with the original unit and signed count. Use `CAST(column AS VARCHAR)` to decode formatted text as `str`.
 - For sums that can exceed 64 bits, use `.scalar<sql.duckdb.HugeInt>()` or a field of that type in a derived row. Its `value` field holds a signed [uint.I128](../../uint/README.md). Results that fit in `i64` also decode as `i64`. Wider values use a DuckDB-specific binary `sql.Val.Ext` cell and fail to decode as `i64`.
-- Decimal results use text to preserve the exact value and scale. Use `bduck.Batch` for access to typed decimal columns.
 - A batch runs in order under one connection lock. Earlier writes survive a later failure in autocommit mode. Use `sql.tx_write` and `batch.run_in(tx)` to roll them back together.
 - One transaction can be active at a time. Use `tx` methods or `sql.InTx(tx.id())` inside it. Unrelated autocommit calls fail with `Busy`. Retired transaction IDs fail with `Transaction`. Leaving the layer discards uncommitted changes.
 - Deferred, immediate and exclusive transactions use bduck's snapshot mechanism. Use `sql.tx_with(.ReadOnly)` for a read-only transaction, including on a DuckDB checkpoint. This guards database changes even through statements that return rows. It still permits file exports under the supplied filesystem provider. Savepoints are unsupported.

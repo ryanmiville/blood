@@ -172,7 +172,13 @@ pub struct Decimal {
     pub value: HugeInt,
 }
 
+// Keep the published parameter limits independent of SQL's decimal storage.
+priv fn binding_magnitude_fits(lower: u64, upper: i64) -> bool {
+    upper < 4294967296 && (upper > -4294967296 || (upper == -4294967296 && lower != 0))
+}
+
 priv fn bind_integer(statement: u64, index: u64, code: i32, lower: u64, upper: i64) -> i32 {
+    if !binding_magnitude_fits(lower, upper) { return ERROR }
     let n = lower.to_i64()
     if (upper == 0 && n >= 0) || (upper == -1 && n < 0) {
         return bind(statement, index, code, .Int(n))
@@ -200,6 +206,7 @@ pub fn bind_uhugeint(statement: u64, index: u64, move value: UnsignedHugeInt) ->
 @export("duckdb_bind_decimal")
 pub fn bind_decimal(statement: u64, index: u64, move value: Decimal) -> i32 {
     let words = value.value
+    if value.scale > 28 || !binding_magnitude_fits(words.lower, words.upper) { return ERROR }
     let .Ok(exact) = try bduck.Value.from_decimal_words(words.lower, words.upper, value.scale, value.width) else {
         return ERROR
     }

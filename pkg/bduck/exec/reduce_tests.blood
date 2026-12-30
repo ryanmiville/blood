@@ -56,6 +56,45 @@ test "streamed Parquet aggregates carry exact totals and filters across vectors 
     }
 }
 
+test "streamed decimal reductions carry all 38 fractional places through cancellation" {
+    let max = decimal.Decimal128.from_i128_scale(decimal.Decimal128.MAX.coefficient(), 38)?
+    let unit = decimal.Decimal128.from_i64_scale(1, 38)?
+    let writer = parquet.Writer.new([
+        parquet.Field { name: "g", column_type: .Int64 },
+        parquet.Field { name: "x", column_type: .String, nullable: true },
+    ])?
+    let bytes: Vec<u8> = []
+    writer.write_row_group([
+        parquet.Column { values: .Int64([1, 2, 1]) },
+        parquet.Column { values: .String([max.to_str(), "", unit.to_str()]), valid: .Some([true, false, true]) },
+    ], mut bytes)?
+    writer.write_row_group([
+        parquet.Column { values: .Int64([1, 1]) },
+        parquet.Column { values: .String(["", unit.neg().to_str()]), valid: .Some([false, true]) },
+    ], mut bytes)?
+    writer.finish(mut bytes)?
+    let file = plan_parquet(bytes, [], [])?
+    let p = Parser { tokens: tokenize("""
+        SELECT g, sum(x::decimal(38,38)), avg(x::decimal(38,38)), sum(x::decimal(38,38)) FILTER (x IS NOT NULL),
+               min(x::decimal(38,38)), max(x::decimal(38,38))
+        FROM read_parquet('orders.parquet') GROUP BY g
+        """)? }
+    let id = parse_query(mut p)?
+    let result = reduce_parquet(p.nodes, p.queries[id], [], file, Options {}) { rg, _ =>
+        parquet.read_row_group_slice(bytes, file.meta, rg, file.indices)?
+    }?
+    let .Some(out) = result else { fail Error.Invalid("expected streamed aggregates") }
+    assert out.rows == 2
+    for i in [1u64, 3, 5] {
+        assert out.columns[i].ty == .Decimal(38)
+        assert out.columns[i].precision == .Some(38)
+        assert out.columns[i].values[0] is .Decimal(d) && d.exact_eq(max)
+    }
+    assert out.columns[2].values[0] is .Real(n) && n == 1.0 / 3.0
+    assert out.columns[4].values[0] is .Decimal(d) && d.exact_eq(unit.neg())
+    for i in 1..6 { assert out.columns[i].values[1] is .Null }
+}
+
 test "unbounded Parquet reductions decline before reads and later group errors propagate once" {
     let bytes = reduction_file()?
     let file = plan_parquet(bytes, [], [])?

@@ -44,6 +44,33 @@ test "Delta replays the entire versioned log and opens only live files" {
     }
 }
 
+test "Delta and Iceberg retain decimal scale 38 and reject mismatched Parquet scales" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/rates/_delta_log")?
+        let raw = std.enc.hex_decode_vec("b4c4b357a5793b85f675ddc000000001")?
+        let file = parquet.encode([
+            parquet.Field { name: "x", field_id: .Some(1), column_type: .DecimalFixed { len: 16, precision: 38, scale: 38 } },
+        ], [parquet.Column { values: .Binary([move raw]) }])?
+        std.sys.Fs.write("/rates/a.parquet", file)?
+        let log = delta_header(r#"{"type":"struct","fields":[{"name":"x","type":"decimal(38,38)","nullable":false,"metadata":{}}]}"#)
+        log.push(delta_add("a.parquet", file.len()))
+        std.sys.write_text("/rates/_delta_log/00000000000000000000.json", log)?
+        let delta = read_delta("/rates")?
+        let text = r#"{"schema-id":1,"type":"struct","fields":[{"id":1,"name":"x","type":"decimal(38, 38)","required":true}]}"#
+        let schema = iceberg_schema(iceberg_json(std.bytes.of_str(text))?)?
+        let ice = Batch { columns: schema.columns.clone() }
+        append_local_parquet(mut ice, "/rates", "a.parquet", schema.ids, .None, schema.physical)?
+        for batch in [move delta, move ice] {
+            assert batch.columns[0].precision == .Some(38) && batch.columns[0].ty == .Decimal(38)
+            assert batch.columns[0].values[0] is .Decimal(d) && d.to_str() == "-0.99999999999999999999999999999999999999"
+        }
+        let wrong = Batch { columns: schema.columns.clone() }
+        wrong.columns[0].ty = .Decimal(37)
+        assert (try append_local_parquet(mut wrong, "/rates", "a.parquet", schema.ids)) is .Err(.Invalid)
+        assert (try local_decimal("decimal(39,0)")) is .Err(.Unsupported)
+    }
+}
+
 test "Delta preserves the declared schema when no files remain" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/empty/_delta_log")?

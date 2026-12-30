@@ -178,14 +178,6 @@ priv fn scalar_call_type(nodes: [Expr], expr: Expr, args: [Type], input: Batch, 
             return scalar_type(expr.name, [.Integer])?
         }
     }
-    if expr.name == "mod" && args.len() == 2 {
-        for i in 0..2 {
-            if args[i] is .Text && nodes[expr.args[i]].kind == .Literal {
-                return mod_literal_type(args[1 - i])?
-            }
-        }
-        return expression_binary_type("%", nodes, expr.args[0], expr.args[1], args[0], args[1])?
-    }
     // Only a single text literal can take its integer type from the other argument.
     if args.len() == 2 && (args[0] == .Text || args[1] == .Text) &&
         scalar_signature(expr.name, args.len())? is .Gcd | .Lcm {
@@ -220,13 +212,13 @@ priv fn scalar_call_type(nodes: [Expr], expr: Expr, args: [Type], input: Batch, 
     scalar_type(expr.name, args)?
 }
 
-priv fn scalar_precision(nodes: [Expr], expr: Expr, input: Batch, params: [Value]) -> Option<u8> fails { Error } {
-    if expr.args.is_empty() { return .None }
+priv fn scalar_precision(nodes: [Expr], expr: Expr, first: Type, precision: Option<u8>,
+    input: Batch, params: [Value]) -> Option<u8> fails { Error } {
     match expr.name {
-        "abs" | "ceil" | "ceiling" | "floor" | "trunc" | "nullif" => expr_precision(nodes, expr.args[0], input, params)?
+        "abs" | "ceil" | "ceiling" | "floor" | "trunc" | "nullif" => precision
         "round" | "round_even" | "roundbankers" => {
-            let .Some(n) = expr_precision(nodes, expr.args[0], input, params)? else { return .None }
-            if expr.args.len() != 2 || infer(nodes, expr.args[0], input, params)? != Type.Decimal(0) { return .Some(n) }
+            let .Some(n) = precision else { return .None }
+            if expr.args.len() != 2 || first != Type.Decimal(0) { return .Some(n) }
             let .Some(places) = round_places(nodes, expr.args[1], input, params)? else { return .None }
             if places < 0 && places >= -n.to_i64() {
                 return .Some(std.num.min(n + 1, 38))
@@ -492,31 +484,6 @@ priv fn round_real(value: f64, places: i64, even: bool) -> f64 {
     rounded / scale
 }
 
-priv fn round_decimal(x: decimal.Decimal, places: i64, mode: decimal.Rounding) -> decimal.Decimal fails { Error } {
-    if places >= x.scale().to_i64() { return x }
-    if places >= 0 { return x.round_dp_with(places.to_u8(), mode) ?? fail .Invalid("DECIMAL rounding overflow") }
-    // Shift the decimal point without touching the mantissa. Round once,
-    // then restore the discarded powers of ten with checked arithmetic.
-    if places < -29 { return decimal.Decimal.ZERO }
-    let digits = x.scale().to_i64() - places
-    if digits > 29 { return decimal.Decimal.ZERO }
-    let whole = if digits == 29 {
-        // The 96-bit mantissa has at most 29 digits, but scale 29 cannot
-        // be represented. Compare against the exact midpoint at scale 28.
-        let shifted = decimal_from_mantissa(x.abs(), 28)?
-        let order = shifted.cmp(decimal.Decimal.from_i64(5))
-        if order is .Less || (order is .Equal && mode is .HalfEven) { return decimal.Decimal.ZERO }
-        if x.is_negative() { decimal.Decimal.NEG_ONE } else { decimal.Decimal.ONE }
-    } else {
-        let shifted = decimal_from_mantissa(x, digits.to_u8())?
-        shifted.round_dp_with(0, mode) ?? fail .Invalid("DECIMAL rounding overflow")
-    }
-    if whole.is_zero() { return whole }
-    if places == -29 { fail .Invalid("DECIMAL rounding overflow") }
-    let factor = decimal.Decimal.ONE.rescale_exact((-places).to_u8()) ?? fail .Invalid("DECIMAL rounding overflow")
-    whole.checked_mul(decimal_from_mantissa(factor, 0)?) ?? fail .Invalid("DECIMAL rounding overflow")
-}
-
 priv fn numeric_scalar(name: str, args: [Value]) -> Value fails { Error } {
     if name == "pi" { return .Real(std.f64.PI) }
     if args[0] is .Temporal(t) && !clock_unit(t.unit()) {
@@ -532,15 +499,15 @@ priv fn numeric_scalar(name: str, args: [Value]) -> Value fails { Error } {
         }
         if args[0] is .Decimal(x) {
             let mode: decimal.Rounding = if name == "round" { .HalfAwayFromZero } else { .HalfEven }
-            return .Decimal(round_decimal(x, places, mode)?)
+            return .Decimal(x.round_places(places, mode) ?? fail .Invalid("DECIMAL rounding overflow"))
         }
         return .Real(round_real(scalar_real(args[0])?, places, name != "round"))
     }
     if args[0] is .Decimal(x) {
         match name {
             "abs" => return .Decimal(x.abs())
-            "ceil" | "ceiling" => return .Decimal(x.ceil() ?? fail .Invalid("DECIMAL ceiling overflow"))
-            "floor" => return .Decimal(x.floor() ?? fail .Invalid("DECIMAL floor overflow"))
+            "ceil" | "ceiling" => return .Decimal(x.ceil())
+            "floor" => return .Decimal(x.floor())
             "trunc" => return .Decimal(x.trunc())
             "sign" => return .Int(if x.is_zero() { 0 } else if x.is_negative() { -1 } else { 1 })
             "signbit" => return .Bool(x.is_negative())

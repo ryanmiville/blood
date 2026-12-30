@@ -70,7 +70,7 @@ priv fn window_type(expr: Expr, nodes: [Expr], input: Batch, params: [Value]) ->
     if n >= 2 { let _ = infer(nodes, expr.args[1], input, params)? }
     if n == 3 {
         let fallback = infer(nodes, expr.args[2], input, params)?
-        if integral_type(ty) || ty is .Temporal { return ty }
+        if integral_type(ty) || ty is .Temporal | .Decimal { return ty }
         return common_type(ty, fallback)
     }
     ty
@@ -404,7 +404,9 @@ priv fn window_partition(
                 output.values[rows[i].source] = value.clone()
             } else {
                 let result = window_value(expr, spec, exclusion, peers, i, rows, nodes, input, params)?
-                output.values[rows[i].source] = cast(result, output.ty)?
+                output.values[rows[i].source] = if output.ty is .Decimal(scale) && output.precision is .Some(width) {
+                    cast_fixed_decimal(result, scale, width)?
+                } else { cast(result, output.ty)? }
             }
         }
         start = end
@@ -418,7 +420,9 @@ priv fn window_column(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> 
         .Some(plan_aggregate(nodes, id, input, params)?)
     } else { .None }
     let ty = if aggregate is .Some(agg) { agg.ty } else { window_type(expr, nodes, input, params)? }
-    let precision: Option<u8> = if aggregate is .Some(agg) { agg.precision } else { .None }
+    let precision: Option<u8> = if aggregate is .Some(agg) { agg.precision }
+        else if ty is .Decimal { expr_precision(nodes, expr.args[0], input, params)? }
+        else { .None }
     let output = Column { name: "", ty, precision, values: Vec.filled(input.rows, Value.Null) }
     let rows = window_rows(spec, nodes, input, params)?
     let start: u64 = 0

@@ -1,0 +1,155 @@
+namespace decimal.diff_tests
+
+test "Decimal128 validates precision independently of the scale and signed integer range" {
+    let max = decimal.Decimal128.MAX
+    let min = decimal.Decimal128.MIN
+    assert max.coefficient() == uint.I128.parse_dec("99999999999999999999999999999999999999")?
+    assert max.neg() == min
+    assert min.abs() == max
+    assert max.fits(38) && !max.fits(37)
+    assert !min.fits(39) && !min.fits(0)
+    let tiny = decimal.Decimal128.from_i64_scale(-1, 38)?
+    assert tiny.fits(38) && !tiny.fits(37)
+    assert !decimal.Decimal128.from_i64_scale(0, 5)?.fits(4)
+    assert (try decimal.Decimal128.from_i64_scale(0, 39)) is .Err(decimal.InvalidScale { scale: 39 })
+    for raw in [uint.I128.MIN, uint.I128.MAX, max.coefficient().checked_add(uint.I128.ONE)?, min.coefficient().checked_sub(uint.I128.ONE)?] {
+        assert try { let _ = decimal.Decimal128.from_i128_scale(raw, 38)?; false } catch {
+            std.Overflow => true,
+            decimal.InvalidScale { .. } => false,
+        }
+    }
+    let full = decimal.Decimal128.from_u64(std.u64.MAX)
+    assert full.to_u64_trunc()? == std.u64.MAX
+    assert (try full.neg().to_u64_trunc()) is .Err(std.Overflow)
+    assert (try max.to_u64_trunc()) is .Err(std.Overflow)
+}
+
+test "Decimal128 keeps the full result scale even for zero and near-total cancellation" {
+    let max = decimal.Decimal128.MAX
+    let almost_one = decimal.Decimal128.from_i128_scale(max.coefficient(), 38)?
+    let tiny = decimal.Decimal128.from_i64_scale(1, 38)?
+    let one = decimal.Decimal128.ONE
+    assert one.checked_sub(almost_one)?.exact_eq(tiny)
+    assert almost_one.checked_sub(one)?.exact_eq(tiny.neg())
+    assert (try almost_one.checked_add(tiny)) is .Err(std.Overflow)
+    assert (try max.checked_add(one)) is .Err(std.Overflow)
+    assert (try max.checked_sub(max.neg())) is .Err(std.Overflow)
+    let zero = decimal.Decimal128.from_i64_scale(0, 38)?
+    assert almost_one.checked_sub(almost_one)?.exact_eq(zero)
+    assert max.checked_mul(zero)?.exact_eq(zero)
+    assert (try tiny.checked_mul(zero)) is .Err(std.Overflow)
+    assert (try tiny.checked_rem(decimal.Decimal128.ZERO)) is .Err(std.DivByZero)
+    assert one.neg().checked_rem(almost_one)?.exact_eq(tiny.neg())
+    assert almost_one.neg().fract().exact_eq(almost_one.neg())
+    assert tiny.neg().ceil().exact_eq(decimal.Decimal128.ZERO)
+    assert tiny.neg().floor() == decimal.Decimal128.NEG_ONE
+    assert tiny.trunc().is_zero()
+}
+
+test "Decimal128 normalizes numeric hashes and rounds negative places in a single step" {
+    let half = decimal.Decimal128.from_i64_scale(5, 1)?
+    let padded = half.rescale(38, .HalfEven)?
+    assert padded == half && !padded.exact_eq(half)
+    assert padded.normalize().exact_eq(half)
+    assert std.Hash.hash(half.neg()) == std.Hash.hash(padded.neg())
+    assert padded.rescale(0, .HalfEven)?.is_zero()
+    assert padded.neg().rescale(0, .HalfAwayFromZero)? == decimal.Decimal128.NEG_ONE
+    let near = decimal.Decimal128.from_i64_scale(14999, 3)?
+    assert near.round_places(-1, .HalfAwayFromZero)? == decimal.Decimal128.from_i64(10)
+    let edge = decimal.Decimal128.from_i128_scale(padded.coefficient(), 0)?
+    assert edge.round_places(-38, .HalfEven)?.is_zero()
+    assert (try edge.round_places(-38, .HalfAwayFromZero)) is .Err(std.Overflow)
+    assert (try decimal.Decimal128.MAX.round_places(-1, .HalfEven)) is .Err(std.Overflow)
+    assert edge.round_places(std.i64.MIN, .HalfEven)?.is_zero()
+    assert edge.round_places(std.i64.MAX, .Floor)?.exact_eq(edge)
+    assert (try edge.round_places(std.i64.MIN, .Ceiling)) is .Err(std.Overflow)
+    assert padded.neg().round_places(-1, .Floor)? == decimal.Decimal128.from_i64(-10)
+    let factor = decimal.Decimal128.from_i64_scale(9_000_000_000_000_000_000, 19)?
+    let square = factor.checked_mul(factor)?
+    assert square.scale() == 38
+    assert square.normalize().exact_eq(decimal.Decimal128.from_i64_scale(81, 2)?)
+    assert try { let _ = square.rescale(39, .HalfEven)?; false } catch {
+        decimal.InvalidScale { scale } => scale == 39,
+        std.Overflow => false,
+    }
+    assert try { let _ = decimal.Decimal128.ONE.rescale(38, .TowardZero)?; false } catch {
+        decimal.InvalidScale { .. } => false,
+        std.Overflow => true,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn midpoint(a: decimal.Decimal128, b: decimal.Decimal128, weight: decimal.Decimal128) -> decimal.Decimal128 fails { std.Overflow } {
+    a.interpolate(b, weight)?
+}
+
+test "Decimal128 interpolates across the signed range before truncating toward zero" {
+    let max = decimal.Decimal128.MAX
+    let min = decimal.Decimal128.MIN
+    let half = decimal.Decimal128.from_i64_scale(5, 1)?.rescale(38, .HalfEven)?
+    let one = decimal.Decimal128.ONE
+    assert midpoint(min, max, half)?.is_zero()
+    assert midpoint(max, max, half)? == max
+    assert midpoint(min, min, half)? == min
+    assert midpoint(max.checked_sub(one)?, min, half)?.is_zero()
+    assert midpoint(max, min.checked_add(one)?, half)?.is_zero()
+    assert midpoint(max, min, one)? == min
+    assert (try max.interpolate(min, one.neg())) is .Err(std.Overflow)
+    assert (try max.interpolate(min, one.checked_add(one)?)) is .Err(std.Overflow)
+    assert (try max.interpolate(half, one)) is .Err(std.Overflow)
+}
+
+priv fn big_coefficient(x: decimal.Decimal128) -> std.bigint.BigInt {
+    let raw = x.coefficient()
+    std.bigint.BigInt.from_i64(raw.hi).shl(64).add(std.bigint.BigInt.from_u64(raw.lo))
+}
+
+priv fn check_fixed_result(got: Result<decimal.Decimal128, std.Overflow>, want: std.bigint.BigInt, scale: u8) {
+    if scale > 38 || !(want.abs().cmp(big_pow10(38)) is .Less) {
+        assert got.is_err()
+        return
+    }
+    let .Ok(x) = got else { assert false; return }
+    assert x.scale() == scale
+    assert big_coefficient(x) == want
+}
+
+test "Decimal128 arithmetic and each rounding mode match exact BigInt results across scales" {
+    let modes: [decimal.Rounding; 7] = [
+        .HalfEven, .HalfAwayFromZero, .HalfTowardZero, .TowardZero, .AwayFromZero, .Ceiling, .Floor,
+    ]
+    let seed: u64 = 42
+    let samples: Vec<decimal.Decimal128> = [decimal.Decimal128.MAX, decimal.Decimal128.MIN, decimal.Decimal128.ZERO, decimal.Decimal128.ONE]
+    for scale in 0..39 {
+        let hi = (splitmix(mut seed) % 9_000_000_000_000_000_000).to_i64() - 4_500_000_000_000_000_000
+        let raw = uint.I128 { hi, lo: splitmix(mut seed) }
+        samples.push(decimal.Decimal128.from_i128_scale(raw, scale.to_u8())?)
+    }
+    for x in samples {
+        let a = big_coefficient(x)
+        for mode in modes {
+            let target = (splitmix(mut seed) % (x.scale().to_u64() + 1)).to_u8()
+            let scaled = x.rescale(target, mode)?
+            assert scaled.scale() == target
+            assert big_coefficient(scaled) == big_div_round(a, big_pow10((x.scale() - target).to_u32()), mode)
+            let places = (splitmix(mut seed) % 39).to_i64() - 38
+            let rounded = big_div_round(a, big_pow10((x.scale().to_i64() - places).to_u32()), mode)
+            check_fixed_result(try x.round_places(places, mode), rounded.mul(big_pow10((-places).to_u32())), 0)
+        }
+        for y in samples {
+            let b = big_coefficient(y)
+            let s = std.num.max(x.scale(), y.scale())
+            let left = a.mul(big_pow10((s - x.scale()).to_u32()))
+            let right = b.mul(big_pow10((s - y.scale()).to_u32()))
+            assert x.cmp(y) == left.cmp(right)
+            check_fixed_result(try x.checked_add(y), left.add(right), s)
+            check_fixed_result(try x.checked_sub(y), left.sub(right), s)
+            check_fixed_result(try x.checked_mul(y), a.mul(b), x.scale() + y.scale())
+            if !y.is_zero() {
+                let rem = x.checked_rem(y)?
+                assert rem.scale() == s
+                assert big_coefficient(rem) == left.rem(right)?
+            }
+        }
+    }
+}

@@ -6,8 +6,8 @@ namespace bduck
 @derive(Copy)
 priv enum DecimalStep {
     Column(u64),
-    Constant(decimal.Decimal),
-    Binary { left: u64, right: u64, scale: u8 },
+    Constant(decimal.Decimal128),
+    Binary { left: u64, right: u64, scale: u8, precision: Option<u8> },
     Scalar,
 }
 
@@ -28,10 +28,17 @@ priv fn decimal_term(
         .Column(resolve_column(input, expr)?)
     } else if expr.kind == .Literal && !(expr.value is .Null) {
         .Constant(decimal_operand(expr.value)?)
-    } else if expr.kind == .Binary && infer(nodes, id, input, params)? is .Decimal(scale) {
-        let left = decimal_term(nodes, expr.args[0], input, params, mut terms)?
-        let right = decimal_term(nodes, expr.args[1], input, params, mut terms)?
-        .Binary { left, right, scale }
+    } else if expr.kind == .Binary && expr.name != "%" && infer(nodes, id, input, params)? is .Decimal(scale) {
+        // A 128-bit integer may exceed DECIMAL(38). Keep the evaluator's
+        // conversion and null handling together for such operands.
+        if infer(nodes, expr.args[0], input, params)? is .HugeInt | .UHugeInt ||
+            infer(nodes, expr.args[1], input, params)? is .HugeInt | .UHugeInt {
+            .Scalar
+        } else {
+            let left = decimal_term(nodes, expr.args[0], input, params, mut terms)?
+            let right = decimal_term(nodes, expr.args[1], input, params, mut terms)?
+            .Binary { left, right, scale, precision: expr_precision(nodes, id, input, params)? }
+        }
     } else {
         .Scalar
     }
@@ -41,18 +48,20 @@ priv fn decimal_term(
 }
 
 priv fn eval_decimal_term(
-    term: DecimalTerm, nodes: [Expr], input: Batch, row: u64, params: [Value], values: [Option<decimal.Decimal>],
-) -> Option<decimal.Decimal> fails { Error } {
+    term: DecimalTerm, nodes: [Expr], input: Batch, row: u64, params: [Value], values: [Option<decimal.Decimal128>],
+) -> Option<decimal.Decimal128> fails { Error } {
     match term.step {
         .Column(i) => {
             let .Some(value) = input.columns[i].values.get_view(row) else { fail .Invalid("Missing row $row in column $i") }
             if value is .Null { .None } else { .Some(decimal_operand(value)?) }
         },
         .Constant(n) => .Some(n),
-        .Binary { left, right, scale } => {
+        .Binary { left, right, scale, precision } => {
             let .Some(x) = values[left] else { return .None }
             let .Some(y) = values[right] else { return .None }
-            .Some(decimal_operation(nodes[term.id].name, x, y, scale)?)
+            let value = decimal_operation(nodes[term.id].name, x, y, scale)?
+            if precision is .Some(width) { check_decimal_precision(value, width)? }
+            .Some(value)
         },
         .Scalar => {
             let value = eval(nodes, term.id, input, row, params)?
@@ -64,7 +73,13 @@ priv fn eval_decimal_term(
 @derive(Copy)
 priv struct DecimalSum {
     priv count: i64 = 0,
-    priv total: decimal.Decimal = decimal.Decimal.ZERO,
+    priv total: uint.I128 = uint.I128.ZERO,
+}
+
+// Intermediate sums may exceed 38 digits and later cancel. Check the
+// signed storage bound at each addition and the SQL width at finalization.
+priv fn add_decimal_total(total: uint.I128, term: decimal.Decimal128) -> uint.I128 fails { Error } {
+    total.checked_add(term.coefficient()) ?? fail .Invalid("DECIMAL accumulator overflow")
 }
 
 priv struct DecimalReduction {
@@ -77,7 +92,7 @@ priv struct DecimalReduction {
 priv struct DecimalTotals {
     priv terms: Vec<DecimalTerm>,
     priv reductions: Vec<DecimalReduction>,
-    priv values: Vec<Option<decimal.Decimal>>,
+    priv values: Vec<Option<decimal.Decimal128>>,
 }
 
 /// SUM and AVG over the same decimal expression share one exact total and
@@ -101,7 +116,7 @@ priv fn plan_decimal_totals(
         }
         reductions[result].outputs.push(i)
     }
-    let values = Vec.filled<Option<decimal.Decimal>>(terms.len(), .None)
+    let values = Vec.filled<Option<decimal.Decimal128>>(terms.len(), .None)
     DecimalTotals { terms: move terms, reductions: move reductions, values: move values }
 }
 
@@ -119,8 +134,7 @@ priv fn update_decimal_totals(
         for reduction in mut totals.reductions {
             let .Some(value) = totals.values[reduction.slot] else { continue }
             let previous = reduction.sums[group]
-            let total = if previous.count == 0 { value }
-                else { decimal_operation("+", previous.total, value, reduction.scale)? }
+            let total = add_decimal_total(previous.total, decimal_scale(value, reduction.scale)?)?
             reduction.sums[group] = DecimalSum { count: previous.count + 1, total }
         }
     }
@@ -131,7 +145,7 @@ priv fn finish_decimal_totals(totals: DecimalTotals, plan: GroupPlan, mut groupe
         for i in reduction.outputs {
             let column: Vec<Value> = Vec.with_capacity(grouped.rows)
             for sum in reduction.sums {
-                let state = Accumulator { count: sum.count, value: .Decimal(sum.total) }
+                let state = Accumulator { count: sum.count, integer_total: sum.total }
                 column.push(finish_aggregate(state, plan.aggregates[i])?)
             }
             grouped.columns[plan.keys.len() + i].values = move column

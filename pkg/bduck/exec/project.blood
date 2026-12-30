@@ -69,22 +69,12 @@ priv fn expand_stars(mut nodes: Vec<Expr>, items: [Item], input: Batch) -> Vec<I
     out
 }
 
-priv fn expr_precision(nodes: [Expr], id: u64, input: Batch, params: [Value] = []) -> Option<u8> fails { Error } {
-    let expr: view Expr = nodes[id]
-    if expr.kind == .Column { return input.columns[resolve_column(input, expr)?].precision }
-    if expr.kind == .Call { return scalar_precision(nodes, expr, input, params)? }
-    if expr.kind == .Unary && (expr.name == "-" || expr.name == "+") {
-        return expr_precision(nodes, expr.args[0], input, params)?
-    }
-    expr.precision
-}
-
 priv fn project(nodes: [Expr], items: [Item], input: Batch, params: [Value]) -> Batch fails { Error } {
     let out = Batch { rows: input.rows }
     let budget = check_batch_size(input.rows, items.len())?
     for item in items {
         let name = if item.alias.is_empty() { expr_name(nodes, item.id) } else { item.alias.clone() }
-        let ty = infer(nodes, item.id, input, params)?
+        let (ty, precision) = infer_info(nodes, item.id, input, params)?
         let values: Vec<Value> = Vec.with_capacity(input.rows)
         for row in 0..input.rows {
             let value = eval(nodes, item.id, input, row, params)?
@@ -94,7 +84,6 @@ priv fn project(nodes: [Expr], items: [Item], input: Batch, params: [Value]) -> 
             }
             values.push(move value)
         }
-        let precision = expr_precision(nodes, item.id, input, params)?
         out.columns.push(Column { name: move name, ty, values: move values, precision })
     }
     out
@@ -119,26 +108,24 @@ priv fn distinct_rows(input: Batch, hidden: u64 = 0) -> Batch {
 // Align the integer digits and scale separately. When two fixed decimals
 // exceed the 38-digit schema limit the integer part takes precedence.
 priv fn set_column_type(a: Column, b: Column) -> (Type, Option<u8>) {
-    let ty = common_type(a.ty, b.ty)
+    combined_type(a.ty, a.precision, b.ty, b.precision)
+}
+
+priv fn combined_type(left: Type, lp: Option<u8>, right: Type, rp: Option<u8>) -> (Type, Option<u8>) {
+    let ty = common_type(left, right)
     let .Decimal(scale) = ty else { return (ty, .None) }
-    if a.ty is .Decimal(x) && b.ty is .Decimal(y) {
-        let .Some(p) = a.precision else { return (ty, .None) }
-        let .Some(q) = b.precision else { return (ty, .None) }
+    if left is .Decimal(x) && right is .Decimal(y) {
+        let .Some(p) = lp else { return (ty, .None) }
+        let .Some(q) = rp else { return (ty, .None) }
         let whole = std.num.max(p - x, q - y)
         let width = std.num.min(38, whole + scale)
         return (.Decimal(width - whole), .Some(width))
     }
-    if a.ty is .HugeInt | .UHugeInt || b.ty is .HugeInt | .UHugeInt { return (ty, .Some(38)) }
-    let precision = if a.ty is .Decimal { a.precision } else { b.precision }
-    let other = if a.ty is .Decimal { b.ty } else { a.ty }
+    if left is .HugeInt | .UHugeInt || right is .HugeInt | .UHugeInt { return (ty, .Some(38)) }
+    let precision = if left is .Decimal { lp } else { rp }
+    let other = if left is .Decimal { right } else { left }
     if integral_type(other) && precision is .Some(p) {
-        let digits: u8 = match other {
-            .TinyInt | .UTinyInt => 3,
-            .SmallInt | .USmallInt => 5,
-            .Integer | .UInteger => 10,
-            .UBigInt => 20,
-            _ => 19,
-        }
+        let digits = integer_digits(other)
         return (ty, .Some(std.num.min(38, std.num.max(p, digits + scale))))
     }
     (ty, precision)
@@ -148,9 +135,7 @@ priv fn promote_column(mut column: Column, ty: Type, precision: Option<u8>) fail
     column.precision = precision
     if ty == column.ty { return }
     for i in 0..column.values.len() {
-        column.values[i] = if ty is .Decimal(scale) && precision is .Some(width) {
-            cast_fixed_decimal(column.values[i], scale, width)?
-        } else { cast(column.values[i], ty)? }
+        column.values[i] = cast_result(column.values[i], ty, precision)?
     }
     column.ty = ty
 }
@@ -214,18 +199,14 @@ priv fn values_batch(nodes: [Expr], source: Source, params: [Value]) -> Batch fa
     for c in 0..rows[0].len() {
         let types = ResultTypes {}
         for row in rows {
-            let ty = infer(nodes, row[c], unit, params)?
-            if !typed { include_result(mut types, nodes, row[c], ty)? }
+            let (ty, p) = infer_info(nodes, row[c], unit, params)?
+            if !typed { include_result(mut types, nodes, row[c], ty, false, p)? }
         }
-        let (ty, precision) = if typed { source.value_types[c] } else { (types.ty, Option<u8>.None) }
+        let (ty, precision) = if typed { source.value_types[c] } else { (types.ty, types.precision) }
         let values: Vec<Value> = Vec.with_capacity(rows.len())
         for row in rows {
             let value = eval(nodes, row[c], unit, 0, params)?
-            if ty is .Decimal(scale) && precision is .Some(width) {
-                values.push(cast_fixed_decimal(value, scale, width)?)
-            } else {
-                values.push(cast(value, ty)?)
-            }
+            values.push(cast_result(value, ty, precision)?)
         }
         out.columns.push(Column { name: "col$c", ty, precision, values: move values })
     }

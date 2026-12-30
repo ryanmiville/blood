@@ -11,7 +11,7 @@ SELECT city, count(*) FROM delta_scan('data/visits') GROUP BY city
 The reader supports unpartitioned tables with reader protocol 1 and writer
 protocols 1 through 6. Files must match the declared column names, order and
 types. Supported types are boolean, byte, short, integer, long, float, double,
-string and decimal. Decimal values must fit a 96-bit mantissa and scale 28.
+string and decimal. Decimals preserve the declared precision and scale through 38 digits.
 A snapshot with no active files still returns its declared schema.
 
 The reader rejects checkpoints, staged commits, changes to the table metadata

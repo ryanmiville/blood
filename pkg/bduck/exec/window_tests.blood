@@ -401,6 +401,46 @@ test "QUALIFY rejects missing windows, bad aliases and invalid clause ordering" 
     }
 }
 
+test "decimal windows validate each completed frame at the source scale" {
+    let max = decimal.Decimal128.MAX
+    let input = Batch { rows: 3, columns: [
+        Column { name: "x", ty: .Decimal(0), precision: .Some(38), values: [
+            .Decimal(max), .Decimal(decimal.Decimal128.ONE), .Decimal(decimal.Decimal128.NEG_ONE)
+        ] }
+    ] }
+    assert window_result("sum(x) OVER ()", input)? == Vec.filled(3, max.to_str())
+    assert (try window_result("sum(x) OVER (ROWS UNBOUNDED PRECEDING)", input)) is .Err(.Invalid)
+    let means = window_result("avg(x) OVER (ROWS UNBOUNDED PRECEDING)", input)?
+    assert means[1] == Value.Real(5e37).format()
+    input.columns[0].values = [.Decimal(max), .Decimal(max), .Decimal(max.neg())]
+    assert (try window_result("sum(x) OVER ()", input)) is .Err(.Invalid)
+    let excluded = window_result("sum(x) OVER (ROWS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW)", input)?
+    assert excluded == ["NULL", max.to_str(), max.to_str()]
+    let prev = max.checked_sub(decimal.Decimal128.ONE)?
+    input.columns[0].values = [.Decimal(max), .Decimal(prev), .Decimal(prev.checked_sub(decimal.Decimal128.ONE)?)]
+    assert window_result("count(*) OVER (ORDER BY x RANGE 1 PRECEDING)", input)? == ["2", "2", "1"]
+    assert (try window_result("count(*) OVER (ORDER BY x RANGE BETWEEN CURRENT ROW AND 1 FOLLOWING)", input)) is .Err(.Invalid)
+}
+
+test "decimal navigation uses the first argument's width when casting defaults" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT lag(x, 1, 1.23456) OVER (), lead(x, 1, 1.5::double) OVER (),
+                   first_value(x) OVER (), min(x) OVER (), sum(x) OVER ()
+            FROM (SELECT 0.10::decimal(7,2) x) t
+            """)?
+        for i in 0..4 {
+            assert out.columns[i].ty == .Decimal(2)
+            assert out.columns[i].precision == .Some(7)
+        }
+        assert out.columns[0].values[0].format() == "1.23"
+        assert out.columns[1].values[0].format() == "1.50"
+        assert out.columns[4].precision == .Some(38)
+        assert (try db.query("SELECT lag(0.10::decimal(7,2), 1, 100000) OVER ()")) is .Err(.Invalid)
+    }
+}
+
 test "integer cell window widths survive navigation, filtered exclusions and DISTINCT" {
     for ty in [Type.TinyInt, Type.SmallInt, Type.Integer, Type.Int, Type.UTinyInt, Type.USmallInt, Type.UInteger] {
         let input = Batch { rows: 4, columns: [

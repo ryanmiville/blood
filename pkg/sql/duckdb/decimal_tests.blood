@@ -1,0 +1,84 @@
+namespace sql.duckdb
+
+@derive(sql.Row)
+priv struct Measurement {
+    priv amount: Decimal,
+    priv fraction: Decimal,
+    priv optional: Option<Decimal>,
+}
+
+test "decimal parameters and scalar results preserve signed coefficients and scale" {
+    provide { Memory } {
+        let stmt = sql.frag("SELECT ?").prepare()?
+        for value in [
+            decimal.Decimal128.MIN, decimal.Decimal128.MAX,
+            decimal.Decimal128.from_i64_scale(-1, 38)?,
+            decimal.Decimal128.from_i64_scale(0, 38)?,
+            decimal.Decimal128.from_i64_scale(1200, 3)?,
+        ] {
+            let n = Decimal { value }
+            let cell = sql.ToVal.to_val(n)?
+            assert bind(cell)? is .Decimal(d) && d.exact_eq(value)
+            assert sql.FromVal.from_val<Decimal>(cell)?.value.exact_eq(value)
+            assert stmt.scalar<Decimal>([move cell])?.value.exact_eq(value)
+            assert sql"SELECT $n".scalar<Decimal>()?.value.exact_eq(value)
+            assert sql"SELECT $n".scalar<str>()? == value.to_str()
+        }
+        let amount = Decimal { value: decimal.Decimal128.parse_exact("123.4500")? }
+        assert sql"SELECT $amount + 1".scalar<Decimal>()?.value.to_str() == "124.4500"
+    }
+}
+
+test "derived rows preserve a 38-digit decimal, fractional zeros and nulls after reopening" {
+    provide { std.sys.MemFs } {
+        let path = "/measurements.bduck"
+        let text = "-1234567890123456789012345678901234.5600"
+        let amount = Decimal { value: decimal.Decimal128.parse_exact(text)? }
+        let fraction = Decimal { value: decimal.Decimal128.from_i64_scale(1, 38)? }
+        let missing: Option<Decimal> = .None
+        provide { Open(path) } {
+            sql.exec_script("CREATE TABLE readings (amount DECIMAL(38,4), fraction DECIMAL(38,38), optional DECIMAL(38,4))")?
+            assert sql"INSERT INTO readings VALUES ($amount, $fraction, $missing)".exec()? == 1
+        }
+        provide { Open(path) } {
+            let row = sql"SELECT optional, fraction, amount FROM readings WHERE amount = $amount".query_one<Measurement>()?
+            assert row.amount.value.exact_eq(amount.value)
+            assert row.fraction.value.exact_eq(fraction.value)
+            assert row.optional.is_none()
+            assert sql"SELECT amount FROM readings".scalar<str>()? == text
+            assert sql"SELECT optional FROM readings".scalar_opt<Decimal>()?.is_none()
+        }
+    }
+}
+
+test "decimal result decoding rejects malformed, inexact or overflowing text" {
+    for text in ["", "12.3.4", "NaN", "1e-39", "100000000000000000000000000000000000000"] {
+        assert (try sql.FromVal.from_val<Decimal>(sql.text(text))) is .Err(.Decode)
+    }
+    assert (try sql.FromVal.from_val<Decimal>(sql.real(1.25))) is .Err(.Decode)
+    assert (try sql.FromVal.from_val<Decimal>(sql.null())) is .Err(.Decode)
+    provide { Memory } {
+        let largest = Decimal { value: decimal.Decimal128.MAX }
+        assert (try sql"SELECT CAST($largest AS DECIMAL(37,0))".scalar<Decimal>()) is .Err(.Decode)
+    }
+}
+
+test "decimal binds reject invalid extension tags, widths, scales and coefficients" {
+    let scale = Vec.filled(17, 0u8)
+    scale[0] = 39
+    let overflow = Vec.new<u8>()
+    overflow.push(0)
+    overflow.push_bytes(uint.I128.MAX.to_le_bytes())
+    for cell in [
+        sql.ext(.Postgres, DECIMAL, true, Vec.filled(17, 0u8)),
+        sql.ext(.Duckdb, DECIMAL, false, Vec.filled(17, 0u8)),
+        sql.ext(.Duckdb, DECIMAL, true, Vec.filled(16, 0u8)),
+        sql.ext(.Duckdb, DECIMAL, true, Vec.filled(18, 0u8)),
+        sql.ext(.Duckdb, DECIMAL, true, move scale),
+        sql.ext(.Duckdb, DECIMAL, true, move overflow),
+        sql.ext(.Duckdb, HUGEINT, true, Vec.filled(17, 0u8)),
+    ] {
+        assert (try bind(cell)) is .Err(.Usage)
+        assert (try sql.FromVal.from_val<Decimal>(cell)) is .Err(.Decode)
+    }
+}

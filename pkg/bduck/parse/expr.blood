@@ -183,7 +183,7 @@ priv fn parse_decimal_type(mut p: Parser) -> (u8, u8) fails { Error } {
     let scale = if eat(mut p, ",") { parse_count(mut p)? } else { 0 }
     expect(mut p, ")")?
     if precision < 1 || scale > precision { fail .Bind("Invalid DECIMAL($precision,$scale)") }
-    if precision > 28 { fail .Unsupported("DECIMAL precision above 28") }
+    if precision > 38 { fail .Bind("DECIMAL precision above 38") }
     (precision.to_u8(), scale.to_u8())
 }
 
@@ -230,8 +230,7 @@ priv fn parse_number(s: str) -> Value fails { Error } {
     }
     if (try s.find(".")) is .Ok(dot) {
         let scale = s.len() - dot - 1
-        if scale > decimal.Decimal.MAX_SCALE.to_u64() { fail .Unsupported("DECIMAL scale above 28") }
-        let x = decimal.Decimal.parse_exact(s) ?? fail .Invalid("DECIMAL literal out of range")
+        let x = decimal.Decimal128.parse_exact(s) ?? fail .Invalid("DECIMAL literal out of range")
         if x.scale().to_u64() != scale { fail .Invalid("DECIMAL literal out of range") }
         return .Decimal(x)
     }
@@ -386,8 +385,10 @@ priv fn parse_atom(mut p: Parser) -> u64 fails { Error } {
             let index = parameter_slot(text, mut p.params)?
             return append_expr(mut p, Expr { kind: .Param, value: .Int(index.to_i64()) })?
         }
-        let value: Value = if kind == .String { .Text(move text) } else { parse_number(text)? }
-        return append_expr(mut p, Expr { kind: .Literal, value: move value })?
+        if kind == .String { return append_expr(mut p, Expr { kind: .Literal, value: .Text(move text) })? }
+        let value = parse_number(text)?
+        let precision: Option<u8> = if value is .Decimal { .Some((text.len() - 1).to_u8()) } else { .None }
+        return append_expr(mut p, Expr { kind: .Literal, value: move value, precision })?
     }
     if starts_clause(p) && !(p.at + 1 < p.tokens.len() && p.tokens[p.at + 1].text == "(") {
         fail .Syntax("expected expression before '$word'")

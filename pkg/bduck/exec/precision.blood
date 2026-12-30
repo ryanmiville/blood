@@ -1,0 +1,48 @@
+namespace bduck
+
+priv fn is_arithmetic(op: str) -> bool {
+    op == "+" || op == "-" || op == "*" || op == "/" || op == "//" || op == "%"
+}
+
+priv fn integer_digits(ty: Type) -> u8 {
+    match ty {
+        .TinyInt | .UTinyInt => 3,
+        .SmallInt | .USmallInt => 5,
+        .Integer | .UInteger => 10,
+        .Int => 19,
+        .UBigInt => 20,
+        .HugeInt | .UHugeInt => 38,
+        _ => 0,
+    }
+}
+
+// Arithmetic keeps every fractional digit. Remainders that cannot align
+// both operands at a common scale use DOUBLE, as in DuckDB.
+priv fn decimal_binary_info(op: str, nodes: [Expr], a: u64, b: u64, left: Type, right: Type,
+    lp: Option<u8>, rp: Option<u8>) -> (Type, Option<u8>) fails { Error } {
+    if left == .Text && nodes[a].kind == .Literal || right == .Text && nodes[b].kind == .Literal {
+        // A string can be numeric or an interval in these operand positions.
+        if op == "*" || (op == "/" && left == .Text) {
+            fail .Bind("Ambiguous '$op' with a DECIMAL and a string literal. Cast the string explicitly")
+        }
+        return (.Real, .None)
+    }
+    if (left == .Null || right == .Null) && op != "/" && op != "//" { return (.Null, .None) }
+    let ty = binary_type(op, left, right)?
+    let .Decimal(scale) = ty else { return (ty, .None) }
+    let x: u8 = if left is .Decimal(s) { s } else { 0 }
+    let y: u8 = if right is .Decimal(s) { s } else { 0 }
+    let p: u8 = if left is .Decimal { lp ?? 38 } else { integer_digits(left) }
+    let q: u8 = if right is .Decimal { rp ?? 38 } else { integer_digits(right) }
+    if p < x || q < y { fail .Invalid("Invalid DECIMAL precision") }
+    if op == "*" {
+        let limit: u8 = if p <= 18 && q <= 18 && scale < 18 { 18 } else { 38 }
+        return (ty, .Some(std.num.min(p + q, limit)))
+    }
+    let width = std.num.max(p - x, q - y) + scale
+    if op == "%" {
+        if width > 38 { return (.Real, .None) }
+        return (ty, .Some(width))
+    }
+    (ty, .Some(std.num.min(width + 1, 38)))
+}

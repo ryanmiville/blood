@@ -69,13 +69,14 @@ priv struct Aggregate {
     priv ty: Type,
     priv source: Type = .Null,
     priv precision: Option<u8> = .None,
+    priv avg_via_sum: bool = false,
     priv arg: Option<u64> = .None,
     priv by: Option<u64> = .None,
     priv filter: Option<u64> = .None,
     priv distinct: bool = false,
     priv order: Vec<Sort> = [],
     priv separator: Value = .Text(","),
-    priv quantile: f64 = 0.5,
+    priv quantile: Value = .Real(0.5),
 }
 
 /// A single group or window frame. Finalization can be repeated between rows.
@@ -89,7 +90,7 @@ priv struct Accumulator {
     priv squares: f64 = 0.0,
     priv text: str = "",
     priv samples: Vec<f64> = [],
-    priv decimals: Vec<decimal.Decimal> = [],
+    priv decimals: Vec<decimal.Decimal128> = [],
     priv seen: std.Set<str> = std.Set.new(),
 }
 
@@ -184,9 +185,7 @@ priv fn plan_aggregate(nodes: [Expr], id: u64, input: Batch, params: [Value]) ->
     let agg = Aggregate { kind, ty, source, arg: .Some(arg), distinct: expr.distinct, filter }
     if !order_independent(kind, source) { agg.order = expr.argument_order.clone() }
     if ty is .Decimal {
-        // DuckDB widens the SUM schema to DECIMAL(38, scale). The local
-        // 96-bit accumulator still reports overflow through arithmetic().
-        agg.precision = if kind == .Sum { .Some(38) } else { expr_precision(nodes, arg, input, params)? }
+        agg.precision = if kind == .Sum { .Some(decimal.Decimal128.MAX_PRECISION) } else { expr_precision(nodes, arg, input, params)? }
     }
     if n == 2 {
         let second = expr.args[1]
@@ -198,10 +197,15 @@ priv fn plan_aggregate(nodes: [Expr], id: u64, input: Batch, params: [Value]) ->
             let constant = eval(nodes, second, input, 0, params)?
             if kind == .StringAgg {
                 agg.separator = cast(constant, .Text)?
+            } else if ty is .Decimal && constant is .Decimal(probability) {
+                if probability.is_negative() || probability.cmp(decimal.Decimal128.ONE) == .Greater {
+                    fail .Bind("Expected a quantile in [0, 1]")
+                }
+                agg.quantile = move constant
             } else {
                 let .Real(q) = cast(constant, .Real)? else { fail .Bind("Expected a quantile in [0, 1]") }
                 if !(q >= 0.0 && q <= 1.0) { fail .Bind("Expected a quantile in [0, 1]") }
-                agg.quantile = q
+                agg.quantile = .Real(q)
             }
         }
     }
@@ -272,10 +276,9 @@ priv fn accumulate(
                 state.integer_total = state.integer_total.checked_add(n) ?? fail .Invalid("HUGEINT addition overflow")
             },
             .Real | .UHugeInt => state.total += scalar_real(value)?,
-            .Decimal => {
-                let term = if value is .Decimal { move value } else { cast(value, agg.source)? }
-                if state.count == 1 { state.value = move term }
-                else { state.value = arithmetic("+", state.value, term)? }
+            .Decimal(scale) => {
+                let term = cast_decimal(value, scale)?
+                state.integer_total = add_decimal_total(state.integer_total, term)?
             },
             .Text | .Null | .Temporal => fail .Invalid("Unexpected aggregate argument type"),
         },
@@ -293,41 +296,43 @@ priv fn accumulate(
     }
 }
 
-/// Interpolate at the input scale, truncating the result toward zero.
-priv fn decimal_quantile(move samples: Vec<decimal.Decimal>, q: f64, scale: u8) -> Value fails { Error } {
+// At 38 places the rank need not fit in a Decimal128. Split the wide
+// product before interpolation. DuckDB's floating-point interpolation
+// can lose low digits of wide values, which we preserve here.
+priv fn decimal_quantile(move samples: Vec<decimal.Decimal128>, q: Value) -> Value fails { Error } {
     samples.sort()
-    let probability = decimal.Decimal.from_f64(q) ?? fail .Invalid("Invalid quantile")
-    let rank = probability.checked_mul(decimal.Decimal.from_u64(samples.len() - 1)) ?? fail .Invalid("Quantile rank overflow")
-    let index = rank.to_u64_trunc() ?? fail .Invalid("Quantile rank overflow")
+    let probability = if q is .Decimal(d) { d }
+        else { decimal.Decimal128.from_f64(scalar_real(q)?) ?? fail .Invalid("Invalid quantile") }
+    let scale = probability.scale()
+    let rank = probability.coefficient().magnitude().mul_wide(uint.U128.from_u64(samples.len() - 1))
+    let (whole, rem) = rank.div_rem_u128(decimal_power(scale)?) ?? fail .Invalid("Quantile rank overflow")
+    // A probability in [0, 1] bounds the quotient by samples.len() - 1.
+    let index = whole.low_u64()
     let low = samples[index]
-    let fraction = rank.fract()
-    if fraction.is_zero() || index + 1 == samples.len() { return .Decimal(low) }
-    let high = samples[index + 1]
-    let span = high.checked_sub(low) ?? fail .Invalid("DECIMAL quantile span overflow")
-    if span.scale() != scale { fail .Invalid("DECIMAL quantile span overflow") }
-    // The lower endpoint is integral in units of the last place. Use the
-    // ceiling of the offset only when the interpolated value is negative.
-    let offset = span.mul_rounded(fraction, scale, .Floor) ?? fail .Invalid("DECIMAL quantile overflow")
-    let result = low.checked_add(offset) ?? fail .Invalid("DECIMAL quantile overflow")
-    if result.is_negative() {
-        let upper = span.mul_rounded(fraction, scale, .Ceiling) ?? fail .Invalid("DECIMAL quantile overflow")
-        result = low.checked_add(upper) ?? fail .Invalid("DECIMAL quantile overflow")
-    }
-    .Decimal(result)
+    if rem == uint.U128.ZERO { return .Decimal(low) }
+    let raw = rem.to_i128() ?? fail .Invalid("Quantile rank overflow")
+    let fraction = decimal.Decimal128.from_i128_scale(raw, scale) ?? fail .Invalid("Quantile rank overflow")
+    .Decimal(low.interpolate(samples[index + 1], fraction) ?? fail .Invalid("DECIMAL quantile overflow"))
 }
 
 priv fn finish_aggregate(state: Accumulator, agg: Aggregate) -> Value fails { Error } {
     if state.count == 0 && agg.kind != .Count { return .Null }
+    if agg.kind is .Sum | .Avg && agg.source is .Decimal(scale) {
+        if agg.kind == .Avg && !agg.avg_via_sum {
+            let denominator = state.count.to_f64() * decimal_power(scale)?.to_f64()
+            return .Real(state.integer_total.to_f64() / denominator)
+        }
+        let total = decimal.Decimal128.from_i128_scale(state.integer_total, scale) ?? fail .Invalid("DECIMAL sum overflow")
+        if agg.kind == .Sum { return .Decimal(total) }
+        return .Real(total.to_f64() / state.count.to_f64())
+    }
     match agg.kind {
         .Count => .Int(state.count),
         .Sum | .CountIf => {
-            if agg.ty == .HugeInt { .HugeInt(state.integer_total) }
-            else if agg.ty == .Real { .Real(state.total) }
-            else { state.value.clone() }
+            if agg.ty == .Real { .Real(state.total) } else { .HugeInt(state.integer_total) }
         },
         .Avg => {
-            let total = if state.value is .Decimal(sum) { sum.to_f64() }
-                else if agg.source is .Real | .UHugeInt { state.total }
+            let total = if agg.source is .Real | .UHugeInt { state.total }
                 else { state.integer_total.to_f64() }
             .Real(total / state.count.to_f64())
         },
@@ -340,10 +345,10 @@ priv fn finish_aggregate(state: Accumulator, agg: Aggregate) -> Value fails { Er
             if agg.kind is .Stddev | .StddevPop { .Real(variance.sqrt()) } else { .Real(variance) }
         },
         .Quantile => {
-            if agg.ty is .Decimal(scale) { return decimal_quantile(state.decimals.clone(), agg.quantile, scale)? }
+            if agg.ty is .Decimal { return decimal_quantile(state.decimals.clone(), agg.quantile)? }
             let sorted = state.samples.clone()
             sorted.sort_by { a, b => a.cmp(b) }
-            .Real(std.perf.stats.quantile_sorted(sorted, agg.quantile))
+            .Real(std.perf.stats.quantile_sorted(sorted, scalar_real(agg.quantile)?))
         },
         .Min | .Max | .First | .Last | .ArgMin | .ArgMax | .AnyValue | .BoolAnd | .BoolOr => state.value.clone(),
     }
@@ -533,6 +538,22 @@ priv fn hash_groups(
     groups
 }
 
+// DuckDB rewrites plain global AVG to SUM / COUNT, and does the same
+// within groups when a matching SUM or COUNT can be reused. This makes
+// the DECIMAL(38) bound and the double conversion of SUM observable.
+priv fn decimal_average_uses_sum(nodes: [Expr], plan: GroupPlan, avg: Aggregate) -> bool {
+    if avg.distinct || avg.filter.is_some() || !avg.order.is_empty() { return false }
+    if plan.keys.is_empty() { return true }
+    let .Some(arg) = avg.arg else { return false }
+    for id in plan.calls {
+        let call: view Expr = nodes[id]
+        if call.distinct || call.filtered || call.args.is_empty() { continue }
+        let .Some(kind) = reduction(call.name) else { continue }
+        if kind is .Sum | .Count && same_expr(nodes, arg, call.args[0]) { return true }
+    }
+    false
+}
+
 priv fn plan_groups(mut nodes: Vec<Expr>, q: Query, input: Batch, params: [Value]) -> GroupPlan fails { Error } {
     let items = q.items.clone()
     for item in mut items {
@@ -553,6 +574,7 @@ priv fn plan_groups(mut nodes: Vec<Expr>, q: Query, input: Batch, params: [Value
 
     for id in plan.calls {
         let agg = plan_aggregate(nodes, id, input, params)?
+        if agg.kind == .Avg && agg.source is .Decimal { agg.avg_via_sum = decimal_average_uses_sum(nodes, plan, agg) }
         if !agg.order.is_empty() {
             // A grouping key cannot distinguish two members of a group.
             agg.order.retain { term =>

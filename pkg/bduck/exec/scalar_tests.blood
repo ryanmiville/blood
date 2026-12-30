@@ -366,12 +366,97 @@ test "decimal rounding resolves constant places on empty input and checks overfl
         assert (try db.query("select round_even(2.55)")) is .Err(.Bind)
         assert (try db.query("select round(2.55, 2147483648)")) is .Err(.Invalid)
     }
-    assert (try scalar("round", [.Decimal(decimal.Decimal.MAX), .Int(-1)])) is .Err(.Invalid)
-    assert (try scalar("round", [.Decimal(decimal.Decimal.MIN), .Int(-29)])) is .Err(.Invalid)
-    assert scalar("round", [.Decimal(decimal.Decimal.MAX), .Int(std.i64.MIN)])?.format() == "0"
-    let half = decimal.Decimal.parse_exact("5000000000000000000000000000.0")?
+    assert (try scalar("round", [.Decimal(decimal.Decimal128.MAX), .Int(-1)])) is .Err(.Invalid)
+    assert (try scalar("round", [.Decimal(decimal.Decimal128.MIN), .Int(-38)])) is .Err(.Invalid)
+    assert scalar("round", [.Decimal(decimal.Decimal128.MAX), .Int(std.i64.MIN)])?.format() == "0"
+    let half = decimal.Decimal128.parse_exact("5000000000000000000000000000.0")?
     assert scalar("round", [.Decimal(half), .Int(-28)])?.format() == "10000000000000000000000000000"
     assert scalar("round_even", [.Decimal(half), .Int(-28)])?.format() == "0"
+}
+
+test "DECIMAL(38,38) scalar functions preserve all fractional digits and round negative ties" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let b = db.query("""
+            SELECT abs(x), floor(x), ceil(x), trunc(x), round(x), round(x,37),
+                   round_even(x,37), roundbankers(x,37), round(x,40), round(x,-1)
+            FROM (VALUES ('-0.12345678901234567890123456789012345625'::DECIMAL(38,38)),
+                         ('-0.99999999999999999999999999999999999999'::DECIMAL(38,38)), (NULL)) t(x)
+            """)?
+        let expected: Vec<str> = [
+            "0.12345678901234567890123456789012345625", "-1", "0", "0", "0",
+            "-0.1234567890123456789012345678901234563", "-0.1234567890123456789012345678901234562",
+            "-0.1234567890123456789012345678901234562", "-0.12345678901234567890123456789012345625", "0",
+        ]
+        let scales: Vec<u8> = [38, 0, 0, 0, 0, 37, 37, 37, 38, 0]
+        for i in 0..expected.len() {
+            let column = b.columns[i]
+            assert column.ty == .Decimal(scales[i])
+            assert column.precision == .Some(38)
+            assert column.values[0].format() == expected[i]
+            assert column.values[2] is .Null
+        }
+        assert b.columns[5].values[1].format() == "-1.0000000000000000000000000000000000000"
+        assert b.columns[4].values[1].format() == "-1"
+    }
+}
+
+test "DECIMAL(38,0) rounding checks both endpoints and the highest decimal place" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let b = db.query("""
+            SELECT round(x,-1), round_even(x,-1), round(x,-37), round(x,-38), round(x,1)
+            FROM (VALUES ('-12345678901234567890123456789012345625'::DECIMAL(38,0))) t(x)
+            """)?
+        assert b.columns[0].values[0].format() == "-12345678901234567890123456789012345630"
+        assert b.columns[1].values[0].format() == "-12345678901234567890123456789012345620"
+        assert b.columns[2].values[0].format() == "-10000000000000000000000000000000000000"
+        assert b.columns[3].values[0].format() == "0"
+        assert b.columns[4].values[0].format() == "-12345678901234567890123456789012345625"
+        for column in b.columns {
+            assert column.ty == .Decimal(0)
+            assert column.precision == .Some(38)
+        }
+        let endpoints = db.query("""
+            SELECT abs(x), round(x,-39), round(x,-2147483648)
+            FROM (VALUES ('99999999999999999999999999999999999999'::DECIMAL(38,0)),
+                         ('-99999999999999999999999999999999999999'::DECIMAL(38,0))) t(x)
+            """)?
+        for i in 0..2 {
+            assert endpoints.columns[0].values[i].format() == "99999999999999999999999999999999999999"
+            assert endpoints.columns[1].values[i].format() == "0"
+            assert endpoints.columns[2].values[i].format() == "0"
+        }
+        assert (try db.query("SELECT round('99999999999999999999999999999999999999'::DECIMAL(38,0),-1)")) is .Err(.Invalid)
+        assert (try db.query("SELECT round('-99999999999999999999999999999999999999'::DECIMAL(38,0),-38)")) is .Err(.Invalid)
+        let half = db.query("SELECT round_even('50000000000000000000000000000000000000'::DECIMAL(38,0),-38)")?
+        assert half.columns[0].values[0].format() == "0"
+    }
+}
+
+test "DECIMAL MOD binds the aligned precision and falls back to DOUBLE beyond 38 digits" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let b = db.query("""
+            SELECT mod(x,1.2), mod(x,1.234), mod(x,-1.23), mod(x,1::INTEGER),
+                   mod(x,NULL), mod(1.20::DECIMAL(20,2),1.234::DECIMAL(12,3))
+            FROM (VALUES ('-123456789012345678901234567890123456.25'::DECIMAL(38,2))) t(x)
+            """)?
+        for i in [0u64, 2, 3] {
+            assert b.columns[i].ty == .Decimal(2)
+            assert b.columns[i].precision == .Some(38)
+        }
+        assert b.columns[0].values[0].format() == "-0.25"
+        assert b.columns[1].ty == .Real
+        assert b.columns[1].precision == .None
+        assert b.columns[1].values[0] is .Real
+        assert b.columns[2].values[0].format() == "-0.19"
+        assert b.columns[3].values[0].format() == "-0.25"
+        assert b.columns[4].values[0] is .Null
+        assert b.columns[5].ty == .Decimal(3)
+        assert b.columns[5].precision == .Some(21)
+        assert b.columns[5].values[0].format() == "1.200"
+    }
 }
 
 test "calendar functions respect leap days and ISO year boundaries" {

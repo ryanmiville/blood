@@ -1,0 +1,251 @@
+namespace decimal
+
+/// Signed coefficient times 10^(-scale), with up to 38 decimal digits.
+/// Addition and subtraction preserve the larger scale. Multiplication
+/// adds the scales. An unrepresentable exact result fails with Overflow.
+@derive(Copy)
+pub struct Decimal128 {
+    priv raw: uint.I128,
+    priv places: u8,
+}
+
+pub const Decimal128.MAX_PRECISION: u8 = 38
+pub const Decimal128.MAX_SCALE: u8 = 38
+pub const Decimal128.ZERO: Decimal128 = Decimal128 { raw: uint.I128.ZERO, places: 0 }
+pub const Decimal128.ONE: Decimal128 = Decimal128 { raw: uint.I128.ONE, places: 0 }
+pub const Decimal128.NEG_ONE: Decimal128 = Decimal128 { raw: uint.I128 { hi: -1, lo: std.u64.MAX }, places: 0 }
+/// 10^38 - 1.
+pub const Decimal128.MAX: Decimal128 = Decimal128 {
+    raw: uint.I128 { hi: 5_421_010_862_427_522_170, lo: 687_399_551_400_673_279 }, places: 0,
+}
+/// -(10^38 - 1).
+pub const Decimal128.MIN: Decimal128 = Decimal128 {
+    raw: uint.I128 { hi: -5_421_010_862_427_522_171, lo: 17_759_344_522_308_878_337 }, places: 0,
+}
+
+priv fn power10(exp: u8) -> uint.U128 requires exp <= Decimal128.MAX_SCALE {
+    if exp <= 19 { return uint.U128.from_u64(POW10_U64[exp.to_u64()]) }
+    uint.U128.from_wide(std.u64.mul_wide(POW10_U64[19], POW10_U64[exp.to_u64() - 19]))
+}
+
+priv fn validate_scale(scale: u8) fails { InvalidScale } {
+    if scale > Decimal128.MAX_SCALE { fail InvalidScale { scale: scale.to_u32() } }
+}
+
+priv fn bounded_decimal(raw: uint.I128, places: u8) -> Decimal128 fails { std.Overflow }
+    requires places <= Decimal128.MAX_SCALE
+{
+    if raw.cmp(Decimal128.MIN.raw) is .Less || raw.cmp(Decimal128.MAX.raw) is .Greater { fail std.Overflow {} }
+    Decimal128 { raw, places }
+}
+
+priv fn from_magnitude(magnitude: uint.U128, negative: bool, scale: u8) -> Decimal128 fails { std.Overflow }
+    requires scale <= Decimal128.MAX_SCALE
+{
+    bounded_decimal(uint.I128.from_magnitude(magnitude, negative)?, scale)?
+}
+
+pub fn Decimal128.from_i128_scale(coefficient: uint.I128, scale: u8) -> Decimal128 fails { InvalidScale, std.Overflow } {
+    validate_scale(scale)?
+    bounded_decimal(coefficient, scale)?
+}
+
+pub fn Decimal128.from_i64_scale(coefficient: i64, scale: u8) -> Decimal128 fails { InvalidScale } {
+    validate_scale(scale)?
+    Decimal128 { raw: uint.I128.from_i64(coefficient), places: scale }
+}
+
+pub fn Decimal128.from_i64(n: i64) -> Decimal128 { Decimal128 { raw: uint.I128.from_i64(n), places: 0 } }
+
+pub fn Decimal128.from_u64(n: u64) -> Decimal128 { Decimal128 { raw: uint.I128.from_u64(n), places: 0 } }
+
+pub fn Decimal128.coefficient(x: Decimal128) -> uint.I128 { x.raw }
+
+pub fn Decimal128.scale(x: Decimal128) -> u8 { x.places }
+
+/// Whether a fixed decimal of this precision can store x at its current scale.
+pub fn Decimal128.fits(x: Decimal128, precision: u8) -> bool {
+    precision > 0 && precision <= Decimal128.MAX_PRECISION && x.places <= precision &&
+        x.raw.magnitude().lt(power10(precision))
+}
+
+pub fn Decimal128.is_zero(x: Decimal128) -> bool { x.raw == uint.I128.ZERO }
+
+pub fn Decimal128.is_negative(x: Decimal128) -> bool { x.raw.hi < 0 }
+
+pub fn Decimal128.neg(x: Decimal128) -> Decimal128 {
+    // I128.MIN is outside the coefficient range.
+    let .Ok(raw) = try x.raw.checked_neg() else { assert false; return Decimal128.ZERO }
+    Decimal128 { raw, places: x.places }
+}
+
+pub fn Decimal128.abs(x: Decimal128) -> Decimal128 { if x.is_negative() { x.neg() } else { x } }
+
+/// Removes trailing fractional zeros. Every zero normalizes to scale zero.
+pub fn Decimal128.normalize(x: Decimal128) -> Decimal128 {
+    if x.is_zero() { return Decimal128.ZERO }
+    let m = x.raw.magnitude()
+    let scale = x.places
+    while scale > 0 {
+        let .Ok((q, rem)) = try m.div_rem_u64(10) else { assert false; return x }
+        if rem != 0 { break }
+        m = q
+        scale -= 1
+    }
+    let .Ok(n) = try from_magnitude(m, x.is_negative(), scale) else { assert false; return x }
+    n
+}
+
+// 38 digits shifted by at most 38 places fit in a U256. Keep the wider
+// operand intact until cancellation, comparison, or remainder is complete.
+priv fn aligned_magnitude(x: Decimal128, scale: u8) -> uint.U256
+    requires scale >= x.places && scale <= Decimal128.MAX_SCALE
+{
+    if x.places == scale { return x.raw.magnitude().to_u256() }
+    x.raw.magnitude().mul_wide(power10(scale - x.places))
+}
+
+pub fn Decimal128.cmp(a: Decimal128, b: Decimal128) -> Ordering {
+    if a.places == b.places || a.is_negative() != b.is_negative() { return a.raw.cmp(b.raw) }
+    let scale = std.num.max(a.places, b.places)
+    let order = aligned_magnitude(a, scale).cmp(aligned_magnitude(b, scale))
+    if a.is_negative() { order.reverse() } else { order }
+}
+
+/// Compares both the coefficient and the scale. For example, 1.20
+/// and 1.2 are numerically equal but have different representations.
+pub fn Decimal128.exact_eq(a: Decimal128, b: Decimal128) -> bool {
+    a.places == b.places && a.raw == b.raw
+}
+
+impl std.Eq for Decimal128 {
+    fn eq(a: Self, b: Self) -> bool { a.cmp(b) is .Equal }
+}
+
+impl std.Ord for Decimal128 {
+    fn cmp(a: Self, b: Self) -> Ordering { Decimal128.cmp(a, b) }
+
+    fn unordered(_x: Self) -> bool { false }
+}
+
+impl std.Hash for Decimal128 {
+    fn hash(x: Self) -> u64 {
+        let n = x.normalize()
+        (std.Hash.hash(n.raw) ^ n.places.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
+    }
+}
+
+// Each magnitude is below 10^76, so their sum fits in 256 bits.
+priv fn combine_magnitudes(a: uint.U256, neg_a: bool, b: uint.U256, neg_b: bool) -> (uint.U256, bool) {
+    if neg_a == neg_b { return (a.wrapping_add(b), neg_a) }
+    (a.abs_diff(b), if a.cmp(b) is .Less { neg_b } else { neg_a })
+}
+
+pub fn Decimal128.checked_add(a: Decimal128, b: Decimal128) -> Decimal128 fails { std.Overflow } {
+    if a.places == b.places { return bounded_decimal(a.raw.checked_add(b.raw)?, a.places)? }
+    let scale = std.num.max(a.places, b.places)
+    let (sum, negative) = combine_magnitudes(
+        aligned_magnitude(a, scale), a.is_negative(), aligned_magnitude(b, scale), b.is_negative(),
+    )
+    from_magnitude(sum.to_u128_checked()?, negative, scale)?
+}
+
+pub fn Decimal128.checked_sub(a: Decimal128, b: Decimal128) -> Decimal128 fails { std.Overflow } {
+    a.checked_add(b.neg())?
+}
+
+pub fn Decimal128.checked_mul(a: Decimal128, b: Decimal128) -> Decimal128 fails { std.Overflow } {
+    let scale = a.places + b.places
+    if scale > Decimal128.MAX_SCALE { fail std.Overflow {} }
+    bounded_decimal(a.raw.checked_mul(b.raw)?, scale)?
+}
+
+/// The remainder has the dividend's sign and the larger operand scale.
+pub fn Decimal128.checked_rem(a: Decimal128, b: Decimal128) -> Decimal128 fails { std.DivByZero } {
+    if a.places == b.places { return Decimal128 { raw: a.raw.rem(b.raw)?, places: a.places } }
+    let scale = std.num.max(a.places, b.places)
+    let rem = aligned_magnitude(a, scale).rem(aligned_magnitude(b, scale))?
+    // One operand is unshifted. The remainder cannot exceed either magnitude.
+    let .Ok(n) = try from_magnitude(rem.low_u128(), a.is_negative(), scale) else { assert false; return a }
+    n
+}
+
+/// Computes a * (1 - fraction) + b * fraction at the shared scale of a and b,
+/// truncating toward zero only after addition. Unequal scales or a fraction
+/// outside [0, 1] fail with Overflow.
+pub fn Decimal128.interpolate(a: Decimal128, b: Decimal128, fraction: Decimal128) -> Decimal128 fails { std.Overflow } {
+    if a.places != b.places || fraction.is_negative() { fail std.Overflow {} }
+    let unit = power10(fraction.places)
+    let weight = fraction.raw.magnitude()
+    let left = a.raw.magnitude().mul_wide(unit.checked_sub(weight)?)
+    let right = b.raw.magnitude().mul_wide(weight)
+    let (sum, negative) = combine_magnitudes(left, a.is_negative(), right, b.is_negative())
+    let (q, _) = sum.div_rem_u128(unit) ?? fail std.Overflow {}
+    from_magnitude(q, negative, a.places)?
+}
+
+// Dividing by at least ten leaves room for a rounding carry.
+priv fn reduce_places(x: Decimal128, digits: u8, scale: u8, rounding: Rounding) -> Decimal128
+    requires digits > 0 && digits <= Decimal128.MAX_SCALE && scale <= Decimal128.MAX_SCALE
+{
+    let divisor = power10(digits)
+    let .Ok((q, rem)) = try x.raw.magnitude().div_rem(divisor) else { assert false; return x }
+    let half = rem.cmp(divisor.shr(1))
+    if should_round_up(x.is_negative(), q.is_odd(), rem.is_zero(), half, rounding) {
+        q = q.wrapping_add(uint.U128.ONE)
+    }
+    let .Ok(n) = try from_magnitude(q, x.is_negative(), scale) else { assert false; return x }
+    n
+}
+
+pub fn Decimal128.rescale(x: Decimal128, scale: u8, rounding: Rounding) -> Decimal128 fails { InvalidScale, std.Overflow } {
+    validate_scale(scale)?
+    if scale == x.places { return x }
+    if scale < x.places { return reduce_places(x, x.places - scale, scale, rounding) }
+    let m = x.raw.magnitude().checked_mul(power10(scale - x.places))?
+    from_magnitude(m, x.is_negative(), scale)?
+}
+
+/// Retains at most places fractional digits. A negative places value
+/// rounds to a multiple of 10^(-places) and returns scale zero.
+pub fn Decimal128.round_places(x: Decimal128, places: i64, rounding: Rounding) -> Decimal128 fails { std.Overflow } {
+    if places >= x.places.to_i64() { return x }
+    if places >= 0 { return reduce_places(x, x.places - places.to_u8(), places.to_u8(), rounding) }
+    // Avoid negating i64.MIN. Beyond 38 discarded digits the magnitude
+    // is below half a unit, but directed rounding can still produce one.
+    let whole = if places < x.places.to_i64() - Decimal128.MAX_PRECISION.to_i64() {
+        if !should_round_up(x.is_negative(), false, x.is_zero(), .Less, rounding) { return Decimal128.ZERO }
+        if x.is_negative() { Decimal128.NEG_ONE } else { Decimal128.ONE }
+    } else {
+        reduce_places(x, x.places + (-places).to_u8(), 0, rounding)
+    }
+    if whole.is_zero() { return whole }
+    if places <= -Decimal128.MAX_PRECISION.to_i64() { fail std.Overflow {} }
+    let m = whole.raw.magnitude().checked_mul(power10((-places).to_u8()))?
+    from_magnitude(m, whole.is_negative(), 0)?
+}
+
+pub fn Decimal128.trunc(x: Decimal128) -> Decimal128 {
+    if x.places == 0 { return x }
+    reduce_places(x, x.places, 0, .TowardZero)
+}
+
+pub fn Decimal128.floor(x: Decimal128) -> Decimal128 {
+    if x.places == 0 { return x }
+    reduce_places(x, x.places, 0, .Floor)
+}
+
+pub fn Decimal128.ceil(x: Decimal128) -> Decimal128 {
+    if x.places == 0 { return x }
+    reduce_places(x, x.places, 0, .Ceiling)
+}
+
+/// Signed fractional part, retaining the original scale.
+pub fn Decimal128.fract(x: Decimal128) -> Decimal128 {
+    let .Ok(rem) = try x.checked_rem(Decimal128.ONE) else { assert false; return x }
+    rem
+}
+
+pub fn Decimal128.to_u64_trunc(x: Decimal128) -> u64 fails { std.Overflow } {
+    x.trunc().raw.to_u64()?
+}

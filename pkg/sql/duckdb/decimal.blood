@@ -1,0 +1,39 @@
+namespace sql.duckdb
+
+// A decimal parameter carries its scale followed by a signed 128-bit
+// little-endian coefficient. This keeps its SQL type distinct from VARCHAR.
+priv const DECIMAL: u32 = 20
+
+priv fn decimal_value(value: decimal.Decimal128) -> sql.Val {
+    let bytes = Vec.with_capacity<u8>(17)
+    bytes.push(value.scale())
+    bytes.push_bytes(value.coefficient().to_le_bytes())
+    sql.ext(.Duckdb, DECIMAL, true, move bytes)
+}
+
+priv fn decode_decimal(v: sql.Val) -> decimal.Decimal128 fails { sql.Error } {
+    if v is .Text(text) { return decimal.Decimal128.parse_exact(text) ?? fail .Decode }
+    let bytes = extension_bytes(v, DECIMAL)?
+    if bytes.len() != 17 { fail .Decode }
+    let coefficient = uint.I128.from_le_slice_exact(bytes[1..17]) ?? fail .Decode
+    decimal.Decimal128.from_i128_scale(coefficient, bytes[0]) ?? fail .Decode
+}
+
+/// Bind a DECIMAL with its scale or read an exact decimal from a result
+/// cell. Decimal results use plain text so they also decode as str.
+@derive(Copy, Eq, Show)
+pub struct Decimal {
+    pub value: decimal.Decimal128,
+}
+
+impl sql.ToVal for Decimal {
+    fn to_val(n: Decimal) -> sql.Val fails { sql.Error } { decimal_value(n.value) }
+}
+
+impl sql.Param for Decimal {
+    fn write_sql(n: Decimal, mut b: sql.QueryBuilder) { b.push_val(decimal_value(n.value)) }
+}
+
+impl sql.FromVal for Decimal {
+    fn from_val(v: sql.Val) -> Decimal fails { sql.Error } { Decimal { value: decode_decimal(v)? } }
+}

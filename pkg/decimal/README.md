@@ -6,6 +6,20 @@ Exact base-10 money-grade 96-bit `Decimal` arithmetic with explicit scale, round
 blood test pkg/decimal/
 ```
 
+## Fixed-point values through 38 digits
+
+`Decimal128` stores a signed [uint.I128](../uint/README.md) coefficient and a scale from zero through 38. Its arithmetic retains the full result scale and fails on overflow. It is the fixed-point type used by [bduck](../bduck/README.md). Use `Decimal` for the 16-byte money format and its binary and JSON codecs.
+
+```blood
+let amount = decimal.Decimal128.parse_exact("99999999999999999999999999999.99")?
+let cent = decimal.Decimal128.parse_exact("0.01")?
+let total = amount.checked_add(cent)?
+assert total.to_str() == "100000000000000000000000000000.00"
+assert total.fits(32)
+```
+
+Use `parse_scaled` to round directly to a target scale. For binary interchange, use `coefficient()` and `scale()` and reconstruct with `Decimal128.from_i128_scale`. Numeric equality and hashing ignore trailing fractional zeros. Use `exact_eq` to compare both the coefficient and scale.
+
 ## Representation
 
 `Decimal` represents `(-1)^neg * mantissa * 10^(-scale)`, where `0 <= mantissa < 2^96` and `0 <= scale <= 28` (`MAX_SCALE`). In memory it is `@repr(C)`, `Copy`, 16 bytes: `lo: u64`, `hi: u32`, `flags: u32`; `flags` bits `0..7` store scale, bit `31` stores sign, and bits `8..30` are always `0`. The [binary wire format](#api) puts the scale in different bits. Traits: `Copy`, `Eq`, `Ord`, `Hash`, `Default`, `Show`, `std.Json`.

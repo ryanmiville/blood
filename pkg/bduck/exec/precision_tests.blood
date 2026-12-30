@@ -1,0 +1,88 @@
+namespace bduck
+
+test "a text literal requires an explicit cast when a decimal operator has an interval overload" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        for expr in ["1.2 * '2'", "'2' * 1.2", "'2' / 1.2"] {
+            assert (try db.query("SELECT $expr")) is .Err(.Bind)
+        }
+        let result = db.query("SELECT 1.2 * '2'::INTEGER, 1.2 / '2', '2' // 0.5")?
+        assert result.columns[0].values[0].format() == "2.4"
+        assert result.columns[1].values[0] is .Real(x) && x == 0.6
+        assert result.columns[2].values[0] is .Real(y) && y == 4.0
+    }
+}
+
+test "nested decimal remainders resolve both operand widths in one traversal" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let term = "1.2"
+        for i in 0..64 {
+            term = if i % 2 == 0 { "mod($term, 2.1)" } else { "($term % 2.1)" }
+        }
+        let result = db.query("SELECT $term, 1.2 / NULL, 1.2 // NULL, 1.2 % NULL")?
+        assert result.columns[0].precision == .Some(2)
+        assert result.columns[0].values[0].format() == "1.2"
+        assert result.columns[1].ty == .Real
+        assert result.columns[2].ty == .Real
+        assert result.columns[3].ty == .Null
+    }
+}
+
+test "decimal alternatives retain declared precision and validate only selected branches" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let result = db.query("""
+            SELECT CASE WHEN TRUE THEN 1.23 ELSE 0 END, if(true, 1.2, 1),
+                   coalesce(1.2, '100'), ifnull(NULL::DECIMAL(2,1), 121),
+                   greatest('2.3', 1.2), least(.25, .75)::VARCHAR
+            """)?
+        let widths: Vec<u8> = [12, 11, 2, 11, 2]
+        for i in 0..widths.len() { assert result.columns[i].precision == .Some(widths[i]) }
+        assert result.columns[3].values[0].format() == "121.0"
+        assert result.columns[4].values[0].format() == "2.3"
+        assert result.columns[5].values[0] is .Text(".25")
+        let rows = db.query("VALUES (1.2), ('3')")?
+        assert rows.columns[0].precision == .Some(2)
+        assert rows.columns[0].values[1].format() == "3.0"
+        assert (try db.query("SELECT if(false, 1.2, '99')")) is .Err(.Invalid)
+        assert (try db.query("SELECT coalesce(1.2, '2'::VARCHAR)")) is .Err(.Bind)
+    }
+}
+
+test "decimal expression schemas preserve argument digits and the product precision cap" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let result = db.query("""
+            SELECT 1.20, .125, 0.125, 1.20 + 1, 1.20 * 2, 1.20 + 1::BIGINT,
+                   1::DECIMAL(18,2) + 1::DECIMAL(18,2), 9::DECIMAL(18,0) * 9,
+                   0::DECIMAL(10,9) * 0::DECIMAL(10,9), 0.1 % 1::DECIMAL(38,0)
+            """)?
+        let widths: Vec<u8> = [3, 3, 4, 13, 13, 22, 19, 18, 20]
+        for i in 0..widths.len() { assert result.columns[i].precision == .Some(widths[i]) }
+        assert result.columns[9].ty == .Real && result.columns[9].precision.is_none()
+        assert (try db.query("SELECT (999999999999999999::DECIMAL(18,0) * 2)::DECIMAL(38,0)")) is .Err(.Invalid)
+        let common = db.query("VALUES(0.01::DECIMAL(4,2), 0.01::DECIMAL(4,2)),(1,1::SMALLINT)")?
+        assert common.columns[0].precision == .Some(12)
+        assert common.columns[1].precision == .Some(7)
+    }
+}
+
+test "fixed decimal text casts validate the whole part and display the declared precision" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let result = db.query("""
+            SELECT TRY_CAST('123e-2' AS DECIMAL(3,2)), TRY_CAST('0001e-2' AS DECIMAL(3,2)),
+                   TRY_CAST('1e-38' AS DECIMAL(38,38)), CAST('0.1e-37' AS DECIMAL(38,38)),
+                   (-0.25::DECIMAL(2,2))::VARCHAR, 0::DECIMAL(2,2)::VARCHAR, 0.25::DECIMAL(3,2)::VARCHAR
+            """)?
+        assert result.columns[0].values[0] is .Null
+        assert result.columns[1].values[0].format() == "0.01"
+        assert result.columns[2].values[0] is .Null
+        let col: view Column = result.columns[3]
+        assert col.values[0].format(col.precision) == ".00000000000000000000000000000000000001"
+        assert result.columns[4].values[0] is .Text("-.25")
+        assert result.columns[5].values[0] is .Text(".00")
+        assert result.columns[6].values[0] is .Text("0.25")
+    }
+}

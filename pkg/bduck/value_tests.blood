@@ -153,16 +153,17 @@ test "decimal casts round exact input once and reject invalid scales and overflo
     assert cast(.Text("5e-29"), .Decimal(28))?.format() == "0.0000000000000000000000000001"
     assert cast(.Text("-1e-999"), .Decimal(3))?.format() == "0.000"
     assert cast(.Text("79228162514264337593543950335.4"), .Decimal(0))?.format() == "79228162514264337593543950335"
-    assert (try cast(.Text("79228162514264337593543950335.5"), .Decimal(0))) is .Err(.Invalid)
+    assert cast(.Text("79228162514264337593543950335.5"), .Decimal(0))?.format() == "79228162514264337593543950336"
     assert (try cast(.Text("1.2.3"), .Decimal(1))) is .Err(.Invalid)
     assert (try cast(.Text("1_"), .Decimal(1))) is .Err(.Invalid)
-    assert (try cast(.Int(1), .Decimal(29))) is .Err(.Invalid)
-    assert (try cast(.Int(8), .Decimal(28))) is .Err(.Invalid)
+    assert (try cast(.Int(0), .Decimal(39))) is .Err(.Invalid)
+    assert (try cast(.Int(1), .Decimal(38))) is .Err(.Invalid)
+    assert cast(.Int(8), .Decimal(37))?.format() == "8.${"0".repeat(37)}"
     let d = cast(.Text("-2.500"), .Decimal(3))?
     assert cast(d, .Int)? is .Int(-3)
     assert cast(d, .Decimal(1))?.format() == "-2.5"
     assert cast(d, .Real)? is .Real(x) && x == -2.5
-    assert (try cast(.Decimal(decimal.Decimal.MAX), .Int)) is .Err(.Invalid)
+    assert (try cast(.Decimal(decimal.Decimal128.MAX), .Int)) is .Err(.Invalid)
 }
 
 test "double to decimal casts round the scaled binary value" {
@@ -172,7 +173,17 @@ test "double to decimal casts round the scaled binary value" {
     assert cast(.Real(1.005), .Decimal(19))?.format() == "1.0049999999999997952"
     assert (try cast(.Real(std.f64.NAN), .Decimal(2))) is .Err(.Invalid)
     assert (try cast(.Real(std.f64.INFINITY), .Decimal(2))) is .Err(.Invalid)
-    assert (try cast(.Real(1e30), .Decimal(2))) is .Err(.Invalid)
+    assert cast(.Real(1e30), .Decimal(2))?.format() == "1000000000000000053661622043934.72"
+    assert cast(.Real(1.0), .Decimal(23))?.format() == "0.99999999999999991611392"
+    assert cast(.Real(0.25), .Decimal(38))?.format() == "0.24999999999999999437202455864008507392"
+    assert cast(.Real(1e37), .Decimal(0))?.format() == "9999999999999999538762658202121142272"
+    assert (try cast(.Real(1e38), .Decimal(0))) is .Err(.Invalid)
+    assert (try cast(.Real(-1e38), .Decimal(0))) is .Err(.Invalid)
+    assert (try cast(.Real(1.0), .Decimal(38))) is .Err(.Invalid)
+    assert (try cast_fixed_decimal(.Real(1e23), 0, 23)) is .Err(.Invalid)
+    assert cast_fixed_decimal(.Real(1e23), 0, 24)?.format() == "99999999999999991611392"
+    assert (try cast_fixed_decimal(.Real(99.5), 0, 2)) is .Err(.Invalid)
+    assert (try cast_fixed_decimal(.Real(0.5), 3, 2)) is .Err(.Invalid)
 }
 
 test "decimal comparisons and keys keep exact values across scales" {
@@ -183,11 +194,68 @@ test "decimal comparisons and keys keep exact values across scales" {
     assert compare(d, .Text("1.255"))? is .Less
     assert compare(d, .Real(1.25))? is .Equal
     assert compare(d, .Bool(true))? is .Greater
-    assert compare(.Decimal(decimal.Decimal.MAX), d)? is .Greater
+    assert compare(.Decimal(decimal.Decimal128.MAX), d)? is .Greater
     assert compare(.Int(std.i64.MAX), cast(.Text("1e-28"), .Decimal(28))?)? is .Greater
     assert key(d) == key(padded)
     assert key(d) != key(cast(.Text("1.25001"), .Decimal(5))?)
     assert key(.Int(-42)) == key(cast(.Text("-42.00"), .Decimal(3))?)
     assert key(.Real(-0.0)) == key(cast(.Text("-0.00"), .Decimal(28))?)
-    assert key(.Decimal(decimal.Decimal.MAX)) != key(.Decimal(decimal.Decimal.MIN))
+    assert key(.Decimal(decimal.Decimal128.MAX)) != key(.Decimal(decimal.Decimal128.MIN))
+}
+
+test "DECIMAL retains every digit across scales zero through 38" {
+    let digits = "12345678901234567890123456789012345678"
+    for i in 0..39 {
+        let scale = i.to_u8()
+        let point = digits.len() - i
+        let value = cast(.Text("${digits}e-$i"), .Decimal(scale))?
+        let text = value.format()
+        if i == 0 { assert text == digits }
+        else if point == 0 { assert text == "0.$digits" }
+        else { assert text == "${digits[0..point]}.${digits[point..digits.len()]}" }
+        assert type_of(value) == .Decimal(scale)
+        assert cast(.Text("-$text"), .Decimal(scale))?.format() == "-$text"
+        assert value is .Decimal(x) && x.fits(38) && !x.fits(37)
+        assert cast(.Text(move text), .Decimal(scale))?.format() == value.format()
+    }
+}
+
+test "DECIMAL bounds apply after exact rounding at 38 digits" {
+    let limit = "9".repeat(38)
+    let fraction = "0.$limit"
+    for sign in ["", "-"] {
+        assert cast(.Text("$sign${limit}.49999"), .Decimal(0))?.format() == "$sign$limit"
+        assert (try cast(.Text("$sign${limit}.5"), .Decimal(0))) is .Err(.Invalid)
+        assert cast(.Text("$sign${fraction}4"), .Decimal(38))?.format() == "$sign$fraction"
+        assert (try cast(.Text("$sign${fraction}5"), .Decimal(38))) is .Err(.Invalid)
+        assert cast(.Text("${sign}5e-39"), .Decimal(38))?.format() == "${sign}0.${"0".repeat(37)}1"
+        assert cast(.Text("${sign}4.99999999999999999999e-39"), .Decimal(38))?.format() == "0.${"0".repeat(38)}"
+    }
+    assert cast(.Text("0.004${limit}"), .Decimal(2))?.format() == "0.00"
+    assert cast(.Text("0.005${limit}"), .Decimal(2))?.format() == "0.01"
+    assert (try cast(.Text("0.0"), .Decimal(39))) is .Err(.Invalid)
+}
+
+test "DECIMAL keys and integer casts preserve 38 digit magnitudes and low bits" {
+    let max = Value.Decimal(decimal.Decimal128.MAX)
+    let min = Value.Decimal(decimal.Decimal128.MIN)
+    let one_less = cast(.Text("${"9".repeat(37)}8"), .Decimal(0))?
+    assert compare(max, one_less)? == .Greater && key(max) != key(one_less)
+    for value in [max.clone(), min.clone()] {
+        let integer = cast(value, .HugeInt)?
+        assert key(value) == key(integer)
+        assert cast(integer, .Decimal(0))?.format() == value.format()
+    }
+    let unsigned = cast(max, .UHugeInt)?
+    assert key(unsigned) == key(max) && compare(unsigned, max)? == .Equal
+    assert cast(unsigned, .Decimal(0))?.format() == max.format()
+    assert (try cast(min, .UHugeInt)) is .Err(.Invalid)
+    let mid = cast(.Text("18446744073709551615.500000000000000000"), .Decimal(18))?
+    assert cast(mid, .HugeInt)?.format() == "18446744073709551616"
+    assert (try cast(mid, .UBigInt)) is .Err(.Invalid)
+    let narrow = cast(.Text("0.12345"), .Decimal(5))?
+    let wide = cast(narrow, .Decimal(38))?
+    let next = cast(.Text("0.12345${"0".repeat(32)}1"), .Decimal(38))?
+    assert key(narrow) == key(wide) && compare(wide, narrow)? == .Equal
+    assert key(wide) != key(next) && compare(wide, next)? == .Less
 }

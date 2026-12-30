@@ -134,6 +134,11 @@ priv fn CheckpointWriter.finish(move db: CheckpointWriter, move catalog: Metadat
     move db.bytes
 }
 
+priv fn duckdb_precision(column: Column) -> u64 fails { Error } {
+    let precision = column.precision ?? fail .Unsupported("DuckDB export requires explicit DECIMAL precision")
+    precision.to_u64()
+}
+
 priv fn MetadataWriter.column(mut w: MetadataWriter, column: Column) fails { Error } {
     if column.name.contains("\0") { fail .Invalid("NUL in DuckDB column name") }
     if column.name.len() > 4096 { fail .Limit("DuckDB column name exceeds 4096 bytes") }
@@ -167,12 +172,11 @@ priv fn MetadataWriter.column(mut w: MetadataWriter, column: Column) fails { Err
             w.property(100, kind)
         },
         .Decimal(scale) => {
-            let precision = column.precision ?? fail .Unsupported("DuckDB export requires explicit DECIMAL precision")
-            if precision > 18 { fail .Unsupported("DuckDB export requires DECIMAL precision through 18") }
+            let precision = duckdb_precision(column)?
             w.property(100, 21)
             w.property(101, 1)
             w.property(100, 2)
-            w.property(200, precision.to_u64())
+            w.property(200, precision)
             w.property(201, scale.to_u64())
             w.end()
         },
@@ -300,14 +304,14 @@ priv fn duckdb_text_segment(values: [Value]) -> (Vec<u8>, u64) fails { Error } {
 }
 
 priv fn duckdb_fixed_segment(column: Column, values: [Value]) -> (Vec<u8>, u64) fails { Error } {
-    let precision = column.precision ?? 18
     let width: u64 = match column.ty {
         .Bool | .TinyInt | .UTinyInt => 1,
         .SmallInt | .USmallInt => 2,
         .Integer | .UInteger => 4,
         .HugeInt | .UHugeInt => 16,
         .Temporal(unit) => if unit == .Date { 4 } else { 8 },
-        _ => if precision <= 4 { 2 } else if precision <= 9 { 4 } else { 8 },
+        .Decimal(_) => scalar_width(duckdb_decimal_kind(duckdb_precision(column)?))?,
+        _ => 8,
     }
     let count = std.num.min(values.len(), (DUCK_BLOCK - 8) / width)
     let data: Vec<u8> = []
@@ -328,8 +332,9 @@ priv fn duckdb_fixed_segment(column: Column, values: [Value]) -> (Vec<u8>, u64) 
             .Real(x) => x.to_bits(),
             .Temporal(t) => t.raw().to_u64(),
             .Decimal(d) => {
-                let (lo, _) = decimal_words(d)
-                lo
+                let coefficient = d.coefficient()
+                high = coefficient.hi.to_u64()
+                coefficient.lo
             },
             .Null => 0,
             .Text(_) => fail .Invalid("Unexpected text in DuckDB numeric column"),
@@ -415,7 +420,7 @@ priv fn CheckpointWriter.table(mut db: CheckpointWriter, batch: Batch) -> u64 fa
 /// table and uncompressed data. Untyped NULL columns become nullable VARCHAR.
 /// Preserves signed and unsigned integer widths through 128 bits. Supports dates,
 /// times and timestamps at their original precision,
-/// explicit DECIMAL precision through 18, up to 256 columns,
+/// explicit DECIMAL precision through 38, up to 256 columns,
 /// 4095-byte strings, 4096-byte names, one 256 KiB metadata block and
 /// 256 MiB of file data including headers. Identical checkpoints carry
 /// the same database ID. Only publish to a new path without WAL files.
