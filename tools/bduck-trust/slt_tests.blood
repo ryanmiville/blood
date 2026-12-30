@@ -55,6 +55,38 @@ test "setup declares local names without opening up arbitrary functions or file 
     for statement in unsafe_statements { assert setup_names(statement, []).is_none() }
 }
 
+test "typed setup and explicit insert columns retain the local source restrictions" {
+    let input = "statement ok\nCREATE TABLE t(i INT32, v REAL, stamp TIMESTAMP)\n\nstatement ok\nINSERT INTO t(i, v) VALUES (1, 2)\n\nstatement ok\nINSERT INTO t (v, i) SELECT 3, 4\n\nquery II\nSELECT i, v FROM t ORDER BY i\n----\n1\t2\n4\t3"
+    let cases = records(input)
+    assert cases.len() == 4
+    for entry in cases { assert entry.skip.is_none() }
+    let names: Vec<str> = ["t", "i", "v"]
+    let denied: Vec<str> = [
+        "INSERT INTO t() VALUES (1)", "INSERT INTO t(i,) VALUES (1)", "INSERT INTO t(i,x) VALUES (1,2)",
+        "INSERT INTO t(i) SELECT * FROM 'file.csv'", "INSERT INTO t(i) SELECT * FROM glob('*')",
+        "INSERT INTO t(i) SELECT * FROM read_csv('file')", "INSERT INTO t(i) VALUES (1); DROP TABLE t",
+        "INSERT INTO t(i) VALUES (1) -- comment", "INSERT INTO t(i) VALUES (1) RETURNING i",
+        "INSERT INTO t(i) VALUES (1) /* comment */", "INSERT INTO t(i) COPY t TO 'file'",
+        "INSERT INTO t(i) VALUES (1); SET default_order='desc'", "INSERT INTO t(i) SELECT 1; ATTACH 'file'",
+        "CREATE TABLE t(i INT, v TIMESTAMP DEFAULT now())", "CREATE TABLE t(i REAL); DROP TABLE t",
+    ]
+    for sql in denied { assert setup_names(sql, names).is_none() }
+}
+
+test "locked ordering settings stay skipped and unfamiliar setup blocks later queries" {
+    let settings: Vec<str> = [
+        "SET default_order='desc'", "SET default_null_order='nulls_first'", "SET null_order=postgres",
+        "RESET default_order", "RESET null_order", "RESET default_null_order", "SET SESSION default_order='asc'",
+        "SET GLOBAL default_order='asc'", "SET default_null_order=read_csv('file')", "SET memory_limit='1GB'",
+        "SET default_null_order='nulls_first'; COPY t TO 'file'", "RESET ALL",
+    ]
+    for sql in settings { assert setup_names(sql, []).is_none() }
+    let skipped = records("statement ok\nSET default_null_order='nulls_first'; COPY t TO 'file'\n\nquery I\nSELECT 1\n----\n1")
+    assert skipped[0].skip.is_some() && skipped[1].skip.is_some()
+    let legacy = records("statement ok\nSET default_null_order='nulls_first';\n\nquery I\nSELECT 1\n----\n1")
+    assert legacy[0].skip.is_some() && legacy[1].skip.is_none()
+}
+
 test "admission accepts only the standalone SQL subset" {
     assert admitted("SELECT 1, 'a''b', NULL;")
     assert admitted("VALUES (1), (2)")
@@ -85,6 +117,11 @@ test "admission accepts only the standalone SQL subset" {
 test "pure scalar functions and aggregate filters retain local SQL restrictions" {
     let accepted: Vec<str> = [
         "SELECT prefix('abc', 'a'), suffix('abc', 'c'), concat_ws(',', 'a', 'b')",
+        "SELECT add(1,2), subtract(4,3), multiply(2,3), divide(6,2)",
+        "SELECT arg_min(i, v), arg_max(i, v), stddev(i) FROM t",
+        "SELECT * FROM t ANTI JOIN u USING (i)",
+        "SELECT * FROM t, LATERAL (VALUES (t.i + 1)) u(j)",
+        "SELECT * EXCLUDE (i) RENAME (v AS x) FROM t",
         "SELECT trim(' a '), instr('abc', 'b'), length_grapheme('a')",
         "SELECT roundBankers(45.55::DOUBLE, 1), log(2, 64), nextafter(1.0, 2.0)",
         "SELECT extract(year FROM DATE '1993-08-14'), typeof(1::UBIGINT)",
@@ -96,6 +133,12 @@ test "pure scalar functions and aggregate filters retain local SQL restrictions"
     for sql in accepted { assert admitted(sql) }
     let denied: Vec<str> = [
         "SELECT prefix(read_csv('file.csv'), 'a')",
+        "SELECT add(1, read_csv('file.csv'))", "SELECT arg_max(i, glob('*')) FROM t",
+        "SELECT * FROM t ANTI JOIN 'file.parquet' USING (i)",
+        "SELECT * FROM t, LATERAL (SELECT * FROM read_csv('file.csv'))",
+        "SELECT * FROM t, LATERAL 'file.csv'", "SELECT * FROM t, LATERAL ('file.csv')",
+        "SELECT * FROM ('file.csv')", "SELECT * FROM t JOIN (('file.csv')) ON true",
+        "SELECT * EXCLUDE (i) FROM 'file.parquet'", "SELECT * RENAME (i AS j) FROM read_csv('x')",
         "SELECT count(*) FILTER (WHERE i IN (SELECT * FROM 'file.parquet')) FROM t",
         "SELECT ntile(2) OVER (ORDER BY i) FROM read_parquet('file.parquet')",
         "SELECT first_value(i) OVER (ORDER BY i) FROM t JOIN 'file.csv' ON true",

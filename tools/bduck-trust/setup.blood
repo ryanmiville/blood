@@ -9,9 +9,25 @@ priv fn local_identifier(name: str) -> bool {
     match name {
         "recursive" | "materialized" | "copy" | "attach" | "detach" | "import" | "export" |
         "create" | "drop" | "insert" | "update" | "delete" | "alter" | "set" | "pragma" |
-        "load" | "install" | "call" | "execute" | "prepare" => false,
+        "load" | "install" | "call" | "execute" | "prepare" | "returning" => false,
         _ => true,
     }
+}
+
+// An explicit INSERT column list contains only already declared local names.
+// The remaining SQL must pass exactly the same checks as a positional insert.
+priv fn insert_input(suffix: str, names: [str]) -> bool {
+    if !suffix.starts_with("(") { return admitted(suffix, names) }
+    let end = std.bytes.find_byte_opt(suffix, ')') ?? return false
+    let list = suffix[1..end].clone().trim()
+    if list.is_empty() || list.ends_with(",") { return false }
+    let columns = list.split(",")
+    let seen = std.BTreeSet.new<str>()
+    for column in columns {
+        let name = column.trim()
+        if !local_identifier(name) || !known_name(names, name) || !seen.insert(name.clone()) { return false }
+    }
+    admitted(suffix[end + 1..suffix.len()].clone(), names)
 }
 
 // Admit only plain unqualified tables and a fixed set of scalar column types.
@@ -51,7 +67,7 @@ priv fn setup_names(sql: str, names: [str]) -> Option<Vec<str>> {
         return .None
     }
     if words[0] == "insert" && words[1] == "into" {
-        if admitted(suffix, names) { return .Some([]) }
+        if insert_input(suffix, names) { return .Some([]) }
         return .None
     }
     if words[0] != "create" || words[1] != "table" { return .None }
@@ -64,7 +80,8 @@ priv fn setup_names(sql: str, names: [str]) -> Option<Vec<str>> {
         if column.len() != 2 || !local_identifier(column[0]) { return .None }
         match column[1] {
             "int" | "integer" | "bigint" | "smallint" | "tinyint" | "boolean" |
-            "double" | "float" | "varchar" | "string" | "text" | "date" => (),
+            "double" | "float" | "varchar" | "string" | "text" | "date" |
+            "timestamp" | "real" | "int4" | "int32" | "hugeint" | "bool" | "decimal" => (),
             _ => return .None,
         }
         declared.push(column[0].clone())

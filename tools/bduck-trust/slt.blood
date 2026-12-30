@@ -108,8 +108,10 @@ priv fn records(text: str) -> Vec<Record> {
         if entry.skip.is_some() && kind == "statement" && !(entry.kind is .Rejection) {
             let sql = std.text.ascii_lower_str(entry.sql.trim())
             let words = sql.split_whitespace()
-            if words.is_empty() || (words[0] != "select" && words[0] != "pragma"
-                && !sql.starts_with("set default_null_order=")) { controlled = true }
+            // The reference CLI locks configuration in safe mode. Keep the
+            // legacy ordering fixture skip narrow and block unknown settings.
+            let default_nulls = sql == "set default_null_order='nulls_first';" || sql == "set default_null_order='nulls_first'"
+            if words.is_empty() || (words[0] != "select" && words[0] != "pragma" && !default_nulls) { controlled = true }
         }
         out.push(move entry)
     }
@@ -126,8 +128,10 @@ priv fn allowed_word(word: str) -> bool {
         "order" | "by" | "asc" | "desc" | "nulls" | "first" | "last" | "limit" | "offset" |
         "join" | "inner" | "outer" | "left" | "right" | "full" | "cross" | "on" | "using" |
         "group" | "having" | "over" | "partition" | "like" | "ilike" | "cast" | "try_cast" |
+        "anti" | "semi" | "lateral" | "exclude" | "rename" |
         "int" | "integer" | "bigint" | "smallint" | "tinyint" | "int8" | "float" | "double" |
         "hugeint" | "utinyint" | "usmallint" | "uinteger" | "ubigint" | "uint32" |
+        "real" | "int4" | "int32" | "bool" |
         "decimal" | "varchar" | "text" | "boolean" | "date" | "timestamp" | "interval" |
         "extract" | "year" | "month" | "day" | "quarter" | "decade" | "century" | "millennium" |
         "dow" | "doy" | "isodow" | "week" | "yearweek" | "epoch" | "hour" | "minute" | "second" |
@@ -137,6 +141,7 @@ priv fn allowed_word(word: str) -> bool {
         "mod" | "factorial" | "isfinite" | "isinf" | "isnan" | "signbit" |
         "gamma" | "lgamma" | "nextafter" | "roundbankers" | "round_even" | "sign" | "xor" |
         "log" | "log10" | "log2" | "ln" | "cbrt" | "radians" | "degrees" | "exp" | "pi" |
+        "add" | "subtract" | "multiply" | "divide" | "position" |
         "if" | "ifnull" | "nullif" | "coalesce" | "greatest" | "least" |
         "length" | "lower" | "upper" | "substr" | "substring" | "concat" |
         "contains" | "replace" | "repeat" | "reverse" | "split_part" | "starts_with" | "ends_with" |
@@ -144,6 +149,7 @@ priv fn allowed_word(word: str) -> bool {
         "ascii" | "unicode" | "chr" | "strlen" | "length_grapheme" | "substring_grapheme" |
         "stddev_samp" | "stddev_pop" | "var_samp" | "var_pop" | "string_agg" | "count_if" |
         "filter" | "arbitrary" | "any_value" | "bool_and" | "bool_or" | "corr" | "covar_pop" |
+        "arg_min" | "arg_max" | "stddev" |
         "rank" | "dense_rank" | "row_number" | "lag" | "lead" |
         "ntile" | "first_value" | "last_value" | "nth_value" | "percent_rank" | "cume_dist" |
         "window" | "rows" | "preceding" | "following" | "unbounded" | "current" | "row" | "ignore" |
@@ -201,7 +207,7 @@ priv fn admitted(sql: str, names: [str] = []) -> bool {
             declaring = word == "as" || word == "with"
             alias = filename && !called
             closed = false
-            filename = word == "from" || word == "join"
+            filename = word == "from" || word == "join" || (filename && word == "lateral")
             if filename { source = true }
         } else if at == 0 {
             return false
@@ -219,7 +225,7 @@ priv fn admitted(sql: str, names: [str] = []) -> bool {
                 && std.bytes.find_byte_opt("(),.+-*/%<>=!|:", byte).is_none() { return false }
             if !std.text.is_ascii_space(byte) {
                 declaring = false
-                filename = source && byte == ','
+                filename = (source && byte == ',') || (filename && byte == '(')
                 alias = byte == ')' || (byte == ',' && closed)
                 closed = byte == ')'
                 if closed { columns = false }
