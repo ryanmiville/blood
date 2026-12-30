@@ -1,0 +1,89 @@
+namespace bduck
+
+test "DuckDB SQL edits coalesce repeat writes and retain only live local inserts" {
+    provide { std.sys.Fs.Empty } {
+        let sample = multi_wal_sample()?
+        let bytes = sample[0..208896]
+        let tx = DuckdbTransaction.from_checkpoint(bytes)?
+        assert tx.wal()? is .None
+        let changed = tx.query("UPDATE p SET s=? WHERE k=? RETURNING s", [.Text("first edit"), .Int(10)])?
+        assert changed.rows == 1 && changed.columns[0].values[0] is .Text("first edit")
+        let _ = tx.query("UPDATE p SET s='last edit' WHERE k=10")?
+        let _ = tx.query("UPDATE p SET s='not saved' WHERE k=20")?
+        let _ = tx.query("DELETE FROM p WHERE k=20")?
+        let _ = tx.query("INSERT INTO p VALUES (40,'gone'),(50,'new')")?
+        let _ = tx.query("UPDATE p SET s=NULL WHERE k=50")?
+        let _ = tx.query("DELETE FROM p WHERE k=40")?
+        let _ = tx.query("UPDATE c SET n=n+1 WHERE k=10")?
+        let rows = tx.query("SELECT rowid,s FROM p ORDER BY k")?
+        assert rows.rows == 3 && rows.columns[1].values[0] is .Text("last edit")
+        assert rows.columns[0].values[2] is .Int(id) && id >= LOCAL_ROW_ID.to_i64()
+        let .Some(wal) = tx.wal()? else { fail Error.Invalid("Missing edits") }
+        let db = Database.from_duckdb_snapshot(bytes, wal)?
+        let result = db.query("SELECT rowid,k,s FROM p ORDER BY k")?
+        assert result.rows == 3
+        assert result.columns[0].values[0] is .Int(0) && result.columns[2].values[0] is .Text("last edit")
+        assert result.columns[0].values[1] is .Int(2) && result.columns[1].values[1] is .Int(30)
+        assert result.columns[0].values[2] is .Int(3) && result.columns[1].values[2] is .Int(50)
+        assert result.columns[2].values[2] is .Null
+        assert db.query("SELECT sum(n)::BIGINT FROM c WHERE k=10")?.columns[0].values[0] is .Int(7)
+        assert read_duckdb(bytes, "p")?.columns[1].values[0] is .Text("first")
+    }
+}
+
+test "DuckDB SQL transactions use physical IDs across existing checkpoint gaps" {
+    provide { std.sys.Fs.Empty } {
+        let sample = deletion_sample()?
+        let bytes = sample[0..143360]
+        let tx = DuckdbTransaction.from_checkpoint(bytes)?
+        assert tx.query("UPDATE t SET id=5 WHERE rowid=2")?.changed == 0
+        let _ = tx.query("UPDATE t SET id=NULL WHERE rowid=4100")?
+        let _ = tx.query("DELETE FROM t WHERE rowid=3")?
+        let _ = tx.query("INSERT INTO t VALUES (-1)")?
+        let .Some(wal) = tx.wal()? else { fail Error.Invalid("Missing WAL") }
+        let db = Database.from_duckdb_snapshot(bytes, wal)?
+        let result = db.query("SELECT rowid,id FROM t WHERE rowid IN (2,3,4100,16999,17000) ORDER BY rowid")?
+        assert result.rows == 2
+        assert result.columns[0].values[0] is .Int(4100) && result.columns[1].values[0] is .Null
+        assert result.columns[0].values[1] is .Int(17000) && result.columns[1].values[1] is .Int(-1)
+    }
+}
+
+test "DuckDB SQL transactions reject DDL and failed statements retain previous edits" {
+    provide { std.sys.Fs.Empty } {
+        let tx = DuckdbTransaction.from_checkpoint(native_checkpoint()?)?
+        for sql in ["BEGIN", "ROLLBACK", "COMMIT", "CHECKPOINT", "DROP TABLE seq", "ALTER TABLE seq DROP k",
+            "UPDATE readings SET tag='bad' WHERE false", "TRUNCATE readings", "COPY seq TO 'out.csv'"] {
+            assert (try tx.query(sql)) is .Err(.Unsupported)
+        }
+        assert (try tx.query("DELETE FROM seq; DELETE FROM readings")) is .Err(.Syntax)
+        assert (try tx.query("DELETE FROM seq WHERE i=?")) is .Err(.Bind)
+        let _ = tx.query("UPDATE seq SET k=99 WHERE i=0")?
+        assert (try tx.query("UPDATE seq SET k=CAST('invalid' AS INTEGER)")) is .Err
+        assert tx.query("SELECT k FROM seq WHERE i=0")?.columns[0].values[0] is .Int(99)
+        let _ = tx.query("UPDATE seq SET k=0 WHERE i=0")?
+        assert tx.wal()? is .None
+    }
+}
+
+test "DuckDB SQL transactions suppress net no-ops but preserve signed zero and truncation" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE m(x DOUBLE); INSERT INTO m VALUES(0),(NULL),(1)")?
+        let bytes = db.encode_duckdb()?
+        let tx = DuckdbTransaction.from_checkpoint(bytes)?
+        let _ = tx.query("INSERT INTO m VALUES(3)")?
+        let _ = tx.query("DELETE FROM m WHERE x=3")?
+        let _ = tx.query("UPDATE m SET x=x")?
+        assert tx.wal()? is .None
+        let _ = tx.query("UPDATE m SET x=? WHERE x=0", [.Real(-0.0)])?
+        let .Some(wal) = tx.wal()? else { fail Error.Invalid("Missing negative zero") }
+        assert read_duckdb_snapshot(bytes, wal, "m")?.columns[0].values[0] is .Real(x) && x.to_bits() == std.f64.SIGN
+        let _ = tx.query("TRUNCATE m")?
+        let _ = tx.query("INSERT INTO m VALUES(42)")?
+        let .Some(final_log) = tx.wal()? else { fail Error.Invalid("Missing truncate") }
+        let recovered = Database.from_duckdb_snapshot(bytes, final_log)?
+        let row = recovered.query("SELECT rowid,x FROM m")?
+        assert row.rows == 1 && row.columns[0].values[0] is .Int(3) && row.columns[1].values[0] is .Real(y) && y == 42.0
+    }
+}

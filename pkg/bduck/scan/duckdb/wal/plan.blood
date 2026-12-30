@@ -82,6 +82,12 @@ priv fn wal_edit_rows(
     plan.ends.push(ids.len())
 }
 
+priv fn require_wal_target(table: StoredTable) fails { Error } {
+    if table.constrained || table.indexed {
+        fail .Unsupported("Cannot write a WAL for constrained or indexed table '${table.name}'")
+    }
+}
+
 priv fn plan_wal_edits(
     mut file: Checkpoint, bytes: [u8], catalog: Map<str, StoredTable>, edits: [DuckdbEdit], mut budget: WalBudget,
 ) -> Vec<WalPlan> fails { Error } {
@@ -95,7 +101,7 @@ priv fn plan_wal_edits(
         }
         let slot = catalog.index_of_str_opt(name) ?? fail .Bind("No DuckDB table 'main.$name'")
         let table: view StoredTable = catalog.values_view()[slot]
-        if table.constrained || table.indexed { fail .Unsupported("Cannot write a WAL for constrained or indexed table '$name'") }
+        require_wal_target(table)?
         sources[slot].push(plans.len())
         plans.push(WalPlan { slot })
     }

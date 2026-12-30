@@ -1186,14 +1186,19 @@ priv fn scan_duckdb(bytes: [u8], table: str, scan: Scan) -> Batch fails { Error 
 /// open. Column data and row-group metadata are validated when queried.
 pub fn Database.open_duckdb(path: str) -> Database needs { std.sys.Fs } fails { Error } {
     let bytes = checkpoint_bytes(path)?
-    let file = checkpoint(bytes)?
+    open_checkpoint(bytes.into_vec(), .ReadOnly)?
+}
+
+priv fn open_checkpoint(move bytes: Vec<u8>, access: AccessMode) -> Database fails { Error } {
+    let file = if access == .ReadWrite { wal_checkpoint(bytes)? } else { checkpoint(bytes)? }
     let catalog = main_tables(mut file, bytes)?
     let entries = catalog.into_entries()
-    let db = Database { read_only: true }
+    let db = Database { read_only: access == .ReadOnly }
     for entry in move entries {
         let (name, relation) = move entry
         db.tables.insert(move name, Table { data: .Duckdb(move relation), used: 0 })
     }
-    db.snapshot = bytes.into_vec()
+    db.snapshot = move bytes
+    if access == .ReadWrite { db.begin()? }
     db
 }

@@ -122,7 +122,24 @@ Given an immutable copy of a closed storage 69 checkpoint and its matching versi
 
 Replay accepts complete transactions with inserts, deletes and scalar updates across tables. Each chunk holds up to 2,048 rows. Update and delete IDs must increase within a chunk and span at most 2,048 positions. Bulk row groups, schema changes and incomplete tails are rejected. The WAL limit is 64 MiB and 65,536 records. Loaded tables and staged edits share a 512 MiB expansion budget.
 
-Blood applications can generate a complete version 2 WAL for a closed, fully checkpointed storage 69 database. Start from immutable checkpoint bytes with no outstanding sidecars. Each call creates one transaction for all supplied edits in `main`. The encoder validates every main table against the replay limits and never writes to disk.
+### Editing a DuckDB checkpoint in Blood
+
+Start from immutable bytes of a closed storage 69 checkpoint with no outstanding sidecars. A `DuckdbTransaction` keeps its own copy. Each call to `query` accepts one statement and optional bound values. Queries can read earlier changes in the same transaction. A failed statement leaves earlier changes intact. Drop the transaction to discard them.
+
+```blood
+let tx = bduck.DuckdbTransaction.from_checkpoint(database_bytes)?
+let _ = tx.query("UPDATE orders SET amount = ? WHERE id = ?", [.Int(42), .Int(7)])?
+let _ = tx.query("DELETE FROM orders WHERE amount IS NULL")?
+let totals = tx.query("SELECT sum(amount) FROM orders")?
+if tx.wal()? is .Some(wal) {
+    let recovered = bduck.Database.from_duckdb_snapshot(database_bytes, wal)?
+    assert recovered.is_read_only()
+}
+```
+
+Only unconstrained, unindexed tables in `main` accept changes. Use `INSERT`, `UPDATE`, `DELETE` or `TRUNCATE`. Schema changes, transaction control and file exports are rejected. `wal()` emits the final value of each modified cell once. It omits inserts deleted in the same transaction, preserves physical IDs of surviving checkpoint rows and returns `None` for a net no-op. It leaves the checkpoint unchanged.
+
+For applications that already hold columnar changes, `encode_duckdb_wal` accepts the edits directly. Both APIs generate a complete version 2 WAL with one transaction. The encoder validates every main table against the replay limits and never writes to disk.
 
 ```blood
 let wal = bduck.encode_duckdb_wal(database_bytes, [
