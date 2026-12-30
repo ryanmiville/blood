@@ -547,6 +547,22 @@ Subtracting two dates returns a `BIGINT` day count. For `DATE`, `TIMESTAMP_S` an
 
 Use `strftime(timestamp_value, '%Y-%m')` to format dates and timestamps. `strptime` accepts a constant format or a list of formats to try in order. `try_strptime` returns NULL on a failed parse. Parsing zone names or offsets is unsupported. Formatted results have a 16 MiB limit.
 
+For dates and timestamps, `range(start, stop, step)` excludes the stop and `generate_series(start, stop, step)` includes it when aligned. A call in the select list returns a list. A call in `FROM` produces a timestamp column. Calendar steps advance from the preceding value, so a month after 29 February is 29 March. Use `query_batches` for a long series.
+
+For example, this query returns every month in the interval, including those without sales.
+
+```sql
+WITH events AS (
+    SELECT time_bucket(INTERVAL '1 month', try_strptime(raw, ['%d/%m/%Y', '%Y-%m-%d'])) AS bucket,
+           sum(amount) AS total
+    FROM (VALUES ('03/01/2024',3), ('2024-01-22',4), ('2024-03-01',11), ('unknown',16)) t(raw,amount)
+    GROUP BY 1
+)
+SELECT strftime(d, '%Y-%m') AS month_name, coalesce(total,0) AS total
+FROM generate_series(DATE '2024-01-01', DATE '2024-04-01', INTERVAL '1 month') m(d)
+LEFT JOIN events ON bucket=d ORDER BY d;
+```
+
 Use `time_bucket(INTERVAL '15 minutes', event_time)` to group dates and timestamps. Fixed intervals align to Monday, 3 January 2000. Month intervals align to 1 January 2000. A third argument can supply a typed origin or an interval offset. The width must be positive and cannot combine months with days or time. Timestamp results have microsecond precision.
 
 Use `make_timestamp`, `make_timestamp_ms` or `make_timestamp_ns` to construct unzoned timestamps from integer ticks. `epoch_ms`, `epoch_us` and `epoch_ns` extract integer ticks. The raw timestamp minimum of −2⁶³ is reserved. Unlike DuckDB 2.0.1, `epoch_ms` can read `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` and `TIME_NS` directly.
