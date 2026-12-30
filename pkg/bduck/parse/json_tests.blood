@@ -1,0 +1,68 @@
+namespace bduck
+
+test "JSON paths chain left while the single arrow accepts a comparison as its path" {
+    let p = parsed_expr("JSON '[42,43]'->0->>'x'")?
+    let root: view Expr = p.nodes[p.nodes.len() - 1]
+    assert root.kind == .Call && root.name == "json_extract_string"
+    assert p.nodes[root.args[0]].name == "json_extract"
+    assert p.nodes[0].value is .Text(text) && text == "[42,43]"
+    assert p.nodes[1].kind == .Cast && p.nodes[1].name == "json"
+    assert expr_name(p.nodes, p.nodes.len() - 1) == "((CAST('[42,43]' AS \"JSON\") -> 0) ->> 'x')"
+    for (sql, label) in [
+        ("j->'a'=1", "(j -> ('a' = 1))"),
+        ("(j->'a')=1", "((j -> 'a') = 1)"),
+        ("j->>'a'='x'", "((j ->> 'a') = 'x')"),
+        ("j->'a' IS NULL", "(j -> 'a' IS NULL)"),
+        ("j->>'a' IS NULL", "(j ->> 'a') IS NULL"),
+        ("j->'a'->0->>'b'", "(((j -> 'a') -> 0) ->> 'b')"),
+        ("j->0+1->>2", "((j -> (0 + 1)) ->> 2)"),
+        ("j->>0+1||'x'", "((j ->> (0 + 1)) || 'x')"),
+        ("j->'a' OR x", "(j -> ('a' or x))"),
+        ("x<->y", "(x <-> y)"), ("x<=>y", "(x <=> y)"),
+    ] {
+        let parsed = parsed_expr(sql)?
+        assert expr_name(parsed.nodes, parsed.nodes.len() - 1) == label
+    }
+    for sql in ["j->", "j->>", "j->>>0", "j- >0", "j->->'a'"] {
+        assert (try parsed_expr(sql)).is_err()
+    }
+}
+
+test "JSON literals reuse casts without hiding the function or column name" {
+    let p = parsed_query("SELECT json, json('null'), JSON 'true', TRY_CAST(? AS JSON)")?
+    let items = p.queries[0].items
+    assert p.nodes[items[0].id].kind == .Column
+    assert p.nodes[items[1].id].kind == .Call
+    assert p.nodes[items[2].id].kind == .Cast
+    assert p.nodes[items[3].id].qualifier == "try"
+    let types = parameter_types("SELECT ?::JSON, CAST(? AS JSON[])")?
+    assert types[0] is .Some(.Json)
+    assert types[1] is .Some(.List(ty)) && ty.element() == .Json
+    let ddl = Parser { tokens: tokenize("payload JSON NOT NULL")? }
+    let definition = parse_column_definition(mut ddl)?
+    assert definition.column.ty == .Json && definition.kinds[0] == .NotNull
+}
+
+test "JSON filename scans preserve the path and select automatic record detection" {
+    for file in ["A.JSON", "a.jsonl", "a.ndjson"] {
+        let p = parsed_query("FROM '$file' AS events")?
+        let source: view Source = p.queries[0].sources[0]
+        assert source.function && source.name == "read_json_auto"
+        assert p.nodes[source.args[0]].value is .Text(path) && path == file
+    }
+}
+
+test "JSON arrows in CHECK expressions survive canonicalization and a column rename" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE events(payload JSON CHECK (payload->>'kind' = 'open'));
+            INSERT INTO events VALUES (JSON '{"kind":"open"}'), (NULL);
+            ALTER TABLE events RENAME COLUMN payload TO doc
+            """)?
+        assert (try db.query("INSERT INTO events VALUES (JSON '{\"kind\":\"closed\"}')")) is .Err(.CheckViolation)
+        let batch = db.query("SELECT doc->'kind', doc->>'kind' FROM events WHERE doc IS NOT NULL")?
+        assert batch.columns[0].ty == .Json && batch.columns[0].values[0] is .Text(s) && s == "\"open\""
+        assert batch.columns[1].ty == .Text && batch.columns[1].values[0] is .Text(s) && s == "open"
+    }
+}

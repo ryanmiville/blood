@@ -27,6 +27,7 @@ priv fn parquet_type(leaf: parquet.LeafColumn, schema: parquet.SchemaElement) ->
         .Int64 => if leaf.is_unsigned { .UBigInt } else { .Int }
         .Float => .Float
         .Double => .Real
+        .ByteArray if schema.is_json() => .Json
         .ByteArray if leaf.is_utf8 => .Text
         .ByteArray if schema.is_unannotated_binary => .Blob
         .ByteArray | .FixedLenByteArray | .Int96 => fail .Unsupported("Parquet column '${leaf.name}' of type ${leaf.phys_type}")
@@ -214,7 +215,11 @@ priv fn append_parquet(
             // the SQL batch, leaving later vectors in the decoded column.
             let values = std.mem.replace(mut col.values, .String([]))
             let .String(xs) = move values else { fail .Invalid("Missing Parquet text") }
-            append_present(mut out, col.valid, rows) { i => Value.Text(std.mem.replace(mut xs[i], "")) }
+            let json = out.ty == .Json
+            append_present(mut out, col.valid, rows) { i =>
+                if json { validate_json(xs[i])? }
+                Value.Text(std.mem.replace(mut xs[i], ""))
+            }?
             col.values = .String(move xs)
         }
         .Binary => {

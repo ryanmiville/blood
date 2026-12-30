@@ -1,0 +1,131 @@
+namespace bduck
+
+test "JSON interchange and native Arrow retain exact text and distinguish SQL NULL from JSON null" {
+    let original = " { \"z\": 1.00, \"k\": [\"λ\"] } "
+    let batch = Batch { rows: 3, columns: [
+        Column { name: "doc", ty: .Json, values: [.Text(original.clone()), .Null, .Text("null")] },
+        Column { name: "word", ty: .Text, values: [.Text("not JSON"), .Null, .Text("null")] },
+    ] }
+    let record = batch.to_arrow()?
+    let field: view arrow.Field = record.schema().fields[0]
+    assert field.data_type == .Utf8 && field.metadata == [JSON_EXTENSION.clone()]
+    let file = encode_arrow(batch, .Native)?
+    let reader = arrow.FileReader.new(file)?
+    assert reader.schema().fields[0].data_type == .LargeUtf8
+    assert reader.schema().fields[0].metadata == [JSON_EXTENSION.clone()]
+    let (layout, used) = inspect_arrow(file)?
+    assert used == validate_batch(batch)?
+    let stream = arrow.write_stream(record.schema(), [record.clone()])?
+    let non_native = arrow.write_file(record.schema(), [record.clone()])?
+    assert (try inspect_arrow(non_native)) is .Err(.Invalid)
+    for rows in [read_arrow(stream)?, Batch.from_arrow(record)?, load_stored(file, layout, [])?] {
+        assert rows.columns[0].ty == .Json && rows.columns[1].ty == .Text
+        assert rows.columns[0].values[0] is .Text(text) && text == original
+        assert rows.columns[0].values[1] is .Null && rows.columns[0].values[2] is .Text("null")
+    }
+    let projected = load_stored(file, layout, ["DOC"], .Some([2,0]))?
+    assert projected.columns.len() == 1 && projected.columns[0].ty == .Json
+    assert projected.columns[0].values[0] is .Text("null")
+    assert projected.columns[0].values[1] is .Text(text) && text == original
+    assert (try encode_duckdb(batch, "docs")) is .Err(.Unsupported)
+    provide { std.sys.MemFs } {
+        let db = Database.open("/db")?
+        db.register("docs", record)?
+        db.checkpoint()?
+        let saved = Database.open("/db")?
+        let rows = get_table(saved, "docs")?
+        assert rows.columns[0].ty == .Json && rows.columns[0].values[0] is .Text(text) && text == original
+    }
+}
+
+test "dictionary-encoded Arrow JSON validates referenced text and preserves nulls" {
+    for source in ["[1]", "[1,"] {
+        let .Primitive(keys) = arrow.Array.from_i32s([1,0,1]) else { assert false }
+        let strings = arrow.Array.from_str_options([.None, .Some(source.clone())])?
+        let values = arrow.Array.Dictionary(arrow.DictionaryArray.from_parts(.Int32, false, move keys, move strings)?)
+        let field = arrow.Field { name: "doc", data_type: values.data_type(), metadata: [JSON_EXTENSION.clone()] }
+        let record = arrow.RecordBatch.new(arrow.Schema.new([move field]), [move values])?
+        if source == "[1]" {
+            let batch = Batch.from_arrow(record)?
+            assert batch.columns[0].ty == .Json && batch.columns[0].values[1] is .Null
+            assert batch.columns[0].values[2] is .Text("[1]")
+        } else { assert (try Batch.from_arrow(record)) is .Err(.Invalid) }
+    }
+}
+
+test "JSON leaves survive native list IPC, nested tables and Arrow streams" {
+    let ty = ListType.new(.Json)?
+    let value = ListValue.new(ty, [.Text("null"), .Null, .Text("[ 1, 2 ]")])?
+    let list = ListValue.from_ipc(value.to_ipc()?)?
+    assert list.ty().element() == .Json && list.values()[2] is .Text("[ 1, 2 ]")
+    let input = Batch { rows: 2, columns: [
+        Column { name: "v", ty: .List(ty.clone()), values: [.List(move value), .Null] },
+    ] }
+    let file = encode_arrow(input, .Native)?
+    let (layout, used) = inspect_arrow(file)?
+    assert used == validate_batch(input)?
+    let record = input.to_arrow()?
+    let stream = arrow.write_stream(record.schema(), [record.clone()])?
+    for result in [load_stored(file, layout, [])?, read_arrow(stream)?] {
+        let .List(row) = result.columns[0].values[0] else { assert false }
+        assert row.ty() == ty && row.values()[0] is .Text("null")
+        assert row.values()[1] is .Null && row.values()[2] is .Text("[ 1, 2 ]")
+        assert result.columns[0].values[1] is .Null
+    }
+}
+
+test "Arrow JSON rejects conflicting extensions, malformed text and invalid stored entries" {
+    let extra = arrow.MetadataEntry { key: "ARROW:extension:metadata", value: "" }
+    let field = arrow.Field.new("v", .Utf8, true)
+    field.metadata = [JSON_EXTENSION.clone(), extra.clone()]
+    let (json, _) = arrow_field_type(field)?
+    assert json == .Json
+    for other in [extra.clone(), JSON_EXTENSION.clone(), NOCASE_EXTENSION.clone(), INTERVAL_EXTENSION.clone()] {
+        let wrong = field.clone()
+        wrong.metadata.push(other.clone())
+        assert (try arrow_field_type(wrong)) is .Err(.Invalid)
+    }
+    field.metadata[1].value = "unsupported"
+    assert (try arrow_field_type(field)) is .Err(.Invalid)
+    field.metadata = [JSON_EXTENSION.clone()]
+    field.data_type = .Binary
+    assert (try arrow_field_type(field)) is .Err(.Invalid)
+    for nested in [true, false] {
+        let builder = arrow.LargeStringBuilder.with_capacity(1, 4)
+        builder.append("[1,")
+        let values = builder.finish()
+        let item = arrow.Field { name: "doc", data_type: .LargeUtf8, metadata: [JSON_EXTENSION.clone()] }
+        let record = if nested {
+            let list = arrow.Array.FixedSizeList(arrow.FixedSizeListArray.from_parts(
+                move item, 1, move values, arrow.NullBuffer.new_valid(1), 0, 1,
+            )?)
+            let schema = arrow.Schema.new([arrow.Field.new("x", list.data_type(), true)])
+            arrow.RecordBatch.new(move schema, [move list])?
+        } else { arrow.RecordBatch.new(arrow.Schema.new([move item]), [move values])? }
+        let bytes = arrow.write_file(record.schema(), [record.clone()])?
+        assert (try Batch.from_arrow(record)).is_err()
+        assert (try inspect_arrow(bytes)).is_err()
+    }
+    let invalid = Batch { rows: 1, columns: [Column { name: "v", ty: .Json, values: [.Text("oops")] }] }
+    assert (try invalid.to_arrow()).is_err()
+    assert (try encode_arrow(invalid, .Native)).is_err()
+}
+
+test "Parquet JSON annotation preserves text and fails on malformed physical strings" {
+    let field = parquet.Field { name: "v", column_type: .Json, nullable: true }
+    for dictionary in [true, false] {
+        let col = parquet.Column { values: .String(["[ 1 ]","", "null","[ 1 ]"]), valid: .Some([true,false,true,true]) }
+        let file = parquet.encode([field.clone()], [move col], parquet.Writer.Options { dictionary })?
+        let plan = plan_parquet(file, [], [])?
+        assert plan.schema.columns[0].ty == .Json
+        let out = load_parquet(file, move plan)?
+        assert out.columns[0].values[0] is .Text("[ 1 ]")
+        assert out.columns[0].values[1] is .Null && out.columns[0].values[2] is .Text("null")
+    }
+    let file = parquet.encode([move field], [parquet.Column { values: .String(["true"]) }],
+        parquet.Writer.Options { codec: .Uncompressed, dictionary: false, statistics: false })?
+    let plan = plan_parquet(file, [], [])?
+    let .Some(cm) = plan.meta.row_groups[0].columns[0].meta_data else { fail Error.Invalid("Missing chunk") }
+    file[cm.data_page_offset.to_u64() + cm.total_compressed_size.to_u64() - 1] = 120
+    assert (try load_parquet(file, move plan)).is_err()
+}

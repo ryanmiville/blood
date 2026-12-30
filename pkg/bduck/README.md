@@ -52,9 +52,51 @@ COPY (SELECT * FROM orders ORDER BY id) TO 'orders.arrow' (FORMAT ARROW);
 * `BLOB` uses `Value.Blob(Vec<u8>)` and compares bytes in unsigned lexicographic order. Native storage and Arrow export use `Binary`. Arrow input also accepts `LargeBinary`. Parquet export uses unannotated `BYTE_ARRAY`. Older native readers reject tables containing binary fields. DuckDB checkpoints and WALs preserve arbitrary bytes. Only VARCHAR values require valid UTF-8.
 * Native storage preserves `VARCHAR COLLATE NOCASE` in `LargeUtf8` fields with the `bduck.nocase` extension, including struct fields and list and array elements. Earlier native readers reject these fields. DuckDB checkpoints and WALs preserve the collation of scalar columns. Standard Arrow, CSV and Parquet exports reject collated fields to avoid losing their comparison rules.
 * Arrow and native storage preserve `HUGEINT` and `UHUGEINT` using the `bduck.hugeint` and `bduck.uhugeint` extensions. Each stores 16 little-endian bytes, with two’s complement for signed values. Readers without these extensions see binary data. Parquet export follows DuckDB 2.0.1 and writes these integers as `DOUBLE`, which can lose precision. Use Arrow, a DuckDB checkpoint or an explicit cast to `VARCHAR` to preserve every digit.
-* `COPY TO` creates a new CSV, Parquet, Arrow or DuckDB file. It refuses to overwrite an existing path. A database rollback does not undo an exported file.
+* `COPY TO` creates a new CSV, JSON, Parquet, Arrow or DuckDB file. It refuses to overwrite an existing path. A database rollback does not undo an exported file.
 * [Delta Lake](scan/delta.md) and [Iceberg](scan/iceberg.md) scans read supported local Parquet snapshots, including partitioned tables. Delta reads typed partition values from the transaction log and accepts a pinned version. If older log entries have been removed, it can start from a classic single-file checkpoint. Iceberg applies supported position and equality deletes, accepts one partition spec and requires all data columns in the Parquet files. Both scan every live data file. Keep directories stable during a scan.
 * [bduck.remote](remote/README.md) uses a caller-provided HTTP client for ranged reads from a trusted URL. It supports presigned URLs. SQL itself has no network provider.
+
+## JSON
+
+A `JSON` column stores validated text as `Value.Text` with `Type.Json`.
+A cast from VARCHAR keeps the original whitespace, member order and duplicate
+keys. Equality compares the stored text. Use `json(text)` to remove insignificant
+whitespace. An object lookup returns the first key with the requested spelling.
+
+```sql
+CREATE TABLE events(id INTEGER, doc JSON);
+INSERT INTO events VALUES (1, '{"tags":["sale",null]}'), (2, '{}');
+SELECT id, doc ->> '$.tags[0]' AS tag, json_exists(doc, '$.tags[1]') AS has_second
+FROM events ORDER BY id;
+```
+
+JSON arrays start at zero. `->` and `json_extract` return JSON. A missing path
+returns SQL NULL. A present JSON null remains a JSON document with the text
+`null`. Both produce SQL NULL with `->>` or `json_extract_string`. Parenthesize
+an arrow expression before comparing it to another value. Paths accept
+JSON Pointer, object names, quoted JSONPath keys, array indices, wildcards
+and lists of paths. Recursive descent and filters are unsupported.
+
+Use `read_json(path)` or `read_json_auto(path)` for local files.
+A single array supplies one record per element. `read_ndjson(path)` expects
+one document per line. The reader infers a shared schema, fills missing
+fields with SQL NULL and retains incompatible values as JSON.
+The `format` argument accepts `auto`, `array`, `newline_delimited` and
+`unstructured`. Input records are limited to 16 MiB each and the inferred
+schema to 65,536 nodes. Offset-bearing timestamps remain strings.
+The reader materializes the file and requires strict JSON. DuckDB also
+accepts some extensions, including trailing commas and non-finite numbers.
+
+```sql
+COPY events TO 'events.ndjson';
+COPY events TO 'events.json' (FORMAT JSON, ARRAY true);
+SELECT * FROM read_json('events.json');
+```
+
+Native snapshots and Arrow IPC preserve the JSON tag and original text.
+Parquet uses the JSON annotation. DuckDB checkpoint export rejects JSON
+columns. The [Blood adapter](../sql/duckdb/README.md) can bind and decode
+a `std.json.Value` with `sql.duckdb.Json`.
 
 ## Lists and fixed arrays
 

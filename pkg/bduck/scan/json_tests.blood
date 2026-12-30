@@ -1,0 +1,81 @@
+namespace bduck
+
+// DuckDB read_json_auto and DESCRIBE on the same input yield b BIGINT,
+// items STRUCT(id BIGINT, "name" VARCHAR)[], a DOUBLE, in this order.
+test "JSON scan merges sparse nested records in first-seen order" {
+    provide { std.sys.MemFs } {
+        let input = r#"[{"b":1,"items":[{"id":42}],"a":null},{"items":[{"name":"x"}],"a":3.5},null]"#
+        std.sys.write_text("/records.json", input)?
+        let db = Database.memory()
+        let result = db.query("FROM '/records.json'")?
+        assert result.rows == 3 && result.columns.len() == 3
+        assert result.columns[0].name == "b" && result.columns[0].ty == .Int
+        assert result.columns[1].name == "items"
+        assert result.columns[2].name == "a" && result.columns[2].ty == .Real
+        assert result.columns[0].values[1] is .Null && result.columns[2].values[0] is .Null
+        assert result.columns[2].values[1] is .Real(n) && n == 3.5
+        let .List(left) = result.columns[1].values[0] else { assert false }
+        let .Struct(first) = left.values()[0] else { assert false }
+        assert first.values()[0] is .Int(id) && id == 42 && first.values()[1] is .Null
+        let .List(right) = result.columns[1].values[1] else { assert false }
+        let .Struct(second) = right.values()[0] else { assert false }
+        assert second.values()[0] is .Null && second.values()[1] is .Text(name) && name == "x"
+        for column in result.columns { assert column.values[2] is .Null }
+    }
+}
+
+test "JSON scan widens numbers and retains incompatible cells as JSON" {
+    let input = r#"[{"i":9223372036854775808,"x":1,"tags":[],"j":null,"d":"2024-01-02"},{"i":-1,"x":"q","j":null}]"#
+    let result = read_json(std.bytes.of_str(input))?
+    assert result.columns[0].ty == .HugeInt
+    assert result.columns[0].values[0] is .HugeInt(n) && n.lo == 9223372036854775808
+    assert result.columns[1].ty == .Json
+    assert result.columns[1].values[0] is .Text(x) && x == "1"
+    assert result.columns[1].values[1] is .Text(x) && x == "\"q\""
+    assert result.columns[2].ty is .List(list) && list.element() == .Json
+    assert result.columns[3].ty == .Null && result.columns[4].ty == .Temporal(.Date)
+    let empty = read_json(std.bytes.of_str("[]"))?
+    assert empty.rows == 0 && empty.columns[0].name == "json" && empty.columns[0].ty == .Json
+    let objects = read_json(std.bytes.of_str("[{}]"))?
+    assert objects.columns[0].ty is .Map
+    let names = read_json(std.bytes.of_str(r#"{"a":1,"A":2}"#))?
+    assert names.columns[1].name == "A_1" && names.columns[1].values[0] is .Int(two) && two == 2
+}
+
+test "JSON scan distinguishes arrays from documents and NDJSON lines" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        std.sys.write_text("/lines.ndjson", "\n{\"k\":1}\r\n \n{\"k\":2}")?
+        std.sys.write_text("/values.jsonl", "[1,2]\n[3]\n")?
+        std.sys.write_text("/array.json", "[1,2]")?
+        std.sys.write_text("/docs.json", "{\"k\":\n1} {\"k\":2}")?
+        for sql in ["FROM read_ndjson('/lines.ndjson')", "FROM read_ndjson_auto('/lines.ndjson')",
+            "FROM '/lines.ndjson'", "FROM read_json('/lines.ndjson', format = 'newline_delimited')",
+            "FROM read_json_auto('/docs.json', format = 'unstructured')",
+            "FROM read_json('/array.json', format = 'array')"] {
+            let batch = db.query(sql)?
+            assert batch.rows == 2 && batch.columns[0].values[1] is .Int(n) && n == 2
+        }
+        let values = db.query("FROM '/values.jsonl'")?
+        assert values.rows == 2 && values.columns[0].ty is .List
+        let line = db.query("FROM read_ndjson('/array.json')")?
+        assert line.rows == 1 && line.columns[0].ty is .List
+        assert (try db.query("FROM read_ndjson('/docs.json')")) is .Err(.Invalid)
+        assert (try db.query("FROM read_json('/lines.ndjson', format = 'array')")) is .Err(.Invalid)
+        assert (try db.query("FROM read_json('/lines.ndjson', ignore_errors = true)")) is .Err(.Unsupported)
+        assert (try db.query("FROM read_json('/array.json', format = 'bogus')")) is .Err(.Bind)
+    }
+}
+
+test "JSON scan rejects malformed records and duplicate keys before conversion" {
+    for input in ["[1,]", "[{]", "1 2", "{\"k\":1}\n{\"k\":}", r#"{"a":1,"\u0061":2}"#,
+        r#"[{"x":false},{"x":{"k":1,"k":2}}]"#] {
+        assert (try read_json(std.bytes.of_str(input))) is .Err(.Invalid)
+    }
+    assert (try read_json(std.bytes.of_str("{} {}"), .Lines)) is .Err(.Invalid)
+    assert (try read_json(std.bytes.of_str("[] []"), .Array)) is .Err(.Invalid)
+    let deep = ""
+    for _ in 0..(arrow.MAX_NESTING_DEPTH + 2) { deep.push("[") }
+    for _ in 0..(arrow.MAX_NESTING_DEPTH + 2) { deep.push("]") }
+    assert (try read_json(std.bytes.of_str(deep), .Unstructured)) is .Err(.Limit)
+}

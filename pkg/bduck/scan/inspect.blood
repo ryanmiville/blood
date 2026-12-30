@@ -26,7 +26,8 @@ priv fn stored_rows(layout: StoredLayout) -> u64 {
 priv fn native_field(field: arrow.Field) fails { Error } {
     match field.data_type {
         .List { item } | .FixedSizeList { item, .. } => native_field(item.view())?,
-        .LargeUtf8 if field.metadata.contains(NOCASE_EXTENSION) => (),
+        .LargeUtf8 if field.metadata.contains(NOCASE_EXTENSION) || field.metadata.contains(JSON_EXTENSION) => (),
+        .Utf8 if field.metadata.contains(JSON_EXTENSION) => fail .Invalid("Native JSON requires LargeUtf8 storage"),
         .Map { entries, .. } => native_field(entries.view())?,
         .Struct { fields } => for child in fields { native_field(child)? },
         .LargeList | .Dictionary | .Date64 | .Time32 | .LargeUtf8 | .LargeBinary =>
@@ -64,12 +65,25 @@ priv fn inspect_arrow(bytes: [u8]) -> (StoredLayout, u64) fails { Error } {
     let schema = arrow_columns(layout.schema(), 0)?
     let _ = check_table(schema)?
     let remaining = check_batch_size(layout.num_rows(), layout.num_columns())?
+    // The IPC decoder has already checked offsets, UTF-8 and validity.
+    // Bound valid text and binary bytes before parsing any JSON cells.
+    let len = layout.binary_payload_bytes() ?? fail .Invalid("Missing Arrow payload size")
+    if len > remaining { fail .Limit("batch exceeds the materialization limit") }
     for i in 0..layout.num_columns() {
         match layout.schema().fields[i].data_type {
             // arrow_columns verified the 128-bit extensions and slot width.
-            .LargeUtf8 => native_field(layout.schema().fields[i])?,
+            .Utf8 | .LargeUtf8 => {
+                native_field(layout.schema().fields[i])?
+                if schema.columns[i].ty != .Json { continue }
+                let data = layout.binary_view(bytes, i) catch { e => fail arrow_error(e) }
+                for row in 0..layout.num_rows() {
+                    if !data.is_valid(row) { continue }
+                    let text = std.text.from_utf8_slice(data.bytes_at(row)) catch { _ => fail .Invalid("Invalid stored UTF-8") }
+                    validate_json(text)?
+                }
+            },
             .Null | .Boolean | .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 |
-                .UInt32 | .UInt64 | .Float32 | .Float64 | .Utf8 | .Binary => (),
+                .UInt32 | .UInt64 | .Float32 | .Float64 | .Binary => (),
             .FixedSizeBinary => {
                 let .Decimal(scale) = schema.columns[i].ty else { continue }
                 let precision = schema.columns[i].precision ?? fail .Invalid("Missing decimal precision")
@@ -104,10 +118,6 @@ priv fn inspect_arrow(bytes: [u8]) -> (StoredLayout, u64) fails { Error } {
             _ => fail .Invalid("Unexpected Arrow encoding in bduck table"),
         }
     }
-    // The IPC decoder has already checked offsets, UTF-8 and validity.
-    // Count both UTF-8 and binary payloads in valid slots.
-    let len = layout.binary_payload_bytes() ?? fail .Invalid("Missing Arrow payload size")
-    if len > remaining { fail .Limit("batch exceeds the materialization limit") }
     (.Flat(move layout), MAX_MATERIALIZED_BYTES - remaining + len)
 }
 

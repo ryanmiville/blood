@@ -152,6 +152,24 @@ provide { sql.duckdb.Memory } {
 }
 ```
 
+## JSON
+
+`sql.duckdb.Json` binds a `std.json.Value` as text and decodes a JSON or
+VARCHAR result. Insert it into a JSON column or cast the parameter to JSON
+in SQL. Use `Option<sql.duckdb.Json>` for nullable results. A JSON document
+whose entire contents are `null` yields a present wrapper with value `.Null`.
+To retain the exact source spelling, decode the column as `str`.
+
+```blood
+provide { sql.duckdb.Memory } {
+    let item = sql.duckdb.Json { value: std.json.Value.parse("[1,2,3]")? }
+    sql.exec_script("CREATE TABLE events(doc JSON)")?
+    let _ = sql"INSERT INTO events VALUES ($item)".exec()?
+    let saved = sql"SELECT doc FROM events".scalar<sql.duckdb.Json>()?
+    assert saved.value == item.value
+}
+```
+
 ## Statements and transactions
 
 - Bind `NULL`, boolean, integer, `sql.duckdb.HugeInt`, the unsigned wrappers above, `sql.duckdb.Decimal`, `sql.duckdb.Temporal`, `sql.duckdb.Interval`, `sql.duckdb.List`, `sql.duckdb.Struct`, `sql.duckdb.Map`, double, UTF-8 text and binary values through `sql"…"`, `?`, `?1` or `$1`. Unrecognized extension values fail with `sql.Error.Usage`. Reusable `sql.Stmt` handles bind fresh values on each call. The engine parses each execution and keeps no plan cache.

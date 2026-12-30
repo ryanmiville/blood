@@ -72,8 +72,12 @@ priv const TEMPORAL_EXTENSION: arrow.MetadataEntry = arrow.MetadataEntry {
     key: "ARROW:extension:name", value: "bduck.temporal",
 }
 
-// Native tables reserve LargeUtf8 for NOCASE. Earlier native readers
-// reject that carrier even when they ignore unfamiliar field metadata.
+// Native JSON and NOCASE use LargeUtf8 so older readers reject the
+// carrier rather than silently interpreting these columns as VARCHAR.
+priv const JSON_EXTENSION: arrow.MetadataEntry = arrow.MetadataEntry {
+    key: "ARROW:extension:name", value: "arrow.json",
+}
+
 priv const NOCASE_EXTENSION: arrow.MetadataEntry = arrow.MetadataEntry {
     key: "ARROW:extension:name", value: "bduck.nocase",
 }
@@ -97,7 +101,8 @@ priv fn arrow_field_type(field: arrow.Field) -> (Type, Option<u8>) fails { Error
         else if field.metadata.contains(INTERVAL_EXTENSION) { .Some(.Interval) } else { .None }
     let temporal = temporal_encoding(field) == .Native
     let compact = field.metadata.contains(DECIMAL_EXTENSION)
-    if fixed.is_some() || temporal || compact {
+    let json = field.metadata.contains(JSON_EXTENSION)
+    if fixed.is_some() || temporal || compact || json {
         let named = false
         let parameters: Option<view str> = .None
         for entry in field.metadata {
@@ -110,6 +115,13 @@ priv fn arrow_field_type(field: arrow.Field) -> (Type, Option<u8>) fails { Error
                 }
                 parameters = .Some(entry.value)
             }
+        }
+        if json {
+            let ty: view arrow.DataType = if field.data_type is .Dictionary { value_type, .. } {
+                value_type.view()
+            } else { field.data_type }
+            if !(ty is .Utf8 | .LargeUtf8) { fail .Invalid("Invalid Arrow JSON storage for ${field.name}") }
+            return (.Json, .None)
         }
         if compact {
             let .FixedSizeBinary { byte_width } = field.data_type else { fail .Invalid("Expected binary decimal storage") }
@@ -358,11 +370,13 @@ priv fn arrow_value(ty: Type, precision: Option<u8>, array: arrow.Array, row: u6
             let len = values.bytes_at(row).len()
             if len > remaining { fail .Limit("batch exceeds the materialization limit") }
             remaining -= len
-            if mode == .Inspect { return .Null }
+            if mode == .Inspect && ty != .Json { return .Null }
             if ty == .Blob { return .Blob(values.bytes_at(row).to_vec()) }
             let .Some(s) = values.get_str(row) catch { e => fail arrow_error(e) } else {
                 fail .Invalid("missing Arrow string")
             }
+            if ty == .Json { validate_json(s)? }
+            if mode == .Inspect { return .Null }
             .Text(move s)
         },
         .Dictionary(values) => arrow_value(ty, precision, values.values(), values.key_index(row), encoding, mut remaining, mode)?,
@@ -466,6 +480,7 @@ priv fn append_arrow(mut out: Batch, batch: arrow.RecordBatch, mut remaining: u6
 /// A bduck.interval extension carries signed little-endian months, days
 /// and microseconds in FixedSizeBinary(16).
 /// Native bduck.nocase fields use LargeUtf8 and preserve VARCHAR COLLATE NOCASE.
+/// The arrow.json extension on Utf8 or LargeUtf8 preserves validated JSON text.
 /// Binary and LargeBinary become BLOB without UTF-8 conversion. Value slots
 /// and expanded text and binary payloads together must fit within 512 MiB.
 pub fn Batch.from_arrow(batch: arrow.RecordBatch) -> Batch fails { Error } {
@@ -670,15 +685,15 @@ priv fn arrow_array(column: Column, encoding: ArrowEncoding, mut padding: u64) -
             }
             builder.finish()
         },
-        .NoCaseText => {
-            if encoding != .Native { fail .Unsupported("Arrow export cannot preserve COLLATE NOCASE") }
+        .NoCaseText | .Json if encoding == .Native => {
             let builder = arrow.LargeStringBuilder.with_capacity(n, 0)
             for value in column.values {
                 if value is .Text(s) { builder.append(s) } else { builder.append_null() }
             }
             builder.finish()
         },
-        .Text => {
+        .NoCaseText => fail .Unsupported("Arrow export cannot preserve COLLATE NOCASE"),
+        .Text | .Json => {
             let builder = arrow.StringBuilder.with_capacity(n, 0)
             for value in column.values {
                 if value is .Text(s) {
@@ -697,6 +712,7 @@ priv fn arrow_array(column: Column, encoding: ArrowEncoding, mut padding: u64) -
 /// fields retain SQL type metadata. Null ARRAY and STRUCT rows require
 /// space for masked child slots.
 /// BLOB maps to Binary, preserving arbitrary bytes.
+/// JSON maps to Utf8 with the arrow.json extension, preserving the original text.
 /// FLOAT uses Float32. Each non-NaN cell must already fit exactly in f32.
 /// All decimal columns use Decimal128 with their declared precision and scale.
 /// HUGEINT and UHUGEINT use `bduck.hugeint` and `bduck.uhugeint` respectively
@@ -717,6 +733,7 @@ priv fn arrow_column(column: Column, encoding: ArrowEncoding, mut padding: u64) 
     if column.ty == .UHugeInt { field.metadata.push(UHUGEINT_EXTENSION.clone()) }
     if column.ty == .Interval { field.metadata.push(INTERVAL_EXTENSION.clone()) }
     if column.ty == .NoCaseText { field.metadata.push(NOCASE_EXTENSION.clone()) }
+    if column.ty == .Json { field.metadata.push(JSON_EXTENSION.clone()) }
     if column.ty is .Decimal && field.data_type is .FixedSizeBinary {
         field.metadata.push(DECIMAL_EXTENSION.clone())
         field.metadata.push(arrow.MetadataEntry {

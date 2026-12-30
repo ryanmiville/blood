@@ -1,0 +1,69 @@
+namespace bduck
+
+test "JSON cells preserve spelling and validate every declared JSON child" {
+    let text = " { \"x\": 1, \"x\": 2 } "
+    let cell = cast(.Text(text.clone()), .Json)?
+    assert cell is .Text(raw) && raw == text
+    assert type_of(cell) == .Text && sql_type_name(.Json, .None) == "JSON"
+    assert common_type(.Text, .Json) == .Json && common_type(.Json, .Null) == .Json
+    assert to_json_value(cell, .Json)?.encode() == "{\"x\":1,\"x\":2}"
+    assert to_json_value(.Text("true"), .Text)?.encode() == "\"true\""
+    assert to_json_value(.Text("true"), .Json)?.encode() == "true"
+    assert cast(.Null, .Json)? is .Null
+    let list = ListType.new(.Json)?
+    for bad in ["", "  ", "null false", "{} x", "01", "[1,]", "\"\\uD800\""] {
+        assert (try cast(.Text(bad.clone()), .Json)) is .Err(.Invalid)
+        assert (try parse_json(bad)) is .Err(.Invalid)
+        assert (try ListValue.new(list, [.Text(bad.clone())])) is .Err(.Invalid)
+    }
+    let bad_record = "{\"nested\":[\"\\uD800\"]}"
+    assert (try read_json(bad_record)) is .Err(.Invalid)
+    assert (try parse_json(bad_record)) is .Err(.Invalid)
+    assert (try validate_json(bad_record)) is .Err(.Invalid)
+    assert parse_json("\"\\uD83C\\uDF49\"")? is .Str("🍉")
+    let nested = Value.List(ListValue.new(list, [.Text("null"), .Null, .Text("{\"x\":1}"), .Text("\"x\"")])?)
+    assert nested.format() == "[null, NULL, {\"x\":1}, \"x\"]"
+}
+
+test "JSON projection preserves exact integers, decimals, embedded JSON and field names" {
+    let ty = Type.Struct(StructType.new([
+        StructField { name: "id", ty: .UBigInt },
+        StructField { name: "price", ty: .Decimal(2), precision: .Some(18) },
+        StructField { name: "tags", ty: .List(ListType.new(.Json)?) },
+        StructField { name: "attrs", ty: .Map(MapType.new(.Text, .Json)?) },
+    ])?)
+    let text = "{\"id\":18446744073709551615,\"price\":1234567890123456.70,\"tags\":[\"x\",null,{\"ok\":true}],\"attrs\":{}}"
+    let value = from_json_value(parse_json(text)?, ty, .None, false, true)?
+    assert to_json_value(value, ty)?.encode() == text
+    let missing = parse_json("{\"ID\":4,\"price\":2}")?
+    assert (try from_json_value(missing, ty, .None, false, true)) is .Err(.Invalid)
+    let projected = from_json_value(missing, ty)?
+    assert projected is .Struct(s) && s.values()[0] is .Null && s.values()[1].format() == "2.00"
+    let duplicate = parse_json("{\"id\":1,\"id\":2}")?
+    assert (try from_json_value(duplicate, ty, .None, false, true)) is .Err(.Invalid)
+    assert from_json_value(duplicate, ty)? is .Struct(rec) && rec.values()[0] is .UInt(n) && n == 1
+    assert from_json_value(parse_json("123")?, ty, .None, true)? is .Struct(empty) && empty.values()[0] is .Null
+}
+
+test "JSON casts distinguish document null, missing values and invalid children" {
+    let null_doc = parse_json("null")?
+    assert json_text(null_doc) is .Text(doc) && doc == "null"
+    assert from_json_value(null_doc, .Json)? is .Null
+    let docs = Type.List(ListType.new(.Json)?)
+    let text = "[null, \"hi\", {\"x\": 1}]"
+    assert cast(.Text(text.clone()), docs)?.format() == "[null, \"hi\", {\"x\":1}]"
+    assert from_json_value(parse_json(text)?, docs)?.format() == "[NULL, \"hi\", {\"x\":1}]"
+    let ty = Type.List(ListType.new(.TinyInt)?)
+    let array = parse_json("[2.5,3.5,\"-5\",128,null,{}]")?
+    assert (try from_json_value(array, ty)) is .Err(.Invalid)
+    assert from_json_value(array, ty, .None, true)?.format() == "[2, 4, -5, NULL, NULL, NULL]"
+    let fixed = Type.List(ListType.new(.Int, .None, .Some(2))?)
+    assert (try from_json_value(array, fixed)) is .Err(.Invalid)
+    assert from_json_value(array, fixed, .None, true)? is .Null
+    let nesting = "["
+    for _ in 0..std.json.MAX_DEPTH { nesting.push("[") }
+    nesting.push("1")
+    for _ in 0..std.json.MAX_DEPTH + 1 { nesting.push("]") }
+    assert (try parse_json(nesting)) is .Err(.Invalid)
+    assert (try validate_json(nesting)) is .Err(.Invalid)
+}

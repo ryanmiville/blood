@@ -1,0 +1,167 @@
+namespace bduck
+
+// A JSON cell retains its original bytes. Validation alone needs no DOM.
+priv fn validate_json(text: str) fails { Error } {
+    if text.len() > MAX_MATERIALIZED_BYTES { fail .Limit("JSON exceeds the materialization limit") }
+    let cursor = std.json.Pull.with_surrogates(text, .Reject)
+    cursor.skip_value() catch { e => fail .Invalid("Malformed JSON at byte ${e.offset()}") }
+    if !cursor.at_end() { fail .Invalid("Trailing input after JSON at byte ${cursor.offset()}") }
+}
+
+priv fn parse_json(text: str, depth: u64 = 0) -> std.json.Value fails { Error } {
+    parse_json_bytes(text, depth)?
+}
+
+// The value decoder keeps numeric tokens intact but replaces lone UTF-16
+// surrogates. Check documents with Unicode escapes before decoding so a
+// malformed string cannot silently become another string.
+priv fn parse_json_bytes(bytes: [u8], depth: u64 = 0) -> std.json.Value fails { Error } {
+    if bytes.len() > MAX_MATERIALIZED_BYTES { fail .Limit("JSON exceeds the materialization limit") }
+    if depth > std.json.MAX_DEPTH { fail .Limit("JSON exceeds the nesting limit") }
+    if std.bytes.find(bytes, 0, bytes.len(), "\\u") < bytes.len() {
+        let cursor = std.json.Pull.with_surrogates(bytes, .Reject)
+        cursor.skip_value() catch { e => fail .Invalid("Malformed JSON at byte ${e.offset()}") }
+    }
+    std.json.decode_value_bytes(bytes, std.json.MAX_DEPTH - depth) catch {
+        e => fail .Invalid("Malformed JSON at byte ${e.offset()}"),
+    }
+}
+
+priv fn json_text(value: std.json.Value) -> Value { .Text(value.encode()) }
+
+// Explicit casts require the declared object shape. File projections can
+// omit keys. TRY_CAST nulls individual failing children but cannot suppress
+// a materialization limit.
+priv fn from_json_value(value: std.json.Value, ty: Type, precision: Option<u8> = .None,
+        tolerant: bool = false, strict_fields: bool = false) -> Value fails { Error } {
+    convert_json_value(value, ty, precision, tolerant, strict_fields) catch {
+        Error.Invalid if tolerant => Value.Null,
+        _ => ?,
+    }
+}
+
+priv fn convert_json_value(value: std.json.Value, ty: Type, precision: Option<u8>,
+        tolerant: bool, strict_fields: bool) -> Value fails { Error } {
+    if value is .Null { return .Null }
+    if ty is .Json { return json_text(value) }
+    if text_type(ty) {
+        if value is .Str { value: text } { return .Text(text.clone()) }
+        return json_text(value)
+    }
+    if ty is .List(list) {
+        let .List { items } = value else { fail .Invalid("Expected a JSON array") }
+        let remaining = list_budget(list, items.len())?
+        let cells: Vec<Value> = Vec.with_capacity(items.len())
+        for i in 0..items.len() {
+            let cell = from_json_value(items[i], list.element(), list.precision(), tolerant, strict_fields)?
+            charge_element(mut remaining, cell)?
+            cells.push(move cell)
+        }
+        return .List(ListValue.new(list, move cells)?)
+    }
+    if ty is .Struct(record) {
+        let remaining = struct_budget(record)?
+        let fields = Vec.filled<Value>(record.fields().len(), .Null)
+        let .Object { keys, values } = value else {
+            if tolerant { return .Struct(StructValue.new(record, move fields)?) }
+            fail .Invalid("Expected a JSON object for STRUCT")
+        }
+        let seen = Vec.filled(fields.len(), false)
+        for i in 0..keys.len() {
+            let .Some(slot) = find_field(record, keys[i], true) else {
+                if strict_fields { fail .Invalid("Unknown JSON key '${keys[i]}'") }
+                continue
+            }
+            if seen[slot] {
+                if strict_fields { fail .Invalid("Duplicate JSON key '${keys[i]}'") }
+                continue
+            }
+            seen[slot] = true
+            let field: view StructField = record.fields()[slot]
+            let cell = from_json_value(values[i], field.ty, field.precision, tolerant, strict_fields)?
+            charge_element(mut remaining, cell)?
+            fields[slot] = move cell
+        }
+        if strict_fields && keys.len() != fields.len() { fail .Invalid("Missing JSON key for STRUCT") }
+        return .Struct(StructValue.new(record, move fields)?)
+    }
+    if ty is .Map(map) {
+        let .Object { keys, values } = value else { fail .Invalid("Expected a JSON object for MAP") }
+        let remaining = map_budget(map, keys.len())?
+        let entries: Vec<(Value, Value)> = Vec.with_capacity(keys.len())
+        for i in 0..keys.len() {
+            let key = cast_result(.Text(keys[i].clone()), map.key_type(), map.key_precision(), .Text)?
+            let item = from_json_value(values[i], map.value_type(), map.value_precision(), tolerant, strict_fields)?
+            charge_element(mut remaining, key)?
+            charge_element(mut remaining, item)?
+            entries.push((move key, move item))
+        }
+        return .Map(MapValue.new(map, move entries)?)
+    }
+    if value is .Bool { value: b } { return cast_result(.Bool(b), ty, precision, .Bool)? }
+    if value is .Str { value: text } { return cast_result(.Text(text.clone()), ty, precision, .Text)? }
+    if value is .Number { value: n } {
+        // Preserve integer and fixed-point digits. JSON floating numbers use
+        // the SQL double conversion rules, including ties to even for integers.
+        if ty is .Bool || (!(ty is .Decimal) && (n.text.contains(".") || n.text.contains("e") || n.text.contains("E"))) {
+            let x = value.as_f64() ?? fail .Invalid("JSON number out of range")
+            return cast_result(.Real(x), ty, precision)?
+        }
+        return cast_result(.Text(n.text.clone()), ty, precision, .Text)?
+    }
+    fail .Invalid("Cannot cast a JSON container to a scalar")
+}
+
+// The SQL type disambiguates VARCHAR (a string) and JSON (an embedded
+// document). Charge the enclosing SQL containers against the JSON depth.
+priv fn to_json_value(value: Value, ty: Type, precision: Option<u8> = .None,
+        depth: u64 = 0) -> std.json.Value fails { Error } {
+    match value {
+        .Null => .Null
+        .Bool(b) => .Bool { value: b }
+        .Int(n) => std.json.Value.from_i64(n)
+        .UInt(n) => std.json.Value.from_u64(n)
+        .HugeInt | .UHugeInt => .Number { value: std.json.Number { text: value.format() } }
+        .Real(x) => {
+            if !x.is_finite() { fail .Invalid("Non-finite number cannot be represented in JSON") }
+            .Number { value: std.json.Number { text: format_real(x, .Real) } }
+        }
+        .Decimal(d) => {
+            // DuckDB encodes smaller DECIMALs as doubles. Wider values retain
+            // every digit, including a leading zero for DECIMAL(p,p).
+            let text = if precision is .Some(p) && p <= 15 { format_real(d.to_f64(), .Real) } else { d.to_str() }
+            .Number { value: std.json.Number { text: move text } }
+        }
+        .Text(text) => {
+            if ty is .Json { return parse_json(text, depth)? }
+            .Str { value: text.clone() }
+        }
+        .Blob | .Temporal | .Interval => .Str { value: value.format(precision, ty) }
+        .List(list) => {
+            let items = std.buf.new<std.json.Value>()
+            for item in list.values() {
+                items.push(to_json_value(item, list.ty().element(), list.ty().precision(), depth + 1)?)
+            }
+            .List { items: move items }
+        }
+        .Struct(record) => {
+            let keys = std.buf.new<str>()
+            let values = std.buf.new<std.json.Value>()
+            for i in 0..record.values().len() {
+                let field: view StructField = record.ty().fields()[i]
+                keys.push(field.name.clone())
+                values.push(to_json_value(record.values()[i], field.ty, field.precision, depth + 1)?)
+            }
+            .Object { keys: move keys, values: move values }
+        }
+        .Map(map) => {
+            let keys = std.buf.new<str>()
+            let values = std.buf.new<std.json.Value>()
+            for (k, v) in map.entries() {
+                keys.push(k.format(map.ty().key_precision(), map.ty().key_type()))
+                values.push(to_json_value(v, map.ty().value_type(), map.ty().value_precision(), depth + 1)?)
+            }
+            .Object { keys: move keys, values: move values }
+        }
+    }
+}

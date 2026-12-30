@@ -1,0 +1,46 @@
+namespace bduck
+
+test "COPY JSON writes records or a single array without stringifying nested values" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE data AS SELECT i AS id, CASE WHEN i=0 THEN 'α' ELSE NULL END AS label,
+                '[1,2]'::JSON AS doc, [1,NULL] AS nums FROM range(2) r(i);
+            COPY data TO '/rows.json';
+            COPY data TO '/rows.out' (FORMAT JSON, ARRAY true);
+            COPY (SELECT * FROM data WHERE false) TO '/no.jsonl';
+            COPY (SELECT * FROM data WHERE false) TO '/no.json' (FORMAT JSON, ARRAY true);
+            COPY (SELECT 1 AS a, 2 AS a) TO '/labels.ndjson'
+            """)?
+        let first = "{\"id\":0,\"label\":\"α\",\"doc\":[1,2],\"nums\":[1,null]}"
+        let second = "{\"id\":1,\"label\":null,\"doc\":[1,2],\"nums\":[1,null]}"
+        assert std.sys.Fs.read("/rows.json")?.to_str()? == "$first\n$second\n"
+        assert std.sys.Fs.read("/rows.out")?.to_str()? == "[\n\t$first,\n\t$second\n]\n"
+        assert std.sys.Fs.read("/no.jsonl")?.is_empty()
+        assert std.sys.Fs.read("/no.json")?.to_str()? == "[\n\t\n]\n"
+        assert std.sys.Fs.read("/labels.ndjson")?.to_str()? == "{\"a\":1,\"a_1\":2}\n"
+        assert (try db.query("COPY (SELECT 42 AS x) TO '/rows.json'")) is .Err(.Io)
+        assert std.sys.Fs.read("/rows.json")?.to_str()? == "$first\n$second\n"
+        assert (try db.query("COPY (SELECT 'wrong'::JSON) TO '/invalid.json'")).is_err()
+        assert (try std.sys.Fs.read("/invalid.json")).is_err()
+    }
+}
+
+test "a JSON default stays typed through updates, checkpoint and scalar subqueries" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/settings")?
+        let _ = db.query("""
+            CREATE TABLE settings(id INTEGER, pref JSON DEFAULT '{"volume":2}');
+            INSERT INTO settings(id) VALUES (1), (2);
+            UPDATE settings SET pref='null' WHERE id=2;
+            CHECKPOINT
+            """)?
+        let reopened = Database.open("/settings")?
+        let result = reopened.query("SELECT typeof((SELECT pref FROM settings WHERE id=1)), json_extract_string(pref,'$.volume') FROM settings ORDER BY id")?
+        assert result.columns[0].values[0] is .Text("JSON")
+        assert result.columns[1].values[0] is .Text("2")
+        assert result.columns[1].values[1] is .Null
+        assert (try reopened.query("INSERT INTO settings VALUES (3,'malformed')")).is_err()
+        assert reopened.query("SELECT count(*) FROM settings")?.columns[0].values[0] is .Int(2)
+    }
+}

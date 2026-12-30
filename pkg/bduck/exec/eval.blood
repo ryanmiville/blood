@@ -64,7 +64,7 @@ priv fn cast_fixed_decimal(value: Value, scale: u8, precision: u8) -> Value fail
 }
 
 priv fn cast_result(value: Value, ty: Type, precision: Option<u8>, source: Type = .Real) -> Value fails { Error } {
-    if text_type(ty) && source == .Float && value is .Real { return .Text(value.format(.None, source)) }
+    if ty is .Text | .NoCaseText && source == .Float && value is .Real { return .Text(value.format(.None, source)) }
     if ty is .Decimal(scale) && precision is .Some(width) { return cast_fixed_decimal(value, scale, width)? }
     cast(value, ty)?
 }
@@ -481,6 +481,7 @@ priv fn call_info(nodes: [Expr], expr: Expr, input: Batch, params: [Value]) -> (
             }
         }
     }
+    if json_call(expr.name) is .Some(call) { return json_info(call, args, nodes, expr, input, params)? }
     if map_call(expr, !args.is_empty() && args[0] is .Map)? is .Some(call) {
         return map_info(call, args, nodes, expr)?
     }
@@ -1016,6 +1017,7 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
                     args.push(.Text(format_operand(value, nodes, arg, input, params)?))
                 } else { args.push(move value) }
             }
+            if json_call(expr.name) is .Some(call) { return json_scalar(call, args, nodes, expr, input, params)? }
             if map_call(expr, !args.is_empty() && args[0] is .Map)? is .Some(call) {
                 return map_scalar(call, args, nodes, id, input, params)?
             }
@@ -1143,6 +1145,13 @@ priv fn eval(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value]) ->
         .Cast => {
             if !(expr.value is .Null) { return expr.value.clone() }
             let value = eval(nodes, expr.args[0], input, row, params)?
+            if value is .Text(text) && infer(nodes, expr.args[0], input, params)? == .Json {
+                let (target, precision) = infer_info(nodes, id, input, params)?
+                if target != .Json && !text_type(target) {
+                    let tolerant = expr.qualifier == "try"
+                    return from_json_value(parse_json(text)?, target, precision, tolerant, !tolerant)?
+                }
+            }
             if expr.nested_type is .Some(ty) {
                 if same_nested_type(type_of(value), ty) { return move value }
                 return cast_child(value, ty, .None, .Null, expr.qualifier == "try")?
@@ -1152,6 +1161,10 @@ priv fn eval(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value]) ->
                 return cast_fixed_decimal(value, scale, precision)?
             }
             let ty = parse_type(expr.name)?
+            if ty == .Json && value is .Decimal {
+                let (source, precision) = infer_info(nodes, expr.args[0], input, params)?
+                return json_text(to_json_value(value, source, precision)?)
+            }
             if ty == .Interval && !(value is .Null) && interval_unit(expr.qualifier).is_some() {
                 return qualified_interval(expr.qualifier, value)?
             }

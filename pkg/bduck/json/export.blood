@@ -1,0 +1,29 @@
+namespace bduck
+
+// COPY writes one object per line by default. ARRAY wraps the same
+// records in a single document, including when the query returns no rows.
+priv fn encode_json(batch: Batch, array: bool) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let names: Vec<str> = []
+    for field in batch.columns { names.push(std.json.encode(field.name)) }
+    if array { out.push_str("[\n\t") }
+    for row in 0..batch.rows {
+        if row != 0 { out.push_str(if array { ",\n\t" } else { "\n" }) }
+        out.push_byte('{')
+        for i in 0..batch.columns.len() {
+            let col: view Column = batch.columns[i]
+            let text = to_json_value(col.values[row], col.ty, col.precision)?.encode()
+            if out.len() + names[i].len() + text.len() + 10 > MAX_MATERIALIZED_BYTES {
+                fail .Limit("JSON export exceeds the materialization limit")
+            }
+            if i != 0 { out.push_byte(',') }
+            out.push_str(names[i])
+            out.push_byte(':')
+            out.push_str(text)
+        }
+        out.push_byte('}')
+    }
+    if array { out.push_str("\n]\n") }
+    else if batch.rows > 0 { out.push_byte('\n') }
+    out.into_vec()
+}

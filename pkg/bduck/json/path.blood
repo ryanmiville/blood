@@ -1,0 +1,104 @@
+namespace bduck
+
+// Bare names address object fields. Only a pointer segment is interpreted
+// according to the runtime container (array offset or exact object key).
+priv enum JsonStep { Key(str), Pointer(str), Index(i64), AllKeys, AllItems }
+
+priv struct JsonPath {
+    priv steps: Vec<JsonStep> = [],
+    priv many: bool = false,
+}
+
+priv fn quoted_json_key(text: str, mut at: u64) -> str fails { Error } {
+    let start = at
+    at += 1
+    while at < text.len() {
+        let c = text.byte(at)
+        at += 1
+        if c == '\\' { at += 1 }
+        else if c == '"' {
+            let key = std.json.decode<str>(text[start..at]) ?? fail .Bind("Invalid quoted JSON path key")
+            return move key
+        }
+    }
+    fail .Bind("Unterminated quoted JSON path key")
+}
+
+priv fn json_path(text: str) -> JsonPath fails { Error } {
+    let path = JsonPath {}
+    if text.is_empty() { return move path }
+    if text.starts_with("/") {
+        let start: u64 = 1
+        for end in 1..text.len() + 1 {
+            if end < text.len() && text.byte(end) != '/' { continue }
+            if path.steps.len() >= std.json.MAX_DEPTH { fail .Limit("JSON pointer exceeds the depth limit") }
+            let part: view str = text[start..end]
+            let key = part.to_owned()
+            if key.contains("~") { key = key.replace("~1", "/").replace("~0", "~") }
+            path.steps.push(.Pointer(move key))
+            start = end + 1
+        }
+        return move path
+    }
+    if text.byte(0) != '$' {
+        path.steps.push(.Key(text.clone()))
+        return move path
+    }
+    let at: u64 = 1
+    while at < text.len() {
+        if path.steps.len() >= std.json.MAX_DEPTH { fail .Limit("JSON path exceeds the depth limit") }
+        let c = text.byte(at)
+        at += 1
+        let start = at
+        if c == '.' {
+            if at < text.len() && text.byte(at) == '"' {
+                path.steps.push(.Key(quoted_json_key(text, mut at)?))
+                continue
+            }
+            while at < text.len() && !(text.byte(at) is '.' | '[') { at += 1 }
+            if start == at { fail .Bind("Expected a JSON path key") }
+            let key: view str = text[start..at]
+            if key == "*" {
+                path.many = true
+                path.steps.push(.AllKeys)
+            } else { path.steps.push(.Key(key.to_owned())) }
+        } else if c == '[' {
+            while at < text.len() && text.byte(at) != ']' { at += 1 }
+            if at == text.len() { fail .Bind("Unterminated JSON path index") }
+            let token: view str = text[start..at]
+            if token == "*" {
+                path.many = true
+                path.steps.push(.AllItems)
+            } else if token == "#" { path.steps.push(.Index(std.i64.MAX)) }
+            else {
+                let offset = if token.starts_with("#-") { start + 1 } else { start }
+                let index = std.num.parse_i64(text[offset..at]) ?? fail .Bind("Invalid JSON path index")
+                path.steps.push(.Index(index))
+            }
+            at += 1
+        } else { fail .Bind("Expected '.' or '[' in a JSON path") }
+    }
+    move path
+}
+
+priv fn json_index(value: std.json.Value, index: i64) -> Option<view std.json.Value> {
+    if index >= 0 { return value.at_view(index.to_u64()) }
+    if value is .List { items } && index.unsigned_abs() <= items.len() {
+        return value.at_view(items.len() - index.unsigned_abs())
+    }
+    .None
+}
+
+priv fn json_child(value: std.json.Value, step: JsonStep) -> Option<view std.json.Value> {
+    match step {
+        .Index(i) => json_index(value, i),
+        .Key(key) => value.get_first_view(key),
+        .Pointer(key) => {
+            if value is .Object { return value.get_first_view(key) }
+            if key.is_empty() || key.len() > 1 && key.byte(0) == '0' { return .None }
+            let index = std.num.parse_u64(key) ?? return .None
+            value.at_view(index)
+        },
+        .AllKeys | .AllItems => .None,
+    }
+}

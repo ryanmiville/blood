@@ -1,0 +1,88 @@
+namespace bduck
+
+test "JSON paths distinguish missing keys, JSON null, strings and SQL NULL" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let rows = db.query("""
+            SELECT json_extract(j,'n'), json_extract_string(j,'n'), json_type(j,'n'),
+                   json_exists(j,'n'), json_extract(j,'missing'), json_exists(j,'missing'),
+                   json_extract_path(j,'s'), json_extract_path_text(j,'s'),
+                   json_value(j,'s'), json_value(j,'nested'), json_valid(NULL),
+                   json_valid('no'), json_valid('null')
+            FROM (SELECT '{"n":null,"s":"hi","nested":[]}' j)
+        """)?
+        assert rows.columns[0].ty == .Json && rows.columns[0].values[0] is .Text("null")
+        for i in [1u64,4,9,10] { assert rows.columns[i].values[0] is .Null }
+        assert rows.columns[2].values[0] is .Text("NULL")
+        for i in [3u64,12] { assert rows.columns[i].values[0] is .Bool(true) }
+        for i in [5u64,11] { assert rows.columns[i].values[0] is .Bool(false) }
+        assert rows.columns[6].values[0] is .Text("\"hi\"")
+        assert rows.columns[7].values[0] is .Text("hi")
+        assert rows.columns[8].ty == .Text && rows.columns[8].values[0] is .Text("\"hi\"")
+    }
+}
+
+test "JSON pointer, quoted keys and array indexes use DuckDB lookup rules" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let rows = db.query("""
+            SELECT json_extract_string(j,'$."a.b"'), json_extract(j,'/a~1b~0c/0'),
+                   json_extract(j,'$.a[#-1]'), json_extract(j,'$.a[-2]'),
+                   json_extract(j,'d'), json_keys(j), json_array_length(j,'a'),
+                   json_extract('[11,22]', -1), json_extract('[11,22]', 0),
+                   json_extract('[11,22]', '0'), json_extract('[11,22]', '/0')
+            FROM (SELECT '{"a.b":"🍉","a/b~c":[7],"a":[3,4],"d":1,"d":2}' j)
+        """)?
+        assert rows.columns[0].values[0] is .Text("🍉")
+        let expected = ["7","4","3","1"]
+        for i in 0..expected.len() { assert rows.columns[i+1].values[0].format() == expected[i] }
+        assert rows.columns[5].values[0].format() == "[a.b, a/b~c, a, d, d]"
+        assert rows.columns[6].ty == .UBigInt && rows.columns[6].values[0] is .UInt(2)
+        assert rows.columns[7].values[0] is .Text("22")
+        assert rows.columns[8].values[0] is .Text("11")
+        assert rows.columns[9].values[0] is .Null
+        assert rows.columns[10].values[0] is .Text("11")
+    }
+}
+
+test "JSON path lists preserve positions and wildcards return only matches" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let rows = db.query("""
+            SELECT json_extract_string(j, '$.a[*].x'), json_type(j, ['a','b','c']),
+                   json_exists(j, ['a','b','c']), json_keys(j, ['a','b','c']),
+                   json_extract(j, '$.a[*].no'), json_array_length(j,'$.*')
+            FROM (SELECT '{"a":[{"x":"red"},{},{"x":null},{"x":"green"}],"b":null}' j)
+        """)?
+        let expected = [
+            "[red, NULL, green]", "[ARRAY, 'NULL', NULL]", "[true, true, false]",
+            "[[], [], NULL]", "[]", "[4, 0]",
+        ]
+        for i in 0..expected.len() { assert rows.columns[i].values[0].format() == expected[i] }
+        assert sql_type_name(rows.columns[3].ty, .None) == "VARCHAR[][]"
+        assert sql_type_name(rows.columns[4].ty, .None) == "JSON[]"
+    }
+}
+
+test "JSON constructors preserve typed JSON children and quote ordinary strings" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let rows = db.query("""
+            SELECT json_object('x','1','x',json(' 1 '),'a',[1,NULL]),
+                   json_array(true,NULL,'s',json(' { "n" : 2 } ')), json_quote('hi'),
+                   array_to_json([1,2,NULL]), row_to_json({a:1,b:'blue'}), to_json(NULL)
+        """)?
+        for col in rows.columns { assert col.ty == .Json }
+        assert rows.columns[0].values[0] is .Text("{\"x\":\"1\",\"x\":1,\"a\":[1,null]}")
+        assert rows.columns[1].values[0] is .Text("[true,null,\"s\",{\"n\":2}]")
+        assert rows.columns[2].values[0] is .Text("\"hi\"")
+        assert rows.columns[3].values[0] is .Text("[1,2,null]")
+        assert rows.columns[4].values[0] is .Text("{\"a\":1,\"b\":\"blue\"}")
+        assert rows.columns[5].values[0] is .Null
+        for bad in ["json_extract('1')", "json_type(1)", "json_object(1,2)", "json_object('x')",
+                    "json_extract('1','$.')", "json_extract('1',['$.*'])", "json_extract('1',['a',NULL])"] {
+            assert (try db.query("SELECT $bad")) is .Err(.Bind)
+        }
+        assert (try db.query("SELECT json('bad')")) is .Err(.Invalid)
+    }
+}

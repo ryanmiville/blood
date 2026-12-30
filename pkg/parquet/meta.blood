@@ -262,7 +262,14 @@ pub struct SchemaElement {
     pub is_non_lex_bytes: bool,
 }
 
+priv const CONVERTED_JSON: i32 = 19
+priv const LOGICAL_JSON: i16 = 12
 priv const LOGICAL_UNKNOWN: i16 = 11
+
+/// JSON values use UTF-8 bytes with either the legacy or the logical annotation.
+pub fn SchemaElement.is_json(field: SchemaElement) -> bool {
+    field.converted_type == .Some(CONVERTED_JSON) || field.logical_type == .Some(LOGICAL_JSON)
+}
 
 /// The Parquet UNKNOWN annotation represents a column of untyped nulls.
 pub fn SchemaElement.is_null_type(field: SchemaElement) -> bool {
@@ -596,7 +603,7 @@ priv fn decode_logical_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> Lo
         _ => {
             if fh.field_id == 6 { annotation.temporal = .Some(.Date) }
             annotation.non_lex = fh.field_id == 14 || fh.field_id == 15
-            annotation.utf8 = fh.field_id == 1 || fh.field_id == 12
+            annotation.utf8 = fh.field_id == 1 || fh.field_id == LOGICAL_JSON
             thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
         },
     }
@@ -706,6 +713,13 @@ priv fn decode_schema_element(data: [u8], mut cur: ThriftCursor, depth: u64) -> 
         if fh.wire_type == CT_STOP {
             if !has_name {
                 fail .InvalidThrift
+            }
+            let json = logical is .Some(j) && j.tag == LOGICAL_JSON
+            if json || converted_type == .Some(CONVERTED_JSON) {
+                if phys_type != .Some(.ByteArray) || (logical.is_some() && !json) ||
+                    (converted_type.is_some() && converted_type != .Some(CONVERTED_JSON)) {
+                    fail .InvalidThrift
+                }
             }
             let integer = integer_annotation(converted_type, logical, phys_type)?
             let is_unsigned = integer is .Some(i) && !i.signed

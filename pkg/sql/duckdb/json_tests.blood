@@ -1,0 +1,22 @@
+namespace sql.duckdb
+
+test "JSON documents survive bound parameters, checkpoint and reopen" {
+    provide { std.sys.MemFs } {
+        let path = "/events.bduck"
+        let doc = Json { value: std.json.Value.parse("{\"tags\":[\"a'b\",null],\"k\":17}")? }
+        let empty = Json { value: .Null }
+        let missing: Option<Json> = .None
+        provide { Open(path) } {
+            sql.exec_script("CREATE TABLE events(id INTEGER, item JSON)")?
+            assert sql"INSERT INTO events VALUES (1,$doc), (2,$empty), (3,$missing)".exec()? == 3
+            sql.exec_script("CHECKPOINT")?
+        }
+        provide { Open(path) } {
+            assert sql"SELECT item FROM events WHERE id=1".scalar<Json>()?.value == doc.value
+            assert sql"SELECT item ->> '$.tags[0]' FROM events WHERE id=1".scalar<str>()? == "a'b"
+            assert sql"SELECT item FROM events WHERE id=2".scalar<Json>()?.value is .Null
+            assert sql"SELECT item FROM events WHERE id=3".scalar<Option<Json>>()?.is_none()
+            assert (try sql"SELECT 'bad document'".scalar<Json>()) is .Err(.Decode)
+        }
+    }
+}

@@ -132,6 +132,7 @@ priv fn sql_type_name(ty: Type, precision: Option<u8>) -> str {
         .Null => "\"NULL\""
         .Bool => "BOOLEAN"
         .Text | .NoCaseText => "VARCHAR"
+        .Json => "JSON"
         .Blob => "BLOB"
         .List(list) => list_type_name(list)
         .Struct(record) => struct_type_name(record)
@@ -164,6 +165,7 @@ priv fn parse_type(name: str) -> Type fails { Error } {
         "float" | "real" | "float4" => .Float
         "double" | "double precision" | "float8" => .Real
         "varchar" | "text" | "string" | "char" | "bpchar" | "nvarchar" => .Text
+        "json" => .Json
         "date" => .Temporal(.Date)
         "interval" => .Interval
         "time" | "time without time zone" => .Temporal(.Time)
@@ -200,9 +202,10 @@ priv fn unsigned_common(u: Type, other: Type) -> Type requires unsigned_integer(
     .SmallInt
 }
 
-priv fn text_type(ty: Type) -> bool { ty is .Text | .NoCaseText }
+priv fn text_type(ty: Type) -> bool { ty is .Text | .NoCaseText | .Json }
 
 priv fn common_type(a: Type, b: Type) -> Type {
+    if a is .Json || b is .Json { return .Json }
     if a is .List(x) && b is .List(y) {
         let length = if x.length() is .Some(n) && y.length() is .Some(m) { Option.Some(std.num.max(n, m)) }
             else if x.length().is_some() { x.length() } else { y.length() }
@@ -450,6 +453,13 @@ pub fn cast(v: Value, ty: Type) -> Value fails { Error } {
     if ty is .Null { fail .Invalid("cannot cast a non-NULL value to NULL") }
     if ty is .Bool { return .Bool(truth(v)?) }
     if ty is .Float { return .Real(cast_float(v)?.to_f64()) }
+    if ty is .Json {
+        if v is .Text(text) {
+            validate_json(text)?
+            return v.clone()
+        }
+        return json_text(to_json_value(v, type_of(v))?)
+    }
     if text_type(ty) { return .Text(v.format()) }
     if ty is .List(list) { return cast_list(v, list, false)? }
     if ty is .Struct(record) { return cast_struct(v, record, false)? }

@@ -472,7 +472,7 @@ priv fn parse_atom(mut p: Parser) -> u64 fails { Error } {
     }
     if kind == .Word && (peek(p, 1) == "<string>" || peek(p, 1) == "(" ||
          peek(p, 1) == "without" || peek(p, 1) == "with") &&
-        (try parse_type(word)) is .Ok(.Temporal) | .Ok(.Blob) {
+        (try parse_type(word)) is .Ok(.Temporal) | .Ok(.Blob) | .Ok(.Json) {
         let start = p.at
         let name = parse_type_name(mut p)?
         if p.at < p.tokens.len() && p.tokens[p.at].kind == .String {
@@ -543,6 +543,7 @@ priv fn parse_atom(mut p: Parser) -> u64 fails { Error } {
 
 priv const COMPARISON_LEVEL: u64 = 5
 priv const PREDICATE_LEVEL: u64 = 6
+priv const CONCAT_LEVEL: u64 = 7
 priv const BITWISE_LEVEL: u64 = 8
 priv const SIGN_LEVEL: u64 = 12
 
@@ -553,7 +554,7 @@ priv fn precedence(op: str) -> u64 {
         "is" => 4
         "=" | "==" | "<>" | "!=" | "<" | ">" | "<=" | ">=" => COMPARISON_LEVEL
         "in" | "between" | "like" | "ilike" | "not" => PREDICATE_LEVEL
-        "||" | "<->" | "<=>" => 7
+        "||" | "<->" | "<=>" | "->" | "->>" => CONCAT_LEVEL
         "&" | "|" | "<<" | ">>" => BITWISE_LEVEL
         "+" | "-" => 9
         "*" | "/" | "//" | "%" => 10
@@ -654,15 +655,23 @@ priv fn parse_collation(mut p: Parser) fails { Error } {
     }
 }
 
-priv fn parse_precedence(mut p: Parser, minimum: u64) -> u64 fails { Error } {
+priv fn parse_precedence(mut p: Parser, minimum: u64, arrow_rhs: bool = false) -> u64 fails { Error } {
     enter_parse(mut p)?
     defer p.depth -= 1
     let parenthesized = peek(p) == "("
     let lhs = parse_atom(mut p)?
+    let chain = arrow_rhs
     loop {
         let op = peek(p)
         let level = precedence(op)
         if level < minimum { break }
+        // DuckDB's single arrow takes a full expression on its right.
+        // Consecutive arrows still chain left to right, so j->'a'->>0
+        // extracts from j.a, while j->'a'=1 uses the comparison as a path.
+        if chain && level <= CONCAT_LEVEL {
+            if op == "->" || op == "->>" { break }
+            chain = false
+        }
         // A column's NOT NULL may directly follow its DEFAULT expression.
         if op == "not" && peek(p, 1) == "null" { break }
         if op == "::" && signed_slice_step(p) { break }
@@ -679,6 +688,11 @@ priv fn parse_precedence(mut p: Parser, minimum: u64) -> u64 fails { Error } {
             lhs = parse_field_access(mut p, lhs, path)?
         } else if op == "!" {
             lhs = append_expr(mut p, Expr { kind: .Call, name: "factorial", args: [lhs] })?
+        } else if op == "->" || op == "->>" {
+            let rhs = if op == "->" { parse_precedence(mut p, 1, true)? }
+                else { parse_precedence(mut p, level + 1)? }
+            let name = if op == "->" { "json_extract" } else { "json_extract_string" }
+            lhs = append_expr(mut p, Expr { kind: .Call, name: move name, qualifier: move op, args: [lhs, rhs] })?
         } else if op == "not" {
             let predicate = peek(p)
             if predicate != "between" && predicate != "in" && predicate != "like" && predicate != "ilike" {

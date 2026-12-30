@@ -318,7 +318,7 @@ priv fn scan_table(
 }
 
 priv fn scan_path(nodes: [Expr], source: Source, params: [Value]) -> str fails { Error } {
-    let option = source.name == "read_csv" || source.name == "read_csv_auto" ||
+    let option = json_source(source.name) || source.name == "read_csv" || source.name == "read_csv_auto" ||
         source.name == "read_parquet" || source.name == "parquet_scan" || source.name == "delta_scan"
     let table = source.name == "read_duckdb"
     if table && source.args.len() != 2 { fail .Bind("Expected read_duckdb(path, table_name)") }
@@ -348,6 +348,11 @@ priv fn scan_file(mut nodes: Vec<Expr>, q: Query, source: Source, params: [Value
     let table = source.name == "read_duckdb"
     let metadata = source.name == "duckdb_file_columns"
     let path = scan_path(nodes, source, params)?
+    if json_source(source.name) {
+        let format = json_format(source.name, scan_option(nodes, source, params, "format")?)?
+        let bytes = std.sys.Fs.read_regular_bounded(path, MAX_CATALOG_BYTES) catch { e => fail .Io("$e") }
+        return .Input(read_json(bytes, format)?)
+    }
     if source.name == "delta_scan" {
         let version = scan_option(nodes, source, params, "version")?
         return .Input(read_delta(path, delta_version(version)?)?)

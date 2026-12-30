@@ -1,11 +1,12 @@
 namespace bduck
 
 @derive(Copy, Eq)
-priv enum FileFormat { Csv, Parquet, Arrow, Duckdb }
+priv enum FileFormat { Csv, Json, Parquet, Arrow, Duckdb }
 
 priv fn named_format(name: str) -> FileFormat fails { Error } {
     match std.text.ascii_lower_str(name) {
         "csv" => .Csv,
+        "json" | "ndjson" | "jsonl" => .Json,
         "parquet" => .Parquet,
         "arrow" => .Arrow,
         "duckdb" => .Duckdb,
@@ -18,7 +19,7 @@ priv fn file_format(path: str) -> FileFormat fails { Error } {
     named_format(extension)?
 }
 
-priv fn parse_copy_format(mut p: Parser, path: str, mut table: str) -> FileFormat fails { Error } {
+priv fn parse_copy_format(mut p: Parser, path: str, mut table: str, mut array: bool) -> FileFormat fails { Error } {
     if !eat(mut p, "(") { return file_format(path)? }
     expect(mut p, "format")?
     if p.at == p.tokens.len() { fail .Syntax("expected a COPY format") }
@@ -27,6 +28,10 @@ priv fn parse_copy_format(mut p: Parser, path: str, mut table: str) -> FileForma
     if format == .Duckdb && eat(mut p, ",") {
         expect(mut p, "table")?
         table = identifier(mut p)?
+    } else if format == .Json && eat(mut p, ",") {
+        expect(mut p, "array")?
+        array = !eat(mut p, "false")
+        if array { let _ = eat(mut p, "true") }
     }
     expect(mut p, ")")?
     format
@@ -147,6 +152,7 @@ priv fn parquet_scalar(col: Column) -> (parquet.Field, parquet.Column) fails { E
         .NoCaseText => fail .Unsupported("Parquet export cannot preserve COLLATE NOCASE"),
         .List | .Struct | .Map => fail .Invalid("Expected a scalar Parquet leaf"),
         .Null => (.Null, .Int32(col.values.map { _ => 0i32 })),
+        .Json => (.Json, .String(col.values.map { v => if v is .Text(s) { s.clone() } else { "" } })),
         .Text => (.String, .String(col.values.map { v => if v is .Text(s) { s.clone() } else { "" } })),
     }
     let valid = col.values.map { v => !(v is .Null) }
@@ -262,15 +268,18 @@ priv fn copy_to(db: Database, mut p: Parser, params: [Value]) -> Batch needs { s
     }
     expect(mut p, "to")?
     let path = export_path(mut p)?
-    let format = parse_copy_format(mut p, path, mut table)?
+    let array = false
+    let format = parse_copy_format(mut p, path, mut table, mut array)?
     end_statement(p)?
     if format == .Duckdb && source is .Some(name) && db.tables.get_view(name) is .Some(relation) {
         check_duckdb_export(relation, name)?
     }
     let batch = run_query(db, mut p, id, params)?
-    if format is .Csv | .Arrow { let _ = check_table(batch)? }
+    if format == .Json { deduplicate_names(mut batch.columns) }
+    if format is .Csv | .Arrow | .Json { let _ = check_table(batch)? }
     let bytes = match format {
         .Csv => encode_csv(batch)?,
+        .Json => encode_json(batch, array)?,
         .Parquet => encode_parquet(batch)?,
         .Arrow => encode_arrow(batch)?.into_vec(),
         .Duckdb => encode_duckdb(batch, table)?,

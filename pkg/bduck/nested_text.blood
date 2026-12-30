@@ -122,6 +122,21 @@ priv fn text_child(mut cursor: NestedText, text: str, ty: Type, precision: Optio
 }
 
 priv fn parse_list(text: str, ty: ListType, tolerant: bool, limit: u64 = MAX_MATERIALIZED_BYTES) -> Value fails { Error } {
+    // VARCHAR -> JSON[] splits a document into JSON fragments. In contrast
+    // to JSON -> JSON[], a present null element remains the document "null".
+    if ty.element() is .Json && ty.length().is_none() {
+        let doc = parse_json(text)?
+        let .List { items } = doc else { fail .Invalid("Expected a JSON array") }
+        let required = MAX_MATERIALIZED_BYTES - list_budget(ty, items.len())?
+        let remaining = limit.checked_sub(required) ?? fail .Limit("List exceeds the materialization limit")
+        let values: Vec<Value> = Vec.with_capacity(items.len())
+        for i in 0..items.len() {
+            let child = json_text(items[i])
+            charge_element(mut remaining, child)?
+            values.push(move child)
+        }
+        return .List(ListValue.new(ty, move values)?)
+    }
     let cursor = nested_text(text)?
     if cursor.close != ']' { fail .Invalid("Expected a bracketed list") }
     let remaining = limit.checked_sub(list_overhead(ty)) ?? fail .Limit("List exceeds the materialization limit")

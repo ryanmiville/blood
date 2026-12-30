@@ -1,0 +1,217 @@
+namespace bduck
+
+@derive(Copy, Eq)
+priv enum JsonFormat { Auto, Array, Lines, Unstructured }
+
+priv fn json_source(name: str) -> bool {
+    name == "read_json" || name == "read_json_auto" || name == "read_ndjson" || name == "read_ndjson_auto"
+}
+
+priv fn json_format(name: str, option: Option<Value>) -> JsonFormat fails { Error } {
+    let lines = name == "read_ndjson" || name == "read_ndjson_auto"
+    let .Some(value) = option else { return if lines { .Lines } else { .Auto } }
+    let .Text(format) = value else { fail .Bind("Expected a text JSON format") }
+    match std.text.ascii_lower_str(format) {
+        "auto" => .Auto,
+        "array" => .Array,
+        "newline_delimited" => .Lines,
+        "unstructured" => .Unstructured,
+        _ => fail .Bind("Unknown JSON format '$format'"),
+    }
+}
+
+// A single array is a sequence of records in auto mode. Multiple arrays
+// are separate documents, as are arrays in explicit line/document modes.
+priv fn json_records(data: [u8], format: JsonFormat, visit: (std.json.Cursor) -> () fails E)
+    fails { Error, std.json.Bad, E } {
+    if format == .Lines {
+        let start: u64 = 0
+        while start < data.len() {
+            let end = std.bytes.find_byte(data, start, data.len(), '\n')
+            let line = std.json.Cursor.new(data[start..end])
+            start = end + 1
+            let .Some(doc) = line.next_doc()? else { continue }
+            if !line.at_end() { fail .Invalid("Expected one JSON document per line") }
+            visit(doc)?
+        }
+        return
+    }
+    let stream = std.json.Cursor.new(data)
+    let .Some(first) = stream.next_doc()? else {
+        if format == .Array { fail .Invalid("Expected a JSON array") }
+        return
+    }
+    let array = first.kind()? == .Array && stream.at_end()
+    if format == .Array && !array { fail .Invalid("Expected one JSON array") }
+    if array && format != .Unstructured {
+        while first.next_elem()? is .Some(item) { visit(item)? }
+        return
+    }
+    visit(first)?
+    let previous = first.kind()?
+    let end = stream.offset()
+    while stream.next_doc()? is .Some(doc) {
+        if format == .Auto && !(previous is .Object | .Array) {
+            let start = stream.offset() - doc.raw()?.len()
+            if std.bytes.find_byte(data, end, start, '\n') == start {
+                fail .Invalid("Expected scalar JSON records on separate lines")
+            }
+        }
+        visit(doc)?
+        previous = doc.kind()?
+        end = stream.offset()
+    }
+}
+
+// Child indices keep inference incremental even for sparse objects.
+// Fields are ordered by first appearance, independently of map ordering.
+priv struct JsonNode {
+    priv seen: bool = false,
+    priv kind: std.json.Kind = .Null,
+    priv scalar: Type = .Null,
+    priv element: Option<u64> = .None,
+    priv fields: Vec<(str, u64)> = [],
+    priv slots: std.BTreeMap<str, u64> = std.BTreeMap.new(),
+}
+
+priv fn json_node(mut nodes: Vec<JsonNode>) -> u64 fails { Error } {
+    let index = nodes.len()
+    if index >= 65536 { fail .Limit("JSON schema exceeds 65536 nodes") }
+    nodes.push(JsonNode {})
+    index
+}
+
+// Temporal.parse also accepts offsets for casts into zone-less types.
+// Keep such strings intact during inference so no offset is discarded.
+priv fn json_clock_suffix(text: str, start: u64) -> bool {
+    if text.len() == start { return true }
+    if text.len() <= start + 1 || text.byte(start) != '.' { return false }
+    for i in start + 1..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn json_string_type(text: str) -> Type {
+    if text.len() == 10 && text.byte(4) == '-' && text.byte(7) == '-' &&
+        (try Temporal.parse(.Date, text)).is_ok() { return .Temporal(.Date) }
+    if json_clock_suffix(text, 8) && text.byte(2) == ':' && text.byte(5) == ':' &&
+        (try Temporal.parse(.Time, text)).is_ok() { return .Temporal(.Time) }
+    if json_clock_suffix(text, 19) && text.byte(4) == '-' && text.byte(7) == '-' &&
+        (text.byte(10) == ' ' || text.byte(10) == 'T') && (try Temporal.parse(.Timestamp, text)).is_ok() {
+        return .Temporal(.Timestamp)
+    }
+    .Text
+}
+
+priv fn json_scalar_type(doc: std.json.Cursor, prior: Type) -> Type fails { std.json.Bad } {
+    if prior == .Json { return .Json }
+    match doc.kind()? {
+        .Number => {
+            if prior == .Real { return .Real }
+            if (try doc.as_i64()).is_ok() { return if prior == .HugeInt { .HugeInt } else { .Int } }
+            if (try doc.as_u64()).is_ok() { return .HugeInt }
+            .Real
+        },
+        .Bool => .Bool,
+        .Str => {
+            if prior == .Text { return .Text }
+            let ty = json_string_type(doc.as_str()?)
+            if prior == .Null || prior == ty { move ty } else { .Text }
+        },
+        _ => .Null,
+    }
+}
+
+priv fn infer_json(doc: std.json.Cursor, index: u64, depth: u64, mut nodes: Vec<JsonNode>)
+    fails { Error, std.json.Bad } {
+    if depth > arrow.MAX_NESTING_DEPTH { fail .Limit("JSON exceeds the nesting depth limit") }
+    let kind = doc.kind()?
+    nodes[index].seen = true
+    if kind == .Null { return }
+    if nodes[index].kind == .Null { nodes[index].kind = kind }
+    if nodes[index].kind != kind { nodes[index].scalar = .Json }
+    // Validate keys and depth even when the column has widened to JSON.
+    let cursor = doc
+    if kind == .Array {
+        let child = if nodes[index].element is .Some(id) { id } else { json_node(mut nodes)? }
+        nodes[index].element = .Some(child)
+        while cursor.next_elem()? is .Some(item) { infer_json(item, child, depth + 1, mut nodes)? }
+    } else if kind == .Object {
+        let seen = std.BTreeSet.new<str>()
+        while cursor.next_field()? is .Some(field) {
+            let key = field.key_str()?
+            if key.is_empty() || key.contains("\0") { fail .Unsupported("Expected a nonempty JSON field name") }
+            if !seen.insert(key.clone()) { fail .Invalid("Duplicate JSON field '$key'") }
+            let child = if nodes[index].slots.get_cloned(key) is .Some(id) { id } else {
+                let id = json_node(mut nodes)?
+                nodes[index].slots.insert(key.clone(), id)
+                nodes[index].fields.push((move key, id))
+                id
+            }
+            infer_json(field.value, child, depth + 1, mut nodes)?
+        }
+    } else {
+        let ty = json_scalar_type(doc, nodes[index].scalar)?
+        nodes[index].scalar = move ty
+    }
+}
+
+priv fn json_column_type(nodes: [JsonNode], index: u64) -> Type fails { Error } {
+    let node: view JsonNode = nodes[index]
+    if !node.seen || node.scalar == .Json { return .Json }
+    if node.element is .Some(child) { return .List(ListType.new(json_column_type(nodes, child)?)?) }
+    if node.kind != .Object { return node.scalar.clone() }
+    if node.fields.is_empty() { return .Map(MapType.new(.Text, .Json)?) }
+    let fields: Vec<StructField> = []
+    for (key, child) in node.fields {
+        fields.push(StructField { name: key.clone(), ty: json_column_type(nodes, child)? })
+    }
+    .Struct(StructType.new(move fields)?)
+}
+
+priv fn json_columns(nodes: [JsonNode], rows: u64) -> (Batch, bool) fails { Error } {
+    let out = Batch { rows }
+    let root: view JsonNode = nodes[0]
+    let expand = !(root.scalar is .Json) && !root.fields.is_empty()
+    if expand {
+        for (key, child) in root.fields {
+            out.columns.push(Column { name: key.clone(), ty: json_column_type(nodes, child)? })
+        }
+    } else {
+        out.columns.push(Column { name: "json", ty: json_column_type(nodes, 0)? })
+    }
+    (move out, expand)
+}
+
+priv fn json_batch(data: [u8], format: JsonFormat) -> Batch fails { Error, std.json.Bad } {
+    let nodes: Vec<JsonNode> = [JsonNode {}]
+    let rows: u64 = 0
+    json_records(data, format) { doc =>
+        if doc.raw()?.len() > 16777216 { fail .Limit("JSON record exceeds 16 MiB") }
+        infer_json(doc, 0, 0, mut nodes)?
+        rows += 1
+    }?
+    let (out, expand) = json_columns(nodes, rows)?
+    let remaining = check_batch_size(rows, out.columns.len())?
+    json_records(data, format) { doc =>
+        let row = parse_json_bytes(doc.raw()?)?
+        for column in mut out.columns {
+            let value = if !expand { from_json_value(row, column.ty)? }
+                else if row.get_view(column.name) is .Some(cell) { from_json_value(cell, column.ty)? }
+                else { Value.Null }
+            charge_element(mut remaining, value)?
+            column.values.push(move value)
+        }
+    }?
+    deduplicate_names(mut out.columns)
+    move out
+}
+
+priv fn read_json(data: [u8], format: JsonFormat = .Auto) -> Batch fails { Error } {
+    if data.len() > MAX_CATALOG_BYTES { fail .Limit("JSON input exceeds the file size limit") }
+    json_batch(data, format) catch {
+        std.json.Bad { at, .. } => fail .Invalid("Malformed JSON at byte $at"),
+        _ => ?,
+    }
+}

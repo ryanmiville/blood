@@ -1,0 +1,205 @@
+namespace bduck
+
+@derive(Copy, Eq)
+priv enum JsonCall {
+    Parse, Valid, Extract, String, Scalar, Exists, Kind, Keys, Length, Encode, Object, Array,
+}
+
+priv fn json_call(name: str) -> Option<JsonCall> {
+    match name {
+        "json" => .Some(.Parse),
+        "json_valid" => .Some(.Valid),
+        "json_extract" | "json_extract_path" => .Some(.Extract),
+        "json_extract_string" | "json_extract_path_text" => .Some(.String),
+        "json_value" => .Some(.Scalar),
+        "json_exists" => .Some(.Exists),
+        "json_type" => .Some(.Kind),
+        "json_keys" => .Some(.Keys),
+        "json_array_length" => .Some(.Length),
+        "to_json" | "json_quote" | "array_to_json" | "row_to_json" => .Some(.Encode),
+        "json_object" => .Some(.Object),
+        "json_array" => .Some(.Array),
+        _ => .None,
+    }
+}
+
+priv fn json_result_type(call: JsonCall) -> Type fails { Error } {
+    match call {
+        .Valid | .Exists => .Bool,
+        .Kind | .String | .Scalar => .Text,
+        .Keys => .List(ListType.new(.Text)?),
+        .Length => .UBigInt,
+        .Parse | .Extract | .Object | .Array | .Encode => .Json,
+    }
+}
+
+priv fn json_dynamic_path(nodes: [Expr], id: u64) -> bool {
+    references_column(nodes, id) || aggregate_call(nodes, id) || has_window(nodes, id)
+}
+
+priv fn json_info(
+    call: JsonCall, args: [Type], nodes: [Expr], expr: Expr, input: Batch, params: [Value],
+) -> (Type, Option<u8>) fails { Error } {
+    let n = args.len()
+    let valid = match call {
+        .Valid | .Parse | .Encode => n == 1,
+        .String | .Extract | .Scalar | .Exists => n == 2,
+        .Keys | .Kind | .Length => n == 1 || n == 2,
+        .Object => n % 2 == 0,
+        .Array => true,
+    }
+    if !valid { fail .Bind("Invalid number of arguments to ${expr.name}") }
+    if call == .Object {
+        for i in 0..n / 2 {
+            if !(args[i * 2] is .Text | .NoCaseText) { fail .Bind("json_object keys must be VARCHAR") }
+        }
+    }
+    if call == .Encode {
+        if expr.name == "array_to_json" && !(args[0] is .List | .Null) { fail .Bind("array_to_json expects a list") }
+        if expr.name == "row_to_json" && !(args[0] is .Struct | .Null) { fail .Bind("row_to_json expects a struct") }
+    }
+    if call is .Encode | .Array | .Object { return (.Json, .None) }
+    if !(args[0] is .Json | .Null) && !text_type(args[0]) { fail .Bind("${expr.name} expects JSON or VARCHAR") }
+    let ty = json_result_type(call)?
+    if n == 1 { return (move ty, .None) }
+    let id = expr.args[1]
+    let dynamic = json_dynamic_path(nodes, id)
+    let many = false
+    if args[1] is .List(paths) {
+        if dynamic { fail .Bind("A list of JSON paths must be constant") }
+        if !text_type(paths.element()) && paths.element() != .Null { fail .Bind("Expected a list of JSON paths") }
+        many = true
+    } else if text_type(args[1]) || args[1] == .Json {
+        if !dynamic && eval(nodes, id, input, 0, params)? is .Text(text) { many = json_path(text)?.many }
+    } else if args[1] != .Null && !(call is .Extract | .String | .Scalar && integer_cell(args[1])) {
+        fail .Bind("Expected a JSON path")
+    }
+    if many { return (.List(ListType.new(ty)?), .None) }
+    (move ty, .None)
+}
+
+priv fn json_type_label(value: std.json.Value) -> str {
+    match value {
+        .Null => "NULL",
+        .Bool => "BOOLEAN",
+        .Str => "VARCHAR",
+        .Object => "OBJECT",
+        .List => "ARRAY",
+        .Number => {
+            if value.as_u64().is_some() { return "UBIGINT" }
+            if value.as_i64().is_some() { return "BIGINT" }
+            "DOUBLE"
+        },
+    }
+}
+
+priv fn project_json(call: JsonCall, value: std.json.Value) -> Value fails { Error } {
+    if call == .String && value is .Str { value: text } { return .Text(text.clone()) }
+    match call {
+        .Exists => .Bool(true),
+        .Kind => .Text(json_type_label(value)),
+        .Keys => {
+            let list = ListValue.new(ListType.new(.Text)?, [])?
+            if value is .Object { keys, .. } {
+                for i in 0..keys.len() { push_list_element(mut list, .Text(keys.get(i).clone()))? }
+            }
+            .List(move list)
+        },
+        .Length => if value is .List { items } { .UInt(items.len()) } else { .UInt(0) },
+        .String if value is .Null => .Null,
+        .Scalar if value is .Null | .Object | .List => .Null,
+        .Scalar | .Parse | .Extract | .String => json_text(value),
+        .Array | .Object | .Valid | .Encode => fail .Invalid("Unexpected JSON path function"),
+    }
+}
+
+// A wildcard expands matches only. Explicit path lists instead retain a
+// slot for each path, including absent keys and out-of-range indexes.
+priv struct JsonMatches {
+    priv many: bool,
+    priv values: Vec<Value> = [],
+    priv remaining: u64 = MAX_MATERIALIZED_BYTES,
+}
+
+priv fn add_json_match(mut out: JsonMatches, move value: Value) fails { Error } {
+    out.remaining = out.remaining.checked_sub(std.mem.size_of<Value>()) ?? fail .Limit("Too many JSON matches")
+    charge_element(mut out.remaining, value)?
+    out.values.push(move value)
+}
+
+priv fn visit_json(
+    call: JsonCall, value: std.json.Value, steps: [JsonStep], mut out: JsonMatches,
+) -> Value fails { Error } {
+    if steps.is_empty() {
+        let result = project_json(call, value)?
+        if !out.many { return move result }
+        add_json_match(mut out, move result)?
+        return .Null
+    }
+    let rest = steps[1..]
+    if steps[0] is .AllKeys && value is .Object { values: fields, .. } {
+        for i in 0..fields.len() { let _ = visit_json(call, fields.get(i), rest, mut out)? }
+    } else if steps[0] is .AllItems && value is .List { items } {
+        for i in 0..items.len() { let _ = visit_json(call, items.get(i), rest, mut out)? }
+    } else if json_child(value, steps[0]) is .Some(child) {
+        return visit_json(call, child, rest, mut out)?
+    }
+    if call == .Exists { .Bool(false) } else { .Null }
+}
+
+priv fn json_paths(call: JsonCall, root: std.json.Value, path: Value, dynamic: bool) -> Value fails { Error } {
+    let out = JsonMatches { many: false }
+    if path is .List(paths) {
+        for item in paths.values() {
+            let .Text(key) = item else { fail .Bind("A JSON path cannot be NULL") }
+            let parsed = json_path(key)?
+            if parsed.many { fail .Bind("A list of JSON paths cannot include wildcards") }
+            let value = visit_json(call, root, parsed.steps, mut out)?
+            add_json_match(mut out, move value)?
+        }
+    } else {
+        let parsed = if path is .Text(key) { json_path(key)? }
+            else { JsonPath { steps: [.Index(scalar_integer(path)?)] } }
+        if parsed.many && dynamic { fail .Invalid("Wildcard JSON paths must be constant") }
+        out.many = parsed.many
+        let result = visit_json(call, root, parsed.steps, mut out)?
+        if !parsed.many { return move result }
+    }
+    .List(ListValue.new(ListType.new(json_result_type(call)?)?, move out.values)?)
+}
+
+priv fn json_scalar(
+    call: JsonCall, args: [Value], nodes: [Expr], expr: Expr, input: Batch, params: [Value],
+) -> Value fails { Error } {
+    if call is .Object | .Array | .Encode {
+        let keys = std.buf.new<str>()
+        let array = std.buf.new<std.json.Value>()
+        for i in 0..args.len() {
+            if call == .Object && i % 2 == 0 { continue }
+            if call == .Encode && args[i] is .Null { return .Null }
+            let (ty, precision) = infer_info(nodes, expr.args[i], input, params)?
+            let child = to_json_value(args[i], ty, precision, if call == .Encode { 0 } else { 1 })?
+            if call == .Encode { return json_text(child) }
+            if call == .Object {
+                let .Text(key) = args[i - 1] else { fail .Invalid("JSON key cannot be NULL") }
+                keys.push(key.clone())
+            }
+            array.push(move child)
+        }
+        if call == .Object { return json_text(.Object { keys: move keys, values: move array }) }
+        return json_text(.List { items: move array })
+    }
+    if args[0] is .Null || args.len() == 2 && args[1] is .Null { return .Null }
+    let .Text(text) = args[0] else { fail .Bind("Expected JSON text") }
+    if call == .Valid {
+        let valid: Value = match try validate_json(text) {
+            .Ok(_) => .Bool(true),
+            .Err(.Invalid) => .Bool(false),
+            .Err(e) => fail move e,
+        }
+        return move valid
+    }
+    let root = parse_json(text)?
+    if args.len() == 1 { return project_json(call, root)? }
+    json_paths(call, root, args[1], json_dynamic_path(nodes, expr.args[1]))?
+}
