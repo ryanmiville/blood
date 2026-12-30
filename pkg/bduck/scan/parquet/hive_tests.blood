@@ -1,0 +1,102 @@
+namespace bduck
+
+// DuckDB 2.0.1 reads the key set from directory names in the supplied
+// paths, regardless of file order, directory order or physical schema.
+test "Parquet Hive partitions bind before aliasing, star edits, streaming and reductions" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        std.sys.Fs.make_dir_all("/yr=2025/mo=01")?
+        std.sys.Fs.make_dir_all("/mo=10/yr=2026")?
+        let a = "/yr=2025/mo=01/a.parquet"
+        let b = "/mo=10/yr=2026/b.parquet"
+        let _ = db.query("COPY (SELECT i AS id FROM range(2) r(i)) TO '$a'")?
+        let _ = db.query("COPY (SELECT 5 AS extra, 2 AS id) TO '$b'")?
+        let files = "['$a','$b','$a']"
+        let scan = "read_parquet($files, union_by_name=true, filename='src')"
+        let rows = db.query("FROM $scan")?
+        assert rows.rows == 5 && rows.columns.len() == 5
+        assert rows.columns[0].name == "id" && rows.columns[1].name == "extra"
+        assert rows.columns[1].values[1] is .Null && rows.columns[1].values[2] is .Int(5)
+        assert rows.columns[2].name == "src" && rows.columns[2].values[2] is .Text("/mo=10/yr=2026/b.parquet")
+        assert rows.columns[3].name == "mo" && rows.columns[3].ty == .Text && rows.columns[3].values[0] is .Text("01")
+        assert rows.columns[4].name == "yr" && rows.columns[4].ty == .Int && rows.columns[4].values[2] is .Int(2026)
+        let single = db.query("SELECT filename,* FROM '$a' WHERE mo='01'")?
+        assert single.rows == 2 && single.columns.len() == 4 && single.columns[3].values[1] is .Int(2025)
+        assert db.query_batches("SELECT * EXCLUDE (x,z,p) FROM $scan s(x,z,p,m,y) WHERE s.y=2025 LIMIT 2 OFFSET 1", []) { batch =>
+            let t = Batch.from_arrow(batch)?
+            assert t.columns.len() == 2 && t.columns[0].values[0] is .Text("01")
+            assert t.columns[1].values[0] is .Int(2025)
+            true
+        }? == 2
+        let totals = db.query("SELECT count(*), sum(yr), sum(id), count(DISTINCT mo) FROM $scan")?
+        assert totals.columns[0].values[0] is .Int(5) && totals.columns[1].values[0].format() == "10126"
+        assert totals.columns[2].values[0].format() == "4" && totals.columns[3].values[0] is .Int(2)
+        for limit in [0u64, 1] {
+            db.options = Options { group_rows: limit, scratch: "/" }
+            let groups = db.query("SELECT yr, count(*), sum(id) FROM $scan GROUP BY yr ORDER BY yr")?
+            assert groups.rows == 2 && groups.columns[0].values[0] is .Int(2025)
+            assert groups.columns[1].values[0] is .Int(4) && groups.columns[2].values[1].format() == "2"
+        }
+    }
+}
+
+test "Parquet Hive path text, typed nulls and temporal values follow DuckDB" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("COPY (SELECT 1 AS id) TO '/a.parquet'")?
+        let bytes = std.sys.Fs.read("/a.parquet")?
+        for folder in ["7", "NULL", "__HIVE_DEFAULT_PARTITION__", "2024-02-29", "2024-01-01T12:30:00", "a+b%20%C3%A9%2F%ZZ", "%37", "%ff"] {
+            std.sys.Fs.make_dir_all("/k=$folder")?
+            std.sys.Fs.write("/k=$folder/a.parquet", bytes)?
+        }
+        let paths = "['/k=7/a.parquet','/k=NULL/a.parquet','/k=__HIVE_DEFAULT_PARTITION__/a.parquet']"
+        let rows = db.query("SELECT k FROM parquet_scan($paths, hive_partitioning=true)")?
+        assert rows.columns[0].ty == .Int && rows.columns[0].values[0] is .Int(7)
+        assert rows.columns[0].values[1] is .Null && rows.columns[0].values[2] is .Null
+        let text = db.query("SELECT k FROM read_parquet($paths, hive_types_autocast=false)")?
+        assert text.columns[0].values[0] is .Text("7") && text.columns[0].values[1] is .Text("NULL")
+        assert text.columns[0].values[2] is .Null
+        let decoded = db.query("SELECT k FROM '/k=a+b%20%C3%A9%2F%ZZ/a.parquet'")?
+        assert decoded.columns[0].values[0] is .Text("a+b é/%ZZ")
+        assert db.query("SELECT k FROM '/k=%37/a.parquet'")?.columns[0].values[0] is .Text("7")
+        assert db.query("SELECT id FROM '/k=%ff/a.parquet'")?.rows == 1
+        assert (try db.query("SELECT k FROM '/k=%ff/a.parquet'")) is .Err(.Invalid)
+        let date = db.query("SELECT k FROM '/k=2024-02-29/a.parquet'")?
+        assert date.columns[0].ty == .Temporal(.Date) && date.columns[0].values[0].format() == "2024-02-29"
+        let time = db.query("SELECT k FROM '/k=2024-01-01T12:30:00/a.parquet'")?
+        assert time.columns[0].ty == .Temporal(.Timestamp) && time.columns[0].values[0].format() == "2024-01-01 12:30:00"
+        let mixed = "['/k=7/a.parquet','/a.parquet']"
+        assert db.query("FROM read_parquet($mixed)")?.columns.len() == 1
+        assert (try db.query("FROM read_parquet($mixed,hive_partitioning=true)")) is .Err(.Bind)
+        assert (try db.query("FROM read_parquet($paths,filename='K')")) is .Err(.Bind)
+        assert (try db.query("CREATE TEMP VIEW v AS SELECT * FROM '/k=7/a.parquet'")) is .Err(.Unsupported)
+    }
+}
+
+test "Parquet Hive constants supersede page data and prune only proven mismatches" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let a = "/ID=9/a.parquet"
+        let b = "/ID=4/b.parquet"
+        std.sys.Fs.make_dir_all("/ID=9")?
+        std.sys.Fs.make_dir_all("/ID=4")?
+        let _ = db.query("COPY (SELECT 77 AS id, 'yes' AS ok) TO '$a'")?
+        let original = db.query("FROM read_parquet('$a',hive_partitioning=false)")?
+        assert original.columns[0].ty == .Integer && original.columns[0].values[0] is .Int(77)
+        let bytes = std.sys.Fs.read(a)?
+        let meta = parquet.read_metadata_slice(bytes)?
+        for field in meta.row_groups[0].columns {
+            let .Some(chunk) = field.meta_data else { fail Error.Invalid("Missing chunk") }
+            bytes[chunk.data_page_offset.to_u64()] = 0
+        }
+        std.sys.Fs.write(b, bytes)?
+        let source = "read_parquet(['$a','$b'])"
+        let keys = db.query("SELECT * EXCLUDE ok FROM $source WHERE id >= 4")?
+        assert keys.rows == 2 && keys.columns.len() == 1 && keys.columns[0].name == "id"
+        assert keys.columns[0].ty == .Int && keys.columns[0].values[1] is .Int(4)
+        assert db.query("SELECT ok FROM $source WHERE id = 9")?.rows == 1
+        assert db.query_batches("SELECT ok FROM $source WHERE id = ?", [.Int(9)], { _ => true })? == 1
+        assert (try db.query("SELECT ok FROM $source WHERE id=9 OR id=4")) is .Err(.Invalid)
+        assert (try db.query("SELECT ok FROM $source WHERE id=4")) is .Err(.Invalid)
+    }
+}

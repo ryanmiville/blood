@@ -1,0 +1,98 @@
+namespace bduck
+
+// Keep the original spelling until type inference across all files is
+// complete. A single text partition can turn earlier numbers into strings.
+priv struct HiveColumn {
+    priv name: str,
+    priv ty: Type = .Null,
+    priv raw: Vec<str> = [],
+}
+
+// Only complete directory components of the supplied path participate.
+// Never resolve, decode or traverse a path to discover partitions.
+priv fn hive_directories(path: str, mut budget: ColumnBudget) -> Map<str, str> fails { Error } {
+    let fields: Map<str, str> = Map.new()
+    let start: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) != '/' && path.byte(i) != '\\' { continue }
+        let part: view str = path[start..i]
+        start = i + 1
+        let at = part.find("=") ?? continue
+        if at == 0 || part[at + 1..part.len()].contains("=") { continue }
+        let name: view str = part[0..at]
+        if fields.contains(name) { continue }
+        charge_columns(mut budget, part.len())?
+        let value: view str = part[at + 1..part.len()]
+        fields.insert(name.to_owned(), value.to_owned())
+    }
+    fields
+}
+
+priv fn hive_type(raw: str) -> Type {
+    if raw == "__HIVE_DEFAULT_PARTITION__" || std.text.eq_ignore_ascii_case(raw, "null") { return .Null }
+    let text = raw.trim()
+    // Preserve padded positive integers (month=01), plus signs and
+    // decimal or exponential notation. Explicit hex/binary bases are OK.
+    let zero = text.len() > 1 && text.byte(0) == '0'
+    let based = zero && (std.text.ascii_lower(text.byte(1)) is 'x' | 'b')
+    let decimal = !text.starts_with("+") && !(zero && std.text.is_ascii_digit(text.byte(1))) &&
+        !text.contains(".") && !text.contains("e") && !text.contains("E")
+    if (based || decimal) && !text.contains("_") && (try cast(.Text(raw.clone()), .Int)).is_ok() { return .Int }
+    let unit: TemporalUnit = if text.contains(":") { .Timestamp } else { .Date }
+    if (try Temporal.parse(unit, text)).is_ok() { .Temporal(unit) } else { .Text }
+}
+
+priv fn hive_partitions(paths: [str], requested: Option<bool>, autocast: bool) -> Vec<HiveColumn> fails { Error } {
+    if requested == .Some(false) { return [] }
+    let columns: Vec<HiveColumn> = []
+    let budget = ColumnBudget {}
+    for i in 0..paths.len() {
+        let fields = hive_directories(paths[i], mut budget)?
+        if i == 0 {
+            if fields.is_empty() && requested.is_none() { return [] }
+            let keys = fields.keys_view().to_vec()
+            keys.sort()
+            for name in keys { columns.push(HiveColumn { name: name.clone(), ty: if autocast { .Null } else { .Text } }) }
+        }
+        if fields.len() != columns.len() || columns.any({ column => !fields.contains(column.name) }) {
+            if requested.is_none() { return [] }
+            fail .Bind("Hive partition mismatch between '${paths[0]}' and '${paths[i]}'")
+        }
+        for column in mut columns {
+            let value = fields.remove(column.name) ?? fail .Bind("Missing Hive partition '${column.name}'")
+            if column.ty != .Text {
+                let ty = hive_type(value)
+                if column.ty == .Null { column.ty = move ty }
+                else if ty != .Null && column.ty != ty { column.ty = .Text }
+            }
+            column.raw.push(move value)
+        }
+    }
+    for column in mut columns { if column.ty == .Null { column.ty = .Text } }
+    columns
+}
+
+// DuckDB ignores stray '%' characters but rejects invalid decoded UTF-8.
+// Quote only malformed escapes before passing the input to std.enc.
+priv fn hive_value(column: HiveColumn, index: u64) -> Value fails { Error } {
+    let raw: view str = column.raw[index]
+    if raw == "__HIVE_DEFAULT_PARTITION__" { return .Null }
+    if column.ty != .Text {
+        if std.text.eq_ignore_ascii_case(raw, "null") { return .Null }
+        return cast(.Text(raw.to_owned()), column.ty)?
+    }
+    if !raw.contains("%") { return .Text(raw.to_owned()) }
+    let escaped = ""
+    let start: u64 = 0
+    for i in 0..raw.len() {
+        if raw.byte(i) != '%' { continue }
+        if i + 2 < raw.len() && std.text.is_ascii_hexdigit(raw.byte(i + 1)) && std.text.is_ascii_hexdigit(raw.byte(i + 2)) { continue }
+        escaped.push(raw[start..i])
+        escaped.push("%25")
+        start = i + 1
+    }
+    escaped.push(raw[start..raw.len()])
+    let text = ""
+    std.enc.push_percent_decode(mut text, escaped) catch { _ => fail .Invalid("Invalid UTF-8 in Hive partition '${column.name}'") }
+    .Text(move text)
+}

@@ -5,6 +5,7 @@ priv struct ParquetFiles {
     priv binary_as_string: bool = false,
     priv union_by_name: bool = false,
     priv filename: str = "",
+    priv hive: Vec<HiveColumn> = [],
     priv expected: Option<std.sys.Stat> = .None,
 }
 
@@ -33,11 +34,13 @@ priv fn parquet_files(nodes: [Expr], source: Source, params: [Value]) -> Parquet
     for path in files.paths {
         if path.is_empty() || path.contains("\0") { fail .Bind("Invalid Parquet path") }
     }
+    let hive: Option<bool> = .None
+    let autocast = true
     let seen: Set<str> = Set.new()
     for i in 1..source.args.len() {
         let (name, id) = scan_assignment(nodes, source.args[i])?
         if !seen.insert(name.clone()) { fail .Bind("Duplicate Parquet option '$name'") }
-        if !(name is "binary_as_string" | "union_by_name" | "filename") {
+        if !(name is "binary_as_string" | "union_by_name" | "filename" | "hive_partitioning" | "hive_types_autocast") {
             fail .Unsupported("Unknown Parquet option '$name'")
         }
         let value = eval(nodes, id, unit, 0, params)?
@@ -49,8 +52,11 @@ priv fn parquet_files(nodes: [Expr], source: Source, params: [Value]) -> Parquet
         let .Bool(enabled) = value else { fail .Unsupported("Expected $name = true or false") }
         if name == "binary_as_string" { files.binary_as_string = enabled }
         else if name == "union_by_name" { files.union_by_name = enabled }
+        else if name == "hive_partitioning" { hive = .Some(enabled) }
+        else if name == "hive_types_autocast" { autocast = enabled }
         else if enabled { files.filename = "filename" }
     }
+    files.hive = hive_partitions(files.paths, hive, autocast)?
     files
 }
 
@@ -59,14 +65,18 @@ priv fn parquet_files(nodes: [Expr], source: Source, params: [Value]) -> Parquet
 priv fn single_parquet_file(files: ParquetFiles, nodes: [Expr], q: Query, source: Source, params: [Value])
     -> bool fails { Error } {
     if files.expected.is_some() { return true }
-    if files.paths.len() != 1 || !files.filename.is_empty() { return false }
+    if files.paths.len() != 1 || !files.filename.is_empty() || !files.hive.is_empty() { return false }
     !parquet_scan_projection(nodes, q, source, params)?.filename
 }
 
+// One entry per projected output. Physical indexes names, Hive indexes
+// the inferred partition fields. Constants never enter the page reader.
+@derive(Copy)
+priv enum ParquetInput { Physical(u64), Hive(u64), Filename }
+
 priv struct ParquetLayout {
     priv schema: Batch,
-    // Original physical names in projected SQL order. An optional filename
-    // column comes last in schema and has no physical name.
+    priv inputs: Vec<ParquetInput>,
     priv names: Vec<str>,
     priv filters: Vec<ScanFilter>,
     priv stamps: Vec<std.sys.Stat>,
@@ -119,6 +129,28 @@ priv fn parquet_files_layout(files: ParquetFiles, mut nodes: Vec<Expr>, q: Query
         }
         fields.columns.push(Column { name: files.filename.clone(), ty: .Text })
     }
+    // A partition key supersedes a physical field in place, including its
+    // type. New keys follow the filename and precede positional aliases.
+    let partitions: Map<u64, u64> = Map.new()
+    for i in 0..files.hive.len() {
+        let column: view HiveColumn = files.hive[i]
+        if std.text.eq_ignore_ascii_case(column.name, files.filename) {
+            fail .Bind("Filename column conflicts with Hive partition '${column.name}'")
+        }
+        let key = std.text.ascii_lower_str(column.name)
+        if indices.lookup(key) is .Some(slot) {
+            // Case variants collapse to the first key in sorted order.
+            if partitions.contains(slot) { continue }
+            fields.columns[slot].ty = column.ty.clone()
+            fields.columns[slot].precision = .None
+            partitions.insert(slot, i)
+        } else {
+            charge_columns(mut budget, column.name.len())?
+            indices.insert(move key, fields.columns.len())
+            partitions.insert(fields.columns.len(), i)
+            fields.columns.push(Column { name: column.name.clone(), ty: column.ty.clone() })
+        }
+    }
     qualify(mut fields, qualifier, source.columns)?
     let initial = parquet_scan_projection(nodes, q, source, params)?
     if files.filename.is_empty() && initial.filename && find_column(fields, "", "filename")?.is_none() {
@@ -132,12 +164,17 @@ priv fn parquet_files_layout(files: ParquetFiles, mut nodes: Vec<Expr>, q: Query
     let (schema, slots) = flat_projection(fields, scan.names, scan.all)
     remap_parquet_scan(mut nodes, first, fields.columns.len(), slots)?
     let names: Vec<str> = []
+    let inputs: Vec<ParquetInput> = []
     for slot in slots {
-        if slot >= original.len() { continue }
+        if partitions.lookup(slot) is .Some(i) { inputs.push(.Hive(i)); continue }
+        if slot >= original.len() { inputs.push(.Filename); continue }
         if unsupported.lookup(std.text.ascii_lower_str(original[slot])) is .Some(err) { fail move err }
+        inputs.push(.Physical(names.len()))
         names.push(original[slot].clone())
     }
-    let layout = ParquetLayout { schema: move schema, names: move names, filters: move scan.filters, stamps: move stamps }
+    let layout = ParquetLayout {
+        schema: move schema, inputs: move inputs, names: move names, filters: move scan.filters, stamps: move stamps,
+    }
     (move layout, move expanded)
 }
 
@@ -174,25 +211,48 @@ priv fn visit_parquet_vectors(
     true
 }
 
-priv fn parquet_file_slots(mut file: ParquetPlan, files: ParquetFiles, layout: ParquetLayout, path: str)
-    -> Vec<Option<u64>> fails { Error } {
+priv enum ParquetSlot { Physical(u64), Constant(Value) }
+
+priv fn parquet_file_slots(mut file: ParquetPlan, files: ParquetFiles, layout: ParquetLayout, index: u64)
+    -> Option<Vec<ParquetSlot>> fails { Error } {
     let indices: Map<str, u64> = Map.new()
     for i in 0..file.schema.columns.len() {
         let key = std.text.ascii_lower_str(file.schema.columns[i].name)
         if indices.contains(key) { fail .Bind("Duplicate Parquet field '$key'") }
         indices.insert(move key, i)
     }
-    let slots: Vec<Option<u64>> = []
-    for i in 0..layout.names.len() {
-        let name = layout.names[i]
+    let slots: Vec<ParquetSlot> = []
+    let keep = true
+    for i in 0..layout.inputs.len() {
+        let out: view Column = layout.schema.columns[i]
+        let physical = match layout.inputs[i] {
+            .Filename => {
+                slots.push(.Constant(.Text(files.paths[index].clone())))
+                continue
+            },
+            .Hive(key) => {
+                let value = hive_value(files.hive[key], index)?
+                // ScanFilter contains top-level conjuncts. Only prune
+                // exact same-type comparisons. SQL still owns the filter.
+                for filter in layout.filters {
+                    if !std.text.eq_ignore_ascii_case(filter.name, out.name) || comparison_test(filter.op).is_none() ||
+                        type_of(filter.value) != out.ty { continue }
+                    if !truth(typed_compare(filter.op, value, filter.value, out.ty)?)? { keep = false }
+                }
+                slots.push(.Constant(move value))
+                continue
+            },
+            .Physical(n) => n,
+        }
+        let name = layout.names[physical]
         let slot = indices.lookup(std.text.ascii_lower_str(name))
-        slots.push(slot)
         let .Some(j) = slot else {
-            if !files.union_by_name { fail .Invalid("Missing column '$name' in '$path'. Try union_by_name=true") }
+            if !files.union_by_name { fail .Invalid("Missing column '$name' in '${files.paths[index]}'. Try union_by_name=true") }
+            slots.push(.Constant(.Null))
             continue
         }
+        slots.push(.Physical(j))
         // Statistics describe physical values, before the combination cast.
-        let out: view Column = layout.schema.columns[i]
         if out.ty != file.schema.columns[j].ty || out.precision != file.schema.columns[j].precision { continue }
         let .Scalar(leaf) = file.meta.fields[file.indices[j]].kind else { continue }
         for filter in layout.filters {
@@ -200,26 +260,27 @@ priv fn parquet_file_slots(mut file: ParquetPlan, files: ParquetFiles, layout: P
             if parquet_predicate(filter, file.meta.leaves[leaf], out.ty) is .Some(pred) { file.preds.push(move pred) }
         }
     }
-    slots
+    if keep { .Some(move slots) } else { .None }
 }
 
-priv fn align_parquet_batch(move input: Batch, layout: ParquetLayout, slots: [Option<u64>], path: str)
+priv fn align_parquet_batch(move input: Batch, layout: ParquetLayout, slots: [ParquetSlot])
     -> Batch fails { Error } {
     let remaining = check_batch_size(input.rows, layout.schema.columns.len())?
     let out = empty_like(layout.schema)
     out.rows = input.rows
     for i in 0..slots.len() {
-        if slots[i] is .Some(j) {
+        if slots[i] is .Physical(j) {
             promote_column(mut input.columns[j], out.columns[i].ty, out.columns[i].precision)?
             for value in input.columns[j].values {
                 remaining = remaining.checked_sub(payload_bytes(value)) ?? fail .Limit("Parquet exceeds the materialization limit")
             }
             out.columns[i].values = std.mem.take(mut input.columns[j].values)
-        } else { out.columns[i].values = Vec.filled(out.rows, .Null) }
-    }
-    if slots.len() < out.columns.len() {
-        if out.rows > 0 && path.len() > remaining / out.rows { fail .Limit("Parquet filenames exceed the materialization limit") }
-        out.columns[slots.len()].values = Vec.from_fn(out.rows) { _ => Value.Text(path.clone()) }
+        } else if slots[i] is .Constant(value) {
+            let bytes = payload_bytes(value)
+            if out.rows > 0 && bytes > remaining / out.rows { fail .Limit("Parquet constants exceed the materialization limit") }
+            remaining -= out.rows * bytes
+            out.columns[i].values = Vec.from_fn(out.rows) { _ => value.clone() }
+        }
     }
     out
 }
@@ -238,9 +299,9 @@ priv fn visit_parquet_files(
         let file = if layout.names.is_empty() {
             ParquetPlan { meta: move meta, schema: Batch {}, indices: [], preds: [] }
         } else { parquet_projection(move meta, layout.names, [])? }
-        let slots = parquet_file_slots(mut file, files, layout, path)?
+        let slots = parquet_file_slots(mut file, files, layout, i)? ?? continue
         let more = visit_parquet_vectors(file, fd, stamp.len, path, .None, mut rows) { move input =>
-            visit(align_parquet_batch(move input, layout, slots, path)?)?
+            visit(align_parquet_batch(move input, layout, slots)?)?
         }?
         if !more { break }
     }
