@@ -49,7 +49,7 @@ COPY (SELECT * FROM orders ORDER BY id) TO 'orders.arrow' (FORMAT ARROW);
 * `read_arrow` accepts Arrow IPC files and streams. Use `Database.register` for an Arrow record batch or `register_ipc` for bytes. Both can replace an unconstrained table. `Batch.to_arrow` returns a record batch.
 * Arrow and native storage preserve `HUGEINT` and `UHUGEINT` using the `bduck.hugeint` and `bduck.uhugeint` extensions. Each stores 16 little-endian bytes, with two’s complement for signed values. Readers without these extensions see binary data. Parquet export follows DuckDB 2.0.1 and writes these integers as `DOUBLE`, which can lose precision. Use Arrow, a DuckDB checkpoint or an explicit cast to `VARCHAR` to preserve every digit.
 * `COPY TO` creates a new CSV, Parquet, Arrow or DuckDB file. It refuses to overwrite an existing path. A database rollback does not undo an exported file.
-* [Delta Lake](scan/delta.md) and [Iceberg](scan/iceberg.md) scans read supported local, unpartitioned Parquet snapshots. Keep directories stable during a scan.
+* [Delta Lake](scan/delta.md) and [Iceberg](scan/iceberg.md) scans read supported local Parquet snapshots, including partitioned tables. Delta uses typed partition values from the transaction log. Iceberg supports one partition spec and requires all data columns in the Parquet files. Both scan every live data file. Keep directories stable during a scan.
 * [bduck.remote](remote/README.md) uses a caller-provided HTTP client for ranged reads from a trusted URL. It supports presigned URLs. SQL itself has no network provider.
 
 ## Opening databases

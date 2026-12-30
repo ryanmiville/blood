@@ -18,10 +18,20 @@ priv struct IcebergSnapshot {
     priv file_count: Option<u64> = .None,
 }
 
+@derive(Eq)
+priv struct IcebergPartition {
+    priv id: u64,
+    priv source: u64,
+    priv name: str,
+    priv transform: str,
+    priv ty: Type,
+}
+
 priv struct IcebergTable {
     priv location: str,
     priv schema: IcebergSchema,
     priv spec: u64,
+    priv partitions: Vec<IcebergPartition>,
     priv current: Option<IcebergSnapshot>,
 }
 
@@ -170,6 +180,41 @@ priv fn iceberg_relative(location: str, uri: str) -> str fails { Error } {
     path
 }
 
+// We scan every file. Only the result type is needed to check the Avro
+// tuple. Computing transforms would be necessary for partition pruning.
+priv fn partition_type(source: Type, transform: str) -> Type fails { Error } {
+    if transform == "identity" || transform == "void" { return source }
+    let bucket = transform.starts_with("bucket[")
+    let prefix = if bucket { "bucket[" } else { "truncate[" }
+    let arg = transform.strip_prefix(prefix) ?? fail .Unsupported("Iceberg partition transform '$transform'")
+    if !(source is .Integer | .Int | .Text | .Decimal) { fail .Invalid("Invalid source for Iceberg '$transform'") }
+    let text = arg.strip_suffix("]") ?? fail .Invalid("Invalid Iceberg partition transform")
+    let width = std.num.parse_u64(text) ?? fail .Invalid("Invalid Iceberg partition width")
+    if width == 0 || width > std.i32.MAX.to_u64() { fail .Invalid("Invalid Iceberg partition width") }
+    if bucket { .Integer } else { source }
+}
+
+priv fn iceberg_partitions(doc: std.json.Cursor, schema: IcebergSchema)
+    -> Vec<IcebergPartition> fails { std.json.Bad, Error } {
+    let fields = doc
+    let partitions: Vec<IcebergPartition> = []
+    let names = std.BTreeSet.new<str>()
+    let ids = std.BTreeSet.new<u64>()
+    while fields.next_elem()? is .Some(field) {
+        if partitions.len() >= 1024 { fail .Limit("Iceberg partition spec exceeds 1024 fields") }
+        let id = field.field("field-id")?.as_u64()?
+        let name = field.field("name")?.as_str()?
+        if id == 0 || id > std.i32.MAX.to_u64() || !ids.insert(id) || name.is_empty() || name.contains("\0")
+            || !names.insert(name.clone()) { fail .Invalid("Invalid or duplicate Iceberg partition field") }
+        let source = field.field("source-id")?.as_u64()?
+        let index = schema.ids.index_of(source) ?? fail .Invalid("Unknown Iceberg partition source $source")
+        let transform = field.field("transform")?.as_str()?
+        let ty = partition_type(schema.columns[index].ty, transform)?
+        partitions.push(IcebergPartition { id, source, name: move name, transform: move transform, ty })
+    }
+    partitions
+}
+
 priv fn iceberg_table(bytes: [u8]) -> IcebergTable fails { std.json.Bad, Error } {
     let doc = iceberg_json(bytes)?
     if doc.field("format-version")?.as_u64()? != 2 { fail .Unsupported("Expected Iceberg format version 2") }
@@ -182,15 +227,15 @@ priv fn iceberg_table(bytes: [u8]) -> IcebergTable fails { std.json.Bad, Error }
     let specs = doc.field("partition-specs")?
     let .Some(spec) = specs.next_elem()? else { fail .Invalid("Missing Iceberg partition spec") }
     let spec_id = spec.field("spec-id")?.as_u64()?
-    let fields = spec.field("fields")?
-    if specs.next_elem()?.is_some() || doc.field("default-spec-id")?.as_u64()? != spec_id || fields.next_elem()?.is_some() {
-        fail .Unsupported("Iceberg partitioning or partition evolution")
+    if specs.next_elem()?.is_some() || doc.field("default-spec-id")?.as_u64()? != spec_id {
+        fail .Unsupported("Iceberg partition evolution")
     }
+    let partitions = iceberg_partitions(spec.field("fields")?, schema)?
     let declared = iceberg_location(doc.field("location")?.as_str()?)?
     let location = declared[0..std.path.trim_slashes(declared)].clone()
     if location.is_empty() || location == "/" { fail .Invalid("Missing Iceberg table location") }
     let current = iceberg_snapshot(doc, schema.id)?
-    IcebergTable { location: move location, schema: move schema, spec: spec_id, current: move current }
+    IcebergTable { location: move location, schema: move schema, spec: spec_id, partitions: move partitions, current: move current }
 }
 
 priv fn iceberg_metadata_path(path: str) -> (str, str) needs { std.sys.Fs } fails { Error } {

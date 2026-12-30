@@ -5,7 +5,7 @@ namespace bduck
 // Compile the writer schema in field order. Field IDs identify projections,
 // and the end offset of each subtree lets us skip unselected union branches.
 @derive(Copy, Eq)
-priv enum AvroKind { Null, Boolean, Integer, Long, Text, Bytes, Record, Array, Union }
+priv enum AvroKind { Null, Boolean, Integer, Long, Float, Double, Text, Bytes, Fixed(u64), Record, Array, Union }
 
 @derive(Copy, Eq)
 priv enum ManifestField {
@@ -40,12 +40,39 @@ priv fn avro_kind(schema: std.json.Cursor) -> AvroKind fails { Error, std.json.B
     let name = if schema.kind()? is .Str { schema.as_str()? } else { schema.field("type")?.as_str()? }
     match name {
         "null" => .Null, "boolean" => .Boolean, "int" => .Integer, "long" => .Long,
+        "float" => .Float, "double" => .Double,
         "string" => .Text, "bytes" => .Bytes, "record" => .Record, "array" => .Array,
+        "fixed" => {
+            let size = schema.field("size")?.as_u64()?
+            if size == 0 || size > 16 { fail .Unsupported("Avro fixed width $size") }
+            .Fixed(size)
+        },
         _ => fail .Unsupported("Avro manifest type '$name'"),
     }
 }
 
-priv fn avro_schema(schema: std.json.Cursor, field: ManifestField, depth: u64, mut nodes: Vec<AvroNode>)
+priv fn partition_matches(partition: IcebergPartition, nodes: [AvroNode]) -> bool {
+    let kind = nodes[0].kind
+    if kind == .Union {
+        if nodes.len() != 3 { return false }
+        if nodes[1].kind == .Null { kind = nodes[2].kind }
+        else if nodes[2].kind == .Null { kind = nodes[1].kind }
+        else { return false }
+    }
+    if partition.transform == "void" && kind == .Integer { return true }
+    match partition.ty {
+        .Bool => kind == .Boolean,
+        .Integer => kind == .Integer,
+        .Int => kind == .Long,
+        .Float => kind == .Float,
+        .Real => kind == .Double,
+        .Text => kind == .Text,
+        .Decimal => kind is .Fixed | .Bytes,
+        _ => false,
+    }
+}
+
+priv fn avro_schema(schema: std.json.Cursor, field: ManifestField, partitions: [IcebergPartition], depth: u64, mut nodes: Vec<AvroNode>)
     fails { Error, std.json.Bad } {
     if depth > 24 || nodes.len() >= 1024 { fail .Limit("Avro manifest schema too large") }
     let kind = avro_kind(schema)?
@@ -64,11 +91,18 @@ priv fn avro_schema(schema: std.json.Cursor, field: ManifestField, depth: u64, m
         let fields = schema.field("fields")?
         let seen: Set<u64> = Set.new()
         while fields.next_elem()? is .Some(child) {
-            if field == .Partition { fail .Unsupported("Partitioned Iceberg data") }
             let id = child.field("field-id")?.as_u64()?
             if !seen.insert(id) { fail .Invalid("Duplicate Iceberg manifest field ID $id") }
-            avro_schema(child.field("type")?, manifest_field(field, id), depth + 1, mut nodes)?
+            let start = nodes.len()
+            avro_schema(child.field("type")?, manifest_field(field, id), partitions, depth + 1, mut nodes)?
+            if field == .Partition {
+                let i = seen.len() - 1
+                if i >= partitions.len() || partitions[i].id != id || !partition_matches(partitions[i], nodes[start..nodes.len()]) {
+                    fail .Invalid("Iceberg partition tuple mismatch at field $id")
+                }
+            }
         }
+        if field == .Partition && seen.len() != partitions.len() { fail .Invalid("Missing Iceberg partition fields") }
         if (field == .List && (!seen.contains(500) || !seen.contains(501) || !seen.contains(502) || !seen.contains(517)))
             || (field == .Entry && (!seen.contains(0) || !seen.contains(2)))
             || (field == .DataFile && (!seen.contains(134) || !seen.contains(100) || !seen.contains(101)
@@ -76,10 +110,10 @@ priv fn avro_schema(schema: std.json.Cursor, field: ManifestField, depth: u64, m
             fail .Invalid("Missing required Iceberg manifest field")
         }
     } else if kind == .Array {
-        avro_schema(schema.field("items")?, .Skip, depth + 1, mut nodes)?
+        avro_schema(schema.field("items")?, .Skip, partitions, depth + 1, mut nodes)?
     } else if kind == .Union {
         let branches = schema
-        while branches.next_elem()? is .Some(branch) { avro_schema(branch, field, depth + 1, mut nodes)? }
+        while branches.next_elem()? is .Some(branch) { avro_schema(branch, field, partitions, depth + 1, mut nodes)? }
         if nodes.len() == index + 1 { fail .Invalid("Empty Avro union") }
     }
     let end = nodes.len()
@@ -181,6 +215,9 @@ priv fn AvroReader.value(mut r: AvroReader, nodes: [AvroNode], index: u64, spec:
     let node = nodes[index]
     match node.kind {
         .Null => (),
+        .Float => { let _ = r.take(4)? },
+        .Double => { let _ = r.take(8)? },
+        .Fixed(size) => { let _ = r.take(size)? },
         .Boolean => {
             if r.take(1)?[0] > 1 { fail .Invalid("Invalid Avro boolean") }
         },
@@ -264,8 +301,9 @@ priv fn manifest_headers(headers: Map<str, str>, field: ManifestField, table: Ic
         fail .Unsupported("Iceberg partition evolution")
     }
     let partition = headers.lookup("partition-spec") ?? fail .Invalid("Missing Iceberg partition spec")
-    let fields = iceberg_json(partition)?
-    if fields.next_elem()?.is_some() { fail .Unsupported("Partitioned Iceberg manifest") }
+    if iceberg_partitions(iceberg_json(partition)?, table.schema)? != table.partitions {
+        fail .Invalid("Iceberg manifest partition spec mismatch")
+    }
     let schema = headers.lookup("schema") ?? fail .Invalid("Missing Iceberg manifest schema")
     check_manifest_schema(table.schema, iceberg_schema(iceberg_json(schema)?)?)?
 }
@@ -278,7 +316,7 @@ priv fn manifest_items(bytes: [u8], field: ManifestField, table: IcebergTable,
     let writer = headers.lookup("avro.schema") ?? fail .Invalid("Missing Avro writer schema")
     let codec = headers.lookup("avro.codec") ?? "null"
     let nodes: Vec<AvroNode> = []
-    avro_schema(iceberg_json(writer)?, field, 0, mut nodes)?
+    avro_schema(iceberg_json(writer)?, field, table.partitions, 0, mut nodes)?
     let sync = reader.take(16)?.to_vec()
     let items: Vec<ManifestItem> = []
     while reader.at < bytes.len() {

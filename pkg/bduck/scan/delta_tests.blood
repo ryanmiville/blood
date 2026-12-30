@@ -1,15 +1,18 @@
 namespace bduck
 
-priv fn delta_header(schema: str = r#"{"type":"struct","fields":[{"name":"id","type":"long","nullable":false,"metadata":{}},{"name":"city","type":"string","nullable":true,"metadata":{}}]}"#) -> str {
+priv const DELTA_TEST_SCHEMA: str = r#"{"type":"struct","fields":[{"name":"id","type":"long","nullable":false,"metadata":{}},{"name":"city","type":"string","nullable":true,"metadata":{}}]}"#
+
+priv fn delta_header(schema: str = DELTA_TEST_SCHEMA, partitions: Vec<str> = []) -> str {
     let encoded = std.json.encode(schema)
+    let columns = std.json.encode(partitions)
     let log = r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}"#
     log.push("\n")
-    log.push("{\"metaData\":{\"id\":\"b4aa88b5-cb03-409a-8d3f-9a69e646c52c\",\"format\":{\"provider\":\"parquet\",\"options\":{}},\"schemaString\":$encoded,\"partitionColumns\":[],\"configuration\":{}}}\n")
+    log.push("{\"metaData\":{\"id\":\"b4aa88b5-cb03-409a-8d3f-9a69e646c52c\",\"format\":{\"provider\":\"parquet\",\"options\":{}},\"schemaString\":$encoded,\"partitionColumns\":$columns,\"configuration\":{}}}\n")
     log
 }
 
-priv fn delta_add(path: str, size: u64) -> str {
-    "{\"add\":{\"path\":\"$path\",\"size\":$size,\"partitionValues\":{},\"modificationTime\":1,\"dataChange\":true}}\n"
+priv fn delta_add(path: str, size: u64, partitions: str = "{}") -> str {
+    "{\"add\":{\"path\":\"$path\",\"size\":$size,\"partitionValues\":$partitions,\"modificationTime\":1,\"dataChange\":true}}\n"
 }
 
 test "Delta replays the entire versioned log and opens only live files" {
@@ -135,15 +138,17 @@ test "Delta refuses deletion vectors, escaping paths and missing files" {
     }
 }
 
-test "Delta refuses unsupported protocols, partitioned tables and malformed actions" {
+test "Delta refuses unsupported protocols, invalid partition lists and malformed actions" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/t/_delta_log")?
         let log = "/t/_delta_log/00000000000000000000.json"
         let first = delta_header()
         std.sys.write_text(log, first.replace(r#""minReaderVersion":1"#, r#""minReaderVersion":3"#))?
         assert (try read_delta("/t")) is .Err(.Unsupported)
-        std.sys.write_text(log, first.replace(r#""partitionColumns":[]"#, r#""partitionColumns":["city"]"#))?
-        assert (try read_delta("/t")) is .Err(.Unsupported)
+        for invalid in [r#"["missing"]"#, r#"["city","city"]"#, "[1]", "null"] {
+            std.sys.write_text(log, first.replace("[]", invalid))?
+            assert (try read_delta("/t")) is .Err(.Invalid)
+        }
         first.push(r#"{"add":{"path":"missing.parquet"},"remove":{}}"#)
         std.sys.write_text(log, first)?
         assert (try read_delta("/t")) is .Err(.Invalid)
@@ -256,5 +261,117 @@ test "Delta checks plain INT32 values against byte and short bounds" {
                 }
             }
         }
+    }
+}
+
+test "Delta uses typed log partitions in schema order even when Parquet stores conflicting values" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/t/_delta_log")?
+        std.sys.Fs.make_dir_all("/t/city=A%2FA")?
+        let schema = r#"{"type":"struct","fields":[{"name":"city","type":"string","nullable":true,"metadata":{}},{"name":"id","type":"long","nullable":false,"metadata":{}},{"name":"year","type":"integer","nullable":false,"metadata":{}},{"name":"n","type":"byte","nullable":false,"metadata":{}}]}"#
+        let header = delta_header(schema, ["year", "city"])
+        let log = "/t/_delta_log/00000000000000000000.json"
+        std.sys.write_text(log, header)?
+        let empty = read_delta("/t")?
+        assert empty.rows == 0 && empty.columns[2].ty == .Integer
+        let file = parquet.encode([
+            parquet.Field { name: "id", column_type: .Int64 },
+            parquet.Field { name: "n", column_type: .Int8 },
+        ], [
+            parquet.Column { values: .Int64([1, 2]) },
+            parquet.Column { values: .Int32([-128, 127]) },
+        ])?
+        let materialized = parquet.encode([
+            parquet.Field { name: "city", column_type: .String },
+            parquet.Field { name: "id", column_type: .Int64 },
+            parquet.Field { name: "n", column_type: .Int8 },
+            parquet.Field { name: "year", column_type: .Int32 },
+        ], [
+            parquet.Column { values: .String(["other"]) },
+            parquet.Column { values: .Int64([3]) },
+            parquet.Column { values: .Int32([42]) },
+            parquet.Column { values: .Int32([1980]) },
+        ])?
+        std.sys.Fs.write("/t/city=A%2FA/a.parquet", file)?
+        std.sys.Fs.write("/t/b.parquet", materialized)?
+        let parts = r#"{"city":"A/A","year":"2025"}"#
+        let first = delta_add("city=A%252FA/a.parquet", file.len(), parts)
+        first.push(header)
+        first.push(delta_add("deleted.parquet", 10, parts))
+        std.sys.write_text(log, first)?
+        let next = r#"{"remove":{"path":"deleted.parquet","dataChange":true,"partitionValues":{"year":"2025","city":"A/A"}}}"#
+        next.push("\n")
+        next.push(delta_add("b.parquet", materialized.len(), r#"{"year":"2026","city":null}"#))
+        std.sys.write_text("/t/_delta_log/00000000000000000001.json", next)?
+        let db = Database.memory()
+        let batch = db.query("SELECT * FROM delta_scan('/t') ORDER BY id")?
+        assert batch.rows == 3
+        assert batch.columns[0].values[0] is .Text(s) && s == "A/A"
+        assert batch.columns[0].values[1] is .Text(s) && s == "A/A"
+        assert batch.columns[0].values[2] is .Null
+        assert batch.columns[1].values[2] is .Int(n) && n == 3
+        assert batch.columns[2].ty == .Integer
+        assert batch.columns[2].values[2] is .Int(n) && n == 2026
+        assert batch.columns[3].ty == .TinyInt
+        assert batch.columns[3].values[0] is .Int(n) && n == -128
+        let filtered = db.query("SELECT n FROM delta_scan('/t') WHERE year = 2026 AND city IS NULL")?
+        assert filtered.rows == 1 && filtered.columns[0].values[0] is .Int(n) && n == 42
+    }
+}
+
+test "Delta validates partition keys and required values before opening files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/t/_delta_log")?
+        let log = "/t/_delta_log/00000000000000000000.json"
+        for raw in ["{}", "null", r#"{"id":null}"#, r#"{"id":""}"#, r#"{"id":1}"#, r#"{"id":"1.1"}"#,
+                    r#"{"id":"1","id":"2"}"#, r#"{"city":"Paris"}"#, r#"{"id":"1","city":"Paris"}"#] {
+            let first = delta_header(DELTA_TEST_SCHEMA, ["id"])
+            first.push(delta_add("missing.parquet", 100, raw))
+            std.sys.write_text(log, first)?
+            assert (try read_delta("/t")) is .Err(.Invalid)
+        }
+        for path in ["%2Foutside", "%2e%2e/outside", "name%00", "C%3A%5Coutside", "file%"] {
+            let first = delta_header(DELTA_TEST_SCHEMA, ["city"])
+            first.push(delta_add(path, 100, r#"{"city":""}"#))
+            std.sys.write_text(log, first)?
+            assert (try read_delta("/t")) is .Err(.Invalid)
+        }
+    }
+}
+
+test "Delta preserves partition values without SQL coercion or rounding" {
+    let text = Column { name: "s", ty: .Text }
+    assert delta_partition(text, std.json.Value.parse(r#""""#)?)? is .Null
+    let decimal_column = Column { name: "n", ty: .Decimal(2), precision: .Some(4) }
+    assert delta_partition(decimal_column, std.json.Value.parse(r#""-12.3""#)?)? is .Decimal(d) && d.to_str() == "-12.30"
+    let date = Column { name: "day", ty: .Temporal(.Date) }
+    assert delta_partition(date, std.json.Value.parse(r#""1970-01-02""#)?)? is .Temporal(t) && t.raw() == 1
+    let flag = Column { name: "ok", ty: .Bool }
+    assert delta_partition(flag, std.json.Value.parse(r#""false""#)?)? is .Bool(false)
+    let single = Column { name: "f", ty: .Float }
+    assert delta_partition(single, std.json.Value.parse(r#""0.1""#)?)? is .Real(x) && x == 0.1f32.to_f64()
+    let invalid: Vec<(Column, str)> = [
+        (decimal_column.clone(), "-12.345"), (move decimal_column, "100"), (move date, "2023-02-29"),
+        (move flag, "yes"), (move single, "1e75"), (Column { name: "i", ty: .TinyInt }, "128"),
+    ]
+    for (column, value) in invalid {
+        let raw = std.json.Value.parse(std.json.encode(value))?
+        assert (try delta_partition(column, raw)) is .Err(.Invalid)
+    }
+}
+
+test "Delta charges repeated partition text before expanding the column" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/t/_delta_log")?
+        let rows: u64 = 16_384
+        let file = parquet.encode([
+            parquet.Field { name: "id", column_type: .Int64 },
+        ], [parquet.Column { values: .Int64(Vec.filled(rows, 1)) }])?
+        std.sys.Fs.write("/t/a.parquet", file)?
+        let first = delta_header(DELTA_TEST_SCHEMA, ["city"])
+        let city = std.text.repeat("x", MAX_MATERIALIZED_BYTES / rows)
+        first.push(delta_add("a.parquet", file.len(), "{\"city\":\"$city\"}"))
+        std.sys.write_text("/t/_delta_log/00000000000000000000.json", first)?
+        assert (try read_delta("/t")) is .Err(.Limit)
     }
 }
