@@ -287,10 +287,10 @@ priv fn join_batches(nodes: [Expr], source: Source, left: Batch, right: Batch, p
         } else if spill {
             if options.scratch.is_empty() { fail Error.Limit("Hash join needs a scratch directory") }
             with_scratch(options.scratch) { fd =>
-                match_pairs(nodes, condition, source.join, left, right, params, build_left, .Some(fd), mut out)?
+                match_pairs(nodes, condition, source.join, left, right, params, build_left, false, .Some(fd), mut out)?
             }?
         } else {
-            match_pairs(nodes, condition, source.join, left, right, params, build_left, .None, mut out)?
+            match_pairs(nodes, condition, source.join, left, right, params, build_left, budget == 0, .None, mut out)?
         }
     } catch {
         std.sys.IoError { kind, .. } => fail .Io("Hash join scratch directory '${options.scratch}': $kind"),
@@ -318,10 +318,44 @@ priv fn append_match(
     passes
 }
 
+// Materialized inputs fit below u32.MAX even for a batch without columns.
+// Reserve that position for an outer join's missing side.
+priv struct JoinRows {
+    priv left: Vec<u32> = [],
+    priv right: Vec<u32> = [],
+}
+
+priv fn save_pair(mut rows: JoinRows, i: u32, j: u32, width: u64) fails { Error } {
+    let _ = check_batch_size(rows.left.len() + 1, width)?
+    rows.left.push(i)
+    rows.right.push(j)
+}
+
+// Each output column is written once at its final size. Charge every
+// variable-width value, including duplicates, before retaining it.
+priv fn gather_join(mut out: Batch, offset: u64, input: Batch, rows: [u32], mut remaining: u64) fails { Error } {
+    for i in 0..input.columns.len() {
+        let source = input.columns[i].values.view_of()
+        let values: Vec<Value> = Vec.with_capacity(rows.len())
+        for row in rows {
+            if row == std.u32.MAX { values.push(.Null); continue }
+            let value: view Value = source[row.to_u64()]
+            let bytes = payload_bytes(value)
+            if bytes > remaining { fail .Limit("Join exceeds the materialization limit") }
+            remaining -= bytes
+            values.push(value.to_owned())
+        }
+        out.columns[offset + i].values = move values
+    }
+}
+
 priv fn match_pairs(nodes: [Expr], condition: Join.Condition, join: Join, left: Batch, right: Batch, params: [Value],
-    build_left: bool, disk: Option<view std.os.Fd>, mut out: Batch) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    build_left: bool, allow_selection: bool, disk: Option<view std.os.Fd>, mut out: Batch)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let text: u64 = 0
     let existence = join is .Semi | .Anti
+    let gather = allow_selection && !existence && !condition.keys.is_empty() && condition.residual.is_empty()
+    let rows = JoinRows {}
     let keep_left = join is .Left | .Full | .Semi | .Anti
     let keep_right = join is .Right | .Full
     let n = if build_left { left.rows } else { right.rows }
@@ -364,7 +398,8 @@ priv fn match_pairs(nodes: [Expr], condition: Join.Condition, join: Join, left: 
             let i = if build_left { build } else { probe }
             let j = if build_left { probe } else { build }
             if existence && matched(matched_left, i, disk)? { continue }
-            if !append_match(nodes, condition.residual, params, left, right, i, j, mut out, mut text, existence)? { continue }
+            if gather { save_pair(mut rows, i.to_u32(), j.to_u32(), out.columns.len())? }
+            else if !append_match(nodes, condition.residual, params, left, right, i, j, mut out, mut text, existence)? { continue }
             if keep_left { mark_match(mut matched_left, i, disk)? }
             if keep_right { mark_match(mut matched_right, j, disk)? }
             if existence && !build_left { break }
@@ -383,9 +418,19 @@ priv fn match_pairs(nodes: [Expr], condition: Join.Condition, join: Join, left: 
         return
     }
     for i in 0..matched_left.count {
-        if !matched(matched_left, i, disk)? { append_pair(mut out, mut text, left, right, .Some(i), .None)? }
+        if matched(matched_left, i, disk)? { continue }
+        if gather { save_pair(mut rows, i.to_u32(), std.u32.MAX, out.columns.len())? }
+        else { append_pair(mut out, mut text, left, right, .Some(i), .None)? }
     }
     for j in 0..matched_right.count {
-        if !matched(matched_right, j, disk)? { append_pair(mut out, mut text, left, right, .None, .Some(j))? }
+        if matched(matched_right, j, disk)? { continue }
+        if gather { save_pair(mut rows, std.u32.MAX, j.to_u32(), out.columns.len())? }
+        else { append_pair(mut out, mut text, left, right, .None, .Some(j))? }
+    }
+    if gather {
+        out.rows = rows.left.len()
+        let remaining = check_batch_size(out.rows, out.columns.len())?
+        gather_join(mut out, 0, left, rows.left, mut remaining)?
+        gather_join(mut out, left.columns.len(), right, rows.right, mut remaining)?
     }
 }

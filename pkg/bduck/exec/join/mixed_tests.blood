@@ -95,3 +95,38 @@ test "mixed join leaves order-sensitive consumers on the original join tree" {
         assert tied.columns[0].values[0] is .Int(1) && tied.columns[0].values[1] is .Int(2)
     }
 }
+
+test "a bounded trailing dimension is filtered before a disconnected product" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT count(*), count(j), sum(k)
+            FROM range(5000) a(i) LEFT JOIN range(3) b(j) ON i=j,
+                 range(5000) d(k)
+            WHERE k BETWEEN 44 AND 48 AND 46 < k AND (j IS NULL OR j=1)
+            """)?
+        assert out.columns[0].values[0] is .Int(9996)
+        assert out.columns[1].values[0] is .Int(2)
+        assert out.columns[2].values[0].format() == "474810"
+    }
+}
+
+test "dimension filters preserve aliases, date bounds, outer NULLs and guarded casts" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT a.i, b.j, d.k AS day_key
+            FROM range(4) a(i) LEFT JOIN range(2) b(j) ON i=j,
+                 (VALUES (0, DATE '1999-12-31'), (1, DATE '2000-01-01'), (2, DATE '2000-01-02'), (3, NULL)) d(k, day)
+            WHERE d.day BETWEEN CAST('2000-01-01' AS DATE) AND CAST('2000-01-02' AS DATE)
+              AND a.i=day_key AND day_key>=1
+            """)?
+        assert out.rows == 2 && out.columns[1].values[1] is .Null
+        assert out.columns[2].values[0] is .Int(1) && out.columns[2].values[1] is .Int(2)
+        let guard = """
+            SELECT count(*) FROM range(0) a(i) LEFT JOIN range(2) b(j) ON i=j, range(3) d(k)
+            WHERE k BETWEEN CAST('bad' AS BIGINT) AND 3
+            """
+        assert db.query(guard)?.columns[0].values[0] is .Int(0)
+    }
+}

@@ -283,3 +283,30 @@ test "disjunction guards can skip a fallible key conversion" {
         assert (try join_on(.Inner, a, b, required)) is .Err(.Invalid)
     }
 }
+
+test "column gathering charges repeated payloads and preserves null extensions" {
+    let input = Batch { rows: 2, columns: [
+        Column { name: "s", ty: .Text, values: [.Text("data"), .Null] },
+        Column { name: "v", ty: .Blob, values: [.Blob([1u8]), .Blob([2u8])] },
+    ] }
+    let ids = [0u32, 1, std.u32.MAX, 0]
+    let out = empty_like(input)
+    let budget = 11u64
+    gather_join(mut out, 0, input, ids, mut budget)?
+    assert budget == 0
+    assert out.columns[0].values[2] is .Null && out.columns[1].values[2] is .Null
+    assert out.columns[0].values[3].format() == "data"
+    budget = 10
+    assert (try gather_join(mut out, 0, input, ids, mut budget)) is .Err(.Limit)
+}
+
+test "pure outer hash joins gather text and nested columns in the same order as bounded probes" {
+    provide { std.sys.MemFs } {
+        let sql = """
+            WITH a(k, s) AS (VALUES (2, 'A'), (2,'B'), (NULL,'C'), (3,'D')),
+                 b(k, t) AS (VALUES (NULL,[1,2]), (2,[3,NULL]), (4,[]))
+            SELECT * FROM a FULL JOIN b ON a.k IS NOT DISTINCT FROM b.k
+            """
+        compare_join_plans(sql, "/")?
+    }
+}

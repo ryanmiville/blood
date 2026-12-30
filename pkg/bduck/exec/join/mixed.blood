@@ -109,6 +109,20 @@ priv fn mixed_joins(db: Database, mut nodes: Vec<Expr>, mut q: Query, mut inputs
         let _ = infer(nodes, root, schema, params)?
         conjuncts(nodes, root, mut filters)
     }
+    // Each trailing product is an inner input. Filtering these dimensions
+    // before building their indexes preserves the left probe order and
+    // never moves a WHERE predicate onto the nullable side of a LEFT JOIN.
+    if tail < inputs.len() {
+        let width = schema.columns.len()
+        let sizes: Vec<u64> = []
+        for i in tail..inputs.len() {
+            sizes.push(inputs[i].columns.len())
+            width -= inputs[i].columns.len()
+        }
+        visit_dimension_filters(mut nodes, filters, width, schema, sizes) { local, predicate, i =>
+            apply_join_filter(local, predicate, params, mut inputs[tail + i])?
+        }?
+    }
     let (input, start) = inner_prefix(db, mut nodes, q, mut inputs, params, schema, filters)?
     let original = nodes.len()
     defer nodes.truncate(original)

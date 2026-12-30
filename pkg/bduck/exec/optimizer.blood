@@ -100,16 +100,33 @@ priv fn restore_filter(mut nodes: Vec<Expr>, terms: [Join.Predicate], original: 
     }
 }
 
-// A guard in the full predicate may suppress a failing conversion.
-priv fn literal_filter_column(nodes: [Expr], id: u64, schema: Batch) -> Option<u64> {
-    if nodes[id].kind != .Binary || nodes[id].name != "=" { return .None }
-    let a = nodes[id].args[0]
-    let b = nodes[id].args[1]
+// A bound cast has a non-null cached value only when conversion of the
+// literal succeeded. Never force a conversion that a guard could suppress.
+priv fn dimension_constant(node: Expr, ty: Type) -> bool {
+    if node.kind != .Literal && node.kind != .Cast { return false }
+    if node.value is .Null { return false }
+    same_key_type(node.value, ty)
+}
+
+priv fn literal_filter_column(nodes: [Expr], id: u64, schema: Batch, ranges: bool = false) -> Option<u64> {
+    let expr: view Expr = nodes[id]
+    if ranges && expr.kind == .Call && expr.name == "between" && expr.args.len() == 3 {
+        let value = nodes[expr.args[0]]
+        if value.kind != .Column { return .None }
+        let slot = value.args[0]
+        let ty = schema.columns[slot].ty
+        if !dimension_constant(nodes[expr.args[1]], ty) || !dimension_constant(nodes[expr.args[2]], ty) { return .None }
+        return .Some(slot)
+    }
+    if expr.kind != .Binary { return .None }
+    if expr.name != "=" && !(ranges && expr.name is "<>" | "<" | "<=" | ">" | ">=") { return .None }
+    let a = expr.args[0]
+    let b = expr.args[1]
     let col = if nodes[a].kind == .Column { a } else { b }
     let literal = if col == a { b } else { a }
-    if nodes[col].kind != .Column || nodes[literal].kind != .Literal { return .None }
+    if nodes[col].kind != .Column || (!ranges && nodes[literal].kind != .Literal) { return .None }
     let slot = nodes[col].args[0]
-    if !same_key_type(nodes[literal].value, schema.columns[slot].ty) { return .None }
+    if !dimension_constant(nodes[literal], schema.columns[slot].ty) { return .None }
     .Some(slot)
 }
 
@@ -147,35 +164,48 @@ priv fn apply_join_filter(nodes: [Expr], filter: u64, params: [Value], mut input
     }
 }
 
-// A literal dimension filter can discard a key before any fact rows
-// probe it. Keep the final WHERE and defer to normal binding for aliases.
-priv fn filter_dimensions(nodes: [Expr], root: u64, params: [Value], width: u64, schema: Batch, mut steps: Vec<JoinStage>)
-    fails { Error } {
-    for step in steps { if !step.residual.is_empty() { return } }
-    let bound = nodes.to_vec()
-    bind_expr(mut bound, root, schema) catch { Error.Bind => return, _ => ? }
-    let ids: Vec<u64> = []
-    conjuncts(bound, root, mut ids)
+// Each dimension occupies a consecutive range after a common prefix.
+// Rebase local terms for the scan and restore WHERE for the final rows.
+priv fn visit_dimension_filters(mut bound: Vec<Expr>, ids: [u64], width: u64, schema: Batch, sizes: [u64],
+    apply: ([Expr], u64, u64) -> () fails E) fails E {
     let terms: Vec<Join.Predicate> = []
     for id in ids {
-        let .Some(slot) = literal_filter_column(bound, id, schema) else { continue }
+        let .Some(slot) = literal_filter_column(bound, id, schema, true) else { continue }
         if slot < width { continue }
         let term = Join.Predicate { id, equi: false }
         collect_references(bound, id, mut term.columns)
         terms.push(move term)
     }
     if terms.is_empty() { return }
+    let original = bound.len()
+    defer restore_filter(mut bound, terms, original)
     let slots: Vec<Join.Slot> = []
     for column in 0..width { slots.push(Join.Slot { input: 0, column }) }
-    for i in 0..steps.len() {
-        for column in 0..steps[i].right.columns.len() { slots.push(Join.Slot { input: i + 1, column }) }
+    for i in 0..sizes.len() {
+        for column in 0..sizes[i] { slots.push(Join.Slot { input: i + 1, column }) }
     }
-    for i in 0..steps.len() {
+    for i in 0..sizes.len() {
         let local = Join.Step { left: i + 1, right: i + 1 }
         if step_filter(mut bound, mut terms, slots, local, 0) is .Some(predicate) {
-            apply_join_filter(bound, predicate, params, mut steps[i].right)?
+            apply(bound, predicate, i)?
         }
     }
+}
+
+priv fn filter_dimensions(nodes: [Expr], root: u64, params: [Value], width: u64, schema: Batch, mut steps: Vec<JoinStage>)
+    fails { Error } {
+    let sizes: Vec<u64> = []
+    for step in steps {
+        if !step.residual.is_empty() { return }
+        sizes.push(step.right.columns.len())
+    }
+    let bound = nodes.to_vec()
+    bind_expr(mut bound, root, schema) catch { Error.Bind => return, _ => ? }
+    let ids: Vec<u64> = []
+    conjuncts(bound, root, mut ids)
+    visit_dimension_filters(mut bound, ids, width, schema, sizes) { local, predicate, i =>
+        apply_join_filter(local, predicate, params, mut steps[i].right)?
+    }?
 }
 
 priv fn optimized_joins(db: Database, mut nodes: Vec<Expr>, mut q: Query, move inputs: Vec<Batch>, params: [Value],
