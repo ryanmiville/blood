@@ -475,3 +475,31 @@ test "export partitioned shipments and copy the projected Arrow records to CSV a
         }
     }
 }
+
+test "prepare a parallel report over CSV deliveries exported to Arrow" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.write_text("/may-01.csv", "sku,units\n01,10\n02,17\n")?
+        std.sys.write_text("/may-02.csv", "units,sku\n23,02\n4,03\n")?
+        let db = bduck.Database.memory()
+        let _ = db.query("""
+            COPY (SELECT sku,units FROM read_csv('/may-*.csv',types={'sku':'VARCHAR'})) TO '/may.arrow'
+        """)?
+        let report = bduck.prepare("SELECT count(*),sum(units) FROM read_arrow(?) WHERE units>=?")?
+        for n in 1..4 {
+            let totals = report.query_parallel(db, [.Text("/may.arrow"), .Int(10)], n)?
+            assert totals.columns[0].values[0] is .Int(3)
+            assert totals.columns[1].values[0].format() == "50"
+        }
+    }
+}
+
+test "query new delivery events through a reusable typed statement" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/events.ndjson", "{\"amount\":12}\n{\"amount\":31}\n")?
+        provide { sql.duckdb.Open("/events.bduck") } {
+            let stmt = sql.frag("SELECT sum(amount) FROM read_ndjson(?) WHERE amount>=?").prepare()?
+            assert stmt.scalar<i64>([sql.text("/events.ndjson"), sql.int(0)])? == 43
+            assert stmt.scalar<i64>([sql.text("/events.ndjson"), sql.int(20)])? == 31
+        }
+    }
+}

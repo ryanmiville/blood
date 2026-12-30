@@ -22,6 +22,7 @@ The program prints `West  2 orders  42 total`. The [tests](main.blood) show how 
 - Checkpoint an order table, append larger integers and use `query_parallel` to sum the new orders after reopening.
 - Import a headerless supplier file with explicit types to preserve leading zeros. Attach a DuckDB checkpoint and sum the units sold.
 - Find Parquet partitions by wildcard, export a filtered Arrow file and verify the CSV and JSON totals.
+- Combine CSV files with reordered headers, run a prepared parallel reduction over Arrow, and query newline-delimited JSON with a typed statement.
 - Bind names containing apostrophes, handle duplicate orders with `ON CONFLICT` and `INSERT OR IGNORE`, and look up a surviving row by `rowid`. Row IDs can change when a table is reorganized.
 - Run a ledger migration and preserve a 38-digit decimal amount, large signed sums, unsigned IDs and timestamps to the nanosecond.
 - Store arbitrary bytes and signed calendar intervals, then read the exact values back and calculate a delivery date.
@@ -40,7 +41,7 @@ The program prints `West  2 orders  42 total`. The [tests](main.blood) show how 
 The example pins all dependencies to the revision below. For direct columnar queries, add the engine to an existing Blood project.
 
 ```sh
-rev=dedb9a21a19feb95c1e8cfe581371bd3ba089a4a
+rev=07605d462db9e8cc237c1723e9b5985f2fd7eb47
 blood pkg add "github:ryanmiville/blood@$rev" --path pkg/bduck --name bduck --caps Fs,Scheduler
 ```
 
