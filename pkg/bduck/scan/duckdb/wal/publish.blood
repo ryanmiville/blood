@@ -1,85 +1,42 @@
 namespace bduck
 
-priv struct DuckdbTarget {
-    priv path: str,
-    priv identity: std.sys.FileId,
-}
-
-priv fn check_wal_path(path: str) fails { Error } {
-    if !std.os.macos() && !std.os.linux() { fail .Unsupported("DuckDB WAL publication requires macOS or Linux") }
-    // DuckDB Path::AddSuffixToPath inserts the suffix before a query.
-    if path.contains("?") || path.contains("\0") { fail .Invalid("Invalid DuckDB checkpoint path") }
-}
-
-/// Read an existing, closed storage 69 checkpoint and start a private
-/// transaction. Requires a trusted, stable local directory on macOS or
-/// Linux, byte-range locks, hard links and directory sync. A shared lock
-/// protects the initial read. No locks are held while running queries.
-pub fn DuckdbTransaction.open(path: str) -> DuckdbTransaction needs { std.sys.Fs } fails { Error } {
-    check_wal_path(path)?
-    read_wal_target(path) catch {
-        std.sys.IoError { kind, .. } => fail .Io("Cannot open DuckDB checkpoint '$path': $kind"),
-        _ => ?,
-    }
-}
-
-priv fn read_wal_target(path: str) -> DuckdbTransaction needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let initial = std.sys.Fs.stat_fd(fd)?
-    if !(initial.kind is .File) || initial.nlink != 1 { fail .Io("Expected a regular DuckDB file with one link") }
-    let identity = initial.file_id() ?? fail .Io("Cannot identify DuckDB checkpoint")
-    std.sys.Fs.lock(fd, .RangeShared { start: 0, len: 1 })?
-    let target = std.sys.Fs.resolve(path)?
-    check_wal_path(target)?
-    check_checkpoint(target)?
-    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, MAX_CATALOG_BYTES)?
-    if std.sys.Fs.stat_fd(fd)? != initial || std.sys.Fs.stat(target)? != initial {
-        fail .Io("DuckDB checkpoint changed at '$path'")
-    }
-    check_checkpoint(target)?
-    let file = DuckdbTarget { path: move target, identity }
-    DuckdbTransaction { db: open_checkpoint(bytes.into_vec(), .ReadWrite)?, file: .Some(move file) }
-}
-
-/// Publish one complete WAL beside the unchanged checkpoint. Consumes
-/// the transaction. Returns false for no net change without writing a file.
-/// Commit rejects changed files and existing sidecars. A directory sync
-/// failure after publication is uncertain. Inspect the pair before retrying.
+/// Publish a complete WAL beside the unchanged checkpoint. Consumes the
+/// transaction. Returns false for no net change without writing a file.
+/// A changed checkpoint, replaced log or unexpected sidecar blocks commit.
+/// An uncertain rename or directory sync error requires inspecting the pair
+/// before retrying. Never move files or bypass the database lock during use.
 pub fn DuckdbTransaction.commit(move tx: DuckdbTransaction) -> bool needs { std.sys.Fs } fails { Error } {
-    let .Some(file) = tx.file else { fail .Unsupported("Commit requires DuckdbTransaction.open") }
+    let .Some(file) = tx.file else { fail .Unsupported("Commit requires a file transaction") }
     let .Some(wal) = tx.wal()? else { return false }
-    publish_duckdb_wal(file.path, tx.db.snapshot, wal, .Some(file.identity))?
+    publish_duckdb_wal(file.path, tx.db.snapshot, wal, tx.file, tx.prior)?
     true
 }
 
-// Only called with a complete WAL from encode_duckdb_wal. A trusted,
-// stable local directory is required. An advisory database lock cannot
+// Only called with a complete, validated WAL. Advisory locks cannot
 // exclude a writer that bypasses DuckDB or replaces directory entries.
-priv fn publish_duckdb_wal(path: str, original: [u8], wal: [u8], identity: Option<std.sys.FileId> = .None)
-    needs { std.sys.Fs } fails { Error } {
+priv fn publish_duckdb_wal(path: str, original: [u8], wal: [u8], expected: Option<DuckdbTarget> = .None,
+    prior: [u8] = []) needs { std.sys.Fs } fails { Error } {
     if wal.is_empty() { fail .Invalid("Cannot publish an empty DuckDB WAL") }
     check_wal_size(wal.len())?
     check_wal_path(path)?
-    install_duckdb_wal(path, original, wal, identity) catch {
+    if !prior.is_empty() && (wal.len() <= prior.len() || !std.bytes.eq(wal[0..prior.len()], prior)) {
+        fail .Invalid("DuckDB WAL does not preserve the prior commits")
+    }
+    install_duckdb_wal(path, original, wal, expected, prior) catch {
         std.sys.IoError { kind, .. } => fail .Io("Cannot publish DuckDB WAL for '$path': $kind"),
         _ => ?,
     }
 }
 
-priv fn install_duckdb_wal(path: str, original: [u8], wal: [u8], identity: Option<std.sys.FileId>)
+priv fn install_duckdb_wal(path: str, original: [u8], wal: [u8], expected: Option<DuckdbTarget>, prior: [u8])
     needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let initial = std.sys.Fs.stat(path)?
-    if identity.is_some() && initial.file_id() != identity { fail .Io("DuckDB checkpoint replaced at '$path'") }
-    if !(initial.kind is .File) || initial.nlink != 1 || initial.file_id().is_none() {
-        fail .Io("Expected a regular DuckDB file with one link at '$path'")
-    }
+    let identity = wal_file_id(initial, path)?
     let target = std.sys.Fs.resolve(path)?
-    if target.contains("?") { fail .Invalid("Invalid DuckDB checkpoint path") }
-    let parent = std.path.parent_in(std.path.host_flavor(), target) ?? "."
-    let directory = std.sys.Fs.stat(parent)?
-    if !(directory.kind is .Dir) || directory.file_id().is_none() {
-        fail .Io("Cannot identify DuckDB parent directory '$parent'")
+    check_wal_path(target)?
+    let directory = wal_directory(target)?
+    if expected is .Some(file) && (file.identity != identity || file.directory != directory || file.path != target) {
+        fail .Io("DuckDB checkpoint replaced at '$path'")
     }
     let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
     defer std.sys.Fs.close_quiet(move fd)
@@ -90,20 +47,13 @@ priv fn install_duckdb_wal(path: str, original: [u8], wal: [u8], identity: Optio
         _ => ?,
     }
     let locked = std.sys.Fs.stat_fd(fd)?
-    if locked.file_id() != initial.file_id() || locked.nlink != 1 || locked.len != original.len() {
-        fail .Io("DuckDB checkpoint changed at '$path'")
-    }
-    check_checkpoint(target)?
+    if locked != initial || locked.len != original.len() { fail .Io("DuckDB checkpoint changed at '$path'") }
+    check_checkpoint(target, !prior.is_empty())?
     let dest = "$target.wal"
-    let temp = stage_publication(dest, wal, .CreateSynced)?
-    {
+    if prior.is_empty() {
+        let temp = stage_publication(dest, wal, .CreateSynced)?
         defer { std.sys.Fs.remove_os(temp) ?? () }
-        if !matches_file_prefix(fd, locked.len, original)? || std.sys.Fs.stat_fd(fd)? != locked ||
-            std.sys.Fs.stat(target)? != locked || std.sys.Fs.stat(path)? != locked ||
-            std.sys.Fs.stat(parent)?.file_id() != directory.file_id() {
-            fail .Io("DuckDB checkpoint changed at '$path'")
-        }
-        check_checkpoint(target)?
+        verify_checkpoint(fd, locked, original, path, target, directory, false)?
         std.sys.Fs.link_os(temp, std.path.OsPath.from_str(dest)) catch {
             e => {
                 if !(e.kind is .Exists) && (std.sys.Fs.exists(dest) ?? true) {
@@ -112,9 +62,39 @@ priv fn install_duckdb_wal(path: str, original: [u8], wal: [u8], identity: Optio
                 fail e
             },
         }
+    } else {
+        let .Some(file) = expected else { fail .Invalid("Missing DuckDB checkpoint identity") }
+        let .Some(previous) = file.wal else { fail .Invalid("Missing DuckDB WAL identity") }
+        let before = std.sys.Fs.stat(dest)?
+        if wal_file_id(before, dest)? != previous || before.len != prior.len() {
+            fail .Io("DuckDB WAL changed at '$dest'")
+        }
+        let log = std.sys.Fs.open(dest, .ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move log)
+        std.sys.Fs.lock(log, .RangeExclusive { start: 0, len: 1 })?
+        if std.sys.Fs.stat_fd(log)? != before { fail .Io("DuckDB WAL replaced at '$dest'") }
+        let temp = stage_publication(dest, wal, .CreateSynced)?
+        errdefer { std.sys.Fs.remove_os(temp) ?? () }
+        if !matches_file_prefix(log, before.len, prior)? { fail .Io("DuckDB WAL contents changed at '$dest'") }
+        verify_checkpoint(fd, locked, original, path, target, directory, true)?
+        if std.sys.Fs.stat_fd(log)? != before || std.sys.Fs.stat(dest)? != before {
+            fail .Io("DuckDB WAL changed at '$dest'")
+        }
+        std.sys.Fs.rename_os(temp, std.path.OsPath.from_str(dest)) catch {
+            e => fail .Io("DuckDB WAL replacement uncertain at '$dest'. Verify before retrying: $e"),
+        }
     }
-    // The link is the commit point. Never undo a published transaction.
+    // The link or rename is the commit point. Never undo a published transaction.
     sync_parent(dest) catch {
         e => fail .Io("Published '$dest' but directory sync failed. Durability uncertain. Verify before retrying: $e"),
     }
+}
+
+priv fn verify_checkpoint(fd: std.os.Fd, locked: std.sys.Stat, original: [u8], path: str, target: str,
+    directory: std.sys.FileId, with_wal: bool) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !matches_file_prefix(fd, locked.len, original)? || std.sys.Fs.stat_fd(fd)? != locked ||
+        std.sys.Fs.stat(target)? != locked || std.sys.Fs.stat(path)? != locked || wal_directory(target)? != directory {
+        fail .Io("DuckDB checkpoint changed at '$path'")
+    }
+    check_checkpoint(target, with_wal)?
 }

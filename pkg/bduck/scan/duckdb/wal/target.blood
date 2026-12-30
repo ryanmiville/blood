@@ -1,0 +1,106 @@
+namespace bduck
+
+priv struct DuckdbTarget {
+    priv path: str,
+    priv identity: std.sys.FileId,
+    priv directory: std.sys.FileId,
+    priv wal: Option<std.sys.FileId> = .None,
+}
+
+priv struct DuckdbSource {
+    priv file: DuckdbTarget,
+    priv database: Vec<u8>,
+    priv wal: Vec<u8> = [],
+}
+
+priv fn check_wal_path(path: str) fails { Error } {
+    if !std.os.macos() && !std.os.linux() { fail .Unsupported("DuckDB file transactions require macOS or Linux") }
+    // DuckDB Path::AddSuffixToPath inserts the suffix before a query.
+    if path.contains("?") || path.contains("\0") { fail .Invalid("Invalid DuckDB checkpoint path") }
+}
+
+priv fn wal_file_id(st: std.sys.Stat, path: str) -> std.sys.FileId fails { Error } {
+    if !(st.kind is .File) || st.nlink != 1 { fail .Io("Expected a regular file with one link at '$path'") }
+    st.file_id() ?? fail .Io("Cannot identify DuckDB file '$path'")
+}
+
+priv fn wal_directory(path: str) -> std.sys.FileId needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let parent = std.path.parent_in(std.path.host_flavor(), path) ?? "."
+    let directory = std.sys.Fs.stat(parent)?
+    if !(directory.kind is .Dir) { fail .Io("Expected a DuckDB parent directory '$parent'") }
+    directory.file_id() ?? fail .Io("Cannot identify DuckDB parent directory '$parent'")
+}
+
+/// Read an existing, closed storage 69 checkpoint without sidecars and start
+/// a private transaction. Requires a trusted, stable local directory on macOS
+/// or Linux, byte-range locks, hard links and directory sync. A shared lock
+/// protects the initial read. No locks are held while running queries.
+pub fn DuckdbTransaction.open(path: str) -> DuckdbTransaction needs { std.sys.Fs } fails { Error } {
+    let source = read_wal_target(path, false)?
+    DuckdbTransaction { db: open_checkpoint(move source.database, .ReadWrite)?, file: .Some(move source.file) }
+}
+
+/// Continue a closed storage 69 checkpoint with an existing, complete version
+/// 2 WAL. Requires the same stable directory and locks as [[DuckdbTransaction.open]]
+/// plus atomic file replacement. See [[DuckdbTransaction.from_snapshot]] for
+/// accepted transactions. Commit replaces the WAL only if both files match.
+pub fn DuckdbTransaction.open_snapshot(path: str) -> DuckdbTransaction needs { std.sys.Fs } fails { Error } {
+    let source = read_wal_target(path, true)?
+    let tx = continue_snapshot(move source.database, move source.wal)?
+    tx.file = .Some(move source.file)
+    move tx
+}
+
+/// Read a closed storage 69 checkpoint and its complete version 2 WAL into
+/// an owned, read-only database. Pass the checkpoint path. Both regular
+/// files must have a single link in a trusted, stable local directory on
+/// macOS or Linux. Shared byte-range locks protect the read. This does not
+/// recover in place, checkpoint the database, or remove the WAL.
+pub fn Database.open_duckdb_snapshot(path: str) -> Database needs { std.sys.Fs } fails { Error } {
+    let source = read_wal_target(path, true)?
+    Database.from_duckdb_snapshot(source.database, source.wal)?
+}
+
+priv fn read_wal_target(path: str, with_wal: bool) -> DuckdbSource needs { std.sys.Fs } fails { Error } {
+    check_wal_path(path)?
+    read_wal_files(path, with_wal) catch {
+        std.sys.IoError { kind, .. } => fail .Io("Cannot open DuckDB files for '$path': $kind"),
+        _ => ?,
+    }
+}
+
+// Always lock the checkpoint first. DuckDB's database lock protects the
+// pair. The second lock also excludes a cooperating holder on the log.
+priv fn read_wal_files(path: str, with_wal: bool) -> DuckdbSource needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let initial = std.sys.Fs.stat_fd(fd)?
+    let identity = wal_file_id(initial, path)?
+    std.sys.Fs.lock(fd, .RangeShared { start: 0, len: 1 })?
+    let target = std.sys.Fs.resolve(path)?
+    check_wal_path(target)?
+    let directory = wal_directory(target)?
+    check_checkpoint(target, with_wal)?
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, MAX_CATALOG_BYTES)?
+    let source = DuckdbSource { file: DuckdbTarget { path: target.clone(), identity, directory },
+        database: bytes.into_vec() }
+    if with_wal {
+        let dest = "$target.wal"
+        let log = std.sys.Fs.open(dest, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move log)
+        let st = std.sys.Fs.stat_fd(log)?
+        source.file.wal = .Some(wal_file_id(st, dest)?)
+        std.sys.Fs.lock(log, .RangeShared { start: 0, len: 1 })?
+        check_wal_size(st.len)?
+        source.wal = std.sys.Fs.read_regular_bounded_fd(log, MAX_WAL_BYTES)?.into_vec()
+        if std.sys.Fs.stat_fd(log)? != st || std.sys.Fs.stat(dest)? != st || source.wal.len() != st.len {
+            fail .Io("DuckDB WAL changed at '$dest'")
+        }
+    }
+    if std.sys.Fs.stat_fd(fd)? != initial || std.sys.Fs.stat(target)? != initial ||
+        std.sys.Fs.stat(path)? != initial || wal_directory(target)? != directory || source.database.len() != initial.len {
+        fail .Io("DuckDB checkpoint changed at '$path'")
+    }
+    check_checkpoint(target, with_wal)?
+    move source
+}

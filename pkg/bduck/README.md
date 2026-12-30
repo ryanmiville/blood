@@ -116,7 +116,9 @@ SELECT * FROM duckdb_file_columns('sales.duckdb');
 SELECT count(*) FROM read_duckdb('sales.duckdb', 'orders');
 ```
 
-The reader targets unencrypted DuckDB checkpoints with storage versions 64 through 69. Tests include files from DuckDB 1.4.4, 1.5.2 and 2.0.1. It supports ordinary main-schema tables with selected numeric, decimal, temporal and string encodings, including Roaring-compressed BOOLEAN values and null masks. Storage 69 scans apply persisted deletions and preserve the physical `rowid` of each surviving row. Non-contiguous row groups and deletion vectors from older storage versions are unsupported. Some upgraded files with mixed layouts may be rejected. File readers reject WAL sidecars and unsupported catalog entries or compression. Keep the source file unchanged. `Database.open` and `Database.open_duckdb` are read-only for DuckDB files. For a single write transaction, see [editing a DuckDB checkpoint](#editing-a-duckdb-checkpoint-in-blood). Exports use storage version 69.
+The reader targets unencrypted DuckDB checkpoints with storage versions 64 through 69. Tests include files from DuckDB 1.4.4, 1.5.2 and 2.0.1. It supports ordinary main-schema tables with selected numeric, decimal, temporal and string encodings, including Roaring-compressed BOOLEAN values and null masks. Storage 69 scans apply persisted deletions and preserve the physical `rowid` of each surviving row. Non-contiguous row groups and deletion vectors from older storage versions are unsupported. Some upgraded files with mixed layouts may be rejected. Checkpoint readers reject WAL sidecars and unsupported catalog entries or compression. Keep the source file unchanged. `Database.open` and `Database.open_duckdb` are read-only for DuckDB files. For writes, see [editing a DuckDB checkpoint](#editing-a-duckdb-checkpoint-in-blood). Exports use storage version 69.
+
+For a closed storage 69 database with a complete version 2 WAL, use `bduck.Database.open_duckdb_snapshot("sales.duckdb")`. It reads the checkpoint and `sales.duckdb.wal` under shared locks and returns an independent read-only database. Both files must be regular files with one link each in a trusted, stable local directory on macOS or Linux. The call leaves both files unchanged and rejects checkpoint or recovery sidecars.
 
 Given an immutable copy of a closed storage 69 checkpoint and its matching version 2 WAL, call `bduck.Database.from_duckdb_snapshot(database_bytes, wal_bytes)` to query the recovered tables together. This read-only database owns the rows of every ordinary table in `main` and keeps their physical row IDs, including gaps from deletes. For a single owned batch use `bduck.read_duckdb_snapshot(database_bytes, wal_bytes, table)`. It validates all WAL targets but skips the row data of untouched, unrequested tables. Both functions borrow the input slices during import. Ensure there are no checkpoint or recovery sidecars.
 
@@ -132,9 +134,18 @@ let _ = tx.query("UPDATE orders SET amount = ? WHERE id = ?", [.Int(42), .Int(7)
 let published = tx.commit()?
 ```
 
-Use a trusted, stable local directory on macOS or Linux with byte-range locks, hard links and directory sync. The file must be a regular file with one link. Avoid concurrent moves and writers that bypass DuckDB locking. The initial read uses a shared lock. Commit acquires an exclusive lock, verifies file identity and contents, and refuses existing WAL or recovery sidecars. It syncs a temporary file before linking it into place, then syncs the directory. If an error reports uncertain publication or durability, check the database and sidecars before retrying.
+After publication keep the checkpoint and WAL together. Use `open_snapshot` for each subsequent transaction while the WAL exists. The checkpoint path stays the same.
 
-Commit consumes the transaction. It returns `false` for no net change. After publication, keep both files together. Use DuckDB to recover and checkpoint the pair before opening another file transaction. For read-only access in Blood, pass both files to `Database.from_duckdb_snapshot`. Direct publication has been tested on macOS.
+```blood
+let next = bduck.DuckdbTransaction.open_snapshot("sales.duckdb")?
+let _ = next.query("UPDATE orders SET amount = amount + 1 WHERE id = 7")?
+let changed = next.commit()?
+let db = bduck.Database.open_duckdb_snapshot("sales.duckdb")?
+```
+
+Use a trusted, stable local directory on macOS or Linux with byte-range locks, hard links, atomic rename and directory sync. Both files must be regular files with one link each. Avoid concurrent moves and writers that bypass DuckDB locking. The initial read uses shared locks. Commit consumes the transaction and returns `false` for no net change. For changes it acquires exclusive locks, verifies file identities and bytes, and rejects unexpected sidecars. It syncs a temporary file, links the first WAL into place or atomically replaces the expected WAL, then syncs the directory. A replacement creates a new private file. If publication or durability is uncertain, inspect both files before retrying. Direct publication has been tested on macOS.
+
+Continuation requires a complete log whose existing targets are also unconstrained and unindexed. An update frame must fit in a single physical vector. For rows inserted by previous transactions, only single-row update frames can be verified. The writer splits edits to those rows accordingly. Size, record and replay limits apply to the combined log. Use DuckDB to recover and checkpoint the pair before starting a fresh WAL.
 
 For in-memory work, start from immutable checkpoint bytes. A `DuckdbTransaction` keeps its own copy. Each call to `query` accepts one statement and optional bound values. Queries can read earlier changes in the same transaction. A failed statement leaves earlier changes intact. Drop the transaction to discard them.
 
@@ -149,9 +160,11 @@ if tx.wal()? is .Some(wal) {
 }
 ```
 
-Only unconstrained, unindexed tables in `main` accept changes. Use `INSERT`, `UPDATE`, `DELETE` or `TRUNCATE`. Schema changes, transaction control and file exports are rejected. `wal()` emits the final value of each modified cell once. It omits inserts deleted in the same transaction, preserves physical IDs of surviving checkpoint rows and returns `None` for a net no-op. It leaves the checkpoint unchanged.
+To continue a complete in-memory pair, use `bduck.DuckdbTransaction.from_snapshot(database_bytes, wal_bytes)`. The transaction owns copies of both inputs. `wal()` returns the entire combined WAL with the original bytes intact and one more transaction, or `None` if nothing changed. Keep the existing WAL on a no-op.
 
-For applications that already hold columnar changes, `encode_duckdb_wal` accepts the edits directly. Both APIs generate a complete version 2 WAL with one transaction. The encoder validates every main table against the replay limits and never writes to disk.
+Only unconstrained, unindexed tables in `main` accept changes. Use `INSERT`, `UPDATE`, `DELETE` or `TRUNCATE`. Schema changes, transaction control and file exports are rejected. `wal()` emits the final value of each modified cell once. It omits inserts deleted in the same transaction and preserves physical IDs of surviving committed rows. It leaves the checkpoint unchanged.
+
+For applications that already hold columnar changes, `encode_duckdb_wal` accepts the edits directly and generates a new version 2 WAL with one transaction. The encoder validates every main table against the replay limits and never writes to disk.
 
 ```blood
 let wal = bduck.encode_duckdb_wal(database_bytes, [
@@ -164,9 +177,9 @@ let recovered = bduck.Database.from_duckdb_snapshot(database_bytes, wal)?
 
 Supply nonempty `DuckdbEdit` operations in the order to write them. Inserts append all columns in checkpoint order. Updates name a subset of columns in any order and supply one row per ID. In this example, the two rows of `revised_prices` correspond to physical row IDs 3 and 9. Names ignore ASCII case. Types and decimal precision must match exactly, even when every cell is NULL. Targets with constraints or indexes are unsupported.
 
-Use physical `rowid` values from the original checkpoint, in strictly increasing order within each update or delete. Rows already deleted in the checkpoint and inserts in this transaction cannot be targeted. Different edits may change separate columns of one row. The encoder rejects repeated assignments to a cell, repeated deletes and any row targeted by both an update and a delete. The recovered database preserves gaps left by deletes in both the checkpoint and the WAL.
+Use physical `rowid` values from the original checkpoint, in strictly increasing order within each update or delete. Rows already deleted in the checkpoint and inserts in this transaction cannot be targeted. Different edits may change separate columns of one row. Both WAL writers reject updates that only change the sign of floating-point zero because DuckDB can skip them during recovery. The encoder rejects repeated assignments to a cell, repeated deletes and any row targeted by both an update and a delete. The recovered database preserves gaps left by deletes in both the checkpoint and the WAL.
 
-Keep the WAL and its exact checkpoint together. For DuckDB recovery, stage a new private copy of the checkpoint and its matching `.wal` file before opening either. Never append to a log, overwrite an existing pair or add a WAL to an open database.
+Keep the WAL and its exact checkpoint together. For DuckDB recovery of an in-memory result, stage a new private copy of the checkpoint and its matching `.wal` file before opening either. Never append bytes to a live log, manually overwrite an existing pair or add a WAL to an open database.
 
 To exchange data in the other direction, use the bduck export syntax below. The output is a new DuckDB checkpoint containing uncompressed tables in the `main` schema. `COPY orders` preserves the source name. Query exports use `data` by default. `EXPORT DATABASE` includes all tables visible to the session, including uncommitted edits. A rollback leaves the exported file in place. The DuckDB writer omits indexes and rejects named tables with constraints, including tables in a read-only upstream checkpoint. Use `COPY (SELECT …)` for a data-only export. CSV, Parquet and Arrow outputs also carry data only.
 

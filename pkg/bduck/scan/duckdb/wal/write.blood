@@ -181,12 +181,17 @@ priv fn MetadataWriter.update_chunk(
 /// Never append to an existing WAL or attach this log to an open database.
 /// For file-based recovery stage a new private copy with no other sidecars.
 pub fn encode_duckdb_wal(database: [u8], edits: [DuckdbEdit]) -> Vec<u8> fails { Error } {
+    encode_wal_transaction(database, [], edits)?
+}
+
+priv fn encode_wal_transaction(database: [u8], prior: [u8], edits: [DuckdbEdit]) -> Vec<u8> fails { Error } {
     let file = wal_checkpoint(database)?
     let catalog = main_tables(mut file, database)?
     let budget = WalBudget {}
-    let plans = plan_wal_edits(mut file, database, catalog, edits, mut budget)?
+    let plans = plan_wal_edits(mut file, database, catalog, edits, mut budget, prior)?
     let w = MetadataWriter {}
-    MetadataWriter.wal_header(mut w, database, file.iteration)
+    if prior.is_empty() { MetadataWriter.wal_header(mut w, database, file.iteration) }
+    else { w.bytes.push_bytes(prior) }
     for i in 0..plans.len() {
         let plan: view WalPlan = plans[i]
         if i == 0 || plan.slot != plans[i - 1].slot {

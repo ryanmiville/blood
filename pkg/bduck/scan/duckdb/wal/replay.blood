@@ -145,7 +145,7 @@ priv struct WalChanges {
 // one child, the validity mask. DuckDB serializes this
 // child as a BOOLEAN vector whose validity matters and whose data is false.
 priv fn wal_change(
-    mut r: Metadata, table: StoredTable, update: bool, mut target: WalTable, mut remaining: u64,
+    mut r: Metadata, table: StoredTable, update: bool, mut target: WalTable, mut remaining: u64, continuing: bool,
 ) fails { Error } {
     let column: u64 = 0
     let validity = false
@@ -190,6 +190,9 @@ priv fn wal_change(
         if row >= target.changes.committed || (i > 0 && row <= previous) || row - first >= MAX_WAL_ROWS ||
             (row < target.changes.removed.len() && target.changes.removed[row]) {
             fail .Invalid("Invalid WAL row ID")
+        }
+        if continuing && update && i + 1 == rows && row >= wal_vector_end(table, target.starts, first) {
+            fail .Unsupported("Cannot verify a single physical vector for the existing WAL update")
         }
         previous = row
         if update {
@@ -285,16 +288,19 @@ priv fn wal_ids(removed: [bool], rows: u64, mut remaining: u64) -> RowIds fails 
 priv struct WalTable {
     priv batch: Batch = Batch {},
     priv changes: WalChanges = WalChanges {},
+    priv starts: Vec<u64> = [],
     priv dirty: bool = false,
 }
 
 priv fn load_wal_table(
     mut file: Checkpoint, bytes: [u8], relation: StoredTable, mut table: WalTable, mut remaining: u64,
+    retain_groups: bool = false,
 ) fails { Error } {
     // Every ordinary table has at least one column, including empty tables.
     if !table.batch.columns.is_empty() { return }
-    let (batch, layout) = scan_checkpoint_with_limit(mut file, bytes, relation, Scan { all: true }, mut remaining)?
+    let (batch, layout) = scan_checkpoint_with_limit(mut file, bytes, relation, Scan { all: true }, mut remaining, retain_groups)?
     table.batch = move batch
+    table.starts = move layout.starts
     table.changes.removed = move layout.removed
     table.changes.committed = table.batch.rows
 }
@@ -319,8 +325,8 @@ priv enum WalState { Start, Selected, Changed, Committed }
 // flushing, and their physical slots remain stable across commits.
 priv fn replay_wal(
     bytes: [u8], wal: [u8], mut file: Checkpoint, catalog: Map<str, StoredTable>,
-    mut tables: Vec<WalTable>, mut remaining: u64,
-) fails { Error } {
+    mut tables: Vec<WalTable>, mut remaining: u64, continuing: bool,
+) -> u64 fails { Error } {
     let r = Metadata { data: wal }
     read_wal_header(mut r, bytes, file)?
     let state: WalState = .Start
@@ -336,7 +342,9 @@ priv fn replay_wal(
             25 => {
                 if state is .Selected { fail .Invalid("Unexpected WAL USE_TABLE") }
                 slot = wal_target(mut entry, catalog)?
-                load_wal_table(mut file, bytes, catalog.values_view()[slot], mut tables[slot], mut remaining)?
+                let relation: view StoredTable = catalog.values_view()[slot]
+                if continuing { require_wal_target(relation)? }
+                load_wal_table(mut file, bytes, relation, mut tables[slot], mut remaining, continuing)?
                 if !tables[slot].dirty {
                     tables[slot].dirty = true
                     dirty.push(slot)
@@ -347,7 +355,7 @@ priv fn replay_wal(
                 if !(state is .Selected | .Changed) { fail .Invalid("WAL mutation without USE_TABLE") }
                 let relation: view StoredTable = catalog.values_view()[slot]
                 if op == 26 { wal_insert(mut entry, relation, mut tables[slot].batch, mut remaining)? }
-                else { wal_change(mut entry, relation, op == 28, mut tables[slot], mut remaining)? }
+                else { wal_change(mut entry, relation, op == 28, mut tables[slot], mut remaining, continuing)? }
                 state = .Changed
             },
             100 => {
@@ -365,10 +373,12 @@ priv fn replay_wal(
         if entry.at != entry.data.len() { fail .Invalid("DuckDB WAL entry trailing data") }
     }
     if !(state is .Committed) { fail .Invalid("DuckDB WAL requires a final WAL_FLUSH") }
+    records
 }
 
 priv fn recover_snapshot(
     bytes: [u8], wal: [u8], requested: Option<str>, limit: u64 = MAX_MATERIALIZED_BYTES,
+    continuing: bool = false,
 ) -> Database fails { Error } {
     if wal.is_empty() { fail .Invalid("Expected a DuckDB WAL") }
     check_wal_size(wal.len())?
@@ -377,8 +387,8 @@ priv fn recover_snapshot(
     if requested is .Some(name) && !catalog.contains(name) { fail .Bind("No DuckDB table 'main.$name'") }
     let tables = Vec.filled(catalog.len(), WalTable {})
     let remaining = std.num.min(limit, MAX_MATERIALIZED_BYTES)
-    replay_wal(bytes, wal, mut file, catalog, mut tables, mut remaining)?
-    let db = Database { read_only: true }
+    let _ = replay_wal(bytes, wal, mut file, catalog, mut tables, mut remaining, continuing)?
+    let db = Database { read_only: !continuing }
     for i in 0..catalog.len() {
         let name = catalog.keys_view()[i]
         if requested is .Some(wanted) && wanted != name {
@@ -386,6 +396,13 @@ priv fn recover_snapshot(
             continue
         }
         let table = std.mem.replace(mut tables[i], WalTable {})
+        // Keep untouched tables in their original read-on-demand form,
+        // including the constraint and index guards needed for mutation.
+        if continuing && table.batch.columns.is_empty() {
+            let source = catalog.values_view()[i].clone()
+            db.tables.insert(name.clone(), Table { data: .Duckdb(move source), used: 0 })
+            continue
+        }
         load_wal_table(mut file, bytes, catalog.values_view()[i], mut table, mut remaining)?
         let ids = if requested.is_none() { wal_ids(table.changes.removed, table.batch.rows, mut remaining)? }
                   else { RowIds {} }

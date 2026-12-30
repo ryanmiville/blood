@@ -1,0 +1,205 @@
+namespace bduck
+
+priv fn start_pair(path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (database, wal) = publication_sample()?
+    std.sys.Fs.write(path, database)?
+    std.sys.Fs.write("$path.wal", wal)?
+}
+
+priv fn pending_append(path: str) -> DuckdbTransaction needs { std.sys.Fs } fails { Error } {
+    let tx = DuckdbTransaction.open_snapshot(path)?
+    let _ = tx.query("INSERT INTO t VALUES (42,'next')")?
+    move tx
+}
+
+priv fn verify_followup(path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    start_pair(path)?
+    let database = std.sys.Fs.read(path)?
+    let prior = std.sys.Fs.read("$path.wal")?
+    let db = Database.open_duckdb_snapshot(path)?
+    assert db.is_read_only() && db.query("SELECT * FROM t")?.rows == 4
+    assert (try db.query("TRUNCATE t")) is .Err(.Unsupported)
+    assert (try DuckdbTransaction.open(path)) is .Err(.Unsupported)
+    let original = std.sys.Fs.stat("$path.wal")?
+    let empty = DuckdbTransaction.open_snapshot(path)?
+    assert !empty.commit()?
+    assert std.sys.Fs.stat("$path.wal")? == original
+    let first = pending_append(path)?
+    let stale = pending_append(path)?
+    let .Some(expected) = first.wal()? else { fail Error.Invalid("Expected continued WAL") }
+    assert first.commit()?
+    assert (try stale.commit()) is .Err(.Io)
+    let published = std.sys.Fs.read("$path.wal")?
+    assert std.bytes.eq(published, expected)
+    assert std.bytes.eq(published[0..prior.len()], prior)
+    let second = DuckdbTransaction.open_snapshot(path)?
+    let _ = second.query("UPDATE t SET label='kept' WHERE rowid=4")?
+    let _ = second.query("DELETE FROM t WHERE rowid=2")?
+    assert second.commit()?
+    assert std.bytes.eq(std.sys.Fs.read(path)?, database)
+    let final_log = std.sys.Fs.read("$path.wal")?
+    assert std.bytes.eq(final_log[0..published.len()], published)
+    let reopened = Database.open_duckdb_snapshot(path)?
+    let rows = reopened.query("SELECT rowid,label FROM t ORDER BY rowid")?
+    assert rows.rows == 4 && rows.columns[0].values[2] is .Int(3)
+    assert rows.columns[0].values[3] is .Int(4) && rows.columns[1].values[3] is .Text("kept")
+    assert db.query("SELECT id FROM t WHERE rowid=2")?.columns[0].values[0] is .Int(2)
+}
+
+test "subsequent DuckDB SQL commits atomically replace only the expected log" {
+    if !std.os.macos() && !std.os.linux() { return }
+    provide { std.sys.MemFs } { verify_followup("/fixture")? }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bduck-pair")?
+        defer dir.close_quiet()
+        verify_followup(dir.join("fixture.duckdb")?)?
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+    }
+}
+
+test "snapshot opens reject missing, invalid and aliased WALs and unexpected sidecars" {
+    if !std.os.macos() && !std.os.linux() { return }
+    provide { std.sys.MemFs } {
+        let (db, wal) = publication_sample()?
+        std.sys.Fs.write("/db", db)?
+        assert (try Database.open_duckdb_snapshot("/db")) is .Err(.Io)
+        assert (try DuckdbTransaction.open_snapshot("/db")) is .Err(.Io)
+        std.sys.Fs.write("/db.wal", wal[0..wal.len() - 1].to_vec())?
+        assert (try DuckdbTransaction.open_snapshot("/db")) is .Err(.Invalid)
+        assert (try Database.open_duckdb_snapshot("/db")) is .Err(.Invalid)
+        std.sys.Fs.write("/db.wal", wal)?
+        for suffix in [".checkpoint", ".recovery"] {
+            let tx = pending_append("/db")?
+            std.sys.Fs.write("/db.wal$suffix", [1])?
+            assert (try tx.commit()) is .Err(.Unsupported)
+            assert (try Database.open_duckdb_snapshot("/db")) is .Err(.Unsupported)
+            assert (try DuckdbTransaction.open_snapshot("/db")) is .Err(.Unsupported)
+            std.sys.Fs.remove("/db.wal$suffix")?
+        }
+        std.sys.Fs.link_os(std.path.OsPath.from_str("/db.wal"), std.path.OsPath.from_str("/link"))?
+        assert (try Database.open_duckdb_snapshot("/db")) is .Err(.Io)
+        std.sys.Fs.remove("/db.wal")?
+        std.sys.Fs.symlink("/link", "/db.wal")?
+        assert (try DuckdbTransaction.open_snapshot("/db")) is .Err(.Io)
+        assert std.bytes.eq(std.sys.Fs.read("/link")?, wal)
+    }
+}
+
+priv fn verify_locked_pair(path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    start_pair(path)?
+    let prior = std.sys.Fs.read("$path.wal")?
+    for member in [path.clone(), "$path.wal"] {
+        let tx = pending_append(path)?
+        {
+            let fd = std.sys.Fs.open(member, .ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.lock(fd, .RangeExclusive { start: 0, len: 1 })?
+            assert (try Database.open_duckdb_snapshot(path)) is .Err(.Io)
+            assert (try DuckdbTransaction.open_snapshot(path)) is .Err(.Io)
+        }
+        {
+            let fd = std.sys.Fs.open(member, .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.lock(fd, .RangeShared { start: 0, len: 1 })?
+            assert (try tx.commit()) is .Err(.Io)
+        }
+        assert std.bytes.eq(std.sys.Fs.read("$path.wal")?, prior)
+    }
+}
+
+test "locks on either member of a DuckDB snapshot protect both reads and publication" {
+    if !std.os.macos() && !std.os.linux() { return }
+    provide { std.sys.MemFs } { verify_locked_pair("/db")? }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bduck-pair-lock")?
+        defer dir.close_quiet()
+        verify_locked_pair(dir.join("db")?)?
+    }
+}
+
+test "a changed or identically replaced snapshot cannot be overwritten" {
+    if !std.os.macos() && !std.os.linux() { return }
+    provide { std.sys.MemFs } {
+        start_pair("/db")?
+        for path in ["/db", "/db.wal"] {
+            let before = std.sys.Fs.read(path)?
+            let tx = pending_append("/db")?
+            let bad = before.clone()
+            bad[bad.len() - 1] ^= 1
+            std.sys.Fs.write(path, bad)?
+            assert (try tx.commit()) is .Err(.Io)
+            assert std.bytes.eq(std.sys.Fs.read(path)?, bad)
+            std.sys.Fs.write(path, before)?
+            let again = pending_append("/db")?
+            std.sys.Fs.write("/other", before)?
+            std.sys.Fs.rename("/other", path)?
+            assert (try again.commit()) is .Err(.Io)
+            assert std.bytes.eq(std.sys.Fs.read(path)?, before)
+        }
+        assert std.sys.Fs.list("/")?.len() == 2
+    }
+}
+
+@derive(Copy)
+priv enum ReplacementFault { ReplaceLog, Rename, AfterRename }
+
+priv layer FailReplacement(path: str, fault: ReplacementFault): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        if fault is .ReplaceLog { std.sys.Fs.rename("$path.swap", "$path.wal")? }
+    }
+
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if fault is .Rename { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.rename_os(from, to)?
+        if fault is .AfterRename { fail std.sys.io(.Denied, path) }
+    }
+
+    ..
+}
+
+priv fn verify_replace_faults(path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    start_pair(path)?
+    let before = std.sys.Fs.read("$path.wal")?
+    let tx = pending_append(path)?
+    provide { CatalogFault(.Stable) } { assert (try tx.commit()) is .Err(.Io) }
+    assert std.bytes.eq(std.sys.Fs.read("$path.wal")?, before)
+    let changed = pending_append(path)?
+    std.sys.Fs.write("$path.swap", before)?
+    provide { FailReplacement(path, .ReplaceLog) } { assert (try changed.commit()) is .Err(.Io) }
+    assert std.bytes.eq(std.sys.Fs.read("$path.wal")?, before)
+    let recovery = pending_append(path)?
+    provide { CompetingPublication(path, .Recovery) } { assert (try recovery.commit()) is .Err(.Unsupported) }
+    std.sys.Fs.remove("$path.wal.recovery")?
+    let early = pending_append(path)?
+    provide { FailReplacement(path, .Rename) } { assert (try early.commit()) is .Err(.Io) }
+    assert std.bytes.eq(std.sys.Fs.read("$path.wal")?, before)
+    let late = pending_append(path)?
+    let .Some(expected) = late.wal()? else { fail Error.Invalid("Missing replacement WAL") }
+    provide { FailReplacement(path, .AfterRename) } {
+        assert (try late.commit()) is .Err(.Io(msg)) && msg.contains("uncertain")
+    }
+    assert std.bytes.eq(std.sys.Fs.read("$path.wal")?, expected)
+    let final_tx = pending_append(path)?
+    let .Some(final_log) = final_tx.wal()? else { fail Error.Invalid("Missing replacement WAL") }
+    provide { CatalogFault(.Directory) } {
+        assert (try final_tx.commit()) is .Err(.Io(msg)) && msg.contains("uncertain")
+    }
+    assert std.bytes.eq(std.sys.Fs.read("$path.wal")?, final_log)
+    let db = Database.open_duckdb_snapshot(path)?
+    assert db.query("SELECT * FROM t")?.rows == 6
+}
+
+test "replacement detects racing files and retains commits after late rename and directory errors" {
+    if !std.os.macos() && !std.os.linux() { return }
+    provide { std.sys.MemFs } {
+        verify_replace_faults("/db")?
+        assert std.sys.Fs.list("/")?.len() == 2
+    }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bduck-replace")?
+        defer dir.close_quiet()
+        verify_replace_faults(dir.join("db")?)?
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+    }
+}

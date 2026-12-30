@@ -5,6 +5,7 @@ namespace bduck
 /// transaction discards its changes. No statement publishes a file.
 pub struct DuckdbTransaction {
     priv db: Database,
+    priv prior: Vec<u8> = [],
     priv file: Option<DuckdbTarget> = .None,
 }
 
@@ -13,6 +14,24 @@ pub struct DuckdbTransaction {
 pub fn DuckdbTransaction.from_checkpoint(database: [u8]) -> DuckdbTransaction fails { Error } {
     if database.len() > MAX_CATALOG_BYTES { fail .Limit("DuckDB checkpoint exceeds 256 MiB") }
     DuckdbTransaction { db: open_checkpoint(database.to_vec(), .ReadWrite)? }
+}
+
+/// Continue from a closed storage 69 checkpoint and its complete version 2
+/// WAL. The transaction owns both images and sees all earlier commits.
+/// Existing WAL targets must be unconstrained and unindexed. Each prior
+/// update must fit in one verified physical vector. For rows inserted by
+/// the WAL only single-row update frames can be verified.
+pub fn DuckdbTransaction.from_snapshot(database: [u8], wal: [u8]) -> DuckdbTransaction fails { Error } {
+    if database.len() > MAX_CATALOG_BYTES { fail .Limit("DuckDB checkpoint exceeds 256 MiB") }
+    check_wal_size(wal.len())?
+    continue_snapshot(database.to_vec(), wal.to_vec())?
+}
+
+priv fn continue_snapshot(move database: Vec<u8>, move wal: Vec<u8>) -> DuckdbTransaction fails { Error } {
+    let db = recover_snapshot(database, wal, .None, MAX_MATERIALIZED_BYTES, true)?
+    db.snapshot = move database
+    db.begin()?
+    DuckdbTransaction { db: move db, prior: move wal }
 }
 
 /// Execute a single query or row mutation. Bind placeholders through params.
@@ -50,9 +69,8 @@ priv fn same_cell(a: Value, b: Value, ty: Type) -> bool fails { Error } {
 
 // Walk surviving physical IDs in order. Emit each changed cell at most
 // once and append only the surviving transaction-local rows in final order.
-priv fn collect_edits(mut edits: Vec<DuckdbEdit>, bytes: [u8], relation: StoredTable,
+priv fn collect_edits(mut edits: Vec<DuckdbEdit>, name: str, base: Batch, original: RowIds,
     current: Batch, ids: RowIds, mut remaining: u64) fails { Error } {
-    let (base, original) = wal_base(bytes, relation)?
     let stored = if ids.local is .Some(local) { local.start } else { current.rows }
     let removed: Vec<u64> = []
     let positions: Vec<Vec<u64>> = Vec.filled(current.columns.len(), [])
@@ -78,14 +96,14 @@ priv fn collect_edits(mut edits: Vec<DuckdbEdit>, bytes: [u8], relation: StoredT
     }
     if row != stored { fail .Invalid("Unexpected physical row in DuckDB transaction") }
     if !removed.is_empty() {
-        edits.push(.Delete { table: relation.name.clone(), row_ids: move removed })
+        edits.push(.Delete { table: name.clone(), row_ids: move removed })
     }
     let slot: u64 = 0
     for column in move updates.columns {
         if !column.values.is_empty() {
             let values = Batch { rows: column.values.len(), columns: [move column] }
             let row_ids = std.mem.replace(mut positions[slot], [])
-            edits.push(.Update { table: relation.name.clone(), row_ids: move row_ids, values: move values })
+            edits.push(.Update { table: name.clone(), row_ids: move row_ids, values: move values })
         }
         slot += 1
     }
@@ -98,13 +116,14 @@ priv fn collect_edits(mut edits: Vec<DuckdbEdit>, bytes: [u8], relation: StoredT
             }
         }
         let values = slice_batch(current, stored, count)
-        edits.push(.Insert { table: relation.name.clone(), values: move values })
+        edits.push(.Insert { table: name.clone(), values: move values })
     }
     check_wal_records(edits.len())?
 }
 
-/// Encode the net changes as one complete version 2 WAL, or None if the
-/// table contents and IDs are unchanged. This does not publish a file.
+/// Encode one more transaction in a complete version 2 WAL. The returned
+/// image starts with every byte of the input WAL, if present. Returns None
+/// if table contents and IDs are unchanged. This does not publish a file.
 /// Use the returned bytes only with the exact original checkpoint.
 pub fn DuckdbTransaction.wal(tx: DuckdbTransaction) -> Option<Vec<u8>> fails { Error } {
     let .Writing(original) = tx.db.transaction else { return .None }
@@ -114,9 +133,15 @@ pub fn DuckdbTransaction.wal(tx: DuckdbTransaction) -> Option<Vec<u8>> fails { E
         let table = lookup_table(tx.db, name)?
         let .Loaded(current) = table.data else { continue }
         let .Some(before) = original.get_view(name) else { fail .Invalid("Missing original table") }
-        let .Duckdb(relation) = before.data else { fail .Invalid("Missing original checkpoint") }
-        collect_edits(mut edits, tx.db.snapshot, relation, current, table.ids, mut remaining)?
+        match before.data {
+            .Duckdb(relation) => {
+                let (base, ids) = wal_base(tx.db.snapshot, relation)?
+                collect_edits(mut edits, name, base, ids, current, table.ids, mut remaining)?
+            },
+            .Loaded(base) => collect_edits(mut edits, name, base, before.ids, current, table.ids, mut remaining)?,
+            .Stored => fail .Invalid("Missing original DuckDB table"),
+        }
     }
     if edits.is_empty() { return .None }
-    .Some(encode_duckdb_wal(tx.db.snapshot, edits)?)
+    .Some(encode_wal_transaction(tx.db.snapshot, tx.prior, edits)?)
 }
