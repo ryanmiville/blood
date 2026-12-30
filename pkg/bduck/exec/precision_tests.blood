@@ -1,5 +1,27 @@
 namespace bduck
 
+test "empty decimal modifiers use the default width and scale in casts and declarations" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let result = db.query("""
+            SELECT 1.25::FLOAT::DEC, 1.25::FLOAT::DEC(), 1.25::FLOAT::DECIMAL,
+                   1.25::FLOAT::DECIMAL(), 1.25::FLOAT::NUMERIC, 1.25::FLOAT::NUMERIC()
+            """)?
+        for col in result.columns {
+            assert col.name == "CAST(CAST(1.25 AS FLOAT) AS DECIMAL)"
+            assert col.ty == .Decimal(3)
+            assert col.precision == .Some(18)
+            assert col.values[0].format() == "1.250"
+        }
+        let stored = db.query("CREATE TABLE t(x NUMERIC()); INSERT INTO t VALUES (1.25); SELECT x FROM t")?
+        assert stored.columns[0].precision == .Some(18)
+        assert stored.columns[0].values[0].format() == "1.250"
+        assert (try db.query("SELECT 1::DECIMAL(,2)")) is .Err(.Syntax)
+        assert (try db.query("SELECT 1::DECIMAL(2,)")) is .Err(.Syntax)
+        assert (try db.query("SELECT 1::DECIMAL(0)")) is .Err(.Bind)
+    }
+}
+
 test "type names bind the declared SQL expression without evaluating a failing cast" {
     provide { std.sys.Fs.Empty } {
         let db = Database.memory()

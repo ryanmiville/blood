@@ -1,5 +1,47 @@
 namespace bduck
 
+test "arithmetic functions share operator widths and propagate NULL on either side" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let rows = db.query("""
+            CREATE TABLE test(a INTEGER);
+            INSERT INTO test VALUES (1), (2), (3), (NULL);
+            SELECT add(a,a), subtract(a,a), multiply(a,a), divide(a,a) FROM test
+            """)?
+        assert rows.columns[0].name == "\"add\"(a, a)"
+        for col in rows.columns {
+            assert col.ty == .Integer
+            assert col.values[3] is .Null
+        }
+        assert rows.columns[0].values[2] is .Int(6)
+        assert rows.columns[1].values[2] is .Int(0)
+        assert rows.columns[2].values[2] is .Int(9)
+        assert rows.columns[3].values[2] is .Int(1)
+        let result = db.query("""
+            SELECT add(1::TINYINT), subtract(2), divide(-5,2), divide(5.0,2),
+                   divide(5::FLOAT,2), multiply(1.2,3.4), add(NULL,NULL), divide(NULL,2),
+                   subtract(2,NULL), multiply(NULL,2), add(DATE '2024-02-28',1)
+            """)?
+        assert result.columns[0].ty == .TinyInt
+        assert result.columns[1].values[0] is .Int(-2)
+        assert result.columns[2].values[0] is .Int(-2)
+        assert result.columns[3].ty == .Real
+        assert result.columns[3].values[0] is .Real(x) && x == 2.5
+        assert result.columns[4].ty == .Float
+        assert result.columns[5].precision == .Some(4)
+        assert result.columns[5].values[0].format() == "4.08"
+        assert result.columns[6].ty == .Int
+        for i in 6..10 { assert result.columns[i].values[0] is .Null }
+        assert result.columns[10].values[0].format() == "2024-02-29"
+        for expr in ["add()", "subtract(1,2,3)", "multiply(1)", "divide(1)", "add(1,'2')", "multiply(1.2,'2')"] {
+            assert (try db.query("SELECT $expr WHERE false")) is .Err(.Bind)
+        }
+        for expr in ["add(127::TINYINT,1)", "multiply(50000,50000)", "divide(2,0)"] {
+            assert (try db.query("SELECT $expr")) is .Err(.Invalid)
+        }
+    }
+}
+
 test "factorial and postfix ! return HUGEINT and bind before unary minus" {
     provide { std.sys.MemFs } {
         let db = Database.memory()

@@ -37,13 +37,17 @@ priv fn scalar_signature(name: str, count: u64) -> Scalar fails { Error } {
         "regexp_extract" if two || three || count == 4 => .Regex(.Extract)
         "regexp_replace" if three || count == 4 => .Regex(.Replace)
         "length" | "len" | "char_length" | "character_length" | "strlen" | "octet_length" if one => .Text(.Int)
+        "length_grapheme" if one => .Text(.Int)
         "ascii" | "unicode" if one => .Text(.Integer)
         "position" | "strpos" | "instr" if two => .Text(.Int)
         "starts_with" | "prefix" | "ends_with" | "suffix" | "contains" if two => .Text(.Bool)
         "lower" | "upper" | "reverse" | "chr" if one => .Text(.Text)
         "trim" | "ltrim" | "rtrim" if one || two => .Text(.Text)
         "left" | "right" | "repeat" if two => .Text(.Text)
-        "substr" | "substring" if two || three => .Text(.Text)
+        "left_grapheme" | "right_grapheme" | "array_extract" | "list_extract" if two => .Text(.Text)
+        "substr" | "substring" | "substring_grapheme" if two || three => .Text(.Text)
+        "array_slice" | "list_slice" if three => .Text(.Text)
+        "array_slice" | "list_slice" if count == 4 => fail .Unsupported("String slices with a step")
         "replace" | "split_part" if three => .Text(.Text)
         "pi" if count == 0 => .Numeric(.Real)
         "abs" | "ceil" | "ceiling" | "floor" | "trunc" if one => .Numeric(.Null)
@@ -140,6 +144,15 @@ priv fn scalar_type(name: str, args: [Type], places: i64 = 0) -> Type fails { Er
             if args[0] is .HugeInt | .UBigInt || args[1] is .HugeInt | .UBigInt { .HugeInt } else { .Int }
         }
         .Text(ty) => {
+            if text_selection(name) {
+                if !(args[0] is .Text | .Null) { fail .Bind("$name requires a VARCHAR") }
+                // Unlike a single subscript, slice bounds cast to BIGINT.
+                if name == "array_slice" || name == "list_slice" { return args[0] }
+                for i in 1..args.len() {
+                    if !integer_cell(args[i]) && !(args[i] is .Null | .Text) { fail .Bind("$name requires BIGINT indices") }
+                }
+                return ty
+            }
             if name == "chr" && args[0] is .UInteger | .UBigInt | .UHugeInt {
                 fail .Bind("chr requires an INTEGER code point")
             }
@@ -198,6 +211,13 @@ priv fn scalar_call_type(nodes: [Expr], expr: Expr, args: [Type], input: Batch, 
             types.push(if args[i] == .Text && nodes[expr.args[i]].kind == .Literal { .Real } else { args[i] })
         }
         return scalar_type(expr.name, types)?
+    }
+    if text_selection(expr.name) && expr.name != "array_slice" && expr.name != "list_slice" {
+        for i in 1..args.len() {
+            if args[i] == .Text && !(nodes[expr.args[i]].kind is .Literal | .Param) {
+                fail .Bind("${expr.name} requires BIGINT indices")
+            }
+        }
     }
     if timestamp_constructor(expr.name) {
         for i in 0..args.len() {
@@ -395,6 +415,7 @@ priv fn text_scalar(name: str, args: [Value]) -> Value fails { Error } {
     let text = args[0].format()
     match name {
         "length" | "len" | "char_length" | "character_length" => .Int(std.text.char_count(text).to_i64()),
+        "length_grapheme" => .Int(text_units(text, !std.text.is_ascii(text))),
         "strlen" | "octet_length" => .Int(text.len().to_i64()),
         "lower" => .Text(std.text.lower(text)),
         "upper" => .Text(std.text.upper(text).replace("ß", "ẞ")),
@@ -446,7 +467,8 @@ priv fn text_scalar(name: str, args: [Value]) -> Value fails { Error } {
             if offset < 0 || offset >= parts.len().to_i64() { return .Text("") }
             .Text(parts[offset.to_u64()].clone())
         },
-        "left" | "right" | "substr" | "substring" => .Text(slice_text(name, text, args)?),
+        "left" | "right" | "substr" | "substring" | "left_grapheme" | "right_grapheme" | "substring_grapheme" |
+        "array_extract" | "list_extract" | "array_slice" | "list_slice" => .Text(slice_text(name, text, args)?),
         _ => fail .Unsupported("unknown text function $name"),
     }
 }
@@ -471,19 +493,56 @@ priv fn trim_text(name: str, text: str, cut: str) -> str {
     text[start..end].clone()
 }
 
+priv fn text_selection(name: str) -> bool {
+    match name {
+        "length_grapheme" | "left_grapheme" | "right_grapheme" | "substring_grapheme" |
+        "array_extract" | "list_extract" | "array_slice" | "list_slice" => true,
+        _ => false,
+    }
+}
+
+// DuckDB treats every ASCII byte as one unit, including CR and LF.
+priv fn text_units(text: str, clusters: bool) -> i64 {
+    if clusters { return std.text.grapheme_count(text).to_i64() }
+    std.text.char_count(text).to_i64()
+}
+
+priv fn advance_text(text: str, start: u64, count: u64, clusters: bool) -> u64 {
+    let at = start
+    for _ in 0..count {
+        at = if clusters { std.text.next_grapheme(text, at) } else { at + std.text.decode_char(text, at).len }
+    }
+    at
+}
+
+priv fn check_substring_bound(n: i64, part: str) fails { Error } {
+    if n < -4294967296 || n > 4294967295 { fail .Invalid("Substring $part outside of supported range") }
+}
+
 priv fn slice_text(name: str, text: str, args: [Value]) -> str fails { Error } {
-    let size = std.text.char_count(text).to_i64()
+    let clusters = name.ends_with("_grapheme") && !std.text.is_ascii(text)
+    let size = text_units(text, clusters)
     let index = scalar_integer(args[1])?
     let start = 0i64
     let end = size
-    if name == "left" {
+    if name == "left" || name == "left_grapheme" {
+        if name == "left_grapheme" && index > 0 { check_substring_bound(index, "length")? }
         end = if index < 0 { size + index } else { index }
-    } else if name == "right" {
+    } else if name == "right" || name == "right_grapheme" {
         start = if index < 0 { 0 - std.num.max(index, 0 - size) } else { size - index }
     } else {
         start = if index < 0 { size + index } else { index - 1 }
-        if args.len() == 3 {
+        if name == "array_slice" || name == "list_slice" {
+            // SQL endpoints are inclusive. Convert the end to an exclusive
+            // offset without adding one to a potentially maximal BIGINT.
+            let last = scalar_integer(args[2])?
+            end = if last < 0 { size + last + 1 } else { last }
+        } else if name == "array_extract" || name == "list_extract" {
+            check_substring_bound(index, "offset")?
+            end = start + 1
+        } else if args.len() == 3 {
             let length = scalar_integer(args[2])?
+            if name == "substring_grapheme" { check_substring_bound(length, "length")? }
             end = start.checked_add(length) ?? (if length < 0 { std.i64.MIN } else { std.i64.MAX })
             if length < 0 {
                 let previous = start
@@ -491,13 +550,12 @@ priv fn slice_text(name: str, text: str, args: [Value]) -> str fails { Error } {
                 end = previous
             }
         }
+        if name == "substring_grapheme" { check_substring_bound(index, "offset")? }
     }
     start = std.num.clamp(start, 0, size)
     end = std.num.clamp(end, start, size)
-    let offset = 0u64
-    for _ in 0..start.to_u64() { offset += std.text.decode_char(text, offset).len }
-    let limit = offset
-    for _ in start.to_u64()..end.to_u64() { limit += std.text.decode_char(text, limit).len }
+    let offset = advance_text(text, 0, start.to_u64(), clusters)
+    let limit = advance_text(text, offset, (end - start).to_u64(), clusters)
     text[offset..limit].clone()
 }
 

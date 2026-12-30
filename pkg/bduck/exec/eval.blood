@@ -147,8 +147,8 @@ priv fn binary_type(op: str, left: Type, right: Type) -> Type fails { Error } {
             let ty = arithmetic_type(numeric_type(op, left)?, numeric_type(op, right)?)
             if ty == .Float { return .Float }
             if op == "/" || (op == "//" && ty is .Decimal) { return .Real }
+            if ty is .Null { return .Int }
             if op == "%" {
-                if ty is .Null { return .Int }
                 if ty is .Decimal && (left is .Null || right is .Null) { return .Null }
                 // A 128-bit integer and a scaled DECIMAL cannot share a 38-digit mantissa.
                 if ty is .Decimal(scale) && scale > 0 && (left is .HugeInt | .UHugeInt || right is .HugeInt | .UHugeInt) { return .Real }
@@ -265,6 +265,16 @@ priv fn binary_info(op: str, nodes: [Expr], a: u64, b: u64, input: Batch, params
     if (left is .Decimal || right is .Decimal) && is_arithmetic(op) {
         return decimal_binary_info(op, nodes, a, b, left, right, lp, rp)?
     }
+    // An INTEGER and an untyped string can also bind to DATE arithmetic.
+    if (op == "+" && left == .Integer && right == .Text && nodes[b].kind == .Literal) ||
+        ((op == "+" || op == "-") && right == .Integer && left == .Text && nodes[a].kind == .Literal) {
+        fail .Bind("Ambiguous '$op' with an INTEGER and a string literal. Cast the string explicitly")
+    }
+    if (op == "+" || op == "-" || op == "//") &&
+        ((left == .Null && right == .Text && nodes[b].kind == .Literal) ||
+         (right == .Null && left == .Text && nodes[a].kind == .Literal)) {
+        return (.Int, .None)
+    }
     if left == .Text && (integral_type(right) || right is .Float | .Real) && nodes[a].kind == .Literal {
         return (binary_type(op, right, right)?, .None)
     }
@@ -272,6 +282,30 @@ priv fn binary_info(op: str, nodes: [Expr], a: u64, b: u64, input: Batch, params
         return (binary_type(op, left, left)?, .None)
     }
     (expression_binary_type(op, nodes, a, b, left, right)?, .None)
+}
+
+// Preserve the function spelling in output labels while sharing operator
+// binding, conversion and overflow checks. DIVIDE is DuckDB's // operator.
+priv fn arithmetic_alias(name: str, count: u64) -> Option<str> {
+    match name {
+        "add" if count == 1 || count == 2 => .Some("+")
+        "subtract" if count == 1 || count == 2 => .Some("-")
+        "multiply" if count == 2 => .Some("*")
+        "divide" if count == 2 => .Some("//")
+        _ => .None
+    }
+}
+
+priv fn unary_info(op: str, nodes: [Expr], arg: u64, input: Batch, params: [Value]) -> (Type, Option<u8>) fails { Error } {
+    let (ty, precision) = infer_info(nodes, arg, input, params)?
+    if ty is .Null && (op == "+" || op == "-") { return (.Int, .None) }
+    match op {
+        "+" => (numeric_type(op, ty)?, precision),
+        "~" => (bitwise_type("~", ty, .Null)?, .None),
+        "-" => (negation_type(nodes, arg, numeric_type(op, ty)?, params)?, precision),
+        "not" | "is null" | "is not null" | "is true" | "is not true" | "is false" | "is not false" => (.Bool, .None),
+        _ => fail .Unsupported("Unknown unary operator '$op'"),
+    }
 }
 
 /// Resolve every branch against the schema even when the input has no rows.
@@ -289,16 +323,7 @@ priv fn infer_info(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> (Ty
         },
         .Param => (type_of(params[parameter_index(expr, params)?]), .None),
         .Star => fail .Bind("Unexpected '*' in expression"),
-        .Unary => {
-            let (ty, precision) = infer_info(nodes, expr.args[0], input, params)?
-            match expr.name {
-                "+" => (numeric_type(expr.name, ty)?, precision),
-                "~" => (bitwise_type("~", ty, .Null)?, .None),
-                "-" => (negation_type(nodes, expr.args[0], numeric_type(expr.name, ty)?, params)?, precision),
-                "not" | "is null" | "is not null" | "is true" | "is not true" | "is false" | "is not false" => (.Bool, .None),
-                _ => fail .Unsupported("Unknown unary operator '${expr.name}'"),
-            }
-        },
+        .Unary => unary_info(expr.name, nodes, expr.args[0], input, params)?,
         .Binary => binary_info(expr.name, nodes, expr.args[0], expr.args[1], input, params)?,
         .Cast => {
             let _ = infer(nodes, expr.args[0], input, params)?
@@ -324,6 +349,10 @@ priv fn infer_info(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> (Ty
 
 priv fn call_info(nodes: [Expr], expr: Expr, input: Batch, params: [Value]) -> (Type, Option<u8>) fails { Error } {
     check_scalar_call(expr)?
+    if arithmetic_alias(expr.name, expr.args.len()) is .Some(op) {
+        if expr.args.len() == 1 { return unary_info(op, nodes, expr.args[0], input, params)? }
+        return binary_info(op, nodes, expr.args[0], expr.args[1], input, params)?
+    }
     if expr.name == "mod" && expr.args.len() == 2 {
         return binary_info("%", nodes, expr.args[0], expr.args[1], input, params, true)?
     }
@@ -774,6 +803,10 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
     let expr: view Expr = nodes[id]
     if expr.probe is .Some(probe) { return probe_value(probe.view(), nodes, expr, input, row, params)? }
     check_scalar_call(expr)?
+    if arithmetic_alias(expr.name, expr.args.len()) is .Some(op) {
+        if expr.args.len() == 1 { return eval_unary(op, nodes, id, input, row, params)? }
+        return eval_binary(op, nodes, id, input, row, params)?
+    }
     if expr.members is .Some(members) {
         let index = members.view()
         if expr.args.len() > 1 { return matches_member_row(index, nodes, expr, input, row, params)? }
@@ -895,6 +928,35 @@ priv fn row_column(input: Batch, expr: Expr, row: u64) -> u64 fails { Error } {
     index
 }
 
+priv fn eval_unary(op: str, nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value]) -> Value fails { Error } {
+    let arg = nodes[id].args[0]
+    let value = eval(nodes, arg, input, row, params)?
+    if op == "~" { return bitwise_value("~", value, .Null, infer(nodes, id, input, params)?)? }
+    if op == "-" && value is .Int(n) && n == std.i64.MIN && negation_type(nodes, arg, .Int, params)? == .HugeInt {
+        return .HugeInt(uint.I128.from_u64(n.unsigned_abs()))
+    }
+    let result = unary_value(op, value)?
+    checked_result(nodes, id, input, params, move result)?
+}
+
+priv fn eval_binary(op: str, nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value]) -> Value fails { Error } {
+    let a = nodes[id].args[0]
+    let b = nodes[id].args[1]
+    // Borrow the row and literal directly for repeated text filters.
+    if (op == "like" || op == "ilike") && nodes[a].kind == .Column && nodes[b].kind == .Literal {
+        let index = row_column(input, nodes[a], row)?
+        return like_value(op, input.columns[index].values[row], nodes[b].value, "")?
+    }
+    let left = eval(nodes, a, input, row, params)?
+    if !(left is .Null) {
+        if op == "and" && !truth(left)? { return .Bool(false) }
+        if op == "or" && truth(left)? { return .Bool(true) }
+    }
+    let right = eval(nodes, b, input, row, params)?
+    let result = typed_binary(op, nodes, a, b, left, right, input, params)?
+    checked_result(nodes, id, input, params, move result)?
+}
+
 priv fn eval(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value]) -> Value fails { Error } {
     let expr: view Expr = nodes[id]
     match expr.kind {
@@ -906,32 +968,8 @@ priv fn eval(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value]) ->
         },
         .Param => params[parameter_index(expr, params)?].clone(),
         .Star => fail .Bind("Unexpected '*' in expression"),
-        .Unary => {
-            let value = eval(nodes, expr.args[0], input, row, params)?
-            if expr.name == "~" { return bitwise_value("~", value, .Null, infer(nodes, id, input, params)?)? }
-            if expr.name == "-" && value is .Int(n) && n == std.i64.MIN &&
-                negation_type(nodes, expr.args[0], .Int, params)? == .HugeInt {
-                return .HugeInt(uint.I128.from_u64(n.unsigned_abs()))
-            }
-            let result = unary_value(expr.name, value)?
-            checked_result(nodes, id, input, params, move result)?
-        },
-        .Binary => {
-            // Borrow the row and literal directly for repeated text filters.
-            if (expr.name == "like" || expr.name == "ilike") &&
-                nodes[expr.args[0]].kind == .Column && nodes[expr.args[1]].kind == .Literal {
-                let index = row_column(input, nodes[expr.args[0]], row)?
-                return like_value(expr.name, input.columns[index].values[row], nodes[expr.args[1]].value, "")?
-            }
-            let left = eval(nodes, expr.args[0], input, row, params)?
-            if !(left is .Null) {
-                if expr.name == "and" && !truth(left)? { return .Bool(false) }
-                if expr.name == "or" && truth(left)? { return .Bool(true) }
-            }
-            let right = eval(nodes, expr.args[1], input, row, params)?
-            let result = typed_binary(expr.name, nodes, expr.args[0], expr.args[1], left, right, input, params)?
-            checked_result(nodes, id, input, params, move result)?
-        },
+        .Unary => eval_unary(expr.name, nodes, id, input, row, params)?,
+        .Binary => eval_binary(expr.name, nodes, id, input, row, params)?,
         .Cast => {
             if !(expr.value is .Null) { return expr.value.clone() }
             let value = eval(nodes, expr.args[0], input, row, params)?

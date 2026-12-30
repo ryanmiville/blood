@@ -1,0 +1,77 @@
+namespace bduck
+
+test "VARCHAR subscripts index Unicode scalars and slices have inclusive endpoints" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let row = db.query("""
+            SELECT '🦆ab'[1], 'abc'[2], 'ébc'[-3], 'ab'[-1], 'ab'[-3], 'ab'[0], 'ab'[3],
+                   'abc'[:], 'abc'[2:], 'abc'[:-1], 'abc'[-2:-1], 'abc'[-4:2], 'abc'[2:1],
+                   'abc'[0:0], 'abc'[0:2], 'é'[1], 'é'[2], 'abc'[2:3][-1], 'abc'[1::INT+1],
+                   (123::VARCHAR)[2], 'abc'[1.5:2.8], 'abc'[-9223372036854775808:9223372036854775807]
+            """)?
+        let expected = ["🦆", "b", "é", "b", "", "", "", "abc", "bc", "abc", "bc", "ab", "",
+            "", "ab", "e", "́", "c", "b", "2", "bc", "abc"]
+        assert row.columns.len() == expected.len()
+        for i in 0..expected.len() {
+            assert row.columns[i].values[0] is .Text(s) && s == expected[i]
+        }
+        assert row.columns[7].name == "'abc'[:]" && row.columns[8].name == "'abc'[2:]"
+        assert row.columns[9].name == "'abc'[:-1]"
+        let args = db.query_params("SELECT ?[?:?] || '!' AS result", [.Text("🍎éz"), .Int(-3), .Int(-2)])?
+        assert args.columns[0].values[0] is .Text(s) && s == "🍎é!"
+    }
+}
+
+test "VARCHAR slice dependencies bind in filters and grouping and preserve explicit NULLs" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let row = db.query("""
+            SELECT s[i:j] AS part, count(*) FROM (VALUES ('abc',1,2),('xab',-2,-1),('b',1,1)) t(s,i,j)
+            WHERE list_extract(s,i)=array_extract(s,i) AND list_slice(s,i,j)=array_slice(s,i,j)
+            GROUP BY s[i:j] ORDER BY part
+            """)?
+        assert row.rows == 2 && row.columns[0].values[0] is .Text(s) && s == "ab"
+        assert row.columns[1].values[0] is .Int(2)
+        let nulls = db.query("""
+            SELECT NULL[1], NULL[:], 'abc'[NULL], 'abc'[NULL:2], 'abc'[1:NULL],
+                   left_grapheme(NULL,1), length_grapheme(NULL), substring_grapheme('abc',NULL)
+            """)?
+        for col in nulls.columns { assert col.values[0] is .Null }
+        assert nulls.columns[0].ty == .Text && nulls.columns[1].ty == .Null && nulls.columns[6].ty == .Int
+    }
+}
+
+test "grapheme lengths and slices keep combining marks, flags and joined emoji together" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let row = db.query("""
+            SELECT length_grapheme('S̈a'), length_grapheme('🤦🏼‍♂️'), length_grapheme('🤦🏼‍♂️ L🤦🏼‍♂️R 🤦🏼‍♂️'),
+                   length_grapheme(chr(13)||chr(10)), length_grapheme('🇩🇪🇮🇳'),
+                   substring_grapheme('test: 🤦🏼‍♂️hello🤦🏼‍♂️ world',7,7), substring_grapheme('S̈a︍',-1,1),
+                   substring_grapheme('S̈ab',-1,-2), substring_grapheme('S̈ab',0,2),
+                   substring_grapheme('S̈ab',2), left_grapheme('🤦🏼‍♂️ab',-2), right_grapheme('a🇩🇪',-1),
+                   left_grapheme('',2), right_grapheme('x',-9223372036854775808)
+            """)?
+        let expected = ["2", "1", "7", "2", "2", "🤦🏼‍♂️hello🤦🏼‍♂️", "a︍", "S̈a", "S̈", "ab", "🤦🏼‍♂️", "🇩🇪", "", ""]
+        for i in 0..expected.len() { assert row.columns[i].values[0].format() == expected[i] }
+    }
+}
+
+test "VARCHAR subscript and grapheme errors respect binding and execution boundaries" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        for expr in ["'a'[]", "'a'[1,2]", "'a'[1:", "'a'[1:2", "'a'[::2]"] {
+            assert (try db.query("SELECT $expr")) is .Err(.Syntax)
+        }
+        for expr in ["(123)[1]", "'a'[false]", "'a'[1.5]", "'a'[1::UBIGINT]", "'a'['1'::VARCHAR]",
+            "length_grapheme(3)", "right_grapheme('a',0.1)", "substring_grapheme('a')"] {
+            assert (try db.query("SELECT $expr WHERE false")) is .Err(.Bind)
+        }
+        assert (try db.query("SELECT 'abc'[1:3:2]")) is .Err(.Unsupported)
+        assert (try db.query("SELECT list_slice('abc',1,3,1)")) is .Err(.Unsupported)
+        for expr in ["'a'[-4294967297]", "'a'[4294967296]", "substring_grapheme('a',1,4294967296)"] {
+            assert db.query("SELECT $expr WHERE false")?.rows == 0
+            assert (try db.query("SELECT $expr")) is .Err(.Invalid)
+        }
+    }
+}

@@ -211,9 +211,9 @@ priv fn parse_case(mut p: Parser) -> u64 fails { Error } {
     append_expr(mut p, move node)?
 }
 
-/// DECIMAL defaults to (18,3). A precision alone requests scale zero.
+/// A missing or empty modifier defaults to (18,3). A precision alone requests scale zero.
 priv fn parse_decimal_type(mut p: Parser) -> (u8, u8) fails { Error } {
-    if !eat(mut p, "(") { return (18, 3) }
+    if !eat(mut p, "(") || eat(mut p, ")") { return (18, 3) }
     let precision = parse_count(mut p)?
     let scale = if eat(mut p, ",") { parse_count(mut p)? } else { 0 }
     expect(mut p, ")")?
@@ -266,6 +266,8 @@ priv fn parse_cast_target(mut p: Parser, arg: u64, mode: str) -> u64 fails { Err
     let name = parse_type_name(mut p)?
     let node = Expr { kind: .Cast, name: move name, qualifier: mode.clone(), args: [arg] }
     if (try parse_type(node.name)) is .Ok(.Decimal) {
+        node.name = "decimal"
+        node.explicit_width = peek(p) == "(" && peek(p, 1) != ")"
         let (precision, scale) = parse_decimal_type(mut p)?
         node.precision = .Some(precision)
         node.scale = .Some(scale)
@@ -494,9 +496,29 @@ priv fn precedence(op: str) -> u64 {
         "+" | "-" => 9
         "*" | "/" | "//" | "%" => 10
         "^" => 11
-        "::" | "!" => 13
+        "::" | "!" | "[" => 13
         _ => 0
     }
+}
+
+// A missing endpoint spans the rest of the string. Keep explicit NULLs
+// distinct and preserve bracket syntax for output labels and grouping.
+priv fn parse_subscript(mut p: Parser, lhs: u64) -> u64 fails { Error } {
+    if peek(p) == "]" { fail .Syntax("Empty subscript") }
+    let start = if peek(p) == ":" {
+        append_expr(mut p, Expr { kind: .Literal, value: .Int(1), qualifier: "omitted" })?
+    } else { parse_expr(mut p)? }
+    if !eat(mut p, ":") {
+        expect(mut p, "]")?
+        return append_expr(mut p, Expr { kind: .Call, name: "array_extract", qualifier: "[]", args: [lhs, start] })?
+    }
+    if peek(p) == ":" { fail .Unsupported("String slices with a step") }
+    let end = if peek(p) == "]" {
+        append_expr(mut p, Expr { kind: .Literal, value: .Int(-1), qualifier: "omitted" })?
+    } else { parse_expr(mut p)? }
+    if eat(mut p, ":") { fail .Unsupported("String slices with a step") }
+    expect(mut p, "]")?
+    append_expr(mut p, Expr { kind: .Call, name: "array_slice", qualifier: "[]", args: [lhs, start, end] })?
 }
 
 priv fn parse_predicate(mut p: Parser, lhs: u64, op: str) -> u64 fails { Error } {
@@ -564,6 +586,9 @@ priv fn parse_precedence(mut p: Parser, minimum: u64) -> u64 fails { Error } {
         p.at += 1
         if op == "::" {
             lhs = parse_cast_target(mut p, lhs, "")?
+            if peek(p) == "[" { fail .Unsupported("Array casts require a nested type. Parenthesize a cast before indexing") }
+        } else if op == "[" {
+            lhs = parse_subscript(mut p, lhs)?
         } else if op == "!" {
             lhs = append_expr(mut p, Expr { kind: .Call, name: "factorial", args: [lhs] })?
         } else if op == "not" {
