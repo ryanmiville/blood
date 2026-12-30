@@ -36,15 +36,55 @@ priv fn sort_column(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> Op
 }
 
 priv fn rank_row(plan: SortPlan, input: Batch, row: u64) -> RankedRow fails { Error } {
+    let remaining = MAX_MATERIALIZED_BYTES
+    rank_row_with_budget(plan, input, row, mut remaining)?
+}
+
+priv fn rank_row_with_budget(plan: SortPlan, input: Batch, row: u64, mut remaining: u64) -> RankedRow fails { Error } {
     let keys = Vec.with_capacity<Value>(plan.order.len())
     for i in 0..plan.order.len() {
         if plan.columns[i] is .Some(slot) {
+            if input.columns[slot].values[row] is .Text(text) {
+                remaining = remaining.checked_sub(text.len()) ?? fail .Limit("ORDER BY strings exceed the materialization limit")
+            }
             keys.push(input.columns[slot].values[row].clone())
         } else {
-            keys.push(eval(plan.nodes, plan.order[i].id, input, row, plan.params)?)
+            let value = eval(plan.nodes, plan.order[i].id, input, row, plan.params)?
+            if value is .Text(text) {
+                remaining = remaining.checked_sub(text.len()) ?? fail .Limit("ORDER BY strings exceed the materialization limit")
+            }
+            keys.push(move value)
         }
     }
     RankedRow { row, keys }
+}
+
+// Aggregate keys are expressions, not SELECT-list positions. The ordinal
+// used for stable ties belongs to the selection or window partition.
+priv fn argument_permutation(
+    nodes: [Expr], input: Batch, params: [Value], order: [Sort], count: u64, source: u64 -> u64,
+) -> Vec<u64> fails { Error } {
+    if order.is_empty() { return [] }
+    let remaining = check_batch_size(count, order.len())?
+    let width = std.mem.size_of<RankedRow>() + std.mem.size_of<u64>()
+    if count > remaining / width { fail .Limit("Aggregate ORDER BY exceeds the materialization limit") }
+    remaining -= count * width
+    let plan = SortPlan { nodes, params, order }
+    for term in order {
+        let expr: view Expr = nodes[term.id]
+        if expr.kind == .Column { plan.columns.push(.Some(resolve_column(input, expr)?)) }
+        else { plan.columns.push(.None) }
+    }
+    let rows = Vec.with_capacity<RankedRow>(count)
+    for i in 0..count {
+        let ranked = rank_row_with_budget(plan, input, source(i), mut remaining)?
+        ranked.row = i
+        rows.push(move ranked)
+    }
+    rows.sort_by({ a, b => compare_rank(order, a, b)? })?
+    let positions = Vec.with_capacity<u64>(count)
+    for row in rows { positions.push(row.row) }
+    positions
 }
 
 // Break ties by input position so LIMIT and run boundaries never change peers.
@@ -78,15 +118,24 @@ priv fn heapify_rank(mut rows: Vec<RankedRow>, order: [Sort]) fails { Error } {
 }
 
 priv fn sorted_run(plan: SortPlan, input: Batch, start: u64, end: u64, keep: u64) -> Vec<RankedRow> fails { Error } {
+    let remaining = check_batch_size(keep, plan.order.len())?
+    if keep > remaining / std.mem.size_of<RankedRow>() { fail .Limit("ORDER BY exceeds the materialization limit") }
+    remaining -= keep * std.mem.size_of<RankedRow>()
     let rows = Vec.with_capacity<RankedRow>(keep)
     for row in start..start + keep {
-        rows.push(rank_row(plan, input, row)?)
+        rows.push(rank_row_with_budget(plan, input, row, mut remaining)?)
     }
     if keep < end - start {
         heapify_rank(mut rows, plan.order)?
         for row in start + keep..end {
             let candidate = rank_row(plan, input, row)?
             if compare_rank(plan.order, candidate, rows[0])? is .Less {
+                for key in rows[0].keys { if key is .Text(s) { remaining += s.len() } }
+                for key in candidate.keys {
+                    if key is .Text(s) {
+                        remaining = remaining.checked_sub(s.len()) ?? fail .Limit("ORDER BY strings exceed the materialization limit")
+                    }
+                }
                 rows[0] = move candidate
                 sift_rank(mut rows, plan.order, 0)?
             }

@@ -118,11 +118,21 @@ priv fn parse_call(mut p: Parser, move name: str) -> u64 fails { Error } {
     let node = Expr { kind: .Call, name: move name }
     if !eat(mut p, ")") {
         node.distinct = eat(mut p, "distinct")
-        if !node.distinct { let _ = eat(mut p, "all") }
-        node.args = parse_expr_list(mut p)?
+        let all = !node.distinct && eat(mut p, "all")
+        if peek(p) != "order" { node.args = parse_expr_list(mut p)? }
+        else if all || node.distinct { fail .Syntax("ALL and DISTINCT require an argument") }
         if node.name == "substring" && node.args.len() == 1 && eat(mut p, "from") {
             node.args.push(parse_expr(mut p)?)
             if eat(mut p, "for") { node.args.push(parse_expr(mut p)?) }
+        }
+        if eat(mut p, "order") {
+            expect(mut p, "by")?
+            if !is_aggregate(node.name) { fail .Bind("ORDER BY requires an aggregate function") }
+            if peek(p) == "all" { fail .Unsupported("ORDER BY ALL in an aggregate") }
+            node.argument_order = parse_sort(mut p)?
+            for id in node.args {
+                if p.nodes[id].kind == .Star { fail .Bind("Unexpected '*' in an ordered aggregate") }
+            }
         }
         expect(mut p, ")")?
     }
@@ -134,6 +144,7 @@ priv fn parse_call(mut p: Parser, move name: str) -> u64 fails { Error } {
         node.filtered = true
         expect(mut p, ")")?
     }
+    for term in node.argument_order { node.args.push(term.id) }
     if eat(mut p, "over") {
         if node.filtered && (node.name == "first" || node.name == "last") {
             fail .Bind("FILTER is not supported for the '${node.name}' window function")

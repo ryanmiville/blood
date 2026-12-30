@@ -73,6 +73,7 @@ priv struct Aggregate {
     priv by: Option<u64> = .None,
     priv filter: Option<u64> = .None,
     priv distinct: bool = false,
+    priv order: Vec<Sort> = [],
     priv separator: Value = .Text(","),
     priv quantile: f64 = 0.5,
 }
@@ -92,6 +93,45 @@ priv struct Accumulator {
     priv seen: std.Set<str> = std.Set.new(),
 }
 
+// A DISTINCT ordering key may use an argument as a whole, or be an
+// expression of those arguments and constants. A bare column from inside
+// an argument is not necessarily determined by the argument's value.
+priv fn depends_on_arguments(nodes: [Expr], id: u64, args: [u64]) -> bool {
+    for arg in args {
+        if same_expr(nodes, id, arg) { return true }
+    }
+    if nodes[id].kind is .Column | .Param { return false }
+    for child in nodes[id].args {
+        if !depends_on_arguments(nodes, child, args) { return false }
+    }
+    true
+}
+
+priv fn bind_argument_order(nodes: [Expr], expr: Expr, input: Batch, params: [Value]) fails { Error } {
+    for term in expr.argument_order {
+        let _ = infer(nodes, term.id, input, params)?
+        if expr.window.is_some() { continue }
+        // Inside an aggregate, integers are constants, never SELECT positions.
+        let key: view Expr = nodes[term.id]
+        let literal = if key.kind == .Unary && key.name == "-" { key.args[0] } else { term.id }
+        if nodes[literal].kind == .Literal && !(nodes[literal].value is .Int | .HugeInt) {
+            fail .Bind("ORDER BY non-integer literal has no effect")
+        }
+        if expr.distinct && !depends_on_arguments(nodes, term.id, expr.args[0..call_arity(expr)]) {
+            fail .Bind("In a DISTINCT aggregate, ORDER BY expressions must appear in the argument list")
+        }
+    }
+}
+
+priv fn order_independent(kind: Reduction, source: Type) -> bool {
+    match kind {
+        .Count | .CountIf | .Min | .Max | .BoolAnd | .BoolOr | .Quantile => true,
+        .Sum => source != .Real,
+        .Avg | .First | .Last | .AnyValue | .ArgMin | .ArgMax | .StringAgg |
+        .Variance | .VariancePop | .Stddev | .StddevPop => false,
+    }
+}
+
 priv fn plan_aggregate(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> Aggregate fails { Error } {
     let expr: view Expr = nodes[id]
     let .Some(kind) = reduction(expr.name) else { fail .Bind("Unknown aggregate '${expr.name}'") }
@@ -101,6 +141,7 @@ priv fn plan_aggregate(nodes: [Expr], id: u64, input: Batch, params: [Value]) ->
             fail .Bind("An aggregate cannot contain another aggregate or window")
         }
     }
+    bind_argument_order(nodes, expr, input, params)?
     let filter: Option<u64> = .None
     if expr.filtered {
         let _ = infer(nodes, expr.args[n], input, params)?
@@ -134,6 +175,7 @@ priv fn plan_aggregate(nodes: [Expr], id: u64, input: Batch, params: [Value]) ->
         },
     }
     let agg = Aggregate { kind, ty, source, arg: .Some(arg), distinct: expr.distinct, filter }
+    if !order_independent(kind, source) { agg.order = expr.argument_order.clone() }
     if ty is .Decimal {
         // DuckDB widens the SUM schema to DECIMAL(38, scale). The local
         // 96-bit accumulator still reports overflow through arithmetic().
@@ -204,8 +246,13 @@ priv fn accumulate(
         },
         .StringAgg => {
             let .Text(separator) = agg.separator else { return }
+            let text = value.format()
+            let remaining = MAX_MATERIALIZED_BYTES - state.text.len()
+            if text.len() > remaining || (state.count > 1 && separator.len() > remaining - text.len()) {
+                fail .Limit("string_agg exceeds the materialization limit")
+            }
             if state.count > 1 { state.text.push(separator) }
-            state.text.push(value.format())
+            state.text.push(text)
         },
         .Sum | .Avg | .CountIf => match agg.source {
             // Any batch of BIGINT terms fits in 128 bits. HUGEINT terms
@@ -306,6 +353,12 @@ priv fn same_expr(nodes: [Expr], left: u64, right: u64) -> bool {
     let a: view Expr = nodes[left]
     let b: view Expr = nodes[right]
     if a.kind != b.kind || a.distinct != b.distinct || a.filtered != b.filtered { return false }
+    if a.argument_order.len() != b.argument_order.len() { return false }
+    for i in 0..a.argument_order.len() {
+        let x = a.argument_order[i]
+        let y = b.argument_order[i]
+        if x.desc != y.desc || x.nulls_first != y.nulls_first { return false }
+    }
     if a.precision != b.precision || a.scale != b.scale { return false }
     if a.kind == .Column {
         if !a.args.is_empty() && !b.args.is_empty() { return a.args[0] == b.args[0] }
@@ -490,7 +543,27 @@ priv fn plan_groups(mut nodes: Vec<Expr>, q: Query, input: Batch, params: [Value
         group_slots(mut plan, nodes, id)?
     }
 
-    for id in plan.calls { plan.aggregates.push(plan_aggregate(nodes, id, input, params)?) }
+    for id in plan.calls {
+        let agg = plan_aggregate(nodes, id, input, params)?
+        if !agg.order.is_empty() {
+            // A grouping key cannot distinguish two members of a group.
+            agg.order.retain { term =>
+                for key in plan.keys {
+                    if same_expr(nodes, term.id, key) { break false }
+                } else { true }
+            }
+            // DuckDB's ordered LAST chooses the first input row tied at
+            // the maximum key. Window LAST keeps the last peer instead.
+            if agg.kind == .Last && !agg.distinct && !agg.order.is_empty() {
+                agg.kind = .First
+                for term in mut agg.order {
+                    term.desc = !term.desc
+                    term.nulls_first = !term.nulls_first
+                }
+            }
+        }
+        plan.aggregates.push(move agg)
+    }
     plan
 }
 
@@ -532,8 +605,14 @@ priv fn hash_aggregate(nodes: [Expr], plan: GroupPlan, q: Query, input: Batch, p
             grouped.columns[i].values.push(.Int(count.to_i64()))
             continue
         }
+        // Sorting the selected rows once also sorts each group's subsequence.
+        // Keep group IDs and first-seen keys in the original selection order.
+        let order = argument_permutation(nodes, input, params, agg.order, count) { pos =>
+            if selection is .Some(rows) { rows[pos] } else { pos }
+        }?
         let states = Vec.filled(grouped.rows, Accumulator {})
-        for pos in 0..count {
+        for i in 0..count {
+            let pos = if order.is_empty() { i } else { order[i] }
             let group: u64 = if groups.is_empty() { 0 } else { groups[pos] }
             let row = if selection is .Some(rows) { rows[pos] } else { pos }
             accumulate(mut states[group], agg, nodes, input, row, params)?

@@ -90,6 +90,10 @@ EXPORT DATABASE 'snapshot.duckdb' (FORMAT DUCKDB);
 
 The engine handles CTEs, joins, scalar and correlated subqueries, grouped reductions, aggregate `FILTER`, window functions and set operations. Windows support `ROWS`, `GROUPS` and `RANGE` frames with `EXCLUDE CURRENT ROW`, `EXCLUDE GROUP`, `EXCLUDE TIES` and `EXCLUDE NO OTHERS`. Finite `RANGE` offsets require one numeric ordering key. Wide moving frames can take quadratic time. `QUALIFY` filters window results before `DISTINCT`, sorting and limiting. It supports select aliases and grouped queries. Correlated `QUALIFY` and `QUALIFY` with `GROUP BY ALL` are rejected.
 
+An aggregate can order its own inputs, as in `string_agg(name, ', ' ORDER BY score DESC, name) FILTER (WHERE active)`. For a window aggregate, the window determines which rows survive the frame and exclusions, then the aggregate processes those rows in its own order. Ordered reductions can sort runs on disk with `group_rows` and `scratch`. They can require materializing the source, even on local Parquet. Orders that affect a result cannot yet run in parallel or with a residual correlated predicate. `WITHIN GROUP` and aggregate `ORDER BY ALL` are unsupported.
+
+`SELECT * FROM repeat(42, 3)` returns three rows. Use string literals for text values. A missing identifier is an error. Derived tables, CTEs and `CREATE TABLE AS` disambiguate repeated column names with numeric suffixes. A top-level query can return duplicate labels.
+
 Later select items and `WHERE` can reference earlier select aliases. Input columns take precedence over aliases. For example, `SELECT price * qty AS cost, cost * 2 AS doubled FROM sales WHERE doubled > 100` can reuse both names. The engine limits alias expansion to 65,536 expression nodes.
 
 `EXPLAIN` shows the logical plan. Correlated scalar aggregates can compare inner columns to outer expressions. Equality keys narrow the search. Without them, each outer row scans the filtered inner input. Correlated queries with explicit grouping, ordering, limits, set operations or windows have restrictions. SQL coverage, type coercion and error behavior differ from upstream.

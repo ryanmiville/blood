@@ -47,6 +47,12 @@ priv fn finish_group(states: [Accumulator], plan: GroupPlan, mut grouped: Batch)
     }
 }
 
+priv fn group_row_selected(fd: std.os.Fd, mark: Option<u64>, row: u64) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(start) = mark else { return true }
+    std.sys.Fs.read_exact_at(fd, start + row, 1)?[0] != 0
+}
+
 priv fn fold_groups(
     fd: std.os.Fd, layout: GroupSpill, order: SortPlan, plan: GroupPlan, input: Batch, run_size: u64, mut grouped: Batch,
 ) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
@@ -68,14 +74,38 @@ priv fn fold_groups(
             for i in 0..previous.len() { grouped.columns[i].values.push(previous[i].clone()) }
         }
         for i in 0..plan.aggregates.len() {
-            if layout.marks[i] is .Some(start) {
-                let mark = std.sys.Fs.read_exact_at(fd, start + row, 1)?
-                if mark[0] == 0 { continue }
-            }
+            if !plan.aggregates[i].order.is_empty() || !group_row_selected(fd, layout.marks[i], row)? { continue }
             accumulate(mut states[i], plan.aggregates[i], order.nodes, input, row, order.params)?
         }
     }
     if grouped.rows != 0 { finish_group(states, plan, mut grouped)? }
+}
+
+// Reuse the scratch prefix for each ordered reduction. The grouping keys
+// lead the sort so the results line up with fold_groups before restoration.
+priv fn fold_ordered_run(
+    fd: std.os.Fd, mark: Option<u64>, order: SortPlan, agg: Aggregate, input: Batch,
+    run_size: u64, mut values: Vec<Value>,
+) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let reader = sort_runs(fd, order, input, run_size)?
+    let keys = order.order[0..order.order.len() - agg.order.len()]
+    let previous: Vec<Value> = []
+    let state = Accumulator {}
+    let groups: u64 = 0
+    while advance_run(mut reader, fd, order, input)? {
+        if groups == 0 || compare_order(keys, previous, reader.head.keys)? != .Equal {
+            if groups == values.len() { fail Error.Io("Unexpected ordered aggregate group") }
+            if groups > 0 { values[groups - 1] = finish_aggregate(state, agg)? }
+            groups += 1
+            previous = std.mem.take(mut reader.head.keys)
+            state = Accumulator {}
+        }
+        if group_row_selected(fd, mark, reader.head.row)? {
+            accumulate(mut state, agg, order.nodes, input, reader.head.row, order.params)?
+        }
+    }
+    if groups != values.len() { fail Error.Io("Missing ordered aggregate group") }
+    if groups > 0 { values[groups - 1] = finish_aggregate(state, agg)? }
 }
 
 // Move strings and other values into source order. Only the two sets of
@@ -122,16 +152,24 @@ priv fn reduce_on_disk(
     }
     let order = SortPlan { nodes, params, order: keys, columns: Vec.filled(keys.len(), Option.None) }
     fold_groups(fd, layout, order, plan, input, run_size, mut grouped)?
+    for i in 0..plan.aggregates.len() {
+        let agg: view Aggregate = plan.aggregates[i]
+        if agg.order.is_empty() { continue }
+        let terms = keys.clone()
+        for term in agg.order { terms.push(term) }
+        let sorted = SortPlan { nodes, params, order: terms, columns: Vec.filled(terms.len(), Option.None) }
+        fold_ordered_run(fd, layout.marks[i], sorted, agg, input, run_size, mut grouped.columns[keys.len() + i].values)?
+    }
     restore_groups(fd, layout.positions, input.rows, mut grouped)?
 }
 
 priv fn spill_groups(mut nodes: Vec<Expr>, q: Query, input: Batch, params: [Value], options: Options) -> Batch
     needs { std.sys.Fs } fails { Error } {
     let plan = plan_groups(mut nodes, q, input, params)?
-    let distinct = for agg in plan.aggregates {
-        if agg.distinct { break true }
+    let needs_sort = for agg in plan.aggregates {
+        if agg.distinct || !agg.order.is_empty() { break true }
     } else { false }
-    if plan.keys.is_empty() && !distinct {
+    if plan.keys.is_empty() && !needs_sort {
         let grouped = hash_aggregate(nodes, plan, q, input, params)?
         return project_groups(mut nodes, plan, q, move grouped, params)?
     }
