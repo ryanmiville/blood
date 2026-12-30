@@ -108,6 +108,46 @@ priv fn build_group_output(
     nodes: [Expr], q: Query, params: [Value], file: ParquetPlan, input: Batch, join: Option<ParquetJoin>, options: Options,
     target: Option<view std.os.Fd>, read_group: (u64, [parquet.Projection]) -> Vec<parquet.Column> fails E,
 ) -> Option<GroupOutput> needs { std.sys.Fs } fails { Error, E } {
+    build_group_runs(nodes, q, params, input, options, target, .Some(file)) { bound, columns, fd, mut writer =>
+        visit_group_inputs(file, nodes, params, join, { rg => read_group(rg, columns)? }) { batch =>
+            writer.push(fd, bound, q.filter, batch, params)?
+        }?
+    }?
+}
+
+priv fn build_file_groups(
+    nodes: [Expr], q: Query, params: [Value], files: ParquetFiles, layout: ParquetLayout, options: Options,
+    target: Option<view std.os.Fd>,
+) -> Option<GroupOutput> needs { std.sys.Fs } fails { Error } {
+    build_group_runs(nodes, q, params, layout.schema, options, target, .None) { bound, _, fd, mut writer =>
+        visit_parquet_files(files, layout, ParquetRange {}) { move batch =>
+            writer.push(fd, bound, q.filter, batch, params)?
+            true
+        }?
+    }?
+}
+
+// One writer spans file boundaries. WHERE, source ordinals and run limits
+// apply to the aligned SQL rows, including duplicate paths and filenames.
+priv struct GroupWriter {
+    priv fields: GroupFields,
+    priv runs: GroupRuns,
+}
+
+priv fn GroupWriter.push(mut writer: GroupWriter, fd: std.os.Fd, bound: [Expr], filter: Option<u64>, input: Batch, params: [Value])
+    needs { std.sys.Fs } fails { Error } {
+    let rows = writer.fields.rows(bound, filter, input, params)?
+    push_group_rows(mut writer.runs, fd, move rows) catch {
+        std.sys.IoError { kind, .. } => fail Error.Io("GROUP BY scratch write: $kind"),
+        _ => ?,
+    }
+}
+
+priv fn build_group_runs(
+    nodes: [Expr], q: Query, params: [Value], input: Batch, options: Options,
+    target: Option<view std.os.Fd>, file: Option<view ParquetPlan>,
+    produce: ([Expr], [parquet.Projection], std.os.Fd, mut GroupWriter) -> () fails E,
+) -> Option<GroupOutput> needs { std.sys.Fs } fails { Error, E } {
     let .Some(BoundReduction { bound, query, plan }) = prepare_reduction(nodes, q, params, input)? else { return .None }
     if plan.keys.is_empty() || !sorted_aggregates(plan.aggregates) { return .None }
     let schema = group_schema(bound, plan, input, params)?
@@ -121,9 +161,12 @@ priv fn build_group_output(
         derived = move programs
         for i in 0..derived.len() { derived[i].outputs.push(i) }
     }
-    // Joined slots include the right table and ON may still need raw keys.
-    let columns = if join.is_none() { lower_lengths(mut bound, plan, file, q.filter) }
-        else { parquet_columns(file) }
+    // Only a direct scan can replace logical columns with physical lengths.
+    // Joined slots and aligned file lists need the original values.
+    let columns: Vec<parquet.Projection> = if file is .Some(one) {
+        if q.sources.len() == 1 { lower_lengths(mut bound, plan, one, q.filter) }
+        else { parquet_columns(one) }
+    } else { [] }
     let fields = group_fields(mut bound, mut plan, base)
     // A bound source column has one physical type across all runs. Only
     // grouping columns may lead the sort, never an aggregate argument.
@@ -140,16 +183,16 @@ priv fn build_group_output(
     let started = false
     with_scratch(options.scratch) { fd =>
         started = true
-        let runs = GroupRuns { rows_per_run: options.group_rows, order: order.clone(), prefix }
-        visit_group_inputs(file, nodes, params, join, { rg => read_group(rg, columns)? }) { batch =>
-            let rows = fields.rows(bound, q.filter, batch, params)?
-            push_group_rows(mut runs, fd, move rows)?
-        }?
+        let writer = GroupWriter {
+            fields: std.mem.replace(mut fields, GroupFields {}),
+            runs: GroupRuns { rows_per_run: options.group_rows, order: order.clone(), prefix },
+        }
+        produce(bound, columns, fd, mut writer)?
         let fold = GroupFold {
-            grouped: empty_like(schema), keys: fields.keys.clone(), distinct: fields.distinct,
+            grouped: empty_like(schema), keys: writer.fields.keys.clone(), distinct: writer.fields.distinct,
             derived: std.mem.take(mut derived),
         }
-        visit_group_runs(move runs, fd) { input =>
+        visit_group_runs(move writer.runs, fd) { input =>
             fold_group_rows(mut fold, bound, plan, params, input) { grouped, ordinals =>
                 write_group_output(mut output, grouped, ordinals, params, target)?
             }?

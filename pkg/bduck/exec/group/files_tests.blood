@@ -1,0 +1,98 @@
+namespace bduck
+
+test "bounded Parquet groups share one run sequence across aligned files and duplicate paths" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        write_parquet_parts(mut db)?
+        let paths = "['/b.parquet','/a.parquet','/c.parquet','/a.parquet','/b.parquet']"
+        let source = "read_parquet($paths, union_by_name=true, filename='src')"
+        for sql in [
+            "SELECT src, count(c), sum(a) FROM $source GROUP BY ALL ORDER BY count(*) DESC LIMIT 2 OFFSET 1",
+            "SELECT a, count(DISTINCT src) FROM $source WHERE c IS NULL OR c>2 GROUP BY a ORDER BY a NULLS FIRST LIMIT 2",
+            "SELECT c, first(src), last(src) FROM $source GROUP BY c HAVING count(*)>1 LIMIT 1",
+            "SELECT filename, count(*) FROM read_parquet($paths) GROUP BY filename ORDER BY 2 DESC LIMIT 2",
+        ] {
+            db.options = Options {}
+            let expected = db.query(sql)?
+            db.options = Options { group_rows: 1, sort_rows: 1, scratch: "/" }
+            let p = bound_parser(sql, [])?
+            let id = parse_query(mut p)?
+            let q = p.queries[id].clone()
+            let _ = add_sort_keys(p.nodes, mut q)?
+            let src: view Source = q.sources[0]
+            let files = parquet_files(p.nodes, src, [])?
+            assert scan_parquet_files(files, mut p.nodes, q, src, [], db.options)? is .Projected
+            check_vector_batch(db.query(sql)?, expected)?
+            assert std.sys.Fs.list("/")?.len() == 4
+        }
+    }
+}
+
+test "Parquet group merges deliver ordered pages and empty schemas for lists, direct files and views" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            COPY (SELECT i, i%5 AS k FROM range(3017) t(i)) TO '/a.parquet';
+            COPY (SELECT i AS x, i FROM range(3000,4101) t(i)) TO '/b.parquet';
+            CREATE TEMP VIEW numbers AS SELECT * FROM '/a.parquet'
+            """)?
+        let source = "read_parquet(['/a.parquet','/b.parquet'],filename=true,union_by_name=true)"
+        for sql in [
+            "SELECT i, count(k), count(x) FROM $source WHERE i>? GROUP BY i ORDER BY min(filename) DESC OFFSET 15",
+            "SELECT i, last(filename), count(*) FROM $source WHERE i>? GROUP BY i",
+            "SELECT i, max(k) FROM '/a.parquet' WHERE i>? GROUP BY i ORDER BY 2 DESC OFFSET 5000",
+            "SELECT i, count(*) FROM numbers WHERE i>? GROUP BY i ORDER BY i DESC",
+        ] {
+            let params: Vec<Value> = [.Int(7)]
+            db.options = Options {}
+            let expected = db.query_params(sql, params)?
+            db.options = Options { group_rows: 135, sort_rows: 97, scratch: "/" }
+            let p = bound_parser(sql, params)?
+            let id = parse_query(mut p)?
+            assert visit_group_results(db, p.nodes, p.queries[id], params, { move _ => false })?
+            check_vector_batch(db.query_params(sql, params)?, expected)?
+            let at: u64 = 0
+            let calls: u64 = 0
+            let n = db.query_batches(sql, params) { page =>
+                calls += 1
+                assert page.num_rows() <= VECTOR_ROWS
+                let actual = Batch.from_arrow(page)?
+                check_vector_batch(actual, slice_batch(expected, at, actual.rows))?
+                at += actual.rows
+                true
+            }?
+            assert n == at && at == expected.rows
+            if n == 0 { assert calls == 1 } else { assert calls > 1 }
+            assert std.sys.Fs.list("/")?.len() == 2
+        }
+        provide { ChangedDuringScan } {
+            let sql = "SELECT i, count(*) FROM numbers GROUP BY i"
+            assert (try db.query_batches(sql, [], { _ => false })) is .Err(.Io)
+        }
+        assert std.sys.Fs.list("/")?.len() == 3
+    }
+}
+
+test "Parquet group spill validates later files before output and cleans up scratch on errors" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        write_parquet_parts(mut db)?
+        let source = "read_parquet(['/a.parquet','/b.parquet'])"
+        let sql = "SELECT b, count(*) FROM $source GROUP BY b"
+        db.options = Options { group_rows: 1, scratch: "/missing" }
+        assert db.query("SELECT b, count(*) FROM $source WHERE b='aa' GROUP BY b")?.rows == 1
+        assert (try db.query(sql)) is .Err(.Io)
+        assert (try db.query("$sql LIMIT 1")) is .Err(.Io)
+        db.options.scratch = "/"
+        let bytes = std.sys.Fs.read("/b.parquet")?
+        let meta = parquet.read_metadata_slice(bytes)?
+        let .Some(chunk) = meta.row_groups[0].columns[0].meta_data else { fail Error.Invalid("Missing chunk") }
+        bytes[chunk.data_page_offset.to_u64()] = 0
+        std.sys.Fs.write("/b.parquet", bytes)?
+        let called = false
+        assert (try db.query_batches(sql, [], { _ => called = true; false })) is .Err(.Invalid)
+        assert !called
+        assert (try db.query("$sql LIMIT 1")) is .Err(.Invalid)
+        assert std.sys.Fs.list("/")?.len() == 4
+    }
+}
