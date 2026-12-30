@@ -751,6 +751,7 @@ priv fn merge_partition(mut plan: IntPlan, mut groups: IntGroups, part: IntParti
 @derive(Copy)
 priv enum VectorSource {
     Sequence { start: i64, step: i64 },
+    Stored { schema: view Batch, columns: [arrow.PrimitiveView] },
     Parquet { file: view ParquetPlan, fd: view std.os.Fd, size: u64, columns: [parquet.Projection], groups: [u64] },
 }
 
@@ -761,6 +762,7 @@ priv fn read_partition(move plan: IntPlan, source: VectorSource, offset: u64, co
             let first = start.wrapping_add(step.wrapping_mul(offset.to_i64()))
             scan_partition(move plan, first, step, count)?
         },
+        .Stored { schema, columns } => stored_integer_partition(move plan, schema, columns, offset, count)?,
         .Parquet { file, fd, size, columns, groups } => {
             let result = parquet_partition(move plan, file, columns, groups[offset..offset + count]) { rg, requested =>
                 read_local_group(file, fd, size, rg, requested)?
@@ -771,18 +773,36 @@ priv fn read_partition(move plan: IntPlan, source: VectorSource, offset: u64, co
     }
 }
 
-priv fn scan_partitions(move plan: IntPlan, source: VectorSource, units: u64, threads: u64)
-    -> IntPartition needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    let available = if source is .Sequence { (units + VECTOR_ROWS - 1) / VECTOR_ROWS } else { units }
-    let workers = std.num.min(threads, std.num.min(std.tasks.Tasks.width(), available))
-    if workers <= 1 || !plan.grouped { return read_partition(move plan, source, 0, units)? }
+priv fn partition_count(threads: u64, available: u64) -> u64 needs { std.tasks.Tasks } {
+    std.num.min(threads, std.num.min(std.tasks.Tasks.width(), available))
+}
+
+// Split into contiguous ranges. Results return in source order so group
+// merging preserves the first appearance of each key.
+priv fn partition_range(units: u64, workers: u64, worker: u64) -> (u64, u64) {
     let size = units / workers
     let extra = units % workers
-    // Workers own disjoint contiguous ranges. Merging in source order
-    // preserves the first appearance of each group.
+    let offset = size * worker + std.num.min(worker, extra)
+    let count = if worker < extra { size + 1 } else { size }
+    (offset, count)
+}
+
+// Preserve vector boundaries and thus expression error order. The last
+// worker consumes any short tail of the projected input.
+priv fn vector_range(rows: u64, workers: u64, worker: u64) -> (u64, u64) {
+    let (offset, count) = partition_range((rows + VECTOR_ROWS - 1) / VECTOR_ROWS, workers, worker)
+    let start = offset * VECTOR_ROWS
+    (start, std.num.min(rows - start, count * VECTOR_ROWS))
+}
+
+priv fn scan_partitions(move plan: IntPlan, source: VectorSource, units: u64, threads: u64)
+    -> IntPartition needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let available = if source is .Parquet { units } else { (units + VECTOR_ROWS - 1) / VECTOR_ROWS }
+    let workers = partition_count(threads, available)
+    if workers <= 1 || !plan.grouped { return read_partition(move plan, source, 0, units)? }
     let results = std.tasks.run_workers<std.Result<IntPartition, Error>>(workers) { worker =>
-        let offset = size * worker + std.num.min(worker, extra)
-        let count = if worker < extra { size + 1 } else { size }
+        let (offset, count) = if source is .Stored { vector_range(units, workers, worker) }
+            else { partition_range(units, workers, worker) }
         try read_partition(plan.clone(), source, offset, count)
     }
     let groups = initial_groups(mut plan)
@@ -828,12 +848,18 @@ pub fn query_parallel(sql: str, params: [Value], threads: u64) -> Batch needs { 
     provide { std.sys.Fs.Empty } { parallel_select(.None, sql, params, threads)? }
 }
 
-/// Run one SELECT over a sequence, local Parquet file or temporary Parquet
-/// view. Integer lanes also carry INT32 and INT64 Parquet DECIMAL coefficients
+/// Run one SELECT over a sequence, a flat native table in a journal snapshot,
+/// a local Parquet file or a temporary Parquet view. Native tables support
+/// multiple group keys, counts, sums and averages of up to 64-bit integers,
+/// unfiltered DECIMAL sums and averages, and integer, boolean or DECIMAL
+/// extrema. Workers borrow the same checked Arrow views, including text
+/// dictionaries. If a partition exceeds its share of the group budget or
+/// DECIMAL accumulator range, the scan retries in source order.
+/// Integer lanes also carry INT32 and INT64 Parquet DECIMAL coefficients
 /// and their products through 18 digits of declared precision.
-/// Reductions split matching row groups across at most `threads`
-/// workers, each holding one projected row group and its own aggregate state.
-/// Groups merge in scan order. Projections run serially to preserve LIMIT.
+/// Reductions split contiguous ranges of vectors or Parquet row groups
+/// across at most `threads` workers. Groups merge in scan order.
+/// Sequence and Parquet projections run serially to preserve LIMIT.
 /// NULL keys form one group. Aggregates skip NULL arguments. Unsupported
 /// plans and external grouping return Unsupported.
 pub fn Database.query_parallel(db: Database, sql: str, params: [Value], threads: u64)
@@ -856,15 +882,18 @@ priv fn parallel_select(db: Option<view Database>, sql: str, params: [Value], th
     let options = if db is .Some(session) { session.options.clone() } else { Options {} }
     if !allow_vectors(q, options) { fail .Unsupported("Parallel grouping requires in-memory groups") }
     let hidden = add_sort_keys(p.nodes, mut q)?
-    let out = if plan_sequence(p.nodes, q, params)? is .Some((plan, seq)) {
+    let result = if plan_sequence(p.nodes, q, params)? is .Some((plan, seq)) {
         let source = VectorSource.Sequence { start: seq.start, step: seq.step }
-        scan_partitions(move plan, source, seq.count, threads)?
+        finish_partition(scan_partitions(move plan, source, seq.count, threads)?)?
     } else if db is .Some(session) {
-        parallel_parquet(session, p.nodes, q, params, threads)?
+        if parallel_stored(session, p.nodes, q, params, threads)? is .Some(batch) {
+            move batch
+        } else {
+            finish_partition(parallel_parquet(session, p.nodes, q, params, threads)?)?
+        }
     } else {
         fail .Unsupported("Expected an integer projection or reduction over a sequence")
     }
-    let result = finish_partition(move out)?
     resolve_order(mut p.nodes, mut q)
     if q.distinct {
         result = apply_distinct(p.nodes, mut q, move result, params, options, mut hidden)?
@@ -916,11 +945,10 @@ priv fn vector_inputs(columns: u64, lanes: u64) -> Vec<Vec<i64>> {
 }
 
 /// Borrow the projected Arrow columns from a validated journal snapshot.
-/// Only the current vector is copied into writable lanes for compaction.
-priv fn vector_stored(
+priv fn plan_stored_vectors(
     nodes: [Expr], q: Query, params: [Value], bytes: [u8], layout: arrow.BatchLayout, schema: Batch, slots: [u64],
-) -> Option<Batch> fails { Error } {
-    if !supports_vector_scan(nodes, q) { return .None }
+) -> Option<(IntPlan, Vec<arrow.PrimitiveView>)> from { bytes } fails { Error } {
+    if !supports_vector_scan(nodes, q) || vector_lanes(slots.len()) == 0 { return .None }
     let columns: Vec<arrow.PrimitiveView> = []
     for i in slots {
         if !(layout.schema().fields[i].data_type is .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32) {
@@ -934,13 +962,27 @@ priv fn vector_stored(
     // that the integer kernels cannot evaluate.
     let candidate = plan_vectors(nodes, q, schema, params) ?? .None
     let .Some(plan) = move candidate else { return .None }
+    .Some((move plan, move columns))
+}
+
+priv fn vector_stored(
+    nodes: [Expr], q: Query, params: [Value], bytes: [u8], layout: arrow.BatchLayout, schema: Batch, slots: [u64],
+) -> Option<Batch> fails { Error } {
+    let .Some((plan, columns)) = plan_stored_vectors(nodes, q, params, bytes, layout, schema, slots)? else { return .None }
+    .Some(finish_partition(stored_integer_partition(move plan, schema, columns, 0, layout.num_rows())?)?)
+}
+
+// Only the current vector is copied into writable lanes for compaction.
+priv fn stored_integer_partition(
+    move plan: IntPlan, schema: Batch, columns: [arrow.PrimitiveView], offset: u64, count: u64,
+) -> IntPartition fails { Error } {
     let groups = initial_groups(mut plan)
-    let lanes = std.num.min(layout.num_rows(), vector_lanes(columns.len()))
-    if lanes == 0 && layout.num_rows() != 0 { return .None }
+    let lanes = std.num.min(count, vector_lanes(columns.len()))
     let batch = IntBatch { input: vector_inputs(columns.len(), lanes) }
-    let at: u64 = 0
-    while at < layout.num_rows() && !plan.full() {
-        let n = std.num.min(lanes, layout.num_rows() - at)
+    let at = offset
+    let end = offset + count
+    while at < end && !plan.full() {
+        let n = std.num.min(lanes, end - at)
         for i in 0..columns.len() {
             match schema.columns[i].ty {
                 .TinyInt => { for row in 0..n { batch.input[i][row] = columns[i].i8_at(at + row).to_i64() } },
@@ -950,14 +992,13 @@ priv fn vector_stored(
                 .UTinyInt => { for row in 0..n { batch.input[i][row] = columns[i].u8_at(at + row).to_i64() } },
                 .USmallInt => { for row in 0..n { batch.input[i][row] = columns[i].u16_at(at + row).to_i64() } },
                 .UInteger => { for row in 0..n { batch.input[i][row] = columns[i].u32_at(at + row).to_i64() } },
-                _ => return .None,
+                _ => fail .Invalid("Invalid native integer lane"),
             }
         }
         run_vector(mut plan, mut groups, mut batch, n)?
         at += n
     }
-    if plan.grouped { finish_vectors(mut plan, groups)? }
-    .Some(move plan.result)
+    IntPartition { plan: move plan, groups: move groups }
 }
 
 priv fn plan_parquet_vectors(nodes: [Expr], q: Query, params: [Value], scan: ParquetPlan)

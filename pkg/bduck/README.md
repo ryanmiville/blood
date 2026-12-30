@@ -481,7 +481,7 @@ Eligible integer scans run in vectors. On native files the engine reads projecte
 
 The regular session API runs serially. `Database.query_batches` delivers up to 2,048 rows per Arrow batch and stops when the consumer returns false. Simple unordered projections and filters on sequences and Parquet stream directly. Other plans materialize first.
 
-Use `db.query_parallel(sql, params, threads)` to split a reduction over a local Parquet file, temporary Parquet view or integer sequence. A positive thread count caps the number of workers. Each worker reads one projected row group at a time and holds its own aggregate state. The merge follows input order and retains exact integer totals for `SUM` and `AVG`. The standalone `bduck.query_parallel` needs only `std.tasks.Tasks` and accepts sequences only.
+Use `db.query_parallel(sql, params, threads)` to split a reduction over a flat native snapshot, a local Parquet file, a temporary Parquet view or an integer sequence. A positive thread count caps the number of workers. Native workers share checked Arrow views, including text dictionaries, and reduce consecutive vector ranges. They support multiple grouping keys, integer counts and sums, averages, unfiltered DECIMAL sums and averages, and integer, BOOLEAN or DECIMAL extrema. A partial group budget or decimal overflow risk causes a retry in input order. Each Parquet worker reads one projected row group at a time and holds its own aggregate state. The merge follows input order and retains exact integer totals for `SUM` and `AVG`. The standalone `bduck.query_parallel` needs only `std.tasks.Tasks` and accepts sequences only.
 
 ```blood
 provide { std.sys.SystemFs, std.tasks.PoolTasks } {

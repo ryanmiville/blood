@@ -107,7 +107,7 @@ priv fn charge_distinct(mut remaining: u64, bytes: u64) fails { Error } {
 
 // Charge new keys once, including both the encoded lookup key and the
 // projected values. Reserve space for the result alongside live states.
-priv fn GroupedScan.grow(mut scan: GroupedScan, start: u64, keys: u64) fails { Error } {
+priv fn grow_groups(mut scan: GroupedScan, start: u64, keys: u64) fails { Error } {
     let width = scan.grouped.columns.len() * std.mem.size_of<Value>() +
         scan.totals.reductions.len() * std.mem.size_of<DecimalSum>() +
         std.mem.size_of<str>() + std.mem.size_of<u64>()
@@ -142,7 +142,7 @@ priv fn consume_groups(
     let n = if filter.is_some() { rows.len() } else { input.rows }
     if n > std.i64.MAX.to_u64() - scan.count { fail .Limit("COUNT exceeds BIGINT") }
     scan.count += n
-    if scan.grouped.rows != start { scan.grow(start, plan.keys.len())? }
+    if scan.grouped.rows != start { grow_groups(mut scan, start, plan.keys.len())? }
     update_decimal_totals(mut scan.totals, nodes, input, params, groups, selection)?
     for reduction in mut scan.ordinary {
         let agg: view Aggregate = plan.aggregates[reduction.output]
@@ -244,7 +244,7 @@ priv fn group_scan(nodes: [Expr], plan: GroupPlan, input: Batch, params: [Value]
     }
     if plan.keys.is_empty() {
         scan.grouped.rows = 1
-        scan.grow(0, 0)?
+        grow_groups(mut scan, 0, 0)?
     }
     scan
 }
@@ -289,26 +289,46 @@ priv fn prepare_reduction(nodes: [Expr], q: Query, params: [Value], schema: Batc
     .Some(BoundReduction { bound: move bound, query: move query, plan: move plan })
 }
 
-// Read only the projected fields of a flat native table. The accumulators
-// retain their state across vectors, including the final short vector.
+// Read only the projected fields of a flat native table. The selection
+// indexes the same physical rows across all vector ranges and workers.
+@derive(Copy)
+priv struct StoredVectors {
+    priv views: [FlatView],
+    priv selection: Option<[u64]>,
+    priv reduction: view BoundReduction,
+    priv params: [Value],
+}
+
+priv fn consume_stored(
+    source: StoredVectors, mut scan: GroupedScan, move input: Batch, start: u64, end: u64,
+) fails { Error } {
+    let at = start
+    let reduction = source.reduction
+    while at < end {
+        let n = std.num.min(VECTOR_ROWS, end - at)
+        read_flat(mut input, source.views, at, n, source.selection)?
+        consume_groups(mut scan, reduction.bound, reduction.plan, reduction.query.filter, input, source.params)?
+        at += n
+    }
+}
+
+priv fn project_reduction(move reduction: BoundReduction, move scan: GroupedScan, params: [Value]) -> Batch fails { Error } {
+    let grouped = finish_groups(move scan, reduction.plan)?
+    project_groups(mut reduction.bound, reduction.plan, reduction.query, move grouped, params)?
+}
+
 priv fn reduce_stored(
     nodes: [Expr], q: Query, params: [Value], bytes: [u8], layout: arrow.BatchLayout,
     move input: Batch, slots: [u64], selection: Option<[u64]>, options: Options,
 ) -> Option<Batch> fails { Error } {
     let candidate = prepare_reduction(nodes, q, params, input, options.group_rows == 0)?
-    let .Some(BoundReduction { bound, query, plan }) = move candidate else { return .None }
-    let scan = group_scan(bound, plan, input, params)?
+    let .Some(reduction) = move candidate else { return .None }
+    let scan = group_scan(reduction.bound, reduction.plan, input, params)?
     let views = flat_views(bytes, layout, slots)?
     let count = if selection is .Some(rows) { rows.len() } else { layout.num_rows() }
-    let start: u64 = 0
-    while start < count {
-        let n = std.num.min(VECTOR_ROWS, count - start)
-        read_flat(mut input, views, start, n, selection)?
-        consume_groups(mut scan, bound, plan, q.filter, input, params)?
-        start += n
-    }
-    let grouped = finish_groups(move scan, plan)?
-    .Some(project_groups(mut bound, plan, query, move grouped, params)?)
+    let source = StoredVectors { views, selection, reduction, params }
+    consume_stored(source, mut scan, move input, 0, count)?
+    .Some(project_reduction(move reduction, move scan, params)?)
 }
 
 // A scan has one state per group, including a single implicit group for

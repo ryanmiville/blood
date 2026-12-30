@@ -1,0 +1,152 @@
+namespace bduck
+
+// The bound on a BIGINT row count covers all partial and merged totals
+// of at most 64-bit inputs. The shared DECIMAL reductions separately
+// check whether the original sequence of prefixes can be combined.
+priv fn check_parallel_reductions(scan: GroupedScan, plan: GroupPlan) fails { Error } {
+    for state in scan.ordinary {
+        match state.storage {
+            .Count | .Extremum => (),
+            .Integer if bounded_integer_sum(plan.aggregates[state.output].source) => (),
+            _ => fail .Unsupported("Aggregate does not support parallel native scans"),
+        }
+    }
+}
+
+priv fn merge_group_reduction(mut target: GroupReduction, part: GroupReduction, ids: [u64], agg: Aggregate) fails { Error } {
+    for i in 0..ids.len() {
+        let id = ids[i]
+        match part.storage {
+            .Count | .Integer => {
+                target.counts[id] += part.counts[i]
+                if part.storage == .Integer { target.totals[id].add_assign(part.totals[i]) }
+            },
+            .Extremum => {
+                let value: view Value = part.extrema[i]
+                if value is .Null { continue }
+                if target.extrema[id] is .Null || replaces_extremum(agg.kind, value, target.extrema[id], agg.source)? {
+                    target.extrema[id] = value.to_owned()
+                }
+            },
+            _ => fail .Unsupported("Cannot merge this aggregate"),
+        }
+    }
+}
+
+// Remap a partition's dense group IDs once, reusing its canonical key
+// encodings. A global aggregation already owns group zero on empty input.
+priv fn merge_stored(mut scan: GroupedScan, part: GroupedScan, plan: GroupPlan) fails { Error } {
+    if part.count == 0 { return }
+    if part.count > std.i64.MAX.to_u64() - scan.count { fail .Limit("COUNT exceeds BIGINT") }
+    scan.count += part.count
+    let ids: Vec<u64> = Vec.with_capacity(part.grouped.rows)
+    if plan.keys.is_empty() {
+        ids.push(0)
+    } else {
+        let start = scan.grouped.rows
+        let keys = part.index.keys_view()
+        for i in 0..keys.len() {
+            if scan.index.lookup(keys[i]) is .Some(id) {
+                ids.push(id)
+                continue
+            }
+            let id = scan.grouped.rows
+            scan.index.insert(keys[i].clone(), id)
+            ids.push(id)
+            scan.grouped.rows += 1
+            for k in 0..plan.keys.len() {
+                scan.grouped.columns[k].values.push(part.grouped.columns[k].values[i].clone())
+            }
+        }
+        if start != scan.grouped.rows { grow_groups(mut scan, start, plan.keys.len())? }
+    }
+    for i in 0..part.totals.reductions.len() {
+        for j in 0..ids.len() {
+            let sum = part.totals.reductions[i].sums[j]
+            let previous = scan.totals.reductions[i].sums[ids[j]]
+            let total = previous.total.checked_add(sum.total) ?? fail .Invalid("DECIMAL accumulator overflow")
+            scan.totals.reductions[i].sums[ids[j]] = DecimalSum { total, count: previous.count + sum.count }
+        }
+    }
+    for i in 0..part.ordinary.len() {
+        let output = part.ordinary[i].output
+        merge_group_reduction(mut scan.ordinary[i], part.ordinary[i], ids, plan.aggregates[output])?
+    }
+}
+
+priv fn stored_partition(
+    source: StoredVectors, move scan: GroupedScan, input: Batch, workers: u64, start: u64, end: u64,
+) -> GroupedScan fails { Error } {
+    // Share the grouping budget between workers. Reserve half for the
+    // merged state while partial states are still live.
+    let budget = MAX_MATERIALIZED_BYTES / 2 / workers
+    let used = MAX_MATERIALIZED_BYTES - scan.remaining
+    if used > budget { fail .Limit("Initial groups exceed partition budget") }
+    scan.remaining = budget - used
+    scan.totals.prefix_limit = .Some(std.i64.MAX / workers.to_i64())
+    consume_stored(source, mut scan, input.clone(), start, end)?
+    move scan
+}
+
+priv fn scan_stored_partitions(
+    source: StoredVectors, move scan: GroupedScan, input: Batch, rows: u64, threads: u64,
+) -> GroupedScan needs { std.tasks.Tasks } fails { Error } {
+    let vectors = (rows + VECTOR_ROWS - 1) / VECTOR_ROWS
+    let workers = partition_count(threads, vectors)
+    if workers > 1 {
+        let results = std.tasks.run_workers<std.Result<GroupedScan, Error>>(workers) { worker =>
+            let (start, n) = vector_range(rows, workers, worker)
+            try stored_partition(source, scan.clone(), input, workers, start, start + n)
+        }
+        // A local budget or prefix bound can be stricter than the serial
+        // limit. Release all partials before retrying in original row order.
+        let retry = for result in results {
+            if result is .Err(.Limit) { break true }
+        } else { false }
+        if !retry {
+            for result in move results {
+                match move result {
+                    .Err(e) => fail move e,
+                    .Ok(part) => merge_stored(mut scan, part, source.reduction.plan)?,
+                }
+            }
+            return move scan
+        }
+    }
+    consume_stored(source, mut scan, input.clone(), 0, rows)?
+    move scan
+}
+
+priv fn parallel_stored(db: Database, nodes: [Expr], q: Query, params: [Value], threads: u64)
+    -> Option<Batch> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let source: view Source = q.sources[0]
+    if source.function { return .None }
+    let name = std.text.ascii_lower_str(source.name)
+    if db.parquet_views.get_view(name).is_some() { return .None }
+    let .Some(table) = db.tables.get_view(name) else { return .None }
+    let .Stored { at, len, layout: stored } = table.data else { fail .Unsupported("Expected a stored native table") }
+    let .Flat(layout) = stored else { fail .Unsupported("Expected a flat native table") }
+    let projected = table_projection(nodes, q, source, name, params)?
+    if projected.rowid { fail .Unsupported("Parallel scans do not support rowid") }
+    let bytes = db.snapshot.view_of()[at..at + len]
+    let (fields, input, slots) = stored_projection(layout, projected, source)?
+    if plan_stored_vectors(nodes, q, params, bytes, layout, input, slots)? is .Some((plan, columns)) {
+        if !plan.grouped { fail .Unsupported("Expected a native GROUP BY or aggregate") }
+        let lanes = VectorSource.Stored { schema: input, columns }
+        return .Some(finish_partition(scan_partitions(move plan, lanes, layout.num_rows(), threads)?)?)
+    }
+    let selection = stored_selection(nodes, q, params, fields, bytes, layout)?
+    let .Some(reduction) = prepare_reduction(nodes, q, params, input, false)? else {
+        fail .Unsupported("Expected a native GROUP BY or aggregate")
+    }
+    let scan = group_scan(reduction.bound, reduction.plan, input, params)?
+    check_parallel_reductions(scan, reduction.plan)?
+    let views = flat_views(bytes, layout, slots)?
+    let rows = if selection.filtered { selection.rows.len() } else { layout.num_rows() }
+    let vectors = StoredVectors {
+        views, reduction, params,
+        selection: if selection.filtered { .Some(selection.rows.view_of()) } else { .None },
+    }
+    let grouped = scan_stored_partitions(vectors, move scan, input, rows, threads)?
+    .Some(project_reduction(move reduction, move grouped, params)?)
+}

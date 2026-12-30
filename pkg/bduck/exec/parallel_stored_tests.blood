@@ -1,0 +1,88 @@
+namespace bduck
+
+test "parallel native grouping borrows projected dictionary vectors in source order" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let writer = Database.open("/journal")?
+        let _ = writer.query("""
+            CREATE TABLE sales AS SELECT
+                CASE WHEN i%13=0 THEN NULL WHEN i%2=0 THEN 'β' ELSE 'a' END AS flag,
+                CAST(i%301 AS VARCHAR) AS region,
+                CASE WHEN i%11=0 THEN NULL ELSE i%5 END AS bucket,
+                CASE WHEN i%3=0 THEN NULL ELSE CAST(i AS DECIMAL(15,2)) END AS price,
+                CAST(0.10 AS DECIMAL(4,2)) AS discount,
+                i AS id
+            FROM range(12483) t(i)
+            """)?
+        let db = Database.open("/journal")?
+        let .Stored { layout: .Flat(layout), .. } = lookup_table(db, "sales")?.data else { assert false }
+        assert layout.schema().fields[0].data_type is .Dictionary { key_type: .UInt8, .. }
+        assert layout.schema().fields[1].data_type is .Dictionary { key_type: .UInt16, .. }
+        for sql in [
+            """
+            SELECT flag, bucket, sum(price), sum(price*(1-discount)),
+                   sum(price*(1-discount)*(1+discount)), avg(price), avg(discount), count(*)
+            FROM SALES GROUP BY flag, bucket
+            """,
+            "SELECT region, flag, count(price), count(*), min(price), max(price) FROM sales GROUP BY ALL",
+            "SELECT flag, sum(id), min(bucket), max(id), avg(id) FROM sales GROUP BY flag",
+            "SELECT flag, count(*) FROM sales WHERE flag='β' GROUP BY flag",
+            "SELECT count(*), sum(price), avg(price), min(id) FROM sales WHERE flag='missing'",
+            "SELECT count(*) FROM sales",
+            "SELECT id%13 AS k, sum(id), min(id), max(id), avg(id), count(*) FROM sales WHERE id>=2037 GROUP BY k",
+            "SELECT id%11, count(*) FROM sales WHERE id<0 GROUP BY 1",
+            "SELECT flag, count(*) FROM sales WHERE id < 0 GROUP BY flag",
+            "SELECT f, sum(p) AS t FROM sales s(f,r,b,p) GROUP BY f HAVING t>1 ORDER BY avg(p) DESC LIMIT 2 OFFSET 1",
+            "SELECT bucket, count(*) FILTER (id>5000), sum(id) FILTER (price IS NULL) FROM sales GROUP BY bucket",
+            "SELECT id%13 AS k, count(*) FROM sales GROUP BY k ORDER BY sum(price) DESC, k",
+        ] {
+            let expected = writer.query(sql)?
+            for workers in [1u64, 2, 4, std.u64.MAX] {
+                check_vector_batch(db.query_parallel(sql, [], workers)?, expected)?
+            }
+        }
+        let sql = "SELECT region, sum(price) FROM sales WHERE flag <> ? GROUP BY region ORDER BY region"
+        let params: Vec<Value> = [.Text("a")]
+        check_vector_batch(db.query_parallel(sql, params, 3)?, writer.query_params(sql, params)?)?
+        for query in [
+            "SELECT region FROM sales",
+            "SELECT count(DISTINCT flag) FROM sales",
+            "SELECT first(id) FROM sales",
+            "SELECT sum(id::DOUBLE) FROM sales",
+            "SELECT max(rowid) FROM sales",
+        ] {
+            assert (try db.query_parallel(query, [], 3)) is .Err(.Unsupported)
+        }
+        assert (try writer.query_parallel(sql, params, 3)) is .Err(.Unsupported)
+        let overflow = "SELECT sum(id+9223372036854770000) FROM sales"
+        assert (try db.query_parallel(overflow, [], 4)) is .Err(.Invalid("Integer overflow in '+'"))
+        assert lookup_table(db, "sales")?.data is .Stored
+    }
+}
+
+test "parallel native DECIMAL reductions preserve overflow and cancellation across vector boundaries" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let writer = Database.open("/journal")?
+        // The second partition has opposite terms. The first addition
+        // overflows in source order even though its partition total is zero.
+        let n = 2 * VECTOR_ROWS
+        let values = Vec.filled<Value>(n, .Null)
+        let x = decimal.Decimal128.MAX
+        values[0] = .Decimal(x)
+        values[VECTOR_ROWS] = .Decimal(x)
+        values[VECTOR_ROWS + 1] = .Decimal(x.neg())
+        let column = Column { name: "x", ty: .Decimal(0), precision: .Some(38), values: move values }
+        register_table(mut writer, "bad", Batch { columns: [column.clone()], rows: n })?
+        // Conversely, the second partition would overflow in isolation,
+        // but its incoming negative total keeps the serial prefixes valid.
+        column.values[0] = .Decimal(x.neg())
+        column.values[VECTOR_ROWS + 1] = .Decimal(x)
+        register_table(mut writer, "good", Batch { columns: [move column], rows: n })?
+        let db = Database.open("/journal")?
+        for workers in [1u64, 2, 4] {
+            let bad = try db.query_parallel("SELECT sum(x) FROM bad", [], workers)
+            assert bad is .Err(.Invalid("DECIMAL accumulator overflow"))
+            let good = db.query_parallel("SELECT sum(x) FROM good", [], workers)?
+            assert good.columns[0].values[0] is .Decimal(d) && d.exact_eq(x)
+        }
+    }
+}

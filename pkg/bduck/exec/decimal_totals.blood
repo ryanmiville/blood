@@ -116,6 +116,7 @@ priv struct DecimalTotals {
     priv terms: Vec<DecimalTerm>,
     priv reductions: Vec<DecimalReduction>,
     priv values: Vec<Option<decimal.Decimal128>>,
+    priv prefix_limit: Option<i64> = .None,
 }
 
 /// SUM and AVG over the same decimal expression share one exact total and
@@ -160,6 +161,12 @@ priv fn update_decimal_totals(
             let previous = reduction.sums[group]
             let aligned = if value.scale() == reduction.scale { value } else { decimal_scale(value, reduction.scale)? }
             let total = add_decimal_total(previous.total, aligned)?
+            // Every serial prefix consists of complete partitions and at
+            // most one partial prefix. Bound each in units of 2^64 so no
+            // intermediate overflow can be hidden by later cancellation.
+            if totals.prefix_limit is .Some(limit) && (total.hi < -limit || total.hi >= limit) {
+                fail .Limit("DECIMAL prefix requires source-order accumulation")
+            }
             reduction.sums[group] = DecimalSum { count: previous.count + 1, total }
         }
     }

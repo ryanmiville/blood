@@ -282,27 +282,43 @@ priv fn scan_projection(nodes: [Expr], q: Query, params: [Value], qualifier: str
     scan
 }
 
+priv fn table_projection(nodes: [Expr], q: Query, source: Source, name: str, params: [Value]) -> Scan fails { Error } {
+    scan_projection(nodes, q, params, if source.alias.is_empty() { name } else { source.alias })?
+}
+
+priv fn stored_projection(layout: arrow.BatchLayout, scan: Scan, source: Source)
+    -> (Batch, Batch, Vec<u64>) fails { Error } {
+    // Apply column aliases against the full schema before projection.
+    let fields = arrow_columns(layout.schema(), 0)?
+    qualify(mut fields, scan.qualifier, source.columns)?
+    let (input, slots) = flat_projection(fields, scan.names, scan.all)
+    (move fields, move input, move slots)
+}
+
+priv fn stored_selection(
+    nodes: [Expr], q: Query, params: [Value], fields: Batch, bytes: [u8], layout: arrow.BatchLayout,
+) -> StoredSelection fails { Error } {
+    let selection = StoredSelection {}
+    if q.sources[0].columns.is_empty() && q.receiver.is_none() && q.filter is .Some(id) {
+        let _ = prune_stored(nodes, id, params, fields, bytes, layout, mut selection)?
+    }
+    selection
+}
+
 priv fn scan_table(
     db: Database, nodes: [Expr], q: Query, source: Source, name: str, params: [Value],
 ) -> Scanned fails { Error } {
     let table = lookup_table(db, name)?
-    let qualifier = if source.alias.is_empty() { name.clone() } else { source.alias.clone() }
-    let scan = scan_projection(nodes, q, params, qualifier)?
+    let scan = table_projection(nodes, q, source, name, params)?
     // Row identifiers need the original slots. Stored pruning would renumber them.
     if !scan.rowid && q.sources.len() == 1 && table.data is .Stored { at, len, layout: stored } && stored is .Flat(layout) {
-        // Stored scans can apply aliases to the full schema before projection.
         let bytes = db.snapshot.view_of()[at..at + len]
-        let fields = arrow_columns(layout.schema(), 0)?
-        qualify(mut fields, qualifier, source.columns)?
+        let (fields, input, slots) = stored_projection(layout, scan, source)?
         let vectors = allow_vectors(q, db.options)
-        let (input, slots) = flat_projection(fields, scan.names, scan.all)
         if vectors && vector_stored(nodes, q, params, bytes, layout, input, slots)? is .Some(result) {
             return .Projected(move result)
         }
-        let selection = StoredSelection {}
-        if source.columns.is_empty() && q.receiver.is_none() && q.filter is .Some(id) {
-            let _ = prune_stored(nodes, id, params, fields, bytes, layout, mut selection)?
-        }
+        let selection = stored_selection(nodes, q, params, fields, bytes, layout)?
         let rows: Option<[u64]> = if selection.filtered { .Some(selection.rows.view_of()) } else { .None }
         if vectors && reduce_stored(nodes, q, params, bytes, layout, move input, slots, rows, db.options)? is .Some(result) {
             return .Projected(move result)
