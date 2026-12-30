@@ -457,6 +457,8 @@ Declare `city VARCHAR COLLATE NOCASE` or apply `city COLLATE NOCASE` in a query.
 
 Use `ORDER BY`, `LIMIT` and `OFFSET` on the outer query. A recursive CTE materializes before an outer limit applies. Each recursive result and its retained distinct keys share a 512 MiB budget. A statement can evaluate recursive terms at most 100,000 times.
 
+Use `fill(reading ORDER BY observed_at) OVER (PARTITION BY device)` to interpolate missing numeric readings. One numeric, date or timestamp key sets the distance. The function extrapolates at the ends when possible. A missing key cannot locate a gap. As in DuckDB, very large nearby keys can coincide at double precision.
+
 Moving `MIN` and `MAX` without exclusions visit each input at most once while both frame boundaries move forward. They keep the first spelling on `NOCASE` ties and the later value on numeric ties, which matters for signed zero. Moving `COUNT`, `COUNT_IF`, and integer or boolean `SUM` and `AVG` can use prefix totals, including with exclusions. This requires one total per partition row and excludes `DISTINCT`, order-sensitive reductions and integers wider than 64 bits. Other wide frames can still take quadratic time.
 
 An aggregate can order its own inputs, as in `string_agg(name, ', ' ORDER BY score DESC, name) FILTER (WHERE active)`. For a window aggregate, the window determines which rows survive the frame and exclusions, then the aggregate processes those rows in its own order. Ordered reductions can sort runs on disk with `group_rows` and `scratch`. They can require materializing the source, even on local Parquet. Orders that affect a result cannot yet run in parallel or with a residual correlated predicate. `WITHIN GROUP` and aggregate `ORDER BY ALL` are unsupported.

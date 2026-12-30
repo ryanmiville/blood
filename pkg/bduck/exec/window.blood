@@ -80,7 +80,7 @@ priv fn window_type(expr: Expr, nodes: [Expr], input: Batch, params: [Value]) ->
     if expr.distinct { fail .Bind("DISTINCT requires an aggregate window function") }
     let valid = match name {
         "row_number" | "rank" | "dense_rank" | "percent_rank" | "cume_dist" => n == 0,
-        "ntile" | "first_value" | "last_value" => n == 1,
+        "ntile" | "first_value" | "last_value" | "fill" => n == 1,
         "nth_value" => n == 2,
         "lag" | "lead" => n >= 1 && n <= 3,
         _ => fail .Unsupported("Unknown window function '$name'"),
@@ -98,6 +98,7 @@ priv fn window_type(expr: Expr, nodes: [Expr], input: Batch, params: [Value]) ->
         return if name == "percent_rank" || name == "cume_dist" { .Real } else { .Int }
     }
     let ty = infer(nodes, expr.args[0], input, params)?
+    if name == "fill" { check_fill(expr, ty, nodes, input, params)? }
     if name == "ntile" { return .Int }
     if n >= 2 { let _ = infer(nodes, expr.args[1], input, params)? }
     if n == 3 {
@@ -449,6 +450,7 @@ priv fn window_partition(
     nodes: [Expr], input: Batch, params: [Value], mut output: Column,
     mut remaining: u64,
 ) fails { Error } {
+    if expr.name == "fill" { return fill_partition(expr, spec, rows, nodes, input, params, mut output)? }
     let state = Accumulator {}
     let working = MAX_MATERIALIZED_BYTES
     let previous: Option<FrameSpan> = .None

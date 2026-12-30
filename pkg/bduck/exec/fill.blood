@@ -1,0 +1,133 @@
+namespace bduck
+
+priv fn check_fill(expr: Expr, ty: Type, nodes: [Expr], input: Batch, params: [Value]) fails { Error } {
+    let .Some(spec) = expr.window else { fail .Bind("FILL requires a window") }
+    let order: view Vec<Sort> = if expr.argument_order.is_empty() { spec.order } else { expr.argument_order }
+    if order.len() != 1 { fail .Bind("FILL requires one ORDER BY expression") }
+    if ty == .Null { fail .Bind("FILL requires a numeric argument") }
+    let _ = numeric_type("FILL", ty)?
+    let key = infer(nodes, order[0].id, input, params)?
+    if key is .Temporal(unit) && !clock_unit(unit) { return }
+    if key == .Null { fail .Bind("FILL requires a numeric, date or timestamp key") }
+    let _ = numeric_type("FILL", key)?
+}
+
+@derive(Copy)
+priv struct FillPoint {
+    priv source: u64,
+    priv key: f64,
+}
+
+// Work in the stored units. A single decimal scale or timestamp resolution
+// applies to every row of a column and cancels in the distance ratio.
+priv fn fill_number(value: Value) -> f64 fails { Error } {
+    if value is .Decimal(d) { return d.coefficient().to_f64() }
+    if value is .Temporal(t) { return if t.is_infinite() { std.f64.NAN } else { t.raw().to_f64() } }
+    scalar_real(value)?
+}
+
+priv fn fill_coefficient(value: Value) -> uint.I128 fails { Error } {
+    if value is .Decimal(d) { return d.coefficient() }
+    cast_huge_integer(value)?
+}
+
+priv fn fill_integer(whole: uint.I128, ty: Type, precision: Option<u8>) -> Value fails { Error } {
+    if ty is .Decimal(scale) {
+        let d = decimal.Decimal128.from_i128_scale(whole, scale) ?? fail .Invalid("FILL decimal overflow")
+        if precision is .Some(width) { check_decimal_precision(d, width)? }
+        return .Decimal(d)
+    }
+    cast(.HugeInt(whole), ty)?
+}
+
+priv fn fill_value(a: Value, b: Value, ratio: f64, outside: bool, ty: Type, precision: Option<u8>)
+    -> Value fails { Error } {
+    let wide = ty == .HugeInt || (ty is .Decimal && (precision ?? 38) > 18)
+    // DuckDB interpolates signed 128-bit storage by truncating the change
+    // before adding it to the exact first value.
+    if wide && !outside {
+        let base = fill_coefficient(a)?
+        let delta = fill_coefficient(b)?.checked_sub(base) ?? fail .Invalid("FILL difference overflow")
+        let step = uint.I128.from_f64_trunc(delta.to_f64() * ratio) ?? fail .Invalid("FILL step overflow")
+        let whole = base.checked_add(step) ?? fail .Invalid("FILL sum overflow")
+        return fill_integer(whole, ty, precision)?
+    }
+    let first = fill_number(a)?
+    let last = fill_number(b)?
+    // Round the extrapolated step from the smaller endpoint before adding
+    // it. The endpoint itself can have more significant bits than a double.
+    if outside && !wide && !(ty is .Float | .Real | .UHugeInt) {
+        let base = if first <= last { fill_coefficient(a)? } else { fill_coefficient(b)? }
+        let change = if first <= last { (last - first) * ratio } else { (first - last) * (1.0 - ratio) }
+        let step = uint.I128.from_f64_trunc(change.round_ties_even()) ?? fail .Invalid("FILL step overflow")
+        let whole = base.checked_add(step) ?? fail .Invalid("FILL sum overflow")
+        return fill_integer(whole, ty, precision)?
+    }
+    // A second rounding here can cross an integer boundary just before
+    // truncation. Floating results use the weighted endpoints directly.
+    let value = if ty is .Float | .Real || wide || ty == .UHugeInt {
+        std.f64.fma(first, 1.0 - ratio, last * ratio)
+    } else { std.f64.fma(last - first, ratio, first) }
+    if !value.is_finite() { fail .Invalid("Nonfinite FILL result") }
+    if ty is .Float | .Real { return cast(.Real(value), ty)? }
+    let n = value.trunc()
+    if ty == .UHugeInt { return cast(.Real(n), ty)? }
+    let whole = uint.I128.from_f64_trunc(n) ?? fail .Invalid("FILL integer overflow")
+    fill_integer(whole, ty, precision)?
+}
+
+priv fn fill_gap(points: [FillPoint], left: u64, right: u64, start: u64, end: u64, mut output: Column)
+    fails { Error } {
+    if start == end { return }
+    let a = points[left]
+    let b = points[right]
+    let outside = start < left || start > right
+    for i in start..end {
+        let row = points[i].source
+        if !(output.values[row] is .Null) { continue }
+        // One observation or coincident coordinates give a constant fill.
+        if a.key == b.key {
+            output.values[row] = output.values[a.source].clone()
+            continue
+        }
+        let ratio = (points[i].key - a.key) / (b.key - a.key)
+        let value = fill_value(output.values[a.source], output.values[b.source], ratio, outside, output.ty, output.precision) catch {
+            Error.Invalid => if outside { Value.Null } else { output.values[a.source].clone() },
+            _ => ?,
+        }
+        output.values[row] = move value
+    }
+}
+
+// FILL always sees the complete partition. Traverse the chosen order once,
+// using the original observations on either side of each missing run.
+priv fn fill_partition(expr: Expr, spec: Window, rows: [WindowRow], nodes: [Expr], input: Batch,
+    params: [Value], mut output: Column) fails { Error } {
+    let ranked = if expr.argument_order.is_empty() || order_prefix(nodes, expr.argument_order, spec.order) { [] }
+        else { rank_arguments(nodes, input, params, expr.argument_order, rows.len()) { i => rows[i].source }? }
+    let points = Vec.with_capacity<FillPoint>(rows.len())
+    let previous: Option<u64> = .None
+    let before: Option<u64> = .None
+    for i in 0..rows.len() {
+        let source = rows[if ranked.is_empty() { i } else { ranked[i].row }].source
+        let value = eval(nodes, expr.args[0], input, source, params)?
+        output.values[source] = cast_result(value, output.ty, output.precision)?
+        let x: view Value = if ranked.is_empty() { rows[i].keys[0] } else { ranked[i].keys[0] }
+        if x is .Null { continue }
+        let key = fill_number(x)?
+        if !key.is_finite() { continue }
+        let index = points.len()
+        points.push(FillPoint { source, key })
+        if value is .Null || (value is .Real(n) && !n.is_finite()) { continue }
+        if previous is .Some(left) {
+            if before.is_none() { fill_gap(points, left, index, 0, left, mut output)? }
+            fill_gap(points, left, index, left + 1, index, mut output)?
+        }
+        before = previous
+        previous = .Some(index)
+    }
+    if previous is .Some(last) {
+        if before is .Some(left) { fill_gap(points, left, last, last + 1, points.len(), mut output)? }
+        else { fill_gap(points, last, last, 0, points.len(), mut output)? }
+    }
+}
