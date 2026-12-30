@@ -292,6 +292,19 @@ priv fn scan_path(nodes: [Expr], source: Source, params: [Value]) -> str fails {
     move path
 }
 
+// A temporary view carries the identity and decoder options captured at
+// creation. Callers must resolve CTE shadowing before looking up the view.
+priv fn parquet_source(db: Database, nodes: [Expr], source: Source, params: [Value])
+    -> Option<(str, Option<std.sys.Stat>, bool)> fails { Error } {
+    if source.query.is_some() || !source.values.is_empty() { return .None }
+    if source.function {
+        if source.name != "read_parquet" && source.name != "parquet_scan" { return .None }
+        return .Some((scan_path(nodes, source, params)?, .None, scan_flag(nodes, source, params, "binary_as_string")?))
+    }
+    let .Some(v) = db.parquet_views.get_view(std.text.ascii_lower_str(source.name)) else { return .None }
+    .Some((v.path.clone(), .Some(v.stamp), v.binary_as_string))
+}
+
 priv fn scan_file(mut nodes: Vec<Expr>, q: Query, source: Source, params: [Value], options: Options)
     -> Scanned needs { std.sys.Fs } fails { Error } {
     let table = source.name == "read_duckdb"

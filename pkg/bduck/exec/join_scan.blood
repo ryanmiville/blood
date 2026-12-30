@@ -6,26 +6,35 @@ priv fn reduce_parquet_join(db: Database, nodes: [Expr], q: Query, params: [Valu
     -> Option<Batch> needs { std.sys.Fs } fails { Error } {
     let fact: view Source = q.sources[0]
     let dim: view Source = q.sources[1]
-    if !fact.function || (fact.name != "read_parquet" && fact.name != "parquet_scan") ||
-        dim.join != .Inner || dim.on.is_none() || dim.function || dim.query.is_some() || !dim.values.is_empty() ||
-        q.group_all || !q.groups.is_empty() || q.receiver.is_some() || !q.subqueries.is_empty() ||
+    if dim.join != .Inner || dim.on.is_none() || dim.function || dim.query.is_some() || !dim.values.is_empty() ||
+        !allow_vectors(q, db.options) || q.receiver.is_some() || !q.subqueries.is_empty() ||
         !q.outer_keys.is_empty() || !needs_grouping(nodes, q) { return .None }
     let name = std.text.ascii_lower_str(dim.name)
     let .Some(table) = db.tables.get_view(name) else { return .None }
-    let .Loaded(data) = table.data else { return .None }
-    if db.options.join_rows != 0 && data.rows > db.options.join_rows { return .None }
-    let path = scan_path(nodes, fact, params)?
-    let strings = scan_flag(nodes, fact, params, "binary_as_string")?
-    let fd = open_parquet(path, .None)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let (file, size) = local_parquet(fd, path, fact, strings) { _ => scan_plan(nodes, q, fact, params)? }?
+    let count = match table.data {
+        .Loaded(data) => data.rows,
+        .Stored { layout, .. } => layout.num_rows(),
+        .Duckdb(_) => return .None,
+    }
+    if db.options.join_rows != 0 && count > db.options.join_rows { return .None }
+    let .Some((path, expected, strings)) = parquet_source(db, nodes, fact, params)? else { return .None }
+    with_parquet_file<Option<Batch>>(path, expected) { fd =>
+        let (file, size) = local_parquet(fd, path, fact, strings) { _ => scan_plan(nodes, q, fact, params)? }?
+        reduce_join_file(db, nodes, q, params, name, count, fd, size, file)?
+    }?
+}
+
+priv fn reduce_join_file(
+    db: Database, nodes: [Expr], q: Query, params: [Value], name: str, count: u64, fd: std.os.Fd, size: u64, file: ParquetPlan,
+) -> Option<Batch> needs { std.sys.Fs } fails { Error } {
+    let dim: view Source = q.sources[1]
     // FIRST, LAST and floating sums observe the ordinary hash join's probe
     // order. If that join would index the file, use it unchanged.
     let rows: u64 = 0
     for group in file.meta.row_groups {
         rows = rows.checked_add(group.num_rows.to_u64()) ?? fail .Limit("too many Parquet rows")
     }
-    if rows < data.rows { return .None }
+    if rows < count { return .None }
     let scanned = scan_table(db, nodes, q, dim, name, params)?
     let .Input(right) = move scanned else { return .None }
     qualify(mut right, if dim.alias.is_empty() { name } else { dim.alias }, dim.columns)?

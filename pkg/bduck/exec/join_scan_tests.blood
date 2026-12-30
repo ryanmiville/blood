@@ -60,7 +60,6 @@ test "streamed join declines plans that require a different join order, spill or
             ("count(*)", "JOIN big ON k=units"),
             ("count(*)", "LEFT JOIN dim ON k=units"),
             ("count(*)", "JOIN dim ON k>units"),
-            ("count(*)", "JOIN dim ON k=units GROUP BY k"),
             ("string_agg(label, ',')", "JOIN dim ON k=units"),
             ("units", "JOIN dim ON k=units LIMIT 1"),
         ] {
@@ -96,5 +95,93 @@ test "an empty dimension still validates the last Parquet row group" {
         std.bytes.store_u32_le(mut bytes.items, at, 128)
         std.sys.Fs.write("/facts.parquet", bytes)?
         assert (try db.query(sql)) is .Err(.Invalid)
+    }
+}
+
+test "grouped Parquet joins stream a temporary view with a reopened native dimension" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/orders.parquet", reduction_file()?)?
+        let writer = Database.open("/sales")?
+        let _ = writer.query("""
+            CREATE TABLE dim AS SELECT * FROM (VALUES (2,'east'), (2,'west'), (3,'east'), (4,NULL)) t(k, region);
+            CREATE TABLE orders AS SELECT * FROM '/orders.parquet'
+            """)?
+        writer.checkpoint()?
+        let db = Database.open("/sales")?
+        assert lookup_table(db, "dim")?.data is .Stored
+        let _ = db.query_params("CREATE TEMP VIEW Sales AS SELECT * FROM read_parquet(?)", [.Text("/orders.parquet")])?
+        for (items, tail) in [
+            ("d.region, sum(amount), count(*), count(DISTINCT f.label), first(label), last(label)", "GROUP BY d.region"),
+            ("units, d.region, count(*) AS n", "GROUP BY ALL HAVING n > 0"),
+            ("f.label AS tag, d.region, sum(amount) AS total", "GROUP BY 1,2 HAVING total IS NOT NULL"),
+            ("f.units, d.rowid, count(*)", "GROUP BY ALL"),
+        ] {
+            for min in [1i64, 3i64, 8i64] {
+                let params: Vec<Value> = [.Int(min)]
+                let join = "f JOIN dim d ON d.k=f.units AND d.k >= ? WHERE f.units > 0 $tail"
+                let expected = db.query_params("SELECT $items FROM orders $join", params)?
+                for source in ["SALES", "parquet_scan('/orders.parquet')"] {
+                    let sql = "SELECT $items FROM $source $join"
+                    let .Some(out) = joined_reduction(db, sql, params)? else { fail Error.Invalid("Expected streamed groups") }
+                    check_vector_batch(out, expected)?
+                    check_vector_batch(db.query_params(sql, params)?, expected)?
+                }
+            }
+        }
+        assert lookup_table(db, "dim")?.data is .Stored
+        let sql = "SELECT r, count(*) FROM sales s(a,u,l) JOIN dim d(id,r) ON u=id GROUP BY r"
+        let result = db.query("$sql ORDER BY max(a) DESC, r LIMIT 2")?
+        let ordered = "SELECT r, count(*) FROM orders s(a,u,l) JOIN dim d(id,r) ON u=id GROUP BY r ORDER BY max(a) DESC, r LIMIT 2"
+        check_vector_batch(result, db.query(ordered)?)?
+        db.options.join_rows = 3
+        assert joined_reduction(db, sql)?.is_none()
+        assert (try db.query(sql)) is .Err(.Limit)
+        db.options.join_rows = 4
+        assert joined_reduction(db, sql)?.is_some()
+        db.options.group_rows = 1
+        assert joined_reduction(db, sql)?.is_none()
+        assert (try db.query(sql)) is .Err(.Limit)
+    }
+}
+
+// Change only the stamp after the first positioned read, leaving valid
+// data available so only a post-scan identity check can catch the change.
+priv layer ChangedDuringScan: std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.sys.Fs.write("/read", [])?
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let stat = std.sys.Fs.stat_fd(fd)?
+        if std.sys.Fs.exists("/read")? { stat.len += 1 }
+        stat
+    }
+
+    ..
+}
+
+test "joined Parquet views preserve binary options and reject stale files before and after scanning" {
+    provide { std.sys.MemFs } {
+        let bytes = parquet.encode([parquet.Field { name: "note", column_type: .Binary }], [
+            parquet.Column { values: .Binary([[120u8], [121u8], [120u8]]) },
+        ])?
+        std.sys.Fs.write("/v", bytes)?
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE dim AS SELECT 'x' AS k;
+            CREATE TEMP VIEW notes AS SELECT * FROM read_parquet('/v', binary_as_string=true)
+            """)?
+        let sql = "SELECT count(*) FROM notes JOIN dim ON note=k"
+        let .Some(batch) = joined_reduction(db, sql)? else { fail Error.Invalid("Expected streamed join") }
+        assert batch.columns[0].values[0] is .Int(2)
+        provide { ChangedDuringScan } {
+            assert (try joined_reduction(db, sql)) is .Err(.Io)
+        }
+        std.sys.Fs.remove("/v")?
+        std.sys.Fs.write("/v", bytes)?
+        assert (try db.query(sql)) is .Err(.Io)
+        let cte = "WITH notes AS (SELECT 'x' AS note) $sql"
+        assert db.query(cte)?.columns[0].values[0] is .Int(1)
     }
 }
