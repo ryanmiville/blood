@@ -116,6 +116,8 @@ Positive indexes start at one. Negative indexes count from the end. An index of 
 
 Reduce a single list with `list_aggregate([3, NULL, 7], 'sum')` or `list_sum([3, NULL, 7])`. Both return 10. Use `list_avg`, `list_median` or `list_stddev_samp` for numeric summaries. The aggregate name must be constant. `array_to_string(['red', NULL, 'blue'], ', ')` skips NULL elements and returns `red, blue`.
 
+Use `list_distinct` or `array_distinct` to remove NULL elements and duplicates. These functions return a variable-length list. Use `list_unique` or `array_unique` to count those elements as a UBIGINT. An empty input returns an empty list or zero. A NULL input returns NULL. Element order can differ across engines.
+
 Use `list_inner_product` (also `list_dot_product`), `list_negative_inner_product` (also `list_negative_dot_product`), `list_distance`, `list_cosine_similarity` and `list_cosine_distance` with equal-length numeric lists or arrays. The operators `<->` and `<=>` compute Euclidean distance and cosine distance, respectively. For example, `SELECT [1,0] <-> [4,4]` returns `5.0`.
 
 The corresponding `array_` functions require equal fixed lengths and at least one `FLOAT` or `DOUBLE` array. `array_cross_product` also accepts three-element numeric lists and returns a fixed array of length three. Arithmetic uses `DOUBLE` by default. A `FLOAT` input selects single precision unless the other input uses `DOUBLE`.

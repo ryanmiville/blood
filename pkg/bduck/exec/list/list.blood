@@ -1,7 +1,7 @@
 namespace bduck
 
 @derive(Copy, Eq)
-priv enum ListCall { Extract, Slice, Length, Contains, Position, Reverse, Vector(VectorFunction) }
+priv enum ListCall { Extract, Slice, Length, Contains, Position, Reverse, Distinct, Unique, Vector(VectorFunction) }
 
 // Several list functions share spellings with the VARCHAR operations.
 priv fn list_call(name: str, n: u64, sequence: bool) -> Option<ListCall> {
@@ -13,6 +13,8 @@ priv fn list_call(name: str, n: u64, sequence: bool) -> Option<ListCall> {
         "contains" if sequence && n == 2 => .Some(.Contains),
         "list_contains" | "array_contains" | "list_has" | "array_has" if n == 2 => .Some(.Contains),
         "array_position" | "list_position" | "list_indexof" | "array_indexof" if n == 2 => .Some(.Position),
+        "list_distinct" | "array_distinct" if n == 1 => .Some(.Distinct),
+        "list_unique" | "array_unique" if n == 1 => .Some(.Unique),
         "list_reverse" | "array_reverse" if n == 1 => .Some(.Reverse),
         "list_inner_product" | "list_dot_product" | "array_inner_product" | "array_dot_product"
             if n == 2 => .Some(.Vector(.Dot)),
@@ -40,13 +42,14 @@ priv fn list_info(call: ListCall, args: [Type], nodes: [Expr], expr: Expr) -> (T
     match call {
         .Vector(op) => (vector_function_type(op, args, nodes, expr)?, .None),
         .Length => (.Int, .None),
+        .Unique => (.UBigInt, .None),
         .Contains => (.Bool, .None),
         .Position => (.Integer, .None),
         .Extract => {
             let .List(ty) = args[0] else { return (.Null, .None) }
             (ty.element().to_owned(), ty.precision())
         },
-        .Slice | .Reverse => {
+        .Slice | .Reverse | .Distinct => {
             let .List(ty) = args[0] else { return (.Null, .None) }
             (.List(list_type(ty.element().to_owned(), ty.precision(), .None)), .None)
         },
@@ -107,6 +110,17 @@ priv fn list_scalar(call: ListCall, move args: Vec<Value>, nodes: [Expr], expr: 
             let at = if index < 0 { n + index } else { index - 1 }
             if at < 0 || at >= n { return .Null }
             values[at.to_u64()].clone()
+        },
+        .Distinct | .Unique => {
+            let seen: Set<str> = Set.new()
+            let out: Vec<Value> = []
+            for item in values {
+                if item is .Null { continue }
+                if seen.insert(key(item, list.ty().element())) && call == .Distinct { out.push(item.clone()) }
+            }
+            if call == .Unique { return .UInt(seen.len()) }
+            let ty = list_type(list.ty().element().to_owned(), list.ty().precision(), .None)
+            .List(ListValue.new(ty, move out)?)
         },
         .Reverse => slice_list(list, n, 1, -1)?,
         .Slice => {
