@@ -416,6 +416,65 @@ At 0.01, Blood also led on 60 of 72 queries with nonempty results. At 0.1, it le
 
 [Streaming exports](https://github.com/ryanmiville/blood/commit/e650fb0b8) wrote `SELECT i AS id, i%37 AS k FROM range(8000123) t(i)` to CSV and Parquet. Peak RSS in one run was 4.6 MiB for the 84,728,048-byte CSV and 31.7 MiB for the 32,361,491-byte Parquet file. DuckDB verified the row count, both sums and the minimum and maximum ID. The Parquet file contained 66 row groups, with 12,923 rows in the last group.
 
+## Parquet joins and repeated reads on 30 December 2026 UTC
+
+### Shared Parquet comparison
+
+The [comparison tool](https://github.com/ryanmiville/blood/commit/07605d462) runs DuckDB's 22 TPC-H queries in order against the same eight Snappy-compressed Parquet files in both engines. Each process opens temporary views over those files. Query text comes from DuckDB's installed TPC-H extension. The check compares the complete ordered output byte for byte.
+
+```sh
+./bduck-trust --bduck /tmp/bduck --group tpch --scale 1 --lazy --check-only
+```
+
+The [baseline](https://github.com/ryanmiville/blood/commit/d601d1b62) matched 22/22 at each of 0.001, 0.01 and 0.1. At scale 1, it matched nine queries and hit the batch limit on the other 13. The [streaming joins](https://github.com/ryanmiville/blood/commit/8cfce7928) matched all 22 queries at all four scales. The [timed release](https://github.com/ryanmiville/blood/commit/a51cfb3e8) includes a filter on the small side of the Q9 join and an ordered lookup for Q21 under a join budget. At scale 1 it read the same 323,379,465 bytes of Parquet files as DuckDB. Both CLIs checked the output once before six timed runs per engine. The medians include process startup and view creation. Other local work was running during this comparison.
+
+DuckDB won all 22 queries. The sum of Blood medians was 18.6 times DuckDB's. The Blood CLI was 5,840,586 bytes and the installed DuckDB CLI was 59,709,960 bytes. The size comparison covers different sets of features.
+
+| TPC-H scale 1 | Blood ms | DuckDB ms |
+| --- | ---: | ---: |
+| Q1 | 1304.340 | 44.409 |
+| Q2 | 113.217 | 27.856 |
+| Q3 | 687.742 | 38.884 |
+| Q4 | 632.071 | 31.566 |
+| Q5 | 677.613 | 38.791 |
+| Q6 | 826.277 | 29.391 |
+| Q7 | 1215.734 | 40.764 |
+| Q8 | 586.506 | 42.860 |
+| Q9 | 1102.362 | 60.078 |
+| Q10 | 624.073 | 56.053 |
+| Q11 | 81.021 | 24.884 |
+| Q12 | 941.576 | 33.640 |
+| Q13 | 748.568 | 53.438 |
+| Q14 | 661.307 | 36.833 |
+| Q15 | 593.029 | 32.090 |
+| Q16 | 155.349 | 37.016 |
+| Q17 | 962.203 | 47.364 |
+| Q18 | 923.542 | 55.329 |
+| Q19 | 622.875 | 39.787 |
+| Q20 | 930.764 | 38.874 |
+| Q21 | 2492.233 | 68.047 |
+| Q22 | 137.433 | 35.364 |
+| Sum of medians | 17,019.835 | 913.318 |
+
+In a separate comparison on the same files, [compact integer keys](https://github.com/ryanmiville/blood/commit/276302a18) reduced Q21 peak resident memory from 1,952 to 498 MiB. The default join path keeps only the lowest and highest non-null inequality values for each integer equality key. With an explicit join budget, the existing ordered fallback remains available. The new release matched all 88 results across the four scales and all 22 at scale 0.01 with a 17-row join budget. The table above predates this change.
+
+### TPC-DS follow-up
+
+The [December 30 follow-up](https://github.com/ryanmiville/blood/commit/52d15cf2b) used the same TPC-DS method described above. Each time column sums medians over queries with exact output. Other local builds were running during the comparison, so timing differences between releases are indicative.
+
+| Scale | Exact matches | Empty matches | Blood faster | Blood ms | DuckDB ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0.01 | 99/99 | 27 | 83/99 | 1,542.71 | 2,173.00 |
+| 0.1 | 98/99 | 14 | 18/98 | 6,770.88 | 2,460.24 |
+
+Among matching nonempty results, Blood was faster on 60/72 at 0.01 and 14/84 at 0.1. At 0.1, Q39 still differs at the last bit of three ratios and is excluded from the timing totals. The release CLI was 5,807,418 bytes and the installed DuckDB CLI was 59,709,960 bytes. Their feature sets differ.
+
+### Embedded Blood and Arrow IPC
+
+* [Statement reuse](https://github.com/ryanmiville/blood/commit/8b258a7b7) cut median elapsed time from 151.89 to 116.08 ms for 50,000 executions of a two-parameter sum over a three-row in-memory table. The same Blood program ran against the old and new adapters in ten paired trials after two warmups. Both used 4.3 MiB peak RSS. The new executable grew by 16,543 bytes.
+* [Arrow IPC reductions](https://github.com/ryanmiville/blood/commit/4fa6f6467) scanned 20 million rows in 9,766 record batches. A count and two sums took 1,727 ms before the integer path, 514 ms with it and 147 ms with four workers. Peak RSS was 5.5, 5.5 and 7.2 MiB respectively. These are medians of three runs after one warmup. A separate read and export reproduced all 242,109,914 bytes of the source file exactly.
+* The [NDJSON reader](https://github.com/ryanmiville/blood/commit/d601d1b62) used 5.8 MiB for a grouped scan of 100,000 records, down from 33.8 MiB. Its schema pass still visits every record before delivering results.
+
 ## Moving windows on 30 December 2026 UTC
 
 Two queries over `range(8192) t(i)` used the same frame for every expression, `ORDER BY i ROWS BETWEEN 1024 PRECEDING AND 1024 FOLLOWING`. An outer query summed each output column. Both sums of extrema and all three totals for the second query matched DuckDB 2.0.1. The measurements compare release builds of bduck before and after the window changes, on the same machine as above. Each `blood profile --bin` result is the median of three runs after one warmup. The profile checksums matched across builds.
