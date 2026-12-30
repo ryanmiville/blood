@@ -515,6 +515,31 @@ test "rebind date bounds for a parallel Parquet discount report" {
     }
 }
 
+test "combine parallel warehouse counts and page individual shipments" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let db = bduck.Database.memory()
+        let _ = db.query("""
+            COPY (SELECT i AS shipment, i%8 AS warehouse,
+                CASE WHEN i%2=0 THEN 'East' ELSE 'West' END AS region,
+                (i%3)::DECIMAL(9,2) AS cost
+                FROM range(8192) t(i)) TO '/outbound.parquet' (ROW_GROUP_SIZE 2048);
+            CREATE TEMP VIEW outbound AS SELECT * FROM read_parquet('/outbound.parquet')
+        """)?
+        let totals = db.query_parallel("""
+            SELECT region,count(DISTINCT warehouse),sum(cost) FROM outbound GROUP BY region ORDER BY region
+        """, [], 4)?
+        assert totals.rows == 2
+        assert totals.columns[0].values[0] is .Text("East")
+        assert totals.columns[1].values[0] is .Int(4)
+        assert totals.columns[2].values[0].format() == "4095.00"
+        let page = db.query_parallel("""
+            SELECT shipment FROM outbound WHERE region=? ORDER BY cost DESC,shipment LIMIT 2 OFFSET 1
+        """, [.Text("East")], 4)?
+        assert page.columns[0].values[0] is .Int(8)
+        assert page.columns[0].values[1] is .Int(14)
+    }
+}
+
 test "query new delivery events through a reusable typed statement" {
     provide { std.sys.MemFs } {
         std.sys.write_text("/events.ndjson", "{\"amount\":12}\n{\"amount\":31}\n")?
