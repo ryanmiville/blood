@@ -1,0 +1,112 @@
+namespace bduck
+
+test "BLOB text conversion round trips every byte including separators and invalid UTF-8" {
+    let bytes = Vec.from_fn<u8>(256) { i => i.to_u8() }
+    let value = Value.Blob(bytes.clone())
+    let text = value.format()
+    assert text.starts_with("\\x00\\x01")
+    assert text.ends_with("\\xFE\\xFF")
+    assert text.contains(" !\\x22#$%&\\x27()")
+    assert text.contains("[\\x5C]^")
+    assert cast(.Text(move text), .Blob)? is .Blob(data) && data == bytes
+    assert key(value) != key(.Text(value.format()))
+    assert key(.Blob([])) != key(.Null)
+    assert key(.Blob([1, 2])) != key(.Blob([1]))
+    for invalid in ["\\", "\\x", "\\x0", "\\xg0", "\\x0g", "\\XAB", "é", "abc\\\\"] {
+        assert (try cast(.Text(invalid.clone()), .Blob)) is .Err(.Invalid)
+    }
+}
+
+test "BLOB expressions use byte order and distinguish literal escapes from UTF-8 encoding" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let result = db.query("""
+            SELECT hex(BLOB 'A\\x00' || BYTEA '\\xff'), to_hex(encode('é')), decode(from_hex('C3a9')),
+                   octet_length(BINARY '\\xFF'), unhex('ABC'), VARBINARY 'a' < '\\xFF',
+                   BLOB '\\x00' > BLOB '', BLOB '\\xFF' = '\\xff'::VARCHAR,
+                   TRY_CAST('é' AS BLOB), typeof(coalesce(NULL::BLOB, '\\x00'))
+            """)?
+        let expected = ["4100FF", "C3A9", "é", "1", "\\x0A\\xBC", "true", "true", "true", "NULL", "BLOB"]
+        for i in 0..expected.len() { assert result.columns[i].values[0].format() == expected[i] }
+        assert (try db.query("SELECT decode(BLOB '\\xFF')")) is .Err(.Invalid)
+        assert db.query("SELECT decode('\\x41')")?.columns[0].values[0] is .Text(s) && s == "A"
+        assert (try db.query("SELECT decode('ABC'::VARCHAR)")) is .Err(.Bind)
+        assert db.query("SELECT BLOB 'x' || NULL")?.columns[0].ty == .Null
+        assert (try db.query("SELECT coalesce(NULL, 'a', BLOB 'a')")) is .Err(.Bind)
+        assert (try db.query("SELECT length(BLOB 'A')")) is .Err(.Bind)
+        assert (try db.query("SELECT coalesce(BLOB 'a', 'a'::VARCHAR)")) is .Err(.Bind)
+        assert (try db.query("SELECT BLOB 'a' < 'b'::VARCHAR")) is .Err(.Bind)
+        let rows = db.query("SELECT x, count(*) FROM (VALUES (BLOB ''), ('\\xFF'), (NULL), ('\\x00'), ('\\xff')) t(x) GROUP BY x ORDER BY x")?
+        assert rows.columns[0].ty == .Blob
+        assert rows.columns[0].values[0] is .Blob(data) && data.is_empty()
+        assert rows.columns[0].values[1] is .Blob(data) && data == [0]
+        assert rows.columns[0].values[2] is .Blob(data) && data == [255]
+        assert rows.columns[1].values[2] is .Int(2)
+        assert rows.columns[0].values[3] is .Null
+    }
+}
+
+test "native BLOBs retain bytes and defaults across writes, checkpoints and projections" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/binary")?
+        let _ = db.query("CREATE TABLE t(id INT, b BLOB UNIQUE DEFAULT '\\xFF'); INSERT INTO t VALUES (1,DEFAULT),(2,''),(3,NULL)")?
+        let _ = db.query_params("INSERT INTO t VALUES (4,?)", [.Blob([0, 255, 92])])?
+        assert (try db.query("INSERT INTO t VALUES (5, '\\xff')")) is .Err(.UniqueViolation)
+        let reopened = Database.open("/binary")?
+        let _ = reopened.query("BEGIN; UPDATE t SET b = '\\xAA' WHERE id=1; COMMIT; CHECKPOINT")?
+        let saved = Database.open("/binary")?
+        let result = saved.query("SELECT b FROM t ORDER BY id")?
+        assert result.columns[0].ty == .Blob
+        assert result.columns[0].values[0] is .Blob(data) && data == [170]
+        assert result.columns[0].values[1] is .Blob(data) && data.is_empty()
+        assert result.columns[0].values[2] is .Null
+        assert result.columns[0].values[3] is .Blob(data) && data == [0, 255, 92]
+        let file = encode_arrow(result, .Native)?
+        let (layout, charge) = inspect_arrow(file)?
+        assert charge == 4 * std.mem.size_of<Value>() + 4
+        assert layout.schema().fields[0].data_type == .Binary
+        let selected = load_stored(file, layout, ["b"], .Some([3, 2]))?
+        assert selected.columns[0].values[0] is .Blob(data) && data == [0, 255, 92]
+        assert selected.columns[0].values[1] is .Null
+        let _ = saved.query("INSERT INTO t VALUES (5, DEFAULT)")?
+        assert saved.query("SELECT b FROM t WHERE id=5")?.columns[0].values[0] is .Blob(data) && data == [255]
+        assert saved.query("SELECT count(*) FROM t a JOIN t b ON a.b=b.b")?.columns[0].values[0] is .Int(4)
+        let captured = saved.query("SELECT (SELECT a.b || b.b FROM t b WHERE a.id=b.id) FROM t a WHERE a.id=4")?
+        assert captured.columns[0].values[0] is .Blob(data) && data == [0, 255, 92, 0, 255, 92]
+    }
+}
+
+test "deferred Parquet BLOB winners charge the retained byte budget" {
+    let saved = Batch { rows: 1, columns: [Column { name: "b", ty: .Blob, values: [.Null] }] }
+    let top = TopRows { keep: 1, saved: move saved, remaining: 2 }
+    let columns = [parquet.Column { values: .Binary([[0, 255]]) }]
+    save_top_payload(mut top, [(4, 0)], [0], mut columns)?
+    assert top.remaining == 0
+    assert top.saved.columns[0].values[0] is .Blob(bytes) && bytes == [0, 255]
+    columns = [parquet.Column { values: .Binary([[1]]) }]
+    assert (try save_top_payload(mut top, [(6, 0)], [0], mut columns)) is .Err(.Limit)
+}
+
+test "binary Arrow and Parquet transfers preserve raw bytes, nulls and empty values" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE t(b BLOB); INSERT INTO t VALUES ('\\x00\\xFF'), (''), (NULL); COPY t TO '/t.arrow'; COPY t TO '/t.parquet'")?
+        let meta = parquet.read_metadata_slice(std.sys.Fs.read("/t.parquet")?)?
+        assert meta.schema[1].is_unannotated_binary
+        for source in ["read_arrow('/t.arrow')", "read_parquet('/t.parquet')"] {
+            let out = db.query("SELECT b FROM $source")?
+            assert out.columns[0].ty == .Blob
+            assert out.columns[0].values[0] is .Blob(data) && data == [0, 255]
+            assert out.columns[0].values[1] is .Blob(data) && data.is_empty()
+            assert out.columns[0].values[2] is .Null
+        }
+        assert db.query_batches("SELECT b FROM '/t.parquet'", []) { batch =>
+            assert batch.schema().fields[0].data_type == .Binary
+            let out = Batch.from_arrow(batch)?
+            assert out.columns[0].values[0] is .Blob(data) && data == [0, 255]
+            true
+        }? == 3
+        assert (try db.query("FROM read_parquet('/t.parquet',binary_as_string=true)")) is .Err(.Invalid)
+        assert (try db.query("COPY t TO '/t.duckdb'")) is .Err(.Unsupported)
+    }
+}

@@ -25,15 +25,15 @@ priv fn beats_root(plan: SortPlan, input: Batch, row: u64, ordinal: u64, root: R
 priv fn top_row_bytes(plan: SortPlan, input: Batch, row: u64) -> u64 fails { Error } {
     let left = check_batch_size(1, input.columns.len() + plan.columns.len())?
     for col in input.columns {
-        if !col.values.is_empty() && col.values[row] is .Text(s) {
-            if s.len() > left { fail .Limit("ORDER BY strings exceed the materialization limit") }
-            left -= s.len()
+        if !col.values.is_empty() {
+            let size = payload_bytes(col.values[row])
+            left = left.checked_sub(size) ?? fail .Limit("ORDER BY values exceed the materialization limit")
         }
     }
     for column in plan.columns {
-        if column is .Some(slot) && input.columns[slot].values[row] is .Text(s) {
-            if s.len() > left { fail .Limit("ORDER BY strings exceed the materialization limit") }
-            left -= s.len()
+        if column is .Some(slot) {
+            let size = payload_bytes(input.columns[slot].values[row])
+            left = left.checked_sub(size) ?? fail .Limit("ORDER BY values exceed the materialization limit")
         }
     }
     MAX_MATERIALIZED_BYTES - left + std.mem.size_of<RankedRow>()
@@ -102,16 +102,12 @@ priv fn save_top_payload(
     if winners.is_empty() { return }
     for i in 0..outputs.len() {
         let index = outputs[i]
-        if values[i].values is .String(texts) {
-            for s in texts {
-                if s.len() > top.remaining { fail .Limit("ORDER BY exceeds the materialization limit") }
-                top.remaining -= s.len()
-            }
-        }
         let col = Column { name: "", ty: top.saved.columns[index].ty }
         append_parquet(mut col, mut values[i], std.iter.range(0, winners.len()), .None)?
         for j in 0..winners.len() {
             let slot = winners[j].1
+            top.remaining = top.remaining.checked_sub(payload_bytes(col.values[j])) ??
+                fail .Limit("ORDER BY exceeds the materialization limit")
             top.saved.columns[index].values[slot] = std.mem.replace(mut col.values[j], Value.Null)
         }
     }

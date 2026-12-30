@@ -89,9 +89,8 @@ priv struct GroupedScan {
     priv count: u64 = 0,
 }
 
-priv fn retained_text(state: Accumulator) -> u64 {
-    let value = if state.value is .Text(s) { s.len() } else { 0u64 }
-    if state.best is .Text(s) { value + s.len() } else { value }
+priv fn retained_payload(state: Accumulator) -> u64 {
+    payload_bytes(state.value) + payload_bytes(state.best)
 }
 
 // A short string's payload is inline in its set slot. Longer strings
@@ -121,7 +120,7 @@ priv fn GroupedScan.grow(mut scan: GroupedScan, start: u64, keys: u64) fails { E
             bytes += key.len()
         }
         for i in 0..keys {
-            if scan.grouped.columns[i].values[group] is .Text(s) { bytes += s.len() }
+            bytes += payload_bytes(scan.grouped.columns[i].values[group])
         }
         if bytes > scan.remaining { fail .Limit("GROUP BY exceeds the materialization limit") }
         scan.remaining -= bytes
@@ -189,15 +188,15 @@ priv fn consume_groups(
                     reduction.extrema[group] = move state.value
                 },
                 .General => {
-                    scan.remaining += retained_text(reduction.states[group])
+                    scan.remaining += retained_payload(reduction.states[group])
                     let before = reduction.states[group].seen.len()
                     accumulate(mut reduction.states[group], agg, nodes, input, row, params)?
                     if agg.distinct && reduction.states[group].seen.len() > before {
                         let encoded: view str = reduction.states[group].seen.items_view()[before]
                         charge_distinct(mut scan.remaining, distinct_string_bytes(encoded))?
                     }
-                    let bytes = retained_text(reduction.states[group])
-                    if bytes > scan.remaining { fail .Limit("GROUP BY strings exceed the materialization limit") }
+                    let bytes = retained_payload(reduction.states[group])
+                    if bytes > scan.remaining { fail .Limit("GROUP BY values exceed the materialization limit") }
                     scan.remaining -= bytes
                 },
             }

@@ -11,6 +11,7 @@ priv enum Scalar {
     Mod,
     Factorial,
     Regex(RegexKind),
+    Binary(Type),
     Text(Type),
     Numeric(Type),
     Calendar(Type),
@@ -28,6 +29,8 @@ priv fn scalar_signature(name: str, count: u64) -> Scalar fails { Error } {
         "nullif" if two => .NullIf
         "concat" if count > 0 => .Concat
         "concat_ws" if count >= 2 => .Concat
+        "encode" | "from_hex" | "unhex" if one => .Binary(.Blob)
+        "decode" | "hex" | "to_hex" if one => .Binary(.Text)
         "gcd" | "greatest_common_divisor" if two => .Gcd
         "lcm" | "least_common_multiple" if two => .Lcm
         "mod" if two => .Mod
@@ -131,6 +134,15 @@ priv fn scalar_type(name: str, args: [Type], places: i64 = 0) -> Type fails { Er
         }
         .NullIf => args[0]
         .Concat => .Text
+        .Binary(result) => {
+            if args[0] == .Null { return result }
+            if name == "decode" {
+                if args[0] != .Blob { fail .Bind("decode requires a BLOB") }
+            } else if args[0] != .Text && !(result == .Text && args[0] == .Blob) {
+                fail .Bind("Unsupported argument for $name")
+            }
+            result
+        }
         .Regex(kind) => regex_type(kind, args)?
         .Factorial => {
             if !(args[0] is .TinyInt | .SmallInt | .Integer | .UTinyInt | .USmallInt | .Null) {
@@ -154,6 +166,9 @@ priv fn scalar_type(name: str, args: [Type], places: i64 = 0) -> Type fails { Er
                     if !integer_cell(args[i]) && !(args[i] is .Null | .Text) { fail .Bind("$name requires BIGINT indices") }
                 }
                 return ty
+            }
+            for arg in args {
+                if arg == .Blob && name != "octet_length" { fail .Bind("$name does not accept BLOB") }
             }
             if name == "chr" && args[0] is .UInteger | .UBigInt | .UHugeInt {
                 fail .Bind("chr requires an INTEGER code point")
@@ -223,6 +238,9 @@ priv fn scalar_call_type(nodes: [Expr], expr: Expr, args: [Type], input: Batch, 
                 fail .Bind("${expr.name} requires BIGINT indices")
             }
         }
+    }
+    if expr.name == "decode" && args.len() == 1 && args[0] == .Text && nodes[expr.args[0]].kind == .Literal {
+        return scalar_type(expr.name, [.Blob])?
     }
     if timestamp_constructor(expr.name) {
         for i in 0..args.len() {
@@ -317,6 +335,7 @@ priv fn scalar(name: str, args: [Value]) -> Value fails { Error } {
         }
         .Extremum => extremum(name, args)?
         .Concat => concatenate(name, args)
+        .Binary(_) => binary_scalar(name, args[0])?
         .Regex(kind) => regex_scalar(kind, args)?
         .Mod => {
             if args[0] is .Null || args[1] is .Null { return .Null }
@@ -420,7 +439,31 @@ priv fn scalar_real(value: Value) -> f64 fails { Error } {
     n
 }
 
+priv fn binary_scalar(name: str, value: Value) -> Value fails { Error } {
+    if value is .Null { return .Null }
+    if name == "decode" {
+        if value is .Text(text) {
+            return .Text(parse_blob(text)?.into_str() ?? fail .Invalid("BLOB contains invalid UTF-8"))
+        }
+        let .Blob(bytes) = value else { fail .Bind("decode requires a BLOB") }
+        return .Text(std.text.from_utf8_slice(bytes) ?? fail .Invalid("BLOB contains invalid UTF-8"))
+    }
+    if name == "hex" || name == "to_hex" {
+        if value is .Blob(bytes) { return .Text(std.enc.hex_str_in(bytes, .Upper)) }
+        if value is .Text(text) { return .Text(std.enc.hex_str_in(text, .Upper)) }
+        fail .Bind("$name requires bytes or text")
+    }
+    let .Text(text) = value else { fail .Bind("$name requires text") }
+    if name == "encode" { return .Blob(std.bytes.of_str(text)) }
+    // DuckDB treats an odd number of hex digits as if prefixed by zero.
+    if text.len() % 2 != 0 {
+        return .Blob(std.enc.hex_decode_vec("0$text") ?? fail .Invalid("Invalid hexadecimal string"))
+    }
+    .Blob(std.enc.hex_decode_vec(text) ?? fail .Invalid("Invalid hexadecimal string"))
+}
+
 priv fn text_scalar(name: str, args: [Value]) -> Value fails { Error } {
+    if name == "octet_length" && args[0] is .Blob(bytes) { return .Int(bytes.len().to_i64()) }
     if name == "chr" {
         let n = scalar_integer(args[0])?
         if n < 0 || n > 1114111 { fail .Invalid("invalid Unicode code point") }

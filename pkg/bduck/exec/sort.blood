@@ -58,15 +58,12 @@ priv fn rank_row_with_budget(plan: SortPlan, input: Batch, row: u64, mut remaini
     let keys = Vec.with_capacity<Value>(plan.order.len())
     for i in 0..plan.order.len() {
         if plan.columns[i] is .Some(slot) {
-            if input.columns[slot].values[row] is .Text(text) {
-                remaining = remaining.checked_sub(text.len()) ?? fail .Limit("ORDER BY strings exceed the materialization limit")
-            }
+            let size = payload_bytes(input.columns[slot].values[row])
+            remaining = remaining.checked_sub(size) ?? fail .Limit("ORDER BY values exceed the materialization limit")
             keys.push(input.columns[slot].values[row].clone())
         } else {
             let value = eval(plan.nodes, plan.order[i].id, input, row, plan.params)?
-            if value is .Text(text) {
-                remaining = remaining.checked_sub(text.len()) ?? fail .Limit("ORDER BY strings exceed the materialization limit")
-            }
+            remaining = remaining.checked_sub(payload_bytes(value)) ?? fail .Limit("ORDER BY values exceed the materialization limit")
             keys.push(move value)
         }
     }
@@ -152,11 +149,9 @@ priv fn sorted_run(plan: SortPlan, input: Batch, start: u64, end: u64, keep: u64
         for row in start + keep..end {
             let candidate = rank_row(plan, input, row)?
             if compare_rank(plan.order, candidate, rows[0])? is .Less {
-                for key in rows[0].keys { if key is .Text(s) { remaining += s.len() } }
+                for key in rows[0].keys { remaining += payload_bytes(key) }
                 for key in candidate.keys {
-                    if key is .Text(s) {
-                        remaining = remaining.checked_sub(s.len()) ?? fail .Limit("ORDER BY strings exceed the materialization limit")
-                    }
+                    remaining = remaining.checked_sub(payload_bytes(key)) ?? fail .Limit("ORDER BY values exceed the materialization limit")
                 }
                 rows[0] = move candidate
                 sift_rank(mut rows, plan.order, 0)?

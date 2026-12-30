@@ -149,10 +149,7 @@ priv fn project(nodes: [Expr], items: [Item], input: Batch, params: [Value]) -> 
         let values: Vec<Value> = Vec.with_capacity(input.rows)
         for row in 0..input.rows {
             let value = eval(nodes, item.id, input, row, params)?
-            if value is .Text(text) {
-                if text.len() > budget { fail .Limit("Projected strings exceed the materialization limit") }
-                budget -= text.len()
-            }
+            budget = budget.checked_sub(payload_bytes(value)) ?? fail .Limit("Projected values exceed the materialization limit")
             values.push(move value)
         }
         out.columns.push(Column { name: move name, ty, values: move values, precision })
@@ -332,7 +329,9 @@ priv fn values_batch(nodes: [Expr], source: Source, params: [Value]) -> Batch fa
             }
             let value = eval(nodes, row[c], unit, 0, params)?
             let source_type = if ty == .Text && value is .Real { infer(nodes, row[c], unit, params)? } else { Type.Null }
-            values.push(cast_result(value, ty, precision, source_type)?)
+            let result = cast_result(value, ty, precision, source_type)?
+            remaining = remaining.checked_sub(payload_bytes(result)) ?? fail .Limit("VALUES exceed the materialization limit")
+            values.push(move result)
         }
         out.columns.push(Column { name: "col$c", ty, precision, values: move values })
     }

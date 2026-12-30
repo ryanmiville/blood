@@ -98,8 +98,8 @@ test "Parquet star edits project after binding names and before reading payloads
         let constant = db.query("SELECT * EXCLUDE (id,raw,k), 42 FROM $file")?
         assert constant.rows == 3 && constant.columns[0].values[2] is .Int(42)
         assert (try db.query("SELECT * EXCLUDE absent FROM $file")) is .Err(.Bind)
-        assert (try db.query("SELECT * EXCLUDE raw FROM $file WHERE raw IS NULL")) is .Err(.Unsupported)
-        assert (try db.query("SELECT * EXCLUDE raw, * EXCLUDE k FROM $file")) is .Err(.Unsupported)
+        assert db.query("SELECT * EXCLUDE raw FROM $file WHERE raw IS NULL")?.rows == 0
+        assert db.query("SELECT * EXCLUDE raw, * EXCLUDE k FROM $file")?.columns[3].ty == .Blob
         assert db.query_batches("SELECT * EXCLUDE (raw,id) FROM $file WHERE id=1", []) { batch =>
             let out = Batch.from_arrow(batch)?
             assert out.columns.len() == 1 && out.columns[0].values[0] is .Int(9)
@@ -121,8 +121,12 @@ test "binary_as_string decodes unannotated Parquet with the same semantics in vi
     provide { std.sys.MemFs } {
         let db = Database.memory()
         std.sys.Fs.write("/bin.parquet", bytes)?
-        assert (try db.query("FROM '/bin.parquet'")) is .Err(.Unsupported)
-        assert (try db.query("FROM read_parquet('/bin.parquet',binary_as_string=false)")) is .Err(.Unsupported)
+        let raw = db.query("FROM '/bin.parquet'")?
+        assert raw.columns[1].ty == .Blob
+        assert raw.columns[1].values[0] is .Blob(data) && data == [195, 169]
+        assert raw.columns[1].values[1] is .Blob(data) && data.is_empty()
+        assert raw.columns[1].values[3] is .Null
+        assert db.query("FROM read_parquet('/bin.parquet',binary_as_string=false)")?.columns[1].ty == .Blob
         assert (try db.query("FROM read_parquet('/bin.parquet',other=true)")) is .Err(.Unsupported)
         assert db.query("SELECT id FROM '/bin.parquet'")?.rows == 4
         let _ = db.query_params("CREATE TEMP VIEW logs AS SELECT * FROM read_parquet(?,binary_as_string=?)",
@@ -141,7 +145,7 @@ test "binary_as_string decodes unannotated Parquet with the same semantics in vi
                 true
             }? == 1
         }
-        assert (try db.query("FROM '/bin.parquet'")) is .Err(.Unsupported)
+        assert db.query("FROM '/bin.parquet'")?.columns[1].ty == .Blob
     }
 }
 

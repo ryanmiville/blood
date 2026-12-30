@@ -1,0 +1,28 @@
+namespace sql.duckdb
+
+@derive(sql.Row)
+priv struct BinaryRow {
+    priv payload: Vec<u8>,
+    priv optional: Option<Vec<u8>>,
+}
+
+test "SQL bytes bind as BLOB and decode without UTF-8 or extension coercion" {
+    provide { std.sys.MemFs } {
+        let bytes: Vec<u8> = [0, 127, 255, 92, 128]
+        let empty: Vec<u8> = []
+        let absent: Option<Vec<u8>> = .None
+        provide { Open("/binary.bduck") } {
+            assert sql"SELECT typeof($bytes)".scalar<str>()? == "BLOB"
+            assert sql"SELECT $empty".scalar<Vec<u8>>()?.is_empty()
+            let _ = sql"CREATE TABLE t(payload BLOB, optional BLOB)".exec()?
+            assert sql"INSERT INTO t VALUES ($bytes, $absent)".exec()? == 1
+        }
+        provide { Open("/binary.bduck") } {
+            let row = sql"SELECT * FROM t WHERE payload=$bytes".query_one<BinaryRow>()?
+            assert row.payload == bytes
+            assert row.optional.is_none()
+            assert (try sql"SELECT payload FROM t".scalar<str>()) is .Err(.Decode)
+            assert (try sql"SELECT 'abc'".scalar<Vec<u8>>()) is .Err(.Decode)
+        }
+    }
+}

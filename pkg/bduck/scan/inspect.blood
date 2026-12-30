@@ -20,7 +20,7 @@ priv fn inspect_arrow(bytes: [u8]) -> (arrow.BatchLayout, u64) fails { Error } {
         match layout.schema().fields[i].data_type {
             // arrow_columns verified the 128-bit extensions and slot width.
             .Null | .Boolean | .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 |
-                .UInt32 | .UInt64 | .Float32 | .Float64 | .Utf8 => (),
+                .UInt32 | .UInt64 | .Float32 | .Float64 | .Utf8 | .Binary => (),
             .FixedSizeBinary => {
                 let .Decimal(scale) = schema.columns[i].ty else { continue }
                 let precision = schema.columns[i].precision ?? fail .Invalid("Missing decimal precision")
@@ -56,7 +56,7 @@ priv fn inspect_arrow(bytes: [u8]) -> (arrow.BatchLayout, u64) fails { Error } {
         }
     }
     // The IPC decoder has already checked offsets, UTF-8 and validity.
-    // Only UTF-8 fields can contribute variable-width data to this schema.
+    // Count both UTF-8 and binary payloads in valid slots.
     let len = layout.binary_payload_bytes() ?? fail .Invalid("Missing Arrow payload size")
     if len > remaining { fail .Limit("batch exceeds the materialization limit") }
     (move layout, MAX_MATERIALIZED_BYTES - remaining + len)
@@ -81,12 +81,13 @@ priv fn load_stored(bytes: [u8], layout: arrow.BatchLayout, names: [str], select
                     values.push(if bits.is_valid(row) { Value.Bool(bits.value(row)) } else { Value.Null })
                 }
             },
-            .Text => {
-                let text = layout.binary_view(bytes, i) catch { e => fail arrow_error(e) }
+            .Text | .Blob => {
+                let data = layout.binary_view(bytes, i) catch { e => fail arrow_error(e) }
                 for pos in 0..out.rows {
                     let row = if selection is .Some(rows) { rows[pos] } else { pos }
-                    if !text.is_valid(row) { values.push(.Null); continue }
-                    let s = std.text.from_utf8_slice(text.bytes_at(row)) catch { e => fail .Invalid("Invalid stored UTF-8") }
+                    if !data.is_valid(row) { values.push(.Null); continue }
+                    if ty == .Blob { values.push(.Blob(data.bytes_at(row).to_vec())); continue }
+                    let s = std.text.from_utf8_slice(data.bytes_at(row)) catch { e => fail .Invalid("Invalid stored UTF-8") }
                     values.push(.Text(move s))
                 }
             },

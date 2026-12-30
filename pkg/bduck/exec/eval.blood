@@ -160,7 +160,10 @@ priv fn binary_type(op: str, left: Type, right: Type) -> Type fails { Error } {
             }
             ty
         },
-        "||" => .Text,
+        "||" => {
+            if left == .Null || right == .Null { return .Null }
+            if left == .Blob && right == .Blob { .Blob } else { .Text }
+        },
         "like" | "ilike" => {
             if !(left is .Null | .Text) || !(right is .Null | .Text) { fail .Bind("LIKE requires text arguments") }
             .Bool
@@ -179,6 +182,7 @@ priv struct ResultTypes {
     priv ty: Type = .Null,
     priv precision: Option<u8> = .None,
     priv flexible: bool = true,
+    priv inputs: u64 = 0,
     priv number: Option<u64> = .None,
 }
 
@@ -188,10 +192,19 @@ priv fn include_result(mut types: ResultTypes, nodes: [Expr], id: u64, ty: Type,
     // Only the first pair can use a literal on the left. After that the
     // accumulated type is concrete even if both inputs were literals.
     types.number = if first && number { .Some(id) } else { .None }
+    types.inputs += 1
     if ty == .Null { return }
     let expr: view Expr = nodes[id]
     let literal = ty == .Text && (expr.kind is .Literal | .Param)
-    if types.ty is .Temporal(a) {
+    if types.ty == .Blob || ty == .Blob {
+        if types.ty == .Blob && literal { return }
+        // A single untyped string can adopt BLOB. A prior pair of
+        // strings or a string and NULL has already resolved to VARCHAR.
+        if ty != .Blob || !(types.ty is .Null | .Blob || (types.ty == .Text && types.flexible && types.inputs == 2)) {
+            fail .Bind("Combining BLOB and other types requires an explicit cast")
+        }
+        types.ty = .Blob
+    } else if types.ty is .Temporal(a) {
         if literal { return }
         let .Temporal(b) = ty else { fail .Bind("Temporal values require a compatible type or an explicit cast") }
         let unit = temporal_common(a, b) ?? fail .Bind("Incompatible temporal types")
@@ -256,7 +269,7 @@ priv fn binary_info(op: str, nodes: [Expr], a: u64, b: u64, input: Batch, params
         if left == .Text && nodes[a].kind == .Literal { return (mod_literal_type(right)?, .None) }
         if right == .Text && nodes[b].kind == .Literal { return (mod_literal_type(left)?, .None) }
     }
-    if (left is .Temporal || right is .Temporal) &&
+    if (left is .Temporal | .Blob || right is .Temporal | .Blob) &&
         (op == "<" || op == "<=" || op == ">" || op == ">=") {
         let types = ResultTypes {}
         include_result(mut types, nodes, a, left, true, lp)?
@@ -685,6 +698,13 @@ priv fn typed_binary(op: str, nodes: [Expr], a: u64, b: u64, left: Value, right:
     }
     if op == "||" {
         if left is .Null || right is .Null { return .Null }
+        if left is .Blob(a_bytes) && right is .Blob(b_bytes) {
+            if a_bytes.len() + b_bytes.len() > MAX_MATERIALIZED_BYTES { fail .Limit("BLOB exceeds the materialization limit") }
+            let bytes = Vec.with_capacity<u8>(a_bytes.len() + b_bytes.len())
+            bytes.push_bytes(a_bytes)
+            bytes.push_bytes(b_bytes)
+            return .Blob(move bytes)
+        }
         let text = format_operand(left, nodes, a, input, params)?
         text.push(format_operand(right, nodes, b, input, params)?)
         return .Text(move text)
@@ -745,7 +765,7 @@ priv fn check_member_types(left: Expr, ty: Type, right: Type) fails { Error } {
     if ty == .Null || right == .Null || ty == right { return }
     if ty == .Text && left.kind is .Literal | .Param { return }
     if ty is .Temporal(a) && right is .Temporal(b) && clock_unit(a) == clock_unit(b) { return }
-    if right is .Text | .Temporal || ty is .Text | .Temporal {
+    if right is .Text | .Temporal | .Blob || ty is .Text | .Temporal | .Blob {
         fail .Bind("Comparing these subquery types requires an explicit cast")
     }
 }
@@ -874,7 +894,7 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
             // also contributes to the result type of an extremum.
             if expr.name == "greatest" || expr.name == "least" {
                 let (ty, precision) = infer_info(nodes, id, input, params)?
-                if ty is .Temporal | .Decimal | .Float | .Real || integral_type(ty) {
+                if ty is .Temporal | .Decimal | .Float | .Real | .Blob || integral_type(ty) {
                     for i in 0..args.len() { args[i] = cast_result(args[i], ty, precision)? }
                 }
                 return cast(scalar(expr.name, args)?, ty)?

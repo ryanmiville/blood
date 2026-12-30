@@ -168,10 +168,8 @@ priv fn append_side(mut out: Batch, offset: u64, input: Batch, row: Option<u64>,
     for i in 0..input.columns.len() {
         if row is .Some(r) {
             let value: view Value = input.columns[i].values[r]
-            if value is .Text(s) {
-                text += s.len()
-                if text > limit { fail .Limit("Join exceeds the materialization limit") }
-            }
+            text += payload_bytes(value)
+            if text > limit { fail .Limit("Join exceeds the materialization limit") }
             out.columns[offset + i].values.push(value.to_owned())
         } else {
             out.columns[offset + i].values.push(.Null)
@@ -225,10 +223,7 @@ priv fn merge_using(mut out: Batch, keys: [JoinKey], width: u64, join: Join) fai
         for row in 0..out.rows {
             let source = if join == .Full && out.columns[i].values[row] is .Null { j } else { primary }
             let value = cast(out.columns[source].values[row], ty)?
-            if value is .Text(s) {
-                if s.len() > remaining { fail .Limit("USING keys exceed the materialization limit") }
-                remaining -= s.len()
-            }
+            remaining = remaining.checked_sub(payload_bytes(value)) ?? fail .Limit("USING keys exceed the materialization limit")
             column.values.push(move value)
         }
         merged[slot] = .Some(move column)

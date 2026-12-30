@@ -27,6 +27,7 @@ priv fn parquet_type(leaf: parquet.LeafColumn, schema: parquet.SchemaElement) ->
         .Float => .Float
         .Double => .Real
         .ByteArray if leaf.is_utf8 => .Text
+        .ByteArray if schema.is_unannotated_binary => .Blob
         .ByteArray | .FixedLenByteArray | .Int96 => fail .Unsupported("Parquet column '${leaf.name}' of type ${leaf.phys_type}")
     }
 }
@@ -80,6 +81,7 @@ priv fn parquet_predicate(filter: ScanFilter, leaf: parquet.LeafColumn, ty: Type
             if !leaf.is_utf8 { return .None }
             .Bytes { v: std.bytes.of_str(v) }
         }
+        .Blob(v) => .Bytes { v: v.clone() }
         // Parquet predicates use signed i64 literals. Temporal statistics
         // may also differ from the SQL unit.
         .Null | .Bool | .HugeInt | .UInt | .UHugeInt | .Decimal | .Temporal => return .None
@@ -180,7 +182,13 @@ priv fn append_parquet(
             append_present(mut out, col.valid, rows) { i => Value.Text(std.mem.replace(mut xs[i], "")) }
             col.values = .String(move xs)
         }
-        .Binary => fail .Unsupported("Parquet binary column")
+        .Binary => {
+            if out.ty != .Blob { fail .Invalid("Expected Parquet BLOB") }
+            let values = std.mem.replace(mut col.values, .Binary([]))
+            let .Binary(xs) = move values else { fail .Invalid("Missing Parquet binary data") }
+            append_present(mut out, col.valid, rows) { i => Value.Blob(std.mem.take(mut xs[i])) }
+            col.values = .Binary(move xs)
+        }
     }
 }
 
@@ -218,6 +226,7 @@ priv fn parquet_projection(move meta: parquet.FileMetaData, names: [str], filter
 /// the requested byte range. The combined result must fit the batch limit.
 /// Integer annotations preserve signedness and width. Unsigned 64-bit
 /// columns return Value.UInt with all 64 bits, including the high bit.
+/// Unannotated BYTE_ARRAY columns preserve arbitrary bytes as Value.Blob.
 /// DECIMAL retains the declared scale and precision through 38 digits.
 /// Millisecond timestamps become microsecond TIMESTAMP values. Both this
 /// reader and Parquet COPY reject finite values outside that range and
@@ -366,12 +375,11 @@ priv fn parquet_batch(file: ParquetPlan, mut cols: [parquet.Column], at: u64, n:
         }
         input.columns[i].values = Vec.with_capacity(n)
         append_parquet(mut input.columns[i], mut cols[j], std.iter.range(at, at + n), temporal)?
-        if input.columns[i].ty == .Text {
+        if input.columns[i].ty is .Text | .Blob {
             for value in input.columns[i].values {
-                if value is .Text(s) {
-                    if s.len() > remaining { fail .Limit("Parquet exceeds the materialization limit") }
-                    remaining -= s.len()
-                }
+                let size = payload_bytes(value)
+                if size > remaining { fail .Limit("Parquet exceeds the materialization limit") }
+                remaining -= size
             }
         }
     }
@@ -463,7 +471,7 @@ priv fn collect_parquet(
         out.rows = out.rows.checked_add(rows) catch { std.Overflow => fail Error.Limit("too many Parquet rows") }
     }
     let limit = check_batch_size(out.rows, out.columns.len())?
-    let text_bytes: u64 = 0
+    let remaining = limit
     for rg in groups {
         let rows = meta.row_groups[rg].num_rows.to_u64()
         let cols = read_group(rg)?
@@ -471,11 +479,11 @@ priv fn collect_parquet(
             let start = out.columns[i].values.len()
             let temporal = meta.schema[columns[i] + 1].temporal
             append_parquet(mut out.columns[i], mut cols[i], std.iter.range(0, rows), temporal)?
-            if out.columns[i].ty == .Text {
+            if out.columns[i].ty is .Text | .Blob {
                 for row in start..out.columns[i].values.len() {
-                    let .Text(s) = out.columns[i].values[row] else { continue }
-                    if s.len() > limit - text_bytes { fail Error.Limit("Parquet exceeds the materialization limit") }
-                    text_bytes += s.len()
+                    let size = payload_bytes(out.columns[i].values[row])
+                    if size > remaining { fail Error.Limit("Parquet exceeds the materialization limit") }
+                    remaining -= size
                 }
             }
         }

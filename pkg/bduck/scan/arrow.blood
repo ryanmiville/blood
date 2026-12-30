@@ -5,7 +5,7 @@ namespace bduck
 priv const MAX_MATERIALIZED_BYTES: u64 = 512 * 1024 * 1024
 
 // Limit row counts even for bufferless columns and zero-column batches.
-// Return the remaining UTF-8 budget after accounting for each Value slot.
+// Return the remaining payload budget after accounting for each Value slot.
 priv fn check_batch_size(rows: u64, columns: u64) -> u64 fails { Error } {
     let max_cells = MAX_MATERIALIZED_BYTES / std.mem.size_of<Value>()
     if rows > max_cells / std.num.max(columns, 1) {
@@ -14,7 +14,7 @@ priv fn check_batch_size(rows: u64, columns: u64) -> u64 fails { Error } {
     MAX_MATERIALIZED_BYTES - rows * columns * std.mem.size_of<Value>()
 }
 
-/// Returns the bytes charged for Value slots and expanded UTF-8 data.
+/// Returns the bytes charged for Value slots and expanded text and binary data.
 priv fn validate_batch(batch: Batch) -> u64 fails { Error } {
     let remaining = check_batch_size(batch.rows, batch.columns.len())?
     for column in batch.columns {
@@ -42,10 +42,9 @@ priv fn validate_batch(batch: Batch) -> u64 fails { Error } {
                 fail .Invalid("wrong value type for ${column.name}")
             }
             if value is .Decimal(d) { check_decimal_precision(d, precision)? }
-            if value is .Text(s) {
-                if s.len() > remaining { fail .Limit("batch exceeds the materialization limit") }
-                remaining -= s.len()
-            }
+            let size = payload_bytes(value)
+            if size > remaining { fail .Limit("batch exceeds the materialization limit") }
+            remaining -= size
         }
     }
     MAX_MATERIALIZED_BYTES - remaining
@@ -149,9 +148,10 @@ priv fn arrow_type(ty: arrow.DataType, hugeint: Option<Type>) -> (Type, Option<u
             (.Decimal(scale.to_u8()), .Some(precision))
         },
         .Utf8 | .LargeUtf8 => (.Text, .None),
+        .Binary | .LargeBinary => (.Blob, .None),
         .Date32 | .Date64 | .Time32 | .Time64 | .Timestamp => (.Temporal(arrow_temporal_unit(ty)?), .None),
         .Dictionary { value_type, .. } => arrow_type(value_type.view(), hugeint)?,
-        .Binary | .LargeBinary | .FixedSizeBinary | .Duration | .List | .LargeList | .FixedSizeList | .Struct =>
+        .FixedSizeBinary | .Duration | .List | .LargeList | .FixedSizeList | .Struct =>
             fail .Unsupported("Arrow type $ty"),
     }
 }
@@ -297,6 +297,7 @@ priv fn arrow_value(ty: Type, precision: Option<u8>, array: arrow.Array, row: u6
             let len = values.bytes_at(row).len()
             if len > remaining { fail .Limit("batch exceeds the materialization limit") }
             remaining -= len
+            if ty == .Blob { return .Blob(values.bytes_at(row).to_vec()) }
             let .Some(s) = values.get_str(row) catch { e => fail arrow_error(e) } else {
                 fail .Invalid("missing Arrow string")
             }
@@ -347,7 +348,8 @@ priv fn append_arrow(mut out: Batch, batch: arrow.RecordBatch, mut remaining: u6
 /// sentinels, or Duration in microseconds or nanoseconds since midnight.
 /// A bduck.decimal extension carries signed little-endian coefficients
 /// in 1, 2, 4 or 8 bytes and decimal(p,s) as extension metadata.
-/// Value slots and expanded UTF-8 payloads together must fit within 512 MiB.
+/// Binary and LargeBinary become BLOB without UTF-8 conversion. Value slots
+/// and expanded text and binary payloads together must fit within 512 MiB.
 pub fn Batch.from_arrow(batch: arrow.RecordBatch) -> Batch fails { Error } {
     let remaining = check_batch_size(batch.num_rows(), batch.num_columns())?
     let out = arrow_columns(batch.schema(), batch.num_rows())?
@@ -523,6 +525,17 @@ priv fn arrow_array(column: Column, encoding: ArrowEncoding) -> arrow.Array fail
         },
         .Decimal(scale) => decimal_array(column.values, scale, column.precision ?? decimal.Decimal128.MAX_PRECISION, encoding)?,
         .Temporal(unit) => temporal_array(column.values, unit, encoding)?,
+        .Blob => {
+            let builder = arrow.BinaryBuilder.with_capacity(n, 0)
+            for value in column.values {
+                if value is .Blob(bytes) {
+                    builder.append(bytes) catch { e => fail arrow_error(e) }
+                } else {
+                    builder.append_null()
+                }
+            }
+            builder.finish()
+        },
         .Text => {
             let builder = arrow.StringBuilder.with_capacity(n, 0)
             for value in column.values {
@@ -538,6 +551,7 @@ priv fn arrow_array(column: Column, encoding: ArrowEncoding) -> arrow.Array fail
 }
 
 /// Export columns in order, preserving nulls and row counts even for zero columns.
+/// BLOB maps to Binary, preserving arbitrary bytes.
 /// FLOAT uses Float32. Each non-NaN cell must already fit exactly in f32.
 /// All decimal columns use Decimal128 with their declared precision and scale.
 /// HUGEINT and UHUGEINT use `bduck.hugeint` and `bduck.uhugeint` respectively
