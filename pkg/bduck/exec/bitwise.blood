@@ -1,0 +1,76 @@
+namespace bduck
+
+priv fn bitwise_operator(op: str) -> bool {
+    op == "&" || op == "|" || op == "<<" || op == ">>" || op == "xor"
+}
+
+// Both operands, including a shift count, bind to a single integer width.
+// A signed and unsigned pair cannot fall back to floating point here.
+priv fn bitwise_type(op: str, left: Type, right: Type) -> Type fails { Error } {
+    if left == .Null && right == .Null { return .Int }
+    if (left != .Null && !integral_type(left)) || (right != .Null && !integral_type(right)) {
+        fail .Bind("Operator '$op' requires integer arguments")
+    }
+    let ty = arithmetic_type(left, right)
+    if !integral_type(ty) { fail .Bind("No common integer type for '$op'") }
+    ty
+}
+
+priv fn integer_bits(ty: Type) -> u64 fails { Error } {
+    match ty {
+        .TinyInt | .UTinyInt => 8
+        .SmallInt | .USmallInt => 16
+        .Integer | .UInteger => 32
+        .Int | .UBigInt => 64
+        .HugeInt | .UHugeInt => 128
+        _ => fail .Bind("Expected an integer type")
+    }
+}
+
+// Keep signed inputs sign-extended, so the sign bit of any result is
+// consistently bit 127. Only unsigned NOT needs a mask at the SQL width.
+priv fn bit_operand(value: Value, ty: Type) -> uint.U128 fails { Error } {
+    let operand = cast(value, ty)?
+    if unsigned_integer(ty) { return cast_uhuge_integer(operand)? }
+    uint.U128.from_le_bytes(cast_huge_integer(operand)?.to_le_bytes())
+}
+
+priv fn shift_bits(left: bool, a: uint.U128, count: uint.U128, ty: Type) -> uint.U128 fails { Error } {
+    let width = integer_bits(ty)?
+    let signed = !unsigned_integer(ty)
+    let distance = count.to_u64_saturating()
+    if !left {
+        // Out-of-range counts, including negative counts, yield zero.
+        if distance >= width { return uint.U128.ZERO }
+        if signed && a.bit(127) { return a.bit_not().shr(distance).bit_not() }
+        return a.shr(distance)
+    }
+    if signed && a.bit(127) { fail .Invalid("Cannot left-shift a negative number") }
+    if signed && count.bit(127) { fail .Invalid("Cannot left-shift by a negative number") }
+    if a.is_zero() { return a }
+    let available = if signed { width - 1 } else { width }
+    if distance > available { fail .Invalid("Left-shift value $count is out of range") }
+    if a.bit_len() + distance > available { fail .Invalid("Overflow in left shift") }
+    a.shl(distance)
+}
+
+priv fn bitwise_value(op: str, left: Value, right: Value, ty: Type) -> Value fails { Error } {
+    if left is .Null || (op != "~" && right is .Null) { return .Null }
+    let a = bit_operand(left, ty)?
+    let bits = if op == "~" {
+        let mask = if unsigned_integer(ty) { uint.U128.MAX.shr(128 - integer_bits(ty)?) } else { uint.U128.MAX }
+        a.bit_xor(mask)
+    } else {
+        let b = bit_operand(right, ty)?
+        match op {
+            "&" => a.bit_and(b)
+            "|" => a.bit_or(b)
+            "xor" => a.bit_xor(b)
+            "<<" | ">>" => shift_bits(op == "<<", a, b, ty)?
+            _ => fail .Unsupported("Unknown bitwise operator '$op'")
+        }
+    }
+    if unsigned_integer(ty) { return cast(.UHugeInt(bits), ty)? }
+    let result = uint.I128.from_le_slice_exact(bits.to_le_bytes()) ?? fail .Invalid("Invalid signed integer width")
+    cast(.HugeInt(result), ty)?
+}

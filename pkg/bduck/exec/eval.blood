@@ -137,10 +137,12 @@ priv fn expression_binary_type(op: str, nodes: [Expr], a: u64, b: u64, left: Typ
 }
 
 priv fn binary_type(op: str, left: Type, right: Type) -> Type fails { Error } {
+    if bitwise_operator(op) { return bitwise_type(op, left, right)? }
     if (op == "+" || op == "-") && (left is .Temporal || right is .Temporal) {
         return date_operation_type(op, left, right)?
     }
     match op {
+        "^" => scalar_type("pow", [left, right])?,
         "+" | "-" | "*" | "/" | "//" | "%" => {
             let ty = arithmetic_type(numeric_type(op, left)?, numeric_type(op, right)?)
             if ty == .Float { return .Float }
@@ -243,6 +245,13 @@ priv fn expr_precision(nodes: [Expr], id: u64, input: Batch, params: [Value] = [
 priv fn binary_info(op: str, nodes: [Expr], a: u64, b: u64, input: Batch, params: [Value], function: bool = false) -> (Type, Option<u8>) fails { Error } {
     let (left, lp) = infer_info(nodes, a, input, params)?
     let (right, rp) = infer_info(nodes, b, input, params)?
+    if bitwise_operator(op) && ((left == .Null && right == .Text && nodes[b].kind == .Literal) ||
+        (right == .Null && left == .Text && nodes[a].kind == .Literal)) {
+        return (.Int, .None)
+    }
+    if (op == "<<" || op == ">>") && left == .Text && right == .Integer && nodes[a].kind == .Literal {
+        fail .Bind("Ambiguous shift of a string literal. Cast the left operand to an integer")
+    }
     if function {
         if left == .Text && nodes[a].kind == .Literal { return (mod_literal_type(right)?, .None) }
         if right == .Text && nodes[b].kind == .Literal { return (mod_literal_type(left)?, .None) }
@@ -284,6 +293,7 @@ priv fn infer_info(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> (Ty
             let (ty, precision) = infer_info(nodes, expr.args[0], input, params)?
             match expr.name {
                 "+" => (numeric_type(expr.name, ty)?, precision),
+                "~" => (bitwise_type("~", ty, .Null)?, .None),
                 "-" => (negation_type(nodes, expr.args[0], numeric_type(expr.name, ty)?, params)?, precision),
                 "not" | "is null" | "is not null" | "is true" | "is not true" | "is false" | "is not false" => (.Bool, .None),
                 _ => fail .Unsupported("Unknown unary operator '${expr.name}'"),
@@ -316,6 +326,9 @@ priv fn call_info(nodes: [Expr], expr: Expr, input: Batch, params: [Value]) -> (
     check_scalar_call(expr)?
     if expr.name == "mod" && expr.args.len() == 2 {
         return binary_info("%", nodes, expr.args[0], expr.args[1], input, params, true)?
+    }
+    if expr.name == "xor" && expr.args.len() == 2 {
+        return binary_info("xor", nodes, expr.args[0], expr.args[1], input, params)?
     }
     let args: Vec<Type> = []
     let result = ResultTypes {}
@@ -633,6 +646,12 @@ priv fn format_operand(value: Value, nodes: [Expr], id: u64, input: Batch, param
 
 // Cells can share a representation even when the operator's SQL type differs.
 priv fn typed_binary(op: str, nodes: [Expr], a: u64, b: u64, left: Value, right: Value, input: Batch, params: [Value]) -> Value fails { Error } {
+    // DuckDB's caret is exponentiation. Bitwise XOR is xor(a, b).
+    if op == "^" { return scalar("pow", [left.clone(), right.clone()])? }
+    if bitwise_operator(op) {
+        let (ty, _) = binary_info(op, nodes, a, b, input, params)?
+        return bitwise_value(op, left, right, ty)?
+    }
     if op == "||" {
         if left is .Null || right is .Null { return .Null }
         let text = format_operand(left, nodes, a, input, params)?
@@ -828,6 +847,9 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
                 let ty = infer(nodes, id, input, params)?
                 return typed_arithmetic("%", args[0], args[1], ty)?
             }
+            if expr.name == "xor" && args.len() == 2 {
+                return typed_binary("xor", nodes, expr.args[0], expr.args[1], args[0], args[1], input, params)?
+            }
             if expr.name == "nullif" && (args[0] is .Real || args[1] is .Real) {
                 if typed_binary("=", nodes, expr.args[0], expr.args[1], args[0], args[1], input, params)? is .Bool(true) {
                     return .Null
@@ -883,6 +905,7 @@ priv fn eval(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value]) ->
         .Star => fail .Bind("Unexpected '*' in expression"),
         .Unary => {
             let value = eval(nodes, expr.args[0], input, row, params)?
+            if expr.name == "~" { return bitwise_value("~", value, .Null, infer(nodes, id, input, params)?)? }
             if expr.name == "-" && value is .Int(n) && n == std.i64.MIN &&
                 negation_type(nodes, expr.args[0], .Int, params)? == .HugeInt {
                 return .HugeInt(uint.I128.from_u64(n.unsigned_abs()))

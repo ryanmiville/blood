@@ -334,20 +334,21 @@ priv fn parse_atom(mut p: Parser) -> u64 fails { Error } {
         p.at += 1
         return append_expr(mut p, Expr { kind: .Star })?
     }
-    if word == "-" || word == "+" || word == "not" {
+    if word == "-" || word == "+" || word == "not" || word == "~" {
         p.at += 1
         // Include the sign before choosing a width so both signed minima fit.
         // A following cast or factorial binds to the unsigned token first.
         if word == "-" && p.at < p.tokens.len() && p.tokens[p.at].kind == .Number {
             let digits = p.tokens[p.at].text
             if digits.len() >= 19 && !digits.contains(".") && !digits.contains("e") && !digits.contains("E")
-                && (p.at + 1 == p.tokens.len() || precedence(p.tokens[p.at + 1].text) < 10) {
+                && (p.at + 1 == p.tokens.len() || precedence(p.tokens[p.at + 1].text) < SIGN_LEVEL) {
                 let value = parse_number("-$digits")?
                 p.at += 1
                 return append_expr(mut p, Expr { kind: .Literal, value: move value })?
             }
         }
-        let arg = parse_precedence(mut p, if word == "not" { 3 } else { 10 })?
+        let minimum = if word == "not" { 3 } else if word == "~" { BITWISE_LEVEL + 1 } else { SIGN_LEVEL }
+        let arg = parse_precedence(mut p, minimum)?
         return append_expr(mut p, Expr { kind: .Unary, name: move word, args: [arg] })?
     }
     if word == "case" {
@@ -426,6 +427,8 @@ priv fn parse_atom(mut p: Parser) -> u64 fails { Error } {
 
 priv const COMPARISON_LEVEL: u64 = 5
 priv const PREDICATE_LEVEL: u64 = 6
+priv const BITWISE_LEVEL: u64 = 8
+priv const SIGN_LEVEL: u64 = 12
 
 priv fn precedence(op: str) -> u64 {
     match op {
@@ -435,9 +438,11 @@ priv fn precedence(op: str) -> u64 {
         "=" | "==" | "<>" | "!=" | "<" | ">" | "<=" | ">=" => COMPARISON_LEVEL
         "in" | "between" | "like" | "ilike" | "not" => PREDICATE_LEVEL
         "||" => 7
-        "+" | "-" => 8
-        "*" | "/" | "//" | "%" => 9
-        "::" | "!" => 11
+        "&" | "|" | "<<" | ">>" => BITWISE_LEVEL
+        "+" | "-" => 9
+        "*" | "/" | "//" | "%" => 10
+        "^" => 11
+        "::" | "!" => 13
         _ => 0
     }
 }
