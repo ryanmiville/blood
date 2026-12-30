@@ -4,7 +4,7 @@ namespace bduck_trust
 priv enum Sorting { Original, Rows, Values }
 
 @derive(Copy, Eq)
-priv enum RecordKind { Query, Setup, Rejection }
+priv enum RecordKind { Query, Setup, Rejection, Mutation }
 
 priv struct Record {
     priv line: u64,
@@ -95,9 +95,21 @@ priv fn records(text: str) -> Vec<Record> {
                 } else {
                     entry.skip = .Some("outside the local setup subset")
                 }
+            } else if entry.kind is .Query && std.text.ascii_lower_str(entry.sql.trim()).starts_with("truncate ")
+                && setup_names(entry.sql, names).is_some() {
+                entry.kind = .Mutation
+            } else if entry.kind is .Rejection && setup_names(entry.sql, names).is_some() {
+                // Rejected mutations run against a fresh replay and cannot enter the prefix.
             } else if !admitted(entry.sql, names) {
                 entry.skip = .Some("outside the standalone SQL subset")
             }
+        }
+        // Never compare a later query against stale data after omitting a mutation.
+        if entry.skip.is_some() && kind == "statement" && !(entry.kind is .Rejection) {
+            let sql = std.text.ascii_lower_str(entry.sql.trim())
+            let words = sql.split_whitespace()
+            if words.is_empty() || (words[0] != "select" && words[0] != "pragma"
+                && !sql.starts_with("set default_null_order=")) { controlled = true }
         }
         out.push(move entry)
     }
@@ -121,9 +133,11 @@ priv fn allowed_word(word: str) -> bool {
         "mod" | "factorial" | "isfinite" | "isinf" | "isnan" | "signbit" |
         "if" | "ifnull" | "nullif" | "coalesce" | "greatest" | "least" |
         "length" | "lower" | "upper" | "substr" | "substring" | "concat" |
+        "contains" | "replace" | "repeat" | "reverse" | "split_part" | "starts_with" | "ends_with" |
+        "stddev_samp" | "stddev_pop" | "var_samp" | "var_pop" | "string_agg" | "count_if" |
         "rank" | "dense_rank" | "row_number" | "lag" | "lead" |
         "a" | "b" | "c" | "d" | "i" | "j" | "k" | "n" | "t" | "u" | "v" | "x" | "y" | "z" |
-        "id" | "tbl" | "t1" | "t2" | "rowid" => true,
+        "id" | "tbl" | "t1" | "t2" | "s" | "l" | "f" | "rowid" => true,
         _ => false,
     }
 }
@@ -276,10 +290,12 @@ priv fn compare_record(engines: Engines, record: Record, mut prefix: str, mut co
         _ => ?,
     }
     let actual = execute(trial)?
-    if record.kind is .Setup {
+    if record.kind is .Setup | .Mutation {
         prefix.push(record.sql.trim())
         if !prefix.ends_with(";") { prefix.push(";") }
         prefix.push("\n")
+    }
+    if record.kind is .Setup {
         counts.setup += 1
         std.sys.Stdio.write_out("SETUP\t${record.line}\n")?
         return
@@ -301,12 +317,19 @@ priv fn run_slt(engines: Engines, file: str) -> u8
     let cases = records(read_input(file)?)
     let counts = Counts {}
     let prefix = ""
+    let incomplete = false
     for record in cases {
+        if incomplete {
+            counts.skipped += 1
+            std.sys.Stdio.write_out("SKIP\t${record.line}\tprevious setup failed\n")?
+            continue
+        }
         if record.skip is .Some(reason) {
             counts.skipped += 1
             std.sys.Stdio.write_out("SKIP\t${record.line}\t$reason\n")?
             continue
         }
+        let before = prefix.len()
         compare_record(engines, record, mut prefix, mut counts) catch {
             Error { message } => {
                 if message.contains("bduck: Error.Unsupported") {
@@ -319,6 +342,7 @@ priv fn run_slt(engines: Engines, file: str) -> u8
             },
             _ => ?,
         }
+        if record.kind is .Setup | .Mutation && prefix.len() == before { incomplete = true }
     }
     std.sys.Stdio.write_out("slt $file\t${counts.passed} passed\t${counts.failed} failed\t${counts.unsupported} unsupported\t${counts.errors} errors\t${counts.skipped} skipped\t${counts.setup} setup\t${counts.rejected} expected errors\n")?
     if counts.failed + counts.errors + counts.unsupported > 0 { return 1 }

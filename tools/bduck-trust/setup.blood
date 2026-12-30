@@ -20,15 +20,38 @@ priv fn setup_names(sql: str, names: [str]) -> Option<Vec<str>> {
     let statement = (lower.strip_suffix(";") ?? lower.clone()).trim()
     if statement.contains(";") || statement.contains("\x00") { return .None }
     let words = statement.split_whitespace()
+    if statement == "begin" || statement == "begin transaction" || statement == "commit" || statement == "rollback" {
+        return .Some([])
+    }
+    if words.len() < 2 { return .None }
+    if words[0] == "truncate" {
+        let name = if words.len() == 3 && words[1] == "table" { words[2].clone() } else if words.len() == 2 { words[1].clone() } else { return .None }
+        if local_identifier(name) && known_name(names, name) { return .Some([]) }
+        return .None
+    }
+    if words[0] == "update" {
+        if words.len() < 4 || words[2] != "set" || !known_name(names, words[1]) { return .None }
+        let rest = statement.strip_prefix("update") ?? return .None
+        let tail = rest.trim_start().strip_prefix(words[1]) ?? return .None
+        let assignments = tail.trim_start().strip_prefix("set") ?? return .None
+        if assignments.trim_start().starts_with("(") { return .None }
+        if admitted("SELECT $assignments", names) { return .Some([]) }
+        return .None
+    }
     if words.len() < 3 { return .None }
     let table = words[2].split("(")[0].clone()
     if !local_identifier(table) { return .None }
     let rest = statement.strip_prefix(words[0]) ?? return .None
     let tail = rest.trim_start().strip_prefix(words[1]) ?? return .None
     let suffix = (tail.trim_start().strip_prefix(table) ?? return .None).trim()
+    if words[0] != "create" && !known_name(names, table) { return .None }
     if words[0] == "drop" && words[1] == "table" && suffix.is_empty() { return .Some([]) }
+    if words[0] == "delete" && words[1] == "from" {
+        if suffix.is_empty() || (suffix.starts_with("where ") && admitted("SELECT 1 $suffix", names)) { return .Some([]) }
+        return .None
+    }
     if words[0] == "insert" && words[1] == "into" {
-        if suffix.starts_with("values") && admitted(suffix, names) { return .Some([]) }
+        if admitted(suffix, names) { return .Some([]) }
         return .None
     }
     if words[0] != "create" || words[1] != "table" { return .None }
@@ -47,4 +70,9 @@ priv fn setup_names(sql: str, names: [str]) -> Option<Vec<str>> {
         declared.push(column[0].clone())
     }
     .Some(move declared)
+}
+
+priv fn known_name(names: [str], name: str) -> bool {
+    for item in names { if item == name { return true } }
+    false
 }

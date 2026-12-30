@@ -82,6 +82,30 @@ test "admission accepts only the standalone SQL subset" {
     for sql in denied { assert !admitted(sql) }
 }
 
+test "local transactions and mutations replay in source order" {
+    let input = "statement ok\nCREATE TABLE t(i INT)\n\nstatement ok\nINSERT INTO t SELECT 3\n\nstatement ok\nBEGIN TRANSACTION\n\nstatement ok\nUPDATE t SET i=i+1 WHERE i=3\n\nstatement ok\nDELETE FROM t WHERE i=4\n\nstatement ok\nROLLBACK\n\nquery I\nTRUNCATE TABLE t\n----\n1\n\nquery I\nSELECT count(*) FROM t\n----\n0"
+    let cases = records(input)
+    assert cases.len() == 8
+    for entry in cases { assert entry.skip.is_none() }
+    assert cases[6].kind == .Mutation
+    assert cases[7].kind == .Query
+}
+
+test "skipping unsafe mutations also skips dependent queries" {
+    let names: Vec<str> = ["t", "i"]
+    let denied: Vec<str> = [
+        "DELETE FROM t; COPY t TO 'data'", "INSERT INTO t SELECT * FROM read_csv('data')",
+        "UPDATE t SET i=(SELECT count(*) FROM 'path.parquet')", "DELETE FROM t WHERE i IN (SELECT * FROM read_csv('f'))",
+        "UPDATE remote SET i=2", "TRUNCATE TABLE other", "DELETE FROM t WHERE i = 1; DROP TABLE t",
+    ]
+    for sql in denied { assert setup_names(sql, names).is_none() }
+    let cases = records("statement ok\nCREATE TABLE t(i INT)\n\nstatement ok\nUPDATE t SET i=(SELECT count(*) FROM 'path.parquet')\n\nquery I\nSELECT count(*) FROM t\n----\n0")
+    assert cases[1].skip.is_some()
+    assert cases[2].skip.is_some()
+    let skipped = records("statement ok\nCREATE TABLE t(i INT DEFAULT 1)\n\nstatement error\nSELECT missing FROM t\n----\n\nquery I\nSELECT 1\n----\n1")
+    for entry in skipped { assert entry.skip.is_some() }
+}
+
 test "row and value sorting preserve duplicates and distinguish tuple order" {
     let row = Record { line: 1, types: "II", sorting: .Rows }
     let value = Record { line: 1, types: "II", sorting: .Values }
