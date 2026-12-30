@@ -1,0 +1,153 @@
+namespace bduck
+
+// A character class consumes one Unicode scalar. A leading ! negates
+// the set. A ] in the first position is part of the set.
+priv fn glob_class(pattern: str, start: u64, value: std.text.Char) -> Option<u64> {
+    let pos = start
+    let negate = pos < pattern.len() && pattern.byte(pos) == '!'
+    if negate { pos += 1 }
+    let first = pos
+    let found = false
+    while pos < pattern.len() {
+        if pos > first && pattern.byte(pos) == ']' {
+            if found == negate { return .None }
+            return .Some(pos + 1)
+        }
+        let lower = std.text.decode_char(pattern, pos)
+        pos += lower.len
+        if pos + 1 < pattern.len() && pattern.byte(pos) == '-' && pattern.byte(pos + 1) != ']' {
+            let upper = std.text.decode_char(pattern, pos + 1)
+            pos += 1 + upper.len
+            if lower.c.to_i64() <= value.to_i64() && value.to_i64() <= upper.c.to_i64() { found = true }
+        } else if lower.c == value { found = true }
+    }
+    .None
+}
+
+priv fn file_arguments(nodes: [Expr], source: Source, params: [Value]) -> Vec<str> fails { Error } {
+    let arg = eval(nodes, source.args[0], Batch { rows: 1 }, 0, params)?
+    let paths: Vec<str> = []
+    match move arg {
+        .Text(path) => paths.push(move path),
+        .List(list) => {
+            if list.values().is_empty() { fail .Bind("Expected at least one file path") }
+            if list.values().len() > 4096 { fail .Limit("File scan exceeds 4096 paths") }
+            for value in list.values() {
+                let .Text(path) = value else { fail .Bind("Expected non-null text paths") }
+                paths.push(path.clone())
+            }
+        },
+        _ => fail .Bind("Expected a path or list of paths"),
+    }
+    for path in paths {
+        if path.is_empty() || path.contains("\0") { fail .Bind("Invalid file path") }
+    }
+    paths
+}
+
+priv struct FileMatches {
+    priv paths: Vec<str> = [],
+    priv listings: u64 = 0,
+    priv entries: u64 = 0,
+}
+
+priv fn add_file_match(mut result: FileMatches, move path: str) fails { Error } {
+    if result.paths.len() >= 4096 { fail .Limit("File scan exceeds 4096 paths") }
+    result.paths.push(move path)
+}
+
+priv fn has_glob(path: str) -> bool {
+    path.contains("*") || path.contains("?") || path.contains("[")
+}
+
+// Visit the zero-directory case of ** before descending. Never follow
+// directory links encountered in a listing. Charge the walk to the whole
+// expression, including patterns with no matching data files.
+priv fn walk_glob(dir: str, parts: [str], i: u64, depth: u64, mut result: FileMatches)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if depth > 64 || result.listings >= 16384 { fail Error.Limit("File pattern exceeds directory walk limits") }
+    let last = i + 1 == parts.len()
+    let recursive = parts[i] == "**"
+    if recursive && !last { walk_glob(dir, parts, i + 1, depth, mut result)? }
+    result.listings += 1
+    let entries = std.sys.Fs.list(if dir.is_empty() { "." } else { dir }) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        _ => ?,
+    }
+    result.entries += entries.len()
+    if result.entries > 1048576 { fail Error.Limit("File pattern visits too many entries") }
+    entries.sort_by({ a, b => a.name.cmp(b.name) })
+    if last {
+        for entry in entries {
+            if entry.kind == .File && (recursive || wildcard_match(entry.name, parts[i], .Some('\\'), true)?) {
+                add_file_match(mut result, std.path.join(dir, entry.name))?
+            }
+        }
+    }
+    if !last || recursive {
+        for entry in entries {
+            if entry.kind != .Dir || entry.name == "." || entry.name == ".." { continue }
+            if recursive || wildcard_match(entry.name, parts[i], .Some('\\'), true)? {
+                let next = if recursive { i } else { i + 1 }
+                walk_glob(std.path.join(dir, entry.name), parts, next, depth + 1, mut result)?
+            }
+        }
+    }
+}
+
+priv fn match_files(path: str, mut result: FileMatches) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !has_glob(path) { return match_literal_file(path, mut result)? }
+    let before = result.paths.len()
+    if path.len() > 4096 { fail Error.Limit("File pattern exceeds 4096 bytes") }
+    let prefix = if path.starts_with("/") { "/" } else { "" }
+    let recursive = false
+    let parts: Vec<str> = []
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if parts.is_empty() && !has_glob(part) {
+            prefix = std.path.join(prefix, part)
+            continue
+        }
+        if part == ".." { fail Error.Unsupported("Parent traversal after a file wildcard") }
+        if part == "**" {
+            if recursive { fail Error.Io("Expected at most one ** directory in a path") }
+            recursive = true
+        }
+        parts.push(part.clone())
+    }
+    if !parts.is_empty() && !path.ends_with("/") { walk_glob(prefix, parts, 0, 0, mut result)? }
+    // A filename can itself contain brackets or stars. A successful
+    // wildcard expansion takes precedence over a literal name.
+    if result.paths.len() == before { match_literal_file(path, mut result)? }
+}
+
+priv fn match_literal_file(path: str, mut result: FileMatches) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let info = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        _ => ?,
+    }
+    if info.kind == .File { add_file_match(mut result, path.clone())? }
+}
+
+priv fn expand_paths(move patterns: Vec<str>, required: bool) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    if required && !patterns.any(|path| has_glob(path)) { return move patterns }
+    let result = FileMatches {}
+    for path in patterns {
+        if required && !has_glob(path) {
+            add_file_match(mut result, path.clone())?
+            continue
+        }
+        let before = result.paths.len()
+        match_files(path, mut result) catch { std.sys.IoError { kind, .. } => fail .Io("File pattern '$path': $kind"), _ => ? }
+        if required && result.paths.len() == before { fail .Io("No files match '$path'") }
+    }
+    move result.paths
+}
+
+priv fn glob_table(nodes: [Expr], source: Source, params: [Value]) -> Batch needs { std.sys.Fs } fails { Error } {
+    if source.args.len() != 1 { fail .Bind("Expected glob(path) or glob(paths)") }
+    let paths = expand_paths(file_arguments(nodes, source, params)?, false)?
+    let col = Column { name: "file", ty: .Text }
+    for path in paths { col.values.push(.Text(path.clone())) }
+    Batch { rows: paths.len(), columns: [move col] }
+}

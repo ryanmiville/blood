@@ -170,8 +170,8 @@ priv fn binary_type(op: str, left: Type, right: Type) -> Type fails { Error } {
             if left is .NoCaseText || right is .NoCaseText { return .NoCaseText }
             if left is .Blob && right is .Blob { .Blob } else { .Text }
         },
-        "like" | "ilike" => {
-            if !(left is .Null | .Text | .NoCaseText) || !(right is .Null | .Text | .NoCaseText) { fail .Bind("LIKE requires text arguments") }
+        "like" | "ilike" | "glob" => {
+            if !(left is .Null | .Text | .NoCaseText) || !(right is .Null | .Text | .NoCaseText) { fail .Bind("Expected text arguments for $op") }
             .Bool
         },
         "=" | "<>" | "<" | "<=" | ">" | ">=" | "and" | "or" |
@@ -658,39 +658,65 @@ priv fn like(text: str, pattern: str, escape: Option<u8>) -> bool fails { Error 
     if escape.is_none() && like_literal(pattern) is .Some((start, end)) {
         return matches_literal(text, pattern, start, end)
     }
-    // Match one Unicode scalar at a time. Only the latest '%' can need extending.
+    wildcard_match(text, pattern, escape, false)?
+}
+
+// LIKE and filesystem globs advance one Unicode scalar at a time. Only
+// the latest variable-width wildcard needs to be extended on a mismatch.
+priv fn wildcard_match(text: str, pattern: str, escape: Option<u8>, glob: bool) -> bool fails { Error } {
+    let many: u8 = if glob { '*' } else { '%' }
+    let one: u8 = if glob { '?' } else { '_' }
     let at: u64 = 0
     let p: u64 = 0
-    let after_percent: Option<u64> = .None
+    let resume_pattern: Option<u64> = .None
     let restart: u64 = 0
     loop {
         if p < pattern.len() {
             let escaped = escape is .Some(byte) && pattern.byte(p) == byte
             if escaped {
                 p += 1
-                if p == pattern.len() { fail .Syntax("LIKE pattern ends with an escape character") }
-            } else if pattern.byte(p) == '%' {
+                if p == pattern.len() {
+                    if glob { return false }
+                    fail .Syntax("LIKE pattern ends with an escape character")
+                }
+            } else if pattern.byte(p) == many {
                 p += 1
-                after_percent = .Some(p)
+                resume_pattern = .Some(p)
                 restart = at
                 continue
             }
             if at < text.len() {
                 let next = std.text.decode_char(text, at)
-                let token = std.text.decode_char(pattern, p)
-                if (!escaped && pattern.byte(p) == '_') || token.c == next.c {
-                    at += next.len
-                    p += token.len
-                    continue
+                if glob && !escaped && pattern.byte(p) == '[' {
+                    if glob_class(pattern, p + 1, next.c) is .Some(end) {
+                        at += next.len
+                        p = end
+                        continue
+                    }
+                } else {
+                    let token = std.text.decode_char(pattern, p)
+                    if (!escaped && pattern.byte(p) == one) || token.c == next.c {
+                        at += next.len
+                        p += token.len
+                        continue
+                    }
                 }
             }
         } else if at == text.len() { return true }
-        let .Some(saved) = after_percent else { return false }
+        let .Some(saved) = resume_pattern else { return false }
         if restart == text.len() { return false }
         restart += std.text.decode_char(text, restart).len
         at = restart
         p = saved
     }
+}
+
+priv fn glob_value(a: Value, b: Value, folded: bool) -> Value fails { Error } {
+    if a is .Null || b is .Null { return .Null }
+    let .Text(text) = a else { fail .Bind("GLOB requires a text operand") }
+    let .Text(pattern) = b else { fail .Bind("GLOB requires a text pattern") }
+    if folded { return .Bool(wildcard_match(std.text.lower(text), std.text.lower(pattern), .Some('\\'), true)?) }
+    .Bool(wildcard_match(text, pattern, .Some('\\'), true)?)
 }
 
 priv fn like_value(op: str, a: Value, b: Value, escape: str) -> Value fails { Error } {
@@ -729,6 +755,7 @@ priv fn binary_value(op: str, a: Value, b: Value) -> Value fails { Error } {
         "<=" => .Bool(!(compare(a, b)? is .Greater)),
         ">=" => .Bool(!(compare(a, b)? is .Less)),
         "like" | "ilike" => like_value(op, a, b, "")?,
+        "glob" => glob_value(a, b, false)?,
         _ => fail .Unsupported("Unknown binary operator '$op'"),
     }
 }
@@ -848,6 +875,7 @@ priv fn typed_binary(op: str, nodes: [Expr], a: u64, b: u64, left: Value, right:
     if op != "and" && op != "or" {
         if left is .Text && right is .Text {
             let ty = comparison_type(infer(nodes, a, input, params)?, infer(nodes, b, input, params)?)
+            if op == "glob" { return glob_value(left, right, ty == .NoCaseText)? }
             if op == "like" || op == "ilike" {
                 return like_value(if ty == .NoCaseText { "ilike" } else { op }, left, right, "")?
             }

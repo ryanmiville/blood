@@ -13,27 +13,12 @@ priv fn parquet_function(source: Source) -> bool {
     source.function && (source.name == "read_parquet" || source.name == "parquet_scan")
 }
 
-// Local paths are literal. Preserve list order and duplicate entries.
-priv fn parquet_files(nodes: [Expr], source: Source, params: [Value]) -> ParquetFiles fails { Error } {
+// Expand each pattern separately to retain list order and duplicate entries.
+priv fn parquet_files(nodes: [Expr], source: Source, params: [Value]) -> ParquetFiles needs { std.sys.Fs } fails { Error } {
     if source.args.is_empty() { fail .Bind("Expected a Parquet path or list of paths") }
     let files = ParquetFiles {}
     let unit = Batch { rows: 1 }
-    let arg = eval(nodes, source.args[0], unit, 0, params)?
-    match move arg {
-        .Text(path) => files.paths.push(move path),
-        .List(list) => {
-            if list.values().is_empty() { fail .Bind("Expected at least one Parquet file") }
-            if list.values().len() > 4096 { fail .Limit("Parquet scan exceeds 4096 files") }
-            for value in list.values() {
-                let .Text(path) = value else { fail .Bind("Expected non-null text paths in a Parquet list") }
-                files.paths.push(path.clone())
-            }
-        },
-        _ => fail .Bind("Expected a Parquet path or list of paths"),
-    }
-    for path in files.paths {
-        if path.is_empty() || path.contains("\0") { fail .Bind("Invalid Parquet path") }
-    }
+    let patterns = file_arguments(nodes, source, params)?
     let hive: Option<bool> = .None
     let autocast = true
     let seen: Set<str> = Set.new()
@@ -56,6 +41,7 @@ priv fn parquet_files(nodes: [Expr], source: Source, params: [Value]) -> Parquet
         else if name == "hive_types_autocast" { autocast = enabled }
         else if enabled { files.filename = "filename" }
     }
+    files.paths = expand_paths(move patterns, true)?
     files.hive = hive_partitions(files.paths, hive, autocast)?
     files
 }

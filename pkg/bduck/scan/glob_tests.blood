@@ -1,0 +1,74 @@
+namespace bduck
+
+test "glob visits regular files in order with recursive directories and Unicode classes" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        std.sys.Fs.make_dir_all("/lake/one/deep")?
+        std.sys.Fs.make_dir_all("/lake/two")?
+        for name in ["two/z", "one/b", "one/a", "one/deep/x", "é", ".hidden"] {
+            std.sys.write_text("/lake/$name.pq", "x")?
+        }
+        let rows = db.query_params("SELECT name FROM glob(?) AS t(name)", [.Text("/lake/**/*.pq")])?
+        assert rows.rows == 6
+        assert rows.columns[0].values[0] is .Text("/lake/.hidden.pq")
+        assert rows.columns[0].values[1] is .Text("/lake/é.pq")
+        assert rows.columns[0].values[4] is .Text("/lake/one/deep/x.pq")
+        assert db.query("FROM glob('/lake/?.pq')")?.rows == 1
+        assert db.query("FROM glob('/lake/[à-ÿ].pq')")?.rows == 1
+        let list = db.query("SELECT file FROM glob(['/lake/*/[a-b].pq','/lake/one/[!b].pq','/missing'])")?
+        assert list.rows == 3 && list.columns[0].values[2] is .Text("/lake/one/a.pq")
+        assert db.query("FROM glob('/lake/*/deep/*.pq')")?.rows == 1
+        assert db.query("FROM glob('/lake/not-here/*.pq')")?.rows == 0
+        assert db.query("FROM glob('/lake/one')")?.rows == 0
+        assert db.query("FROM glob('/lake/**') WHERE file GLOB '*/[a-z].pq' AND file NOT GLOB '*deep*'")?.rows == 3
+        let flags = db.query("SELECT 'Test' COLLATE NOCASE GLOB '[t]??T', NULL GLOB '*', 'a' GLOB '[abc'")?
+        assert flags.columns[0].values[0] is .Bool(true)
+        assert flags.columns[1].values[0] is .Null && flags.columns[2].values[0] is .Bool(false)
+        std.sys.write_text("/lake/part[9].pq", "x")?
+        assert db.query("FROM glob('/lake/part[9].pq')")?.rows == 1
+        std.sys.write_text("/lake/part9.pq", "y")?
+        assert db.query("FROM glob('/lake/part[9].pq')")?.columns[0].values[0] is .Text("/lake/part9.pq")
+        assert (try db.query("FROM glob('/lake/**/**/x.pq')")) is .Err(.Io)
+        assert (try db.query("FROM glob(['/lake/one/a.pq',NULL])")) is .Err(.Bind)
+    }
+}
+
+test "a bound Parquet glob retains Hive fields and repeated file list entries" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bduck-glob")?
+        defer dir.close_quiet()
+        let base = dir.path()
+        let db = Database.memory()
+        for n in 1..3 {
+            std.sys.Fs.make_dir_all("$base/zone=$n")?
+            let _ = db.query("COPY (SELECT $n AS amount) TO '$base/zone=$n/p$n.parquet'")?
+        }
+        let pattern = "$base/zone=*/p?.parquet"
+        let source = "read_parquet([?,'$base/zone=1/p1.parquet'])"
+        let sql = "SELECT zone, sum(amount) FROM $source GROUP BY zone ORDER BY zone"
+        let rows = db.query_params(sql, [.Text(pattern.clone())])?
+        assert rows.rows == 2 && rows.columns[1].values[0].format() == "2"
+        let parallel = db.query_parallel(sql, [.Text(pattern.clone())], 3)?
+        assert parallel.rows == 2 && parallel.columns[1].values[1].format() == "2"
+        let count = db.query_batches("SELECT filename FROM read_parquet(?) WHERE zone = 2", [.Text(pattern)]) { page =>
+            let batch = Batch.from_arrow(page)?
+            assert batch.columns[0].values[0].format() == "$base/zone=2/p2.parquet"
+            true
+        }?
+        assert count == 1
+        assert db.query("FROM '$base/**/p[12].parquet'")?.rows == 2
+        assert (try db.query("FROM '$base/**/missing.parquet'")) is .Err(.Io)
+    }
+}
+
+test "glob budgets apply across all patterns" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/test.pq", "a")?
+        let many = Vec.filled<str>(4097, "/*.pq")
+        assert (try expand_paths(move many, true)) is .Err(.Limit)
+        let matches = FileMatches { listings: 16384 }
+        let limited = false
+        match_files("/*.pq", mut matches) catch { Error.Limit(_) => { limited = true }, _ => ? }
+        assert limited
+    }
+}
