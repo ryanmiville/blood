@@ -41,14 +41,28 @@ References to files no longer live in the snapshot have no effect.
 For a snapshot containing six data rows and four matching deletes, the
 metadata's `total-records` is six and `SELECT count(*)` returns two.
 
+## Equality deletes
+
+The reader matches all fields in the manifest's `equality_ids` list by field
+ID, regardless of Parquet column order. A null key matches a null value.
+An equality file can contain extra table columns, which do not participate in
+the match. Supported keys are boolean, int, long, string and decimal. Iceberg
+excludes float and double from equality keys.
+
+Equality deletes apply only to data with a strictly lower data sequence number.
+An insert in the same commit survives. The delete affects the matching
+partition or, for an unpartitioned table, all eligible data files. The reader
+applies both kinds of delete before returning rows to SQL.
+
 ## Local files
 
 Use an immutable local table directory. The reader rebases absolute paths under
 the declared table location onto the supplied root, so a complete local copy
 can move. It accepts relative paths and local `file:/` and `file:///` URIs.
 Remote storage, escaping paths, symbolic links below the root, compressed
-table JSON, partition or schema evolution, nested fields, encrypted files,
-equality deletes and delete files that include deleted row values are unsupported.
+table JSON, partition or schema evolution, unknown partition transforms,
+nested fields, encrypted files and position deletes with a nested row payload
+are unsupported.
 
 ## Limits per scan
 
@@ -68,4 +82,7 @@ The implementation follows the [Apache Iceberg table specification](https://iceb
 and [Apache Avro object container format](https://avro.apache.org/docs/1.12.0/specification/#object-container-files).
 Apache Iceberg 1.9.2 generated the regression fixtures. Its `IcebergGenerics.read`
 returned IDs 2 and 3 before the position delete and only ID 3 afterward.
+For the equality fixture, the same reader retained IDs 2 through 7.
+ID 4 belonged to a different partition and ID 7 was inserted in the delete
+commit. Both had the deleted key.
 The reader runs in Blood.

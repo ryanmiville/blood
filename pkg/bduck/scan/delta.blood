@@ -231,14 +231,39 @@ priv fn delta_protocol(object: std.json.Value, mut snapshot: DeltaSnapshot) fail
     snapshot.protocol = true
 }
 
+priv fn read_table_parquet(path: str, size: Option<u64>) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CATALOG_BYTES) catch { e => fail .Io("$e") }
+    if size is .Some(expected) && data.len() != expected { fail .Invalid("Size mismatch for '$path'") }
+    data
+}
+
+priv fn check_table_column(mut plan: ParquetPlan, path: str, slot: u64, expected: Column, physical: Option<parquet.PhysicalType>)
+    fails { Error } {
+    let actual: view Column = plan.schema.columns[slot]
+    let logical: view parquet.ReadField = plan.meta.fields[plan.indices[slot]]
+    let .Scalar(index) = logical.kind else { fail .Unsupported("Nested Parquet data column '${actual.name}' in '$path'") }
+    let leaf: view parquet.LeafColumn = plan.meta.leaves[index]
+    let field: view parquet.SchemaElement = plan.meta.schema[logical.schema_index]
+    // Plain INT32 can carry a Delta byte or short. Explicit INTEGER
+    // annotations must agree with the declared width. Applying the
+    // narrower type here makes the decoder check every non-null value.
+    let narrow = expected.ty is .TinyInt | .SmallInt && actual.ty == .Integer
+        && leaf.phys_type == .Int32 && field.integer_width.is_none() && field.converted_type.is_none()
+    // DECIMAL may use any of the four physical representations validated by Parquet.
+    if expected.name != actual.name || (!narrow && expected.ty != actual.ty) || expected.precision != actual.precision
+        || leaf.is_unsigned || (physical is .Some(kind) && !(expected.ty is .Decimal) && leaf.phys_type != kind) {
+        fail .Invalid("Parquet column mismatch for '${expected.name}' in '$path'")
+    }
+    if narrow { plan.schema.columns[slot].ty = expected.ty.clone() }
+}
+
 priv fn append_local_parquet(
     mut out: Batch, root: str, relative: str, ids: [u64], size: Option<u64> = .None,
     physical: [parquet.PhysicalType] = [], partitions: std.BTreeMap<str, Value> = std.BTreeMap.new(),
     file_width: Option<u64> = .None,
 ) needs { std.sys.Fs } fails { Error } {
     let path = local_path(root, relative)?
-    let data = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CATALOG_BYTES) catch { e => fail .Io("$e") }
-    if size is .Some(expected) && data.len() != expected { fail .Invalid("Size mismatch for '$path'") }
+    let data = read_table_parquet(path, size)?
     let width = file_width ?? out.columns.len()
     if width > out.columns.len() { fail .Invalid("Invalid table schema width") }
     let names: Vec<str> = []
@@ -270,26 +295,12 @@ priv fn append_local_parquet(
     for i in 0..width {
         let expected: view Column = out.columns[i]
         if partitions.contains(expected.name) { continue }
-        let actual: view Column = plan.schema.columns[slot]
-        let logical: view parquet.ReadField = plan.meta.fields[plan.indices[slot]]
-        let .Scalar(index) = logical.kind else { fail .Unsupported("Nested Parquet data column '${actual.name}' in '$path'") }
-        let leaf: view parquet.LeafColumn = plan.meta.leaves[index]
-        let field: view parquet.SchemaElement = plan.meta.schema[logical.schema_index]
-        // Plain INT32 can carry a Delta byte or short. Explicit INTEGER
-        // annotations must agree with the declared width. Applying the
-        // narrower type here makes the decoder check every non-null value.
-        let narrow = expected.ty is .TinyInt | .SmallInt && actual.ty == .Integer
-            && leaf.phys_type == .Int32 && field.integer_width.is_none() && field.converted_type.is_none()
-        // DECIMAL may use any of the four physical representations validated by Parquet.
-        if expected.name != actual.name || (!narrow && expected.ty != actual.ty) || expected.precision != actual.precision
-            || leaf.is_unsigned || (!physical.is_empty() && !(expected.ty is .Decimal) && leaf.phys_type != physical[i]) {
-            fail .Invalid("Parquet column mismatch for '${expected.name}' in '$path'")
-        }
+        check_table_column(mut plan, path, slot, expected, if physical.is_empty() { .None } else { .Some(physical[i]) })?
         if !ids.is_empty() {
+            let field: view parquet.SchemaElement = plan.meta.schema[plan.indices[slot] + 1]
             let id = field.field_id ?? fail .Invalid("Missing Parquet field ID in '$path'")
             if id < 0 || id.to_u64() != ids[i] { fail .Invalid("Parquet field ID mismatch for '$path'") }
         }
-        if narrow { plan.schema.columns[slot].ty = expected.ty.clone() }
         slot += 1
     }
     let expected_rows = plan.meta.num_rows.to_u64()

@@ -10,7 +10,7 @@ priv enum AvroKind { Null, Boolean, Integer, Long, Float, Double, Text, Bytes, F
 @derive(Copy, Eq)
 priv enum ManifestField {
     List, Entry, DataFile, Partition, PartitionValue, Status, Spec, Content, Path, Size, Rows,
-    ManifestSequence, DataSequence, Reference, Format, Key, Skip,
+    ManifestSequence, DataSequence, Reference, EqualityIds, EqualityId, Format, Key, Skip,
 }
 
 @derive(Copy)
@@ -30,7 +30,7 @@ priv fn manifest_field(parent: ManifestField, id: u64) -> ManifestField {
         .Partition => .PartitionValue,
         .DataFile => match id {
             134 => .Content, 100 => .Path, 101 => .Format, 102 => .Partition,
-            103 => .Rows, 104 => .Size, 131 => .Key, 143 => .Reference,
+            103 => .Rows, 104 => .Size, 131 => .Key, 135 => .EqualityIds, 143 => .Reference,
             _ => .Skip,
         },
         _ => .Skip,
@@ -80,7 +80,8 @@ priv fn avro_schema(schema: std.json.Cursor, field: ManifestField, partitions: [
     let kind = avro_kind(schema)?
     let valid = match field {
         .List | .Entry | .DataFile | .Partition => kind == .Record,
-        .Status | .Spec | .Content => kind == .Integer,
+        .Status | .Spec | .Content | .EqualityId => kind == .Integer,
+        .EqualityIds => kind is .Null | .Array | .Union,
         .Path | .Format => kind == .Text,
         .Size | .Rows | .ManifestSequence => kind == .Long,
         .DataSequence => kind is .Null | .Long | .Union,
@@ -115,7 +116,8 @@ priv fn avro_schema(schema: std.json.Cursor, field: ManifestField, partitions: [
             fail .Invalid("Missing required Iceberg manifest field")
         }
     } else if kind == .Array {
-        avro_schema(schema.field("items")?, .Skip, partitions, depth + 1, mut nodes)?
+        let item: ManifestField = if field == .EqualityIds { .EqualityId } else { .Skip }
+        avro_schema(schema.field("items")?, item, partitions, depth + 1, mut nodes)?
     } else if kind == .Union {
         let branches = schema
         while branches.next_elem()? is .Some(branch) { avro_schema(branch, field, partitions, depth + 1, mut nodes)? }
@@ -221,6 +223,7 @@ priv struct ManifestItem {
     priv sequence: Option<u64> = .None,
     priv reference: Option<str> = .None,
     priv partition: str = "",
+    priv equality_ids: Vec<u64> = [],
 }
 
 priv fn AvroReader.value(mut r: AvroReader, nodes: [AvroNode], index: u64, spec: u64,
@@ -256,6 +259,10 @@ priv fn AvroReader.value(mut r: AvroReader, nodes: [AvroNode], index: u64, spec:
             if node.field != .Skip && !partition && n < 0 { fail .Invalid("Negative Iceberg manifest field") }
             match node.field {
                 .PartitionValue => row.partition.push(key(.Int(n))),
+                .EqualityId => {
+                    if row.equality_ids.len() >= 4096 { fail .Limit("Too many Iceberg equality fields") }
+                    row.equality_ids.push(n.to_u64())
+                },
                 .Status => row.status = match n {
                     0 => .Existing, 1 => .Added, 2 => .Removed, _ => fail .Invalid("Invalid Iceberg manifest status"),
                 },
@@ -345,10 +352,22 @@ priv fn manifest_headers(headers: Map<str, str>, content: Option<ManifestContent
 // Only added entries may inherit the manifest's sequence number. The
 // separate file sequence number never determines whether a delete applies.
 priv fn check_manifest_item(mut item: ManifestItem, content: Option<ManifestContent>, sequence: u64) fails { Error } {
-    if item.content == .Equality { fail .Unsupported("Iceberg equality deletes") }
     if content is .Some(kind) {
-        if item.content != kind { fail .Invalid("Iceberg file content mismatch") }
+        // Manifest content 1 includes both position (1) and equality (2) files.
+        if (item.content == .Data) != (kind == .Data) { fail .Invalid("Iceberg file content mismatch") }
         if item.sequence.is_none() && item.status == .Added { item.sequence = .Some(sequence) }
+    } else if item.content == .Equality { fail .Invalid("Invalid Iceberg manifest content") }
+    if item.content == .Equality {
+        if item.reference.is_some() { fail .Invalid("Iceberg equality delete references a data file") }
+        if item.equality_ids.is_empty() { fail .Invalid("Missing Iceberg equality field IDs") }
+        item.equality_ids.sort()
+        for i in 0..item.equality_ids.len() {
+            if item.equality_ids[i] == 0 || (i > 0 && item.equality_ids[i] == item.equality_ids[i - 1]) {
+                fail .Invalid("Invalid or duplicate Iceberg equality field ID")
+            }
+        }
+    } else if !item.equality_ids.is_empty() {
+        fail .Invalid("Unexpected Iceberg equality field IDs")
     }
     let .Some(n) = item.sequence else { fail .Invalid("Missing Iceberg sequence number") }
     if n > sequence { fail .Invalid("Iceberg sequence number exceeds its parent") }

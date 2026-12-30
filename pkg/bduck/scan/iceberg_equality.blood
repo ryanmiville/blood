@@ -1,0 +1,104 @@
+namespace bduck
+
+// Equality files can contain other table columns in any order. Resolve the
+// selected field IDs into slots in both batches and encode in the same order.
+priv fn equality_key(batch: Batch, row: u64, slots: [u64]) -> str {
+    let encoded = ""
+    for slot in slots { encoded.push(key(batch.columns[slot].values[row], batch.columns[slot].ty)) }
+    encoded
+}
+
+priv fn equality_slots(schema: IcebergSchema, ids: [u64]) -> Vec<u64> fails { Error } {
+    let slots: Vec<u64> = []
+    for id in ids {
+        let slot = schema.ids.index_of(id) ?? fail .Invalid("Unknown Iceberg equality field ID $id")
+        if schema.columns[slot].ty is .Float | .Real { fail .Invalid("Floating-point Iceberg equality field $id") }
+        slots.push(slot)
+    }
+    slots
+}
+
+priv fn read_equality_keys(root: str, table: IcebergTable, file: ManifestItem, slots: [u64],
+    mut latest: std.BTreeMap<str, u64>, mut remaining: u64) needs { std.sys.Fs } fails { Error } {
+    let relative = iceberg_relative(table.location, file.path)?
+    let path = local_path(root, relative)?
+    let bytes = read_table_parquet(path, .Some(file.size))?
+    let plan = plan_parquet(bytes, [], [])?
+    if plan.meta.num_rows.to_u64() != file.rows { fail .Invalid("Iceberg equality delete row count mismatch") }
+    if plan.indices.len() > table.schema.ids.len() || plan.meta.schema.len() != plan.indices.len() + 1 {
+        fail .Invalid("Invalid Iceberg equality delete schema")
+    }
+    let fields = std.BTreeMap.new<u64, u64>()
+    for i in 0..plan.indices.len() {
+        let field: view parquet.SchemaElement = plan.meta.schema[plan.meta.fields[plan.indices[i]].schema_index]
+        let id = field.field_id ?? fail .Invalid("Missing Iceberg delete column ID")
+        if id <= 0 || fields.contains(id.to_u64()) { fail .Invalid("Invalid or duplicate Iceberg delete column ID") }
+        let slot = table.schema.ids.index_of(id.to_u64()) ?? fail .Invalid("Unknown Iceberg delete column ID $id")
+        fields.insert(id.to_u64(), i)
+        check_table_column(mut plan, path, i, table.schema.columns[slot], .Some(table.schema.physical[slot]))?
+    }
+    let selected: Vec<u64> = []
+    for id in file.equality_ids {
+        selected.push(fields.get_cloned(id) ?? fail .Invalid("Missing Iceberg equality field ID $id"))
+    }
+    let batch = load_parquet(bytes, move plan)?
+    if batch.rows != file.rows { fail .Invalid("Iceberg equality delete row count mismatch") }
+    let used = validate_batch(batch)?
+    if used > remaining { fail .Limit("Iceberg deletes exceed the materialization limit") }
+    remaining -= used
+    for i in 0..selected.len() {
+        if !table.schema.required[slots[i]] { continue }
+        for value in batch.columns[selected[i]].values {
+            if value is .Null { fail .Invalid("Null in required Iceberg equality field") }
+        }
+    }
+    let sequence = file.sequence ?? fail .Invalid("Missing Iceberg equality delete sequence")
+    for row in 0..batch.rows {
+        let encoded = equality_key(batch, row, selected)
+        if latest.get_cloned(encoded) is .Some(prior) && prior >= sequence { continue }
+        latest.insert(move encoded, sequence)
+    }
+}
+
+// https://iceberg.apache.org/spec/#scan-planning
+// A single spec is enforced for the whole table. On an unpartitioned
+// table every file has the empty tuple, so equality deletes are global.
+// For each key, only the newest matching delete sequence is needed.
+priv fn iceberg_equalities(root: str, table: IcebergTable, files: IcebergFiles, data: Batch,
+    mut removed: Vec<bool>, mut remaining: u64) needs { std.sys.Fs } fails { Error } {
+    let order: Vec<u64> = []
+    for i in 0..files.deletes.len() {
+        if files.deletes[i].content == .Equality { order.push(i) }
+    }
+    order.sort_by { a, b =>
+        let by_partition = files.deletes[a].partition.cmp(files.deletes[b].partition)
+        if by_partition is .Equal { files.deletes[a].equality_ids.cmp(files.deletes[b].equality_ids) }
+        else { by_partition }
+    }
+    let start: u64 = 0
+    while start < order.len() {
+        let first: view ManifestItem = files.deletes[order[start]]
+        let slots = equality_slots(table.schema, first.equality_ids)?
+        let latest = std.BTreeMap.new<str, u64>()
+        while start < order.len() {
+            let file: view ManifestItem = files.deletes[order[start]]
+            if file.partition != first.partition || file.equality_ids != first.equality_ids { break }
+            read_equality_keys(root, table, file, slots, mut latest, mut remaining)?
+            start += 1
+        }
+        let offset: u64 = 0
+        for file in files.data {
+            let end = offset + file.rows
+            if file.partition == first.partition {
+                let sequence = file.sequence ?? fail .Invalid("Missing Iceberg data sequence")
+                for row in offset..end {
+                    if removed[row] { continue }
+                    if latest.get_cloned(equality_key(data, row, slots)) is .Some(deleted) && sequence < deleted {
+                        removed[row] = true
+                    }
+                }
+            }
+            offset = end
+        }
+    }
+}

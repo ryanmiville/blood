@@ -19,6 +19,7 @@ priv struct IcebergSnapshot {
     priv file_count: Option<u64> = .None,
     priv delete_count: Option<u64> = .None,
     priv position_count: Option<u64> = .None,
+    priv equality_count: Option<u64> = .None,
 }
 
 @derive(Eq)
@@ -148,7 +149,7 @@ priv fn iceberg_snapshot(doc: std.json.Cursor, schema_id: u64) -> Option<Iceberg
         }
         let value = IcebergSnapshot { id, sequence, list: move list }
         if snapshot.opt_field("summary")? is .Some(summary) {
-            if iceberg_metric(summary, "total-equality-deletes")?.unwrap_or(0) != 0 { fail .Unsupported("Iceberg equality deletes") }
+            value.equality_count = iceberg_metric(summary, "total-equality-deletes")?
             value.delete_count = iceberg_metric(summary, "total-delete-files")?
             value.position_count = iceberg_metric(summary, "total-position-deletes")?
             value.row_count = iceberg_metric(summary, "total-records")?
@@ -300,6 +301,8 @@ priv fn iceberg_files(root: str, table: IcebergTable, snapshot: IcebergSnapshot,
     let _ = seen.insert(move list)
     let files = IcebergFiles {}
     let positions: u64 = 0
+    let equalities: u64 = 0
+    let space = MAX_MATERIALIZED_BYTES
     let remaining = MAX_CATALOG_BYTES
     for manifest in manifests {
         let path = iceberg_relative(table.location, manifest.path)?
@@ -318,7 +321,12 @@ priv fn iceberg_files(root: str, table: IcebergTable, snapshot: IcebergSnapshot,
                 files.rows = files.rows.checked_add(item.rows) ?? fail .Limit("Iceberg row count overflow")
                 files.data.push(move item)
             } else {
-                positions = positions.checked_add(item.rows) ?? fail .Limit("Iceberg position count overflow")
+                let width = if item.content == .Equality { item.equality_ids.len() } else { 2 }
+                let bytes = width * std.mem.size_of<Value>()
+                if item.rows > space / bytes { fail .Limit("Iceberg deletes exceed the materialization limit") }
+                space -= item.rows * bytes
+                if item.content == .Equality { equalities += item.rows }
+                else { positions += item.rows }
                 files.deletes.push(move item)
             }
         }
@@ -327,8 +335,10 @@ priv fn iceberg_files(root: str, table: IcebergTable, snapshot: IcebergSnapshot,
     if snapshot.row_count is .Some(n) && n != files.rows { fail .Invalid("Iceberg snapshot row count mismatch") }
     if snapshot.delete_count is .Some(n) && n != files.deletes.len() { fail .Invalid("Iceberg delete file count mismatch") }
     if snapshot.position_count is .Some(n) && n != positions { fail .Invalid("Iceberg position count mismatch") }
-    let space = check_batch_size(files.rows, table.schema.ids.len())?
-    if positions > space / (2 * std.mem.size_of<Value>()) { fail .Limit("Iceberg deletes exceed the materialization limit") }
+    if snapshot.equality_count is .Some(n) && n != equalities { fail .Invalid("Iceberg equality count mismatch") }
+    if MAX_MATERIALIZED_BYTES - check_batch_size(files.rows, table.schema.ids.len())? > space {
+        fail .Limit("Iceberg snapshot exceeds the materialization limit")
+    }
     files
 }
 
@@ -346,6 +356,7 @@ priv fn iceberg_positions(root: str, location: str, files: IcebergFiles, mut rem
         start += files.data[i].rows
     }
     for file in files.deletes {
+        if file.content == .Equality { continue }
         let relative = iceberg_relative(location, file.path)?
         let positions = Batch { columns: [Column { name: "file_path", ty: .Text }, Column { name: "pos", ty: .Int }] }
         append_local_parquet(mut positions, root, relative, [2147483546, 2147483545], .Some(file.size), [.ByteArray, .Int64])?
@@ -403,7 +414,7 @@ priv fn read_iceberg(path: str) -> Batch needs { std.sys.Fs } fails { Error } {
     }
     let remaining = MAX_MATERIALIZED_BYTES
     let removed = iceberg_positions(root, table.location, files, mut remaining)?
-    let out = Batch { columns: std.mem.take(mut table.schema.columns) }
+    let out = Batch { columns: table.schema.columns.clone() }
     for file in files.data {
         let start = out.rows
         let relative = iceberg_relative(table.location, file.path)?
@@ -417,7 +428,10 @@ priv fn read_iceberg(path: str) -> Batch needs { std.sys.Fs } fails { Error } {
         }
     }
     if !files.deletes.is_empty() {
-        if validate_batch(out)? > remaining { fail .Limit("Iceberg snapshot exceeds the materialization limit") }
+        let used = validate_batch(out)?
+        if used > remaining { fail .Limit("Iceberg snapshot exceeds the materialization limit") }
+        remaining -= used
+        iceberg_equalities(root, table, files, out, mut removed, mut remaining)?
         compact_deleted_rows(removed, mut out)
     }
     out
