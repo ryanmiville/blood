@@ -24,14 +24,7 @@ priv fn decode_catalog(path: str, move bytes: Vec<u8>, identity: Option<std.sys.
     -> Database fails { Error } {
     let journal = recover(bytes)?
     let db = Database { file: .Some(Backing { path: path.clone(), checksum: journal.checksum, identity }) }
-    let remaining = MAX_MATERIALIZED_BYTES
-    for i in 0..journal.entries.len() {
-        let (at, len) = journal.entries.values_view()[i]
-        let (layout, used) = inspect_arrow(bytes[at..at + len])?
-        charge_catalog(mut remaining, used)?
-        let table = Table { data: .Stored { at, len, layout: move layout }, used }
-        db.tables.insert(journal.entries.keys_view()[i].clone(), move table)
-    }
+    db.tables = inspect_tables(bytes, journal, db.tables)?
     // Keep only the verified prefix. A torn suffix must never qualify as
     // an unchanged journal on the next commit or refresh.
     bytes.truncate(journal.end)
@@ -39,7 +32,47 @@ priv fn decode_catalog(path: str, move bytes: Vec<u8>, identity: Option<std.sys.
     db
 }
 
-priv fn recover(bytes: [u8]) -> Journal fails { Error } {
+// The descriptor comparison established that every byte through this head
+// still matches. Seed recovery with the visible spans, including those that
+// later records may replace or drop.
+priv fn extend_catalog(mut db: Database, move image: Vec<u8>) fails { Error } {
+    let .Some(file) = db.file else { fail .Invalid("Missing catalog backing") }
+    let start = db.snapshot.len()
+    let prefix = Journal { end: start, checksum: file.checksum }
+    for i in 0..db.tables.len() {
+        let .Stored { at, len, .. } = db.tables.values_view()[i].data else {
+            fail .Invalid("Expected a stored table in the verified snapshot")
+        }
+        prefix.entries.insert(db.tables.keys_view()[i].clone(), (at, len))
+    }
+    let journal = recover(image, .Some(move prefix))?
+    if journal.end == start { return }
+    db.tables = inspect_tables(image, journal, db.tables)?
+    image.truncate(journal.end)
+    db.snapshot = move image
+    db.file = .Some(Backing { path: file.path.clone(), checksum: journal.checksum, identity: file.identity })
+}
+
+priv fn inspect_tables(bytes: [u8], journal: Journal, previous: Map<str, Table>) -> Map<str, Table> fails { Error } {
+    let tables: Map<str, Table> = Map.new()
+    let remaining = MAX_MATERIALIZED_BYTES
+    for i in 0..journal.entries.len() {
+        let (at, len) = journal.entries.values_view()[i]
+        let name = journal.entries.keys_view()[i]
+        if previous.get_view(name) is .Some(old) && old.data is .Stored { at: offset, len: size, .. }
+            && at == offset && len == size {
+            charge_catalog(mut remaining, old.used)?
+            tables.insert(name.clone(), old.to_owned())
+        } else {
+            let (layout, used) = inspect_arrow(bytes[at..at + len])?
+            charge_catalog(mut remaining, used)?
+            tables.insert(name.clone(), Table { data: .Stored { at, len, layout: move layout }, used })
+        }
+    }
+    tables
+}
+
+priv fn recover(bytes: [u8], move base: Option<Journal> = .None) -> Journal fails { Error } {
     let reader = bind.reader_with_limit(bytes, MAX_CATALOG_BYTES) catch {
         bind.TooLarge => fail .Limit("Catalog exceeds $MAX_CATALOG_BYTES bytes"),
     }
@@ -50,7 +83,10 @@ priv fn recover(bytes: [u8]) -> Journal fails { Error } {
         },
     }
     let start = reader.at
-    let journal = Journal { end: start, checksum: std.crypto.sha256(CATALOG_MAGIC) }
+    let journal = match move base {
+        .Some(verified) => move verified,
+        .None => Journal { end: start, checksum: std.crypto.sha256(CATALOG_MAGIC) },
+    }
     while journal.end < bytes.len() {
         let at = journal.end
         let tail = bytes[at..bytes.len()]
@@ -185,7 +221,7 @@ priv fn persist(db: Database, file: Backing, kind: RecordKind) -> Backing
     if !(stat.kind is .File) || stat.nlink != 1 { fail .Io("Expected a regular database with one link") }
     let end = stat.len
     let size = stat.len
-    if !same_snapshot(fd, stat, db)? {
+    if stat.len != db.snapshot.len() || !same_prefix(fd, stat, db)? {
         let current = std.sys.Fs.read_regular_bounded_fd(fd, MAX_CATALOG_BYTES)?
         let journal = recover(current)?
         if file.identity.is_none() || stat.file_id() != file.identity || !std.bytes.eq(journal.checksum, file.checksum) {

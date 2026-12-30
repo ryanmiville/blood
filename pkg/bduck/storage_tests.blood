@@ -549,6 +549,110 @@ test "refresh sees commits and checkpoints without disturbing an active transact
     }
 }
 
+test "incremental refresh replays replacements and drops across short reads and ignores a torn tail" {
+    provide { std.sys.MemFs } {
+        let path = "/store"
+        let writer = Database.open(path)?
+        let _ = writer.query("CREATE TABLE kept AS SELECT range AS id FROM range(20000)")?
+        put_table(mut writer, "old", .Some(sample_table(1)))?
+        put_table(mut writer, "gone", .Some(sample_table(2)))?
+        let reader = Database.open(path)?
+        let _ = writer.query("CREATE TABLE added AS SELECT range AS id FROM range(20000)")?
+        put_table(mut writer, "old", .Some(sample_table(3)))?
+        put_table(mut writer, "gone", .None)?
+        let committed = std.sys.Fs.read(path)?
+        provide { TornCatalogWrite } {
+            assert (try put_table(mut writer, "torn", .Some(sample_table(4)))) is .Err(.Io)
+        }
+        provide { ShortSnapshotReads } {
+            let .Appended(image) = read_catalog(path, reader)? else { assert false; return }
+            assert image.len() == std.sys.Fs.stat(path)?.len
+            assert std.bytes.starts_with(image, reader.snapshot)
+            reader.refresh()?
+        }
+        assert reader.snapshot == committed
+        assert reader.tables.len() == 3
+        assert get_table(reader, "kept")?.rows == 20000
+        assert get_table(reader, "added")?.rows == 20000
+        assert get_table(reader, "old")?.columns[0].values[0] is .Int(3)
+        assert !reader.tables.contains("gone") && !reader.tables.contains("torn")
+        put_table(mut reader, "next", .Some(sample_table(5)))?
+        assert Database.open(path)?.tables.contains("next")
+    }
+}
+
+test "incremental refresh rejects a damaged prefix or tail without exposing any partial changes" {
+    provide { std.sys.MemFs } {
+        let path = "/store"
+        let writer = Database.open(path)?
+        put_table(mut writer, "kept", .Some(sample_table(1)))?
+        let reader = Database.open(path)?
+        let original = reader.snapshot.clone()
+        put_table(mut writer, "kept", .Some(sample_table(2)))?
+        put_table(mut writer, "new", .Some(sample_table(3)))?
+        let complete = std.sys.Fs.read(path)?
+        for at in [original.len() / 2, original.len(), complete.len() - 1] {
+            let damaged = complete.clone()
+            damaged[at] ^= 1
+            std.sys.Fs.write(path, damaged)?
+            assert (try reader.refresh()) is .Err(.Invalid)
+            assert reader.snapshot == original
+            assert reader.tables.len() == 1
+            assert get_table(reader, "kept")?.columns[0].values[0] is .Int(1)
+        }
+        std.sys.Fs.write(path, complete)?
+        reader.refresh()?
+        assert reader.snapshot == complete
+        assert get_table(reader, "kept")?.columns[0].values[0] is .Int(2)
+        assert reader.tables.contains("new")
+    }
+}
+
+test "refresh reopens a locally advanced head before it can reuse an appended prefix" {
+    provide { std.sys.MemFs } {
+        let path = "/store"
+        let writer = Database.open(path)?
+        put_table(mut writer, "kept", .Some(sample_table(1)))?
+        let reader = Database.open(path)?
+        put_table(mut reader, "local", .Some(sample_table(2)))?
+        writer.refresh()?
+        put_table(mut writer, "new", .Some(sample_table(3)))?
+        assert read_catalog(path, reader)? is .Full
+        reader.refresh()?
+        assert reader.tables.get("local")?.data is .Stored
+        assert reader.tables.contains("new")
+        put_table(mut writer, "another", .Some(sample_table(4)))?
+        assert read_catalog(path, reader)? is .Appended
+        reader.refresh()?
+        assert reader.tables.contains("another")
+    }
+}
+
+test "incremental refresh rejects an invalid Arrow table even with a complete commit marker" {
+    provide { std.sys.MemFs } {
+        let path = "/store"
+        let writer = Database.open(path)?
+        put_table(mut writer, "kept", .Some(sample_table(1)))?
+        let reader = Database.open(path)?
+        let original = reader.snapshot.clone()
+        put_table(mut writer, "new", .Some(sample_table(2)))?
+        let bytes = std.sys.Fs.read(path)?
+        let journal = recover(bytes)?
+        let (at, _) = journal.entries.get("new")?
+        bytes[at] ^= 1
+        let end = bytes.len() - DIGEST_SIZE
+        let checksum = std.crypto.sha256(bytes[original.len()..end])
+        bytes.truncate(end)
+        bytes.push_bytes(checksum)
+        assert recover(bytes)?.end == bytes.len()
+        std.sys.Fs.write(path, bytes)?
+        assert (try reader.refresh()).is_err()
+        assert reader.snapshot == original
+        assert !reader.tables.contains("new")
+        assert get_table(reader, "kept")?.columns[0].values[0] is .Int(1)
+    }
+}
+
 test "same-length damage with an intact trailer cannot bypass refresh or commit validation" {
     provide { std.sys.MemFs } {
         let writer = Database.open("/store")?

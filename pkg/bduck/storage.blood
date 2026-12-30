@@ -86,14 +86,14 @@ priv fn sync_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if dir.is_empty() { "." } else { dir }))?
 }
 
-// Compare the entire file with an already verified, committed image under
-// the descriptor lock. Length, identity and a matching trailer alone cannot
+// Compare the entire verified image against the file under the descriptor
+// lock. Length, identity and a matching trailer alone cannot
 // rule out in-place damage. Reuse the same bounded buffer for short reads.
-priv fn same_snapshot(fd: std.os.Fd, stat: std.sys.Stat, db: Database)
+priv fn same_prefix(fd: std.os.Fd, stat: std.sys.Stat, db: Database)
     -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let .Some(file) = db.file else { return false }
     let n = db.snapshot.len()
-    if n < DIGEST_SIZE || stat.len != n || file.identity.is_none() || stat.file_id() != file.identity { return false }
+    if n < DIGEST_SIZE || stat.len < n || file.identity.is_none() || stat.file_id() != file.identity { return false }
     // A commit on this handle can change the backing file while stored
     // columns still reference the older bytes.
     if !std.bytes.eq(db.snapshot[n - DIGEST_SIZE..n], file.checksum) { return false }
@@ -107,33 +107,55 @@ priv fn same_snapshot(fd: std.os.Fd, stat: std.sys.Stat, db: Database)
         at += got
         buffer.clear()
     }
-    std.sys.Fs.read_at(fd, n, 1, mut buffer)? == 0 && buffer.is_empty()
+    std.sys.Fs.read_at(fd, stat.len, 1, mut buffer)? == 0 && buffer.is_empty()
 }
 
-priv fn read_catalog(path: str, db: Database) -> Option<(std.bytes.Bytes, Option<std.sys.FileId>)>
-    needs { std.sys.Fs } fails { std.sys.IoError } {
+priv enum CatalogRead {
+    Unchanged,
+    Appended(Vec<u8>),
+    Full { bytes: Vec<u8>, identity: Option<std.sys.FileId> },
+}
+
+priv fn read_catalog(path: str, db: Database) -> CatalogRead needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move fd)
-    let stat = std.sys.Fs.stat_fd(fd)?
-    if !(stat.kind is .File) { fail std.sys.io(.Invalid, path) }
     // Readers need no sentinel. The descriptor pins a coherent snapshot
     // across a checkpoint rename and the lock excludes in-place tail repair.
     std.sys.Fs.lock(fd, .Shared)?
-    if same_snapshot(fd, stat, db)? { return .None }
-    .Some((std.sys.Fs.read_regular_bounded_fd(fd, MAX_CATALOG_BYTES)?, stat.file_id()))
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) || stat.len > MAX_CATALOG_BYTES { fail std.sys.io(.Invalid, path) }
+    if !same_prefix(fd, stat, db)? {
+        let bytes = std.sys.Fs.read_regular_bounded_fd(fd, MAX_CATALOG_BYTES)?
+        return .Full { bytes: bytes.into_vec(), identity: stat.file_id() }
+    }
+    if db.snapshot.len() == stat.len { return .Unchanged }
+    let image = std.bytes.Bytes.with_capacity(stat.len)
+    image.push_bytes(db.snapshot)
+    while image.len() < stat.len {
+        let at = image.len()
+        let want = std.num.min(stat.len - at, std.sys.COPY_CHUNK)
+        let got = std.sys.Fs.read_at(fd, at, want, mut image)?
+        if got == 0 { fail std.sys.io(.UnexpectedEof, path) }
+        if got > want || image.len() != at + got { fail std.sys.io(.Invalid, path) }
+    }
+    .Appended(image.into_vec())
 }
 
 priv fn load_catalog(mut db: Database, path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    if read_catalog(path, db)? is .Some((bytes, identity)) {
-        let next = decode_catalog(path, bytes.into_vec(), identity)?
-        next.options = db.options.clone()
-        db = move next
+    match move read_catalog(path, db)? {
+        .Unchanged => (),
+        .Appended(image) => extend_catalog(mut db, move image)?,
+        .Full { bytes, identity } => {
+            let next = decode_catalog(path, move bytes, identity)?
+            next.options = db.options.clone()
+            db = move next
+        },
     }
 }
 
-/// Refresh a native file snapshot outside a transaction. Unchanged files
-/// reuse the verified column layouts. Missing or invalid files leave the
-/// original snapshot and execution options intact.
+/// Refresh a native file snapshot outside a transaction. A verified prefix
+/// lets refresh reuse unchanged column layouts and recover only new records.
+/// Missing or invalid files leave the original snapshot and options intact.
 pub fn Database.refresh(mut db: Database) needs { std.sys.Fs } fails { Error } {
     require_writable(db)?
     if db.in_transaction() { fail .Invalid("Cannot refresh inside a transaction") }
