@@ -1,0 +1,138 @@
+namespace bduck
+
+// DuckDB v2.0.1 storage/compression/{alp,alprd}. Both codecs store
+// independent 1024-row vectors and a reverse table of 32-bit offsets.
+// ALPRD shares its high-bit dictionary across the whole segment.
+priv struct AlpDictionary {
+    priv low_bits: u64 = 0,
+    priv index_bits: u64 = 0,
+    priv count: u64 = 0,
+    priv high: [u64; 8] = [0; 8],
+}
+
+priv fn alp_dictionary(mut r: Metadata, bits: u64) -> AlpDictionary fails { Error } {
+    let low_bits = Metadata.fixed(mut r, 1)?
+    let index_bits = Metadata.fixed(mut r, 1)?
+    let count = Metadata.fixed(mut r, 1)?
+    if low_bits < bits - 16 || low_bits >= bits || index_bits < 1 || index_bits > 3 ||
+        count == 0 || count > (1u64 << index_bits) || (index_bits > 1 && count <= (1u64 << (index_bits - 1))) {
+        fail .Invalid("Invalid DuckDB ALPRD dictionary dimensions")
+    }
+    let dict = AlpDictionary { low_bits, index_bits, count }
+    for i in 0..count {
+        let value = Metadata.fixed(mut r, 2)?
+        if value >= (1u64 << (bits - low_bits)) { fail .Invalid("Invalid DuckDB ALPRD prefix") }
+        for j in 0..i {
+            if dict.high[j] == value { fail .Invalid("Duplicate DuckDB ALPRD prefix") }
+        }
+        dict.high[i] = value
+    }
+    dict
+}
+
+// Each exception list holds fixed-width payloads followed by increasing
+// u16 positions. A zero offset means the packed value needs no patch.
+priv fn alp_exceptions(mut r: Metadata, count: u64, width: u64, mut offsets: [u64]) fails { Error } {
+    if count > offsets.len() { fail .Invalid("Too many DuckDB ALP exceptions") }
+    let start = Metadata.take(mut r, count * width)?
+    let next: u64 = 0
+    for i in 0..count {
+        let index = Metadata.fixed(mut r, 2)?
+        if index < next || index >= offsets.len() { fail .Invalid("Invalid DuckDB ALP exception position") }
+        offsets[index] = start + i * width
+        next = index + 1
+    }
+}
+
+priv fn alp_scaled(mut r: Metadata, kind: u64, rows: u64, exponent: u64, mut out: Vec<Value>) fails { Error } {
+    let factor = Metadata.fixed(mut r, 1)?
+    let exceptions = Metadata.fixed(mut r, 2)?
+    let base = Metadata.fixed(mut r, 8)?
+    let width = Metadata.fixed(mut r, 1)?
+    if exponent > 18 || (kind == 22 && exponent > 10) || factor > exponent || width > 64 {
+        fail .Invalid("Invalid DuckDB ALP scale or bit width")
+    }
+    let packed = Metadata.take(mut r, ((rows + 31) / 32) * width * 4)?
+    let end = r.at
+    let offsets: [u64; 1024] = [0; 1024]
+    let size = scalar_width(kind)?
+    alp_exceptions(mut r, exceptions, size, mut offsets[0..rows])?
+    // Round both multiplications at the stored precision. Combining the
+    // powers of ten or dividing directly can change the last bit.
+    let multiplier = decimal_power(factor.to_u8())?.to_f64()
+    let fraction = 1.0 / decimal_power(exponent.to_u8())?.to_f64()
+    for i in 0..rows {
+        if offsets[i] != 0 {
+            let patch = Metadata { data: r.data, at: offsets[i] }
+            out.push(fixed_value(mut patch, kind, size)?)
+            continue
+        }
+        let delta = packed_field(r.data[packed..end], width, i)?
+        let value = base.wrapping_add(delta).to_i64()
+        if value < base.to_i64() { fail .Invalid("DuckDB ALP delta exceeds signed range") }
+        if kind == 22 { out.push(.Real((value.to_f32() * multiplier.to_f32() * fraction.to_f32()).to_f64())) }
+        else { out.push(.Real(value.to_f64() * multiplier * fraction)) }
+    }
+}
+
+priv fn alp_prefixes(mut r: Metadata, kind: u64, rows: u64, dict: AlpDictionary, exceptions: u64,
+    mut out: Vec<Value>) fails { Error } {
+    let groups = (rows + 31) / 32
+    let indices = Metadata.take(mut r, groups * dict.index_bits * 4)?
+    let suffixes = Metadata.take(mut r, groups * dict.low_bits * 4)?
+    let end = r.at
+    let offsets: [u64; 1024] = [0; 1024]
+    alp_exceptions(mut r, exceptions, 2, mut offsets[0..rows])?
+    let limit = 1u64 << (scalar_width(kind)? * 8 - dict.low_bits)
+    for i in 0..rows {
+        // Only non-exception indices are required to be dictionary keys.
+        let high = if offsets[i] != 0 {
+            let value = std.bytes.load_u16_le(r.data, offsets[i]).to_u64()
+            if value >= limit { fail .Invalid("Invalid DuckDB ALPRD exception prefix") }
+            value
+        } else {
+            let index = packed_field(r.data[indices..suffixes], dict.index_bits, i)?
+            if index >= dict.count { fail .Invalid("Invalid DuckDB ALPRD dictionary index") }
+            dict.high[index]
+        }
+        let low = packed_field(r.data[suffixes..end], dict.low_bits, i)?
+        out.push(scalar_value(kind, (high << dict.low_bits) | low)?)
+    }
+}
+
+priv fn alp_values(data: [u8], kind: u64, encoding: u64, count: u64, mut out: Vec<Value>) fails { Error } {
+    if kind != 22 && kind != 23 { fail .Invalid("DuckDB ALP requires FLOAT or DOUBLE") }
+    if encoding != 10 && encoding != 11 { fail .Invalid("Unknown DuckDB ALP encoding") }
+    let size = scalar_width(kind)?
+    let header = Metadata { data }
+    let end = Metadata.fixed(mut header, 4)?
+    if end != data.len() || count == 0 || count > end / 4 * 1024 { fail .Invalid("Invalid DuckDB ALP header") }
+    let vectors = (count + 1023) / 1024
+    let table = end - vectors * 4
+    let dict = if encoding == 11 { alp_dictionary(mut header, size * 8)? } else { AlpDictionary {} }
+    let start = std.bytes.load_u32_le(data, end - 4).to_u64()
+    if start != header.at { fail .Invalid("Invalid DuckDB ALP data offset") }
+    for i in 0..vectors {
+        let last = i + 1 == vectors
+        let stop = if last { table } else { std.bytes.load_u32_le(data, end - (i + 2) * 4).to_u64() }
+        if start >= stop || stop > table { fail .Invalid("Invalid DuckDB ALP vector offset") }
+        let rows = std.num.min(count - i * 1024, 1024)
+        let vector = Metadata { data: data[start..stop] }
+        let marker = Metadata.fixed(mut vector, if encoding == 10 { 1 } else { 2 })?
+        if (encoding == 10 && marker == 255) || (encoding == 11 && marker == 65535) {
+            for _ in 0..rows { out.push(fixed_value(mut vector, kind, size)?) }
+        } else if encoding == 10 { alp_scaled(mut vector, kind, rows, marker, mut out)? }
+        else { alp_prefixes(mut vector, kind, rows, dict, marker, mut out)? }
+        start += vector.at
+        if !last && start != stop { fail .Invalid("Invalid DuckDB ALP vector length") }
+    }
+    // DuckDB compacts segments below 80% occupancy to the next aligned
+    // word. Bound the gap before scanning any full-block padding.
+    let aligned = (start + 7) / 8 * 8
+    if aligned != table && (aligned + vectors * 4) * 5 < end * 4 {
+        fail .Invalid("Excess DuckDB ALP padding")
+    }
+    for byte in data[start..table] {
+        if byte != 0 { fail .Invalid("Unexpected DuckDB ALP trailing data") }
+    }
+}

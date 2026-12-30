@@ -707,13 +707,13 @@ priv fn Checkpoint.payload(mut db: Checkpoint, bytes: [u8], segment: Segment) ->
     if segment.offset > room || segment.size > room - segment.offset { fail .Invalid("DuckDB segment outside block") }
     let start = at + segment.offset
     // Older checkpoints have no byte_size. A segment is confined to its
-    // checksummed block. Bitpacking carries its own end offset in the header.
+    // checksummed block. Bitpacking and ALP store an end offset in the header.
     if db.version >= 69 { return bytes[start..start + segment.size] }
     let size = room - segment.offset
-    if segment.encoding == 6 {
-        if size < 8 { fail .Invalid("Truncated DuckDB bitpacking header") }
-        let length = std.bytes.load_u64_le(bytes, start)
-        if length > size { fail .Invalid("DuckDB bitpacking outside block") }
+    if segment.encoding == 6 || segment.encoding == 10 || segment.encoding == 11 {
+        let header = Metadata { data: bytes[start..start + size] }
+        let length = header.fixed(if segment.encoding == 6 { 8 } else { 4 })?
+        if length > size { fail .Invalid("DuckDB compressed segment outside block") }
         size = length
     }
     bytes[start..start + size]
@@ -834,6 +834,7 @@ priv fn numeric_values(data: [u8], kind: u64, segment: Segment, mut out: Vec<Val
             }
         },
         6 => packed_values(data, kind, segment.count, mut out)?,
+        10 | 11 => alp_values(data, kind, segment.encoding, segment.count, mut out)?,
         _ => fail .Unsupported("DuckDB numeric compression ${segment.encoding}"),
     }
 }
@@ -1175,8 +1176,8 @@ priv fn finish_duckdb_values(column: StoredColumn, ty: Type, mut values: Vec<Val
 /// Reads a main-schema table from a closed DuckDB checkpoint (storage 64–69).
 /// Preserves signed and unsigned integer widths through 128 bits for plain,
 /// constant, RLE and bit-packed data. Reads Roaring validity and BOOLEAN
-/// data, FLOAT and DOUBLE, DECIMAL through precision 38, uncompressed INTERVAL,
-/// dates, times and timestamps without time zones,
+/// data, FLOAT and DOUBLE including ALP and ALPRD, DECIMAL through precision
+/// 38, uncompressed INTERVAL, dates, times and timestamps without time zones,
 /// and plain (including overflow), dictionary, FSST or ZSTD VARCHAR.
 /// File size, cumulative metadata and cumulative ZSTD input are each
 /// limited to 256 MiB, expanded data to 512 MiB.
