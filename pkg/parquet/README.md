@@ -14,6 +14,12 @@ a byte offset and length, and returns exactly that range as a `Vec<u8>`. A file-
 caller can use `{ at, len => std.sys.Fs.read_exact_at(fd, at, len)? }`. Each selected
 compressed chunk is read separately and limited to `MAX_PROJECTION_BYTES`.
 
+Use `parquet.read_projected_with(size, meta, rg_idx, projections, read)` to mix
+`.Value(index)` and `.Utf8ByteLength(index)` in the same ordered projection.
+The latter returns an `Int64` column of byte lengths for STRING or JSON, preserving
+the validity mask and checking UTF-8 without materializing strings. Repeated dictionary
+values count against the projection limit only for the output slots and validity mask.
+
 ```blood
 fn sum_price_for_region(file: [u8], region_id: i64) -> parquet.FilterSumResult fails { parquet.Error } {
     let meta = parquet.read_metadata_slice(file)?

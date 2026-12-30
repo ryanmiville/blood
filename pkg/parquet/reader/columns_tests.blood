@@ -132,3 +132,117 @@ test "positioned Parquet reads fetch only framing, footer and selected chunks" {
     assert (try read_metadata_with(file.len(), { _, _ => [] })) is .Err(.Truncated)
     assert (try read_row_group_with(file.len(), meta, 0, [1], { _, _ => [] })) is .Err(.Truncated)
 }
+
+priv fn text_lengths(file: [u8], meta: FileMetaData) -> Column fails { Error } {
+    let columns = read_projected_with(file.len(), meta, 0, [.Utf8ByteLength(0)]) { at, len =>
+        file[at..at + len].to_vec()
+    }?
+    columns.pop() ?? fail .InvalidPage
+}
+
+test "UTF-8 byte lengths preserve projection order, null positions and empty strings" {
+    let fields = [
+        Field { name: "text", column_type: .String, nullable: true },
+        Field { name: "key", column_type: .Int64 },
+    ]
+    let valid: Vec<bool> = [true, false, true, true, true, true]
+    let cols = [
+        Column { values: .String(["café", "", "", "🍐", "café", "a\0b"]), valid: .Some(valid.clone()) },
+        Column { values: .Int64([1, 2, 3, 4, 5, 6]) },
+    ]
+    let lengths = Column { values: .Int64([5, 0, 0, 4, 5, 3]), valid: .Some(move valid) }
+    for codec in all_write_codecs() {
+        for dictionary in [true, false] {
+            let file = encode(fields, cols, Writer.Options { codec, dictionary })?
+            let meta = read_metadata_slice(file)?
+            let requests: Vec<Projection> = [.Utf8ByteLength(0), .Value(1), .Value(0), .Utf8ByteLength(0)]
+            let out = read_projected_with(file.len(), meta, 0, requests) { at, len => file.slice(at, at + len) }?
+            assert out.len() == requests.len()
+            assert out[0] == lengths
+            assert out[1] == cols[1]
+            assert out[2] == cols[0]
+            assert out[3] == lengths
+        }
+    }
+}
+
+test "UTF-8 length projections reject non-text leaves and bad indices before reading them" {
+    let file = encode([Field { name: "raw", column_type: .Binary }, Field { name: "n", column_type: .Int64 }],
+        [Column { values: .Binary([[97]]) }, Column { values: .Int64([10]) }])?
+    let meta = read_metadata_slice(file)?
+    let reads: u64 = 0
+    for index in 0..3 {
+        let result = try read_projected_with(file.len(), meta, 0, [.Utf8ByteLength(index)]) { at, len =>
+            reads += 1
+            file.slice(at, at + len)
+        }
+        assert result is .Err(.InvalidQuery)
+    }
+    assert reads == 0
+}
+
+test "UTF-8 length validation follows referenced codes across plain pages and dictionary replacement" {
+    // The writer uses one encoding per chunk. Combine pages here to exercise
+    // old and new dictionary encodings on either side of a plain page.
+    let file: Vec<u8> = []
+    file.push_str("PAR1")
+    encode_dictionary_page_header(mut file, 10, 10, .None, 2)
+    file.push_bytes([1, 0, 0, 0, 97, 1, 0, 0, 0, 255])
+    let data = file.len().to_i64()
+    encode_data_page_v1_header(mut file, 3, 3, .None, 2, .PlainDictionary, .None)
+    file.push_bytes([1, 4, 0])
+    let first_code = file.len() - 1
+    encode_data_page_v1_header(mut file, 6, 6, .None, 1, .Plain, .None)
+    let plain = file.len()
+    file.push_bytes([2, 0, 0, 0, 195, 169])
+    encode_dictionary_page_header(mut file, 11, 11, .None, 2)
+    let replacement = file.len()
+    file.push_bytes([3, 0, 0, 0, 97, 98, 99, 0, 0, 0, 0])
+    encode_data_page_v1_header(mut file, 3, 3, .None, 1, .RleDictionary, .None)
+    file.push_bytes([1, 2, 0])
+    let size = file.len().to_i64() - 4
+    let cm = ColumnMetaData {
+        phys_type: .ByteArray, encodings: [.PlainDictionary, .Plain, .RleDictionary], path_in_schema: ["s"],
+        codec: .Uncompressed, num_values: 4, total_uncompressed_size: size, total_compressed_size: size,
+        data_page_offset: data, index_page_offset: .None, dictionary_page_offset: .Some(4), statistics: .None,
+    }
+    let group = RowGroup {
+        columns: [ColumnChunk { file_path: .None, file_offset: 4, meta_data: .Some(move cm) }],
+        total_byte_size: size, num_rows: 4, file_offset: .Some(4), total_compressed_size: .Some(size),
+    }
+    let footer = file.len()
+    encode_file_metadata(mut file, [Field { name: "s", column_type: .String }], 4, [move group], [], .None)?
+    let footer_len = file.len() - footer
+    file.push_u32_le(footer_len.to_u32())
+    file.push_str("PAR1")
+    let meta = read_metadata_slice(file)?
+    assert text_lengths(file, meta)? == Column { values: .Int64([1, 1, 2, 3]) }
+    file[first_code] = 1
+    assert (try text_lengths(file, meta)) is .Err(.InvalidPage)
+    file[first_code] = 2
+    assert (try text_lengths(file, meta)) is .Err(.InvalidDictionary)
+    file[first_code] = 0
+    file[plain] = 3
+    assert (try text_lengths(file, meta)) is .Err(.Truncated)
+    file[plain] = 2
+    file[plain + 5] = 255
+    assert (try text_lengths(file, meta)) is .Err(.InvalidPage)
+    file[plain + 5] = 169
+    file[replacement + 4] = 255
+    assert (try text_lengths(file, meta)) is .Err(.InvalidPage)
+}
+
+test "UTF-8 byte lengths charge only output slots for a dictionary expanding past one GiB" {
+    let dict = std.bytes.Bytes.new()
+    dict.push_u32_le(65536)
+    dict.push_str(std.text.repeat("a", 65536))
+    // One V2 RLE run of 16385 references to the first dictionary entry.
+    let file = build_minimal_parquet("s", 6, 0, 0, 8, 16385, [1, 130, 128, 2, 0], 5,
+        true, 0, 0, false, dict, 1, 65540, false, 0, 0)
+    let meta = read_metadata_slice(file)?
+    // The minimal fixture only writes physical types.
+    meta.leaves[0].is_utf8 = true
+    let out = text_lengths(file, meta)?
+    assert out.values == .Int64(Vec.filled(16385, 65536i64))
+    assert out.valid.is_none()
+}
