@@ -27,6 +27,7 @@ priv struct StoredColumn {
     priv name: str,
     priv kind: u64,
     priv sql_type: str,
+    priv children: Vec<StoredColumn> = [],
     priv nocase: bool = false,
     priv precision: Option<u8> = .None,
     priv scale: u8 = 0,
@@ -261,8 +262,44 @@ priv fn duckdb_decimal_kind(width: u64) -> u64 {
     if width <= 4 { 12 } else if width <= 9 { 13 } else if width <= 18 { 14 } else { 50 }
 }
 
-pub fn Metadata.column_type(mut r: Metadata, move name: str) -> StoredColumn fails { Error } {
+pub fn Metadata.column_type(mut r: Metadata, move name: str, nested: bool = false) -> StoredColumn fails { Error } {
+    let remaining: u64 = if nested && r.version == 69 { 65536 } else { 0 }
+    let column = r.read_type(move name, 0, mut remaining)?
+    if !column.children.is_empty() { column.sql_type = sql_type_name(duckdb_type(column)?, .None) }
+    move column
+}
+
+// DuckDB 2.0.1 serialize_types.cpp. LIST owns a logical type. STRUCT
+// owns an ordered list of (field name, logical type) pairs.
+priv fn Metadata.read_type(mut r: Metadata, move name: str, depth: u64, mut remaining: u64) -> StoredColumn fails { Error } {
     let kind = r.property(100)?
+    if kind == 100 || kind == 101 {
+        if depth == 0 && remaining == 0 { fail .Unsupported("Nested types require a storage 69 checkpoint") }
+        if depth >= arrow.MAX_NESTING_DEPTH { fail .Limit("DuckDB nested type depth exceeded") }
+        r.field(101)?
+        r.present()?
+        let info = r.property(100)?
+        if (kind == 100 && info != 5) || (kind == 101 && info != 4) { fail .Invalid("Wrong DuckDB nested type information") }
+        r.field(200)?
+        let count = if kind == 100 { r.number()? } else { 1u64 }
+        if count == 0 { fail .Invalid("Empty DuckDB STRUCT") }
+        if count > remaining { fail .Limit("DuckDB nested column exceeds 65536 descendants") }
+        remaining -= count
+        let children: Vec<StoredColumn> = []
+        for _ in 0..count {
+            let field = ""
+            if kind == 100 {
+                r.field(0)?
+                field = r.text()?
+                r.field(1)?
+            }
+            children.push(r.read_type(move field, depth + 1, mut remaining)?)
+            r.end()?
+            if kind == 100 { r.end()? }
+        }
+        r.end()?
+        return StoredColumn { name: move name, kind, sql_type: "", children: move children }
+    }
     // DuckDB v2.0.1 StringTypeInfo stores the collation in field 200.
     // Keep the SQL name VARCHAR while retaining its comparison semantics.
     if kind == 25 && r.optional(101)? {
@@ -384,7 +421,7 @@ priv fn table_definition(mut r: Metadata, move schema: str, expected: Option<str
         r.field(100)?
         let column = r.text()?
         r.field(101)?
-        let definition = r.column_type(move column)?
+        let definition = r.column_type(move column, !wal)?
         r.end()?
         if r.property(103)? != 0 { fail .Unsupported("Generated DuckDB column") }
         let compression = r.property(104)?
@@ -460,12 +497,17 @@ priv fn read_wal_definition(mut r: Metadata) -> StoredTable fails { Error } {
     table_definition(mut r, move schema, name, true)?
 }
 
-priv fn stored_schema_size(table: StoredTable) -> u64 {
-    let size = std.mem.size_of<StoredTable>() + table.name.len() + table.schema.len()
-    for column in table.columns {
+priv fn stored_columns_size(columns: [StoredColumn]) -> u64 {
+    let size: u64 = 0
+    for column in columns {
         size += std.mem.size_of<StoredColumn>() + column.name.len() + column.sql_type.len()
+        size += stored_columns_size(column.children)
     }
     size
+}
+
+priv fn stored_schema_size(table: StoredTable) -> u64 {
+    std.mem.size_of<StoredTable>() + table.name.len() + table.schema.len() + stored_columns_size(table.columns)
 }
 
 priv fn Checkpoint.tables(mut db: Checkpoint, bytes: [u8]) -> Vec<StoredTable> fails { Error } {
@@ -497,8 +539,9 @@ priv fn Checkpoint.tables(mut db: Checkpoint, bytes: [u8]) -> Vec<StoredTable> f
     tables
 }
 
-/// Reads scalar column definitions from a closed, checkpointed DuckDB
-/// database using storage versions 64–69. Only ordinary tables and schemas
+/// Reads column definitions from a closed, checkpointed DuckDB database
+/// using storage versions 64–69. Storage 69 includes LIST and named STRUCT
+/// columns with supported scalar leaves. Only ordinary tables and schemas
 /// are supported. estimated_size counts physical rows, including deletions
 /// pending compaction. Files and materialized results are each limited to
 /// 256 MiB. Both APIs accept up to 65536 entries and 65536 columns per table.
@@ -651,11 +694,15 @@ priv fn Metadata.bound(mut r: Metadata, kind: u64) -> Value fails { Error } {
 // Keep the logical type until the decoded payload is materialized.
 priv fn duckdb_string(kind: u64) -> bool { kind == 25 || kind == 26 }
 
-priv fn Metadata.statistics(mut r: Metadata, kind: u64) -> SegmentStats fails { Error } {
+priv fn Metadata.statistics(mut r: Metadata, kind: u64, children: [StoredColumn] = []) -> SegmentStats fails { Error } {
     let stats = SegmentStats { has_null: r.property(100)? == 1, has_value: r.property(101)? == 1 }
     let _ = r.property(102)?
     r.field(103)?
-    if duckdb_string(kind) && r.version < 69 {
+    if kind == 100 || kind == 101 {
+        r.field(200)?
+        if kind == 100 && r.number()? != children.len() { fail .Invalid("Wrong DuckDB STRUCT statistics width") }
+        for child in children { let _ = r.statistics(physical_kind(child.kind), child.children)? }
+    } else if duckdb_string(kind) && r.version < 69 {
         for field in [200u16, 201u16] {
             if r.property(field)? != 8 { fail .Invalid("Invalid DuckDB string bounds") }
             let _ = r.take(8)?
@@ -687,7 +734,7 @@ priv fn Metadata.table_stats(mut r: Metadata, columns: [StoredColumn]) fails { E
     for column in columns {
         r.present()?
         r.field(100)?
-        let _ = r.statistics(physical_kind(column.kind))?
+        let _ = r.statistics(physical_kind(column.kind), column.children)?
         if r.optional(101)? {
             r.present()?
             if r.optional(100)? { let _ = r.number()? }
@@ -749,7 +796,8 @@ priv fn Checkpoint.claim_wal_range(mut db: Checkpoint, bytes: [u8], id: u64, off
     }
 }
 
-priv fn Checkpoint.segment(mut db: Checkpoint, bytes: [u8], mut r: Metadata, kind: u64, remaining: u64) -> Segment fails { Error } {
+priv fn Checkpoint.segment(mut db: Checkpoint, bytes: [u8], mut r: Metadata, kind: u64, remaining: u64,
+    children: [StoredColumn] = []) -> Segment fails { Error } {
     if r.version < 68 && r.optional(100)? { let _ = r.number()? }
     let count = r.property(101)?
     if count == 0 || count > remaining { fail .Invalid("Invalid DuckDB segment row count") }
@@ -757,7 +805,7 @@ priv fn Checkpoint.segment(mut db: Checkpoint, bytes: [u8], mut r: Metadata, kin
     let (block, offset) = r.block_pointer()?
     let encoding = r.property(103)?
     r.field(104)?
-    let stats = r.statistics(kind)?
+    let stats = r.statistics(kind, children)?
     let overflow: Set<u64> = Set.new()
     if r.optional(105)? {
         let blocks = db.verified.len()
@@ -1065,6 +1113,7 @@ priv fn text_values(data: [u8], segment: Segment, mut remaining: u64, mut out: V
 
 priv fn Checkpoint.validity(mut db: Checkpoint, bytes: [u8], mut r: Metadata, start: u64, kind: u64, mut out: Vec<Value>) fails { Error } {
     r.field(101)?
+    if start == out.len() { r.end()?; return }
     let at = start
     for _ in 0..r.property(100)? {
         let segment = db.segment(bytes, mut r, 53, out.len() - at)?
@@ -1091,10 +1140,62 @@ priv fn Checkpoint.validity(mut db: Checkpoint, bytes: [u8], mut r: Metadata, st
     r.end()?
 }
 
-priv fn Checkpoint.column(mut db: Checkpoint, bytes: [u8], pointer: MetadataPointer, kind: u64, count: u64, mut remaining: u64, mut out: Vec<Value>) fails { Error } {
+priv fn Checkpoint.column(mut db: Checkpoint, bytes: [u8], pointer: MetadataPointer, column: StoredColumn, ty: Type,
+    count: u64, mut remaining: u64, mut out: Vec<Value>) fails { Error } {
     let data = db.metadata(bytes, pointer)?
     let r = Metadata { data, version: db.version }
-    db.column_data(bytes, mut r, kind, .Some(count), mut remaining, mut out)?
+    db.read_values(bytes, mut r, column, ty, count, mut remaining, mut out)?
+}
+
+// DuckDB 2.0.1 PersistentColumnData serializes all children inline.
+// Each row group owns a separate list offset sequence starting at zero.
+priv fn Checkpoint.read_values(mut db: Checkpoint, bytes: [u8], mut r: Metadata, column: StoredColumn,
+    ty: Type, count: u64, mut remaining: u64, mut out: Vec<Value>) fails { Error } {
+    let start = out.len()
+    if column.children.is_empty() {
+        if count == 0 {
+            db.validity(bytes, mut r, start, column.kind, mut out)?
+            r.end()?
+            return
+        }
+        db.column_data(bytes, mut r, physical_kind(column.kind), .Some(count), mut remaining, mut out)?
+        finish_duckdb_values(column, ty, mut out, start)?
+        return
+    }
+    let offsets: Vec<Value> = []
+    if column.kind == 101 && count != 0 {
+        charge_child_slots(mut remaining, count, 1)?
+        for _ in 0..r.property(100)? {
+            let segment = db.segment(bytes, mut r, 101, count - offsets.len(), column.children)?
+            if segment.encoding != 1 && segment.encoding != 3 && segment.encoding != 6 {
+                fail .Unsupported("DuckDB LIST offset compression ${segment.encoding}")
+            }
+            numeric_values(db.payload(bytes, segment)?, 31, segment, mut offsets)?
+        }
+        if offsets.len() != count { fail .Invalid("Wrong DuckDB LIST offset count") }
+    }
+    for _ in 0..count { out.push(.Bool(true)) }
+    db.validity(bytes, mut r, start, column.kind, mut out)?
+    r.field(102)?
+    if ty is .List(list) {
+        let size = list_child_count(offsets, out, start)?
+        charge_child_slots(mut remaining, size, 1)?
+        let values: Vec<Value> = []
+        db.read_values(bytes, mut r, column.children[0], list.element(), size, mut remaining, mut values)?
+        assemble_lists(list, offsets, move values, start, mut remaining, mut out)?
+    } else if ty is .Struct(record) {
+        let width = r.number()?
+        if width != column.children.len() { fail .Invalid("Wrong DuckDB STRUCT field count") }
+        charge_child_slots(mut remaining, count, width)?
+        let fields: Vec<Vec<Value>> = []
+        for i in 0..width {
+            let values: Vec<Value> = []
+            db.read_values(bytes, mut r, column.children[i], record.fields()[i].ty, count, mut remaining, mut values)?
+            fields.push(move values)
+        }
+        assemble_structs(record, move fields, start, mut remaining, mut out)?
+    } else { fail .Invalid("Missing DuckDB nested type") }
+    r.end()?
 }
 
 // PersistentColumnData is shared by checkpoint pages and inline WAL
@@ -1196,33 +1297,7 @@ priv fn scan_checkpoint_with_limit(
         let column: view StoredColumn = table.columns[slot]
         if !scan.all && !selected.contains(std.text.ascii_lower_str(column.name)) { continue }
         indices.push(slot)
-        let ty: Type = match column.kind {
-            10 => .Bool,
-            11 => .TinyInt,
-            12 => .SmallInt,
-            13 => .Integer,
-            14 => .Int,
-            28 => .UTinyInt,
-            29 => .USmallInt,
-            30 => .UInteger,
-            31 => .UBigInt,
-            49 => .UHugeInt,
-            50 => .HugeInt,
-            22 => .Float,
-            23 => .Real,
-            15 => .Temporal(.Date),
-            16 => .Temporal(.Time),
-            17 => .Temporal(.TimestampS),
-            18 => .Temporal(.TimestampMs),
-            19 => .Temporal(.Timestamp),
-            20 => .Temporal(.TimestampNs),
-            25 => if column.nocase { .NoCaseText } else { .Text },
-            26 => .Blob,
-            27 => .Interval,
-            35 => .Temporal(.TimeNs),
-            _ => fail .Unsupported("DuckDB column type ${column.sql_type}"),
-        }
-        if column.precision.is_some() { ty = .Decimal(column.scale) }
+        let ty = duckdb_type(column)?
         batch.columns.push(Column { name: column.name.clone(), ty, precision: column.precision })
     }
     let available = check_batch_size(table.rows, indices.len())?
@@ -1246,15 +1321,12 @@ priv fn scan_checkpoint_with_limit(
         }
         for i in 0..indices.len() {
             let slot = indices[i]
-            db.column(bytes, pointers[slot], physical_kind(table.columns[slot].kind), rows, mut remaining, mut batch.columns[i].values)?
+            let ty = batch.columns[i].ty
+            db.column(bytes, pointers[slot], table.columns[slot], ty, rows, mut remaining, mut batch.columns[i].values)?
         }
         batch.rows += rows
     }
     if batch.rows != table.rows { fail .Invalid("DuckDB table row count mismatch") }
-    for i in 0..batch.columns.len() {
-        let ty = batch.columns[i].ty
-        finish_duckdb_values(table.columns[indices[i]], ty, mut batch.columns[i].values, 0)?
-    }
     (move batch, move layout)
 }
 
@@ -1287,6 +1359,10 @@ priv fn finish_duckdb_values(column: StoredColumn, ty: Type, mut values: Vec<Val
 /// 38, uncompressed INTERVAL, dates, times and timestamps without time zones,
 /// and plain (including overflow), dictionary, FSST or ZSTD VARCHAR and BLOB.
 /// Retains VARCHAR COLLATE NOCASE. Other collations are unsupported.
+/// Storage 69 also reads LIST and named STRUCT columns recursively, with
+/// up to 64 levels and 65536 descendants per column. LIST offsets may be
+/// plain, RLE or bit-packed. Only projected columns are materialized.
+/// Nested tables cannot be exported or targeted by a DuckDB WAL.
 /// File size, cumulative metadata and cumulative ZSTD input are each
 /// limited to 256 MiB, expanded data to 512 MiB.
 /// Applies storage 69 deletion vectors in contiguous row groups. Does not

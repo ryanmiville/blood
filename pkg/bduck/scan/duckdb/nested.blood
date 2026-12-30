@@ -1,0 +1,83 @@
+namespace bduck
+
+priv fn duckdb_type(column: StoredColumn) -> Type fails { Error } {
+    if column.precision.is_some() { return .Decimal(column.scale) }
+    match column.kind {
+        100 => {
+            let fields: Vec<StructField> = []
+            for child in column.children {
+                fields.push(StructField { name: child.name.clone(), ty: duckdb_type(child)?, precision: child.precision })
+            }
+            .Struct(StructType.new(move fields)?)
+        },
+        101 => .List(ListType.new(duckdb_type(column.children[0])?, column.children[0].precision)?),
+        10 => .Bool,
+        11 => .TinyInt,
+        12 => .SmallInt,
+        13 => .Integer,
+        14 => .Int,
+        28 => .UTinyInt,
+        29 => .USmallInt,
+        30 => .UInteger,
+        31 => .UBigInt,
+        49 => .UHugeInt,
+        50 => .HugeInt,
+        22 => .Float,
+        23 => .Real,
+        15 => .Temporal(.Date),
+        16 => .Temporal(.Time),
+        17 => .Temporal(.TimestampS),
+        18 => .Temporal(.TimestampMs),
+        19 => .Temporal(.Timestamp),
+        20 => .Temporal(.TimestampNs),
+        25 => if column.nocase { .NoCaseText } else { .Text },
+        26 => .Blob,
+        27 => .Interval,
+        35 => .Temporal(.TimeNs),
+        _ => fail .Unsupported("DuckDB column type ${column.sql_type}"),
+    }
+}
+
+// Charge child slots before decoding, including children of NULL parents.
+// Each materialized container additionally owns its nested type descriptor.
+priv fn charge_child_slots(mut remaining: u64, rows: u64, width: u64) fails { Error } {
+    let available = check_batch_size(rows, width)?
+    charge_catalog(mut remaining, MAX_MATERIALIZED_BYTES - available)?
+}
+
+priv fn list_child_count(offsets: [Value], parents: [Value], start: u64) -> u64 fails { Error } {
+    let previous: u64 = 0
+    for i in 0..offsets.len() {
+        let .UInt(end) = offsets[i] else { fail .Invalid("Invalid DuckDB LIST offset") }
+        if end < previous || (parents[start + i] is .Null && end != previous) {
+            fail .Invalid("Inconsistent DuckDB LIST offsets")
+        }
+        previous = end
+    }
+    previous
+}
+
+priv fn assemble_lists(ty: ListType, offsets: [Value], move values: Vec<Value>, start: u64,
+    mut remaining: u64, mut out: Vec<Value>) fails { Error } {
+    let previous: u64 = 0
+    for i in 0..offsets.len() {
+        if out[start + i] is .Null { continue }
+        let .UInt(end) = offsets[i] else { fail .Invalid("Invalid DuckDB LIST offset") }
+        charge_catalog(mut remaining, list_overhead(ty))?
+        let items: Vec<Value> = Vec.with_capacity(end - previous)
+        for row in previous..end { items.push(std.mem.replace(mut values[row], .Null)) }
+        out[start + i] = .List(ListValue.new(ty, move items)?)
+        previous = end
+    }
+}
+
+priv fn assemble_structs(ty: StructType, move fields: Vec<Vec<Value>>, start: u64,
+    mut remaining: u64, mut out: Vec<Value>) fails { Error } {
+    for row in start..out.len() {
+        if out[row] is .Null { continue }
+        charge_catalog(mut remaining, struct_overhead(ty))?
+        let items: Vec<Value> = Vec.with_capacity(fields.len())
+        for field in mut fields { items.push(std.mem.replace(mut field[row - start], .Null)) }
+        out[row] = .Struct(StructValue.new(ty, move items)?)
+    }
+}
