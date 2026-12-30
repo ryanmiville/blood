@@ -63,7 +63,7 @@ SELECT * FROM duckdb_file_columns('sales.duckdb');
 SELECT count(*) FROM read_duckdb('sales.duckdb', 'orders');
 ```
 
-The reader targets unencrypted DuckDB v2.0 checkpoints with storage version 69. It supports ordinary main-schema tables with selected numeric, decimal, temporal and string encodings. It rejects WAL sidecars, row deletions and unsupported catalog entries or compression. Keep the source file unchanged. The reader cannot replay DuckDB's WAL or update a DuckDB database.
+The reader targets unencrypted DuckDB checkpoints with storage versions 64 through 69. Tests include files from DuckDB 1.4.4, 1.5.2 and 2.0.1. It supports ordinary main-schema tables with selected numeric, decimal, temporal and string encodings. Some upgraded files with mixed layouts may be rejected. It rejects WAL sidecars, row deletions and unsupported catalog entries or compression. Keep the source file unchanged. The reader cannot replay DuckDB's WAL or update a DuckDB database. Exports use storage version 69.
 
 To exchange data in the other direction, use the bduck export syntax below. The output is a new DuckDB checkpoint containing uncompressed tables in the `main` schema. `COPY orders` preserves the source name. Query exports use `data` by default. `EXPORT DATABASE` includes all tables visible to the session, including uncommitted edits. A rollback leaves the exported file in place. Exports use bduck's names and types and omit constraints and indexes.
 

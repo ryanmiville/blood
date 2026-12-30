@@ -1,9 +1,10 @@
 namespace bduck
 
-// Single-file checkpoints, storage version 69. The wire definitions are in
+// Single-file checkpoints, storage versions 64 through 69. The wire definitions are in
 // DuckDB v2.0.1 src/storage/{single_file_block_manager,checkpoint_manager}.cpp,
 // storage/serialization/ and storage/metadata/metadata_manager.cpp.
 priv struct Checkpoint {
+    priv version: u64,
     priv size: u64,
     priv root: u64,
     priv verified: Vec<bool>,
@@ -50,21 +51,32 @@ priv fn checkpoint(bytes: [u8]) -> Checkpoint fails { Error } {
     if bytes.len() < 12288 || !bytes[8..12].starts_with("DUCK") { fail .Invalid("Expected a DuckDB database") }
     if bytes.len() > MAX_CATALOG_BYTES { fail .Limit("DuckDB file exceeds $MAX_CATALOG_BYTES bytes") }
     verify_duckdb_block(bytes[0..4096])?
-    if std.bytes.load_u64_le(bytes, 12) != 999 { fail .Unsupported("Expected DuckDB storage version 69") }
+    let main = std.bytes.load_u64_le(bytes, 12)
     for i in 20..52 {
         if bytes[i] != 0 { fail .Unsupported("DuckDB encryption or file flags") }
     }
     verify_duckdb_block(bytes[4096..8192])?
     verify_duckdb_block(bytes[8192..12288])?
     let header: u64 = if std.bytes.load_u64_le(bytes, 4104) > std.bytes.load_u64_le(bytes, 8200) { 4096 } else { 8192 }
-    if std.bytes.load_u64_le(bytes, header + 56) != 69 { fail .Unsupported("Expected DuckDB storage version 69") }
+    // Before 2.0, the database header stores a serialization version.
+    // After an upgrade the main header may still advertise the older format.
+    let wire = std.bytes.load_u64_le(bytes, header + 56)
+    let version: u64 = match wire {
+        1 | 2 | 3 => 64,
+        4 | 5 | 6 | 7 => wire + 61,
+        69 => 69,
+        _ => fail .Unsupported("DuckDB serialization version $wire"),
+    }
+    if (version == 69 && main != 999) || (version < 69 && (main < 64 || main > version)) {
+        fail .Unsupported("Inconsistent DuckDB storage versions $main and $wire")
+    }
     if std.bytes.load_u64_le(bytes, header + 48) != 2048 { fail .Unsupported("Nonstandard DuckDB vector size") }
     let size = std.bytes.load_u64_le(bytes, header + 40)
     let count = std.bytes.load_u64_le(bytes, header + 32)
     if size < 16384 || size > 262144 || (size & (size - 1)) != 0 || count > (bytes.len() - 12288) / size {
         fail .Invalid("Invalid DuckDB block layout")
     }
-    Checkpoint { size, root: std.bytes.load_u64_le(bytes, header + 16), verified: Vec.filled(count, false) }
+    Checkpoint { version, size, root: std.bytes.load_u64_le(bytes, header + 16), verified: Vec.filled(count, false) }
 }
 
 priv fn Checkpoint.block(mut db: Checkpoint, bytes: [u8], id: u64) -> u64 fails { Error } {
@@ -100,6 +112,7 @@ priv fn Checkpoint.metadata(mut db: Checkpoint, bytes: [u8], pointer: MetadataPo
 
 @derive(Copy)
 priv struct Metadata {
+    priv version: u64 = 69,
     priv data: [u8],
     priv at: u64 = 0,
 }
@@ -167,6 +180,7 @@ priv fn Metadata.dependencies(mut r: Metadata) fails { Error } {
     for _ in 0..r.property(100)? {
         r.field(100)?
         let _ = r.property(100)?
+        if r.version < 69 && r.optional(101)? { let _ = r.text()? }
         if r.optional(102)? { let _ = r.text()? }
         if r.optional(103)? {
             for _ in 0..r.number()? { let _ = r.text()? }
@@ -270,9 +284,10 @@ priv fn Metadata.index_storage(mut r: Metadata) fails { Error } {
     r.end()?
 }
 
-priv fn Metadata.table(mut r: Metadata, move schema: str, move name: str) -> StoredTable fails { Error } {
+priv fn Metadata.table(mut r: Metadata, move schema: str, expected: Option<str>) -> StoredTable fails { Error } {
     r.field(200)?
-    if r.text()? != name { fail .Invalid("Inconsistent DuckDB table name") }
+    let name = r.text()?
+    if name.is_empty() || (expected is .Some(s) && s != name) { fail .Invalid("Inconsistent DuckDB table name") }
     r.field(201)?
     let columns: Vec<StoredColumn> = []
     let count = r.property(100)?
@@ -296,8 +311,10 @@ priv fn Metadata.table(mut r: Metadata, move schema: str, move name: str) -> Sto
     let rows = r.property(102)?
     if rows > std.i64.MAX.to_u64() || columns.is_empty() { fail .Invalid("Invalid DuckDB table dimensions") }
     if r.property(103)? != 0 { fail .Unsupported("DuckDB index pointers") }
-    for _ in 0..r.property(104)? { r.index_storage()? }
-    let _ = r.property(105)?
+    if r.optional(104)? {
+        for _ in 0..r.number()? { r.index_storage()? }
+    } else if r.version >= 69 { fail .Invalid("Missing DuckDB index list") }
+    if r.version >= 69 { let _ = r.property(105)? }
     r.end()?
     StoredTable { schema: move schema, name: move name, columns: move columns, pointer, rows }
 }
@@ -306,7 +323,7 @@ priv fn Checkpoint.tables(mut db: Checkpoint, bytes: [u8]) -> Vec<StoredTable> f
     if db.root == std.u64.MAX { return [] }
     let root = MetadataPointer { id: db.root, offset: 8 }
     let data = db.metadata(bytes, root)?
-    let r = Metadata { data }
+    let r = Metadata { data, version: db.version }
     let tables: Vec<StoredTable> = []
     let remaining = MAX_CATALOG_BYTES
     let count = r.property(100)?
@@ -317,23 +334,33 @@ priv fn Checkpoint.tables(mut db: Checkpoint, bytes: [u8]) -> Vec<StoredTable> f
         r.field(100)?
         r.present()?
         if r.property(100)? != kind { fail .Invalid("Inconsistent DuckDB catalog entry") }
+        let schema = "main"
+        if r.version < 69 {
+            if r.optional(101)? { let _ = r.text()? }
+            if r.optional(102)? { schema = r.text()? }
+        }
         let _ = r.property(105)?
         if r.optional(106)? { let _ = r.text()? }
         if r.optional(109)? { r.dependencies()? }
-        r.field(111)?
-        let parts = r.property(100)?
-        if kind == 2 {
-            for _ in 0..parts { let _ = r.text()? }
+        let name: Option<str> = .None
+        if r.version >= 69 {
+            r.field(111)?
+            let parts = r.property(100)?
+            if kind == 2 {
+                for _ in 0..parts { let _ = r.text()? }
+            } else {
+                if parts != 3 { fail .Unsupported("DuckDB nested schema") }
+                let _ = r.text()?
+                schema = r.text()?
+                name = .Some(r.text()?)
+            }
             r.end()?
+        }
+        if kind == 2 {
             r.end()?
             r.end()?
         } else {
-            if parts != 3 { fail .Unsupported("DuckDB nested schema") }
-            let _ = r.text()?
-            let schema = r.text()?
-            let name = r.text()?
-            r.end()?
-            let table = r.table(move schema, move name)?
+            let table = r.table(move schema, name)?
             let size = std.mem.size_of<StoredTable>() + table.name.len() + table.schema.len()
             for column in table.columns {
                 size += std.mem.size_of<StoredColumn>() + column.name.len() + column.sql_type.len()
@@ -347,11 +374,11 @@ priv fn Checkpoint.tables(mut db: Checkpoint, bytes: [u8]) -> Vec<StoredTable> f
     tables
 }
 
-/// Reads scalar column definitions from a closed, checkpointed DuckDB v2.0
-/// database. Only ordinary tables and schemas are supported. estimated_size
-/// counts physical rows, including deletions pending compaction. Files and
-/// materialized results are each limited to 256 MiB. Both APIs accept at
-/// most 65536 catalog entries and 65536 columns per table.
+/// Reads scalar column definitions from a closed, checkpointed DuckDB
+/// database using storage versions 64–69. Only ordinary tables and schemas
+/// are supported. estimated_size counts physical rows, including deletions
+/// pending compaction. Files and materialized results are each limited to
+/// 256 MiB. Both APIs accept up to 65536 entries and 65536 columns per table.
 pub fn duckdb_file_columns(bytes: [u8]) -> Batch fails { Error } {
     let db = checkpoint(bytes)?
     let result = Batch { columns: [
@@ -450,7 +477,15 @@ priv fn Metadata.statistics(mut r: Metadata, kind: u64) -> SegmentStats fails { 
     let stats = SegmentStats { has_null: r.property(100)? == 1, has_value: r.property(101)? == 1 }
     let _ = r.property(102)?
     r.field(103)?
-    if kind == 25 {
+    if kind == 25 && r.version < 69 {
+        for field in [200u16, 201u16] {
+            if r.property(field)? != 8 { fail .Invalid("Invalid DuckDB string bounds") }
+            let _ = r.take(8)?
+        }
+        let _ = r.property(202)?
+        let _ = r.property(203)?
+        let _ = r.property(204)?
+    } else if kind == 25 {
         if r.optional(204)? { let _ = r.number()? }
         if r.optional(205)? {
             let size = r.number()?
@@ -522,6 +557,7 @@ priv struct Segment {
 }
 
 priv fn Metadata.segment(mut r: Metadata, kind: u64, remaining: u64) -> Segment fails { Error } {
+    if r.version < 68 && r.optional(100)? { let _ = r.number()? }
     let count = r.property(101)?
     if count == 0 || count > remaining { fail .Invalid("Invalid DuckDB segment row count") }
     r.field(102)?
@@ -529,9 +565,12 @@ priv fn Metadata.segment(mut r: Metadata, kind: u64, remaining: u64) -> Segment 
     let encoding = r.property(103)?
     r.field(104)?
     let stats = r.statistics(kind)?
-    r.field(106)?
-    r.present()?
-    let size = r.number()?
+    let size: u64 = 0
+    if r.version >= 69 {
+        r.field(106)?
+        r.present()?
+        size = r.number()?
+    }
     r.end()?
     Segment { count, block, offset, encoding, size, stats: move stats }
 }
@@ -541,7 +580,17 @@ priv fn Checkpoint.payload(mut db: Checkpoint, bytes: [u8], segment: Segment) ->
     let room = db.size - 8
     if segment.offset > room || segment.size > room - segment.offset { fail .Invalid("DuckDB segment outside block") }
     let start = at + segment.offset
-    bytes[start..start + segment.size]
+    // Older checkpoints have no byte_size. A segment is confined to its
+    // checksummed block. Bitpacking carries its own end offset in the header.
+    if db.version >= 69 { return bytes[start..start + segment.size] }
+    let size = room - segment.offset
+    if segment.encoding == 6 {
+        if size < 8 { fail .Invalid("Truncated DuckDB bitpacking header") }
+        let length = std.bytes.load_u64_le(bytes, start)
+        if length > size { fail .Invalid("DuckDB bitpacking outside block") }
+        size = length
+    }
+    bytes[start..start + size]
 }
 
 // Packed arrays have little-endian bit order, padded to groups of 32.
@@ -652,6 +701,7 @@ priv fn text_values(data: [u8], segment: Segment, mut remaining: u64, mut out: V
         return
     }
     match segment.encoding {
+        4 => plain_dictionary_text(data, segment.count, size, count, mut remaining, mut out)?,
         7 => standalone_fsst(data, segment.count, size, count, mut remaining, mut out)?,
         15 => dictionary_text(data, segment.count, size, count, mut remaining, mut out)?,
         _ => fail .Unsupported("DuckDB string compression ${segment.encoding}"),
@@ -687,7 +737,7 @@ priv fn Checkpoint.validity(mut db: Checkpoint, bytes: [u8], mut r: Metadata, st
 
 priv fn Checkpoint.column(mut db: Checkpoint, bytes: [u8], pointer: MetadataPointer, kind: u64, count: u64, mut remaining: u64, mut out: Vec<Value>) fails { Error } {
     let data = db.metadata(bytes, pointer)?
-    let r = Metadata { data }
+    let r = Metadata { data, version: db.version }
     let start = out.len()
     let end = start + count
     for _ in 0..r.property(100)? {
@@ -713,7 +763,7 @@ priv fn Metadata.group(mut r: Metadata, start: u64, remaining: u64, columns: u64
     let pointers: Vec<MetadataPointer> = []
     for _ in 0..columns { pointers.push(r.pointer()?) }
     if r.property(103)? != 0 { fail .Unsupported("DuckDB row deletions") }
-    let _ = r.property(104)?
+    if r.version >= 67 { let _ = r.property(104)? }
     if r.optional(105)? {
         for _ in 0..r.number()? { let _ = r.number()? }
     }
@@ -774,7 +824,7 @@ priv fn scan_checkpoint(mut db: Checkpoint, bytes: [u8], table: StoredTable, sca
     }
     let remaining = check_batch_size(table.rows, indices.len())?
     let data = db.metadata(bytes, table.pointer)?
-    let r = Metadata { data }
+    let r = Metadata { data, version: db.version }
     r.table_stats(table.columns)?
     let groups = r.fixed(8)?
     for _ in 0..groups {
@@ -813,12 +863,13 @@ priv fn scan_checkpoint(mut db: Checkpoint, bytes: [u8], table: StoredTable, sca
     batch
 }
 
-/// Reads a main-schema table from a closed, checkpointed DuckDB v2.0 file.
+/// Reads a main-schema table from a closed DuckDB checkpoint (storage 64–69).
 /// Supports plain, constant, RLE and bit-packed numeric data, DECIMAL through
 /// precision 18, dates, times and timestamps without time zones as text,
 /// and plain, dictionary or FSST-compressed VARCHAR. The file and cumulative
-/// metadata reads are each limited to 256 MiB, expanded data to 512 MiB. Does not replay WAL,
-/// apply deletes, or bind views. Catalog limits match duckdb_file_columns.
+/// metadata reads are each limited to 256 MiB, expanded data to 512 MiB.
+/// Does not replay WAL, apply deletes, or bind views. Catalog limits match
+/// duckdb_file_columns.
 pub fn read_duckdb(bytes: [u8], table: str) -> Batch fails { Error } {
     scan_duckdb(bytes, table, Scan { all: true })?
 }
