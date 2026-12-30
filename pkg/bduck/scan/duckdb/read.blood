@@ -5,6 +5,7 @@ namespace bduck
 // storage/serialization/ and storage/metadata/metadata_manager.cpp.
 priv struct Checkpoint {
     priv version: u64,
+    priv iteration: u64,
     priv size: u64,
     priv root: u64,
     priv verified: Vec<bool>,
@@ -33,14 +34,30 @@ priv struct StoredTable {
     priv rows: u64,
 }
 
-// DuckDB's checksum for whole, unencrypted blocks of 64-bit words.
+// DuckDB v2.0.1 src/common/checksum.cpp. Checkpoint blocks are multiples
+// of eight bytes. WAL records can also end with a partial word.
 @overflow(wrap)
-priv fn duckdb_checksum(block: [u8]) -> u64 {
+priv fn duckdb_payload_checksum(data: [u8]) -> u64 {
     let checksum: u64 = 5381
-    for i in 1..(block.len() / 8) {
-        checksum ^= std.bytes.load_u64_le(block, i * 8) * 0xbf58476d1ce4e5b9
+    let whole = data.len() / 8
+    for i in 0..whole {
+        checksum ^= std.bytes.load_u64_le(data, i * 8) * 0xbf58476d1ce4e5b9
     }
-    checksum
+    let tail = data.len() % 8
+    if tail == 0 { return checksum }
+    let multiplier: u64 = 0xc6a4a7935bd1e995
+    let h = 0xe17a1465u64 ^ (tail * multiplier)
+    for i in 0..tail {
+        h ^= data[whole * 8 + i].to_u64() << (8 * i)
+    }
+    h *= multiplier
+    h ^= h >> 47
+    h *= multiplier
+    checksum ^ h ^ (h >> 47)
+}
+
+priv fn duckdb_checksum(block: [u8]) -> u64 {
+    duckdb_payload_checksum(block[8..block.len()])
 }
 
 priv fn verify_duckdb_block(block: [u8]) fails { Error } {
@@ -76,7 +93,10 @@ priv fn checkpoint(bytes: [u8]) -> Checkpoint fails { Error } {
     if size < 16384 || size > 262144 || (size & (size - 1)) != 0 || count > (bytes.len() - 12288) / size {
         fail .Invalid("Invalid DuckDB block layout")
     }
-    Checkpoint { version, size, root: std.bytes.load_u64_le(bytes, header + 16), verified: Vec.filled(count, false) }
+    Checkpoint {
+        version, size, iteration: std.bytes.load_u64_le(bytes, header + 8),
+        root: std.bytes.load_u64_le(bytes, header + 16), verified: Vec.filled(count, false),
+    }
 }
 
 priv fn Checkpoint.block(mut db: Checkpoint, bytes: [u8], id: u64) -> u64 fails { Error } {
@@ -117,7 +137,7 @@ priv struct Metadata {
     priv at: u64 = 0,
 }
 
-priv fn Metadata.take(mut r: Metadata, size: u64) -> u64 fails { Error } {
+pub fn Metadata.take(mut r: Metadata, size: u64) -> u64 fails { Error } {
     if size > r.data.len() - r.at { fail .Invalid("Truncated DuckDB metadata") }
     let at = r.at
     r.at += size
@@ -131,22 +151,22 @@ priv fn Metadata.optional(mut r: Metadata, field: u16) -> bool fails { Error } {
     true
 }
 
-priv fn Metadata.field(mut r: Metadata, field: u16) fails { Error } {
+pub fn Metadata.field(mut r: Metadata, field: u16) fails { Error } {
     if !r.optional(field)? {
         let actual = std.bytes.load_u16_le(r.data, r.at)
         fail .Unsupported("DuckDB metadata field $actual where $field was expected")
     }
 }
 
-priv fn Metadata.end(mut r: Metadata) fails { Error } { r.field(65535)? }
+pub fn Metadata.end(mut r: Metadata) fails { Error } { r.field(65535)? }
 
-priv fn Metadata.number(mut r: Metadata) -> u64 fails { Error } {
+pub fn Metadata.number(mut r: Metadata) -> u64 fails { Error } {
     let .Ok { value, next } = bind.read_uleb128(r.data, r.at) else { fail .Invalid("Invalid DuckDB integer") }
     r.at = next
     value
 }
 
-priv fn Metadata.property(mut r: Metadata, field: u16) -> u64 fails { Error } {
+pub fn Metadata.property(mut r: Metadata, field: u16) -> u64 fails { Error } {
     r.field(field)?
     r.number()?
 }
@@ -155,7 +175,7 @@ priv fn Metadata.present(mut r: Metadata) fails { Error } {
     if r.number()? != 1 { fail .Invalid("Missing DuckDB object") }
 }
 
-priv fn Metadata.text(mut r: Metadata) -> str fails { Error } {
+pub fn Metadata.text(mut r: Metadata) -> str fails { Error } {
     let size = r.number()?
     let at = r.take(size)?
     std.text.from_utf8_slice(r.data[at..r.at]) ?? fail .Invalid("Invalid UTF-8 in DuckDB catalog")
@@ -210,7 +230,7 @@ priv fn stored_type_name(kind: u64) -> str fails { Error } {
     }
 }
 
-priv fn Metadata.column_type(mut r: Metadata, move name: str) -> StoredColumn fails { Error } {
+pub fn Metadata.column_type(mut r: Metadata, move name: str) -> StoredColumn fails { Error } {
     let kind = r.property(100)?
     if kind != 21 { return StoredColumn { name: move name, kind, sql_type: stored_type_name(kind)? } }
     r.field(101)?
@@ -415,7 +435,7 @@ priv fn Metadata.signed(mut r: Metadata) -> i64 fails { Error } {
     value
 }
 
-priv fn Metadata.fixed(mut r: Metadata, size: u64) -> u64 fails { Error } {
+pub fn Metadata.fixed(mut r: Metadata, size: u64) -> u64 fails { Error } {
     let at = r.take(size)?
     match size {
         1 => r.data[at].to_u64(),
@@ -804,7 +824,7 @@ priv fn stored_temporal(kind: u64, raw: i64) -> str fails { Error } {
     temporal_text(unit, raw)?
 }
 
-priv fn scan_checkpoint(mut db: Checkpoint, bytes: [u8], table: StoredTable, scan: Scan) -> Batch fails { Error } {
+priv fn scan_checkpoint(mut db: Checkpoint, bytes: [u8], table: StoredTable, scan: Scan, wal: [u8] = []) -> Batch fails { Error } {
     let selected = projected_names(scan.names)
     let indices: Vec<u64> = []
     let batch = Batch {}
@@ -836,6 +856,9 @@ priv fn scan_checkpoint(mut db: Checkpoint, bytes: [u8], table: StoredTable, sca
         batch.rows += rows
     }
     if batch.rows != table.rows { fail .Invalid("DuckDB table row count mismatch") }
+    if !wal.is_empty() {
+        replay_inserts(bytes, wal, db, table, mut batch, mut remaining)?
+    }
     // Apply logical types after validity. A NULL slot can hold any bit pattern.
     for i in 0..batch.columns.len() {
         let column: view StoredColumn = table.columns[indices[i]]
@@ -874,12 +897,12 @@ pub fn read_duckdb(bytes: [u8], table: str) -> Batch fails { Error } {
     scan_duckdb(bytes, table, Scan { all: true })?
 }
 
-priv fn scan_duckdb(bytes: [u8], table: str, scan: Scan) -> Batch fails { Error } {
+priv fn scan_duckdb(bytes: [u8], table: str, scan: Scan, wal: [u8] = []) -> Batch fails { Error } {
     let db = checkpoint(bytes)?
     let tables = db.tables(bytes)?
     for item in tables {
         if std.text.eq_ignore_ascii_case(item.schema, "main") && std.text.eq_ignore_ascii_case(item.name, table) {
-            return scan_checkpoint(mut db, bytes, item, scan)?
+            return scan_checkpoint(mut db, bytes, item, scan, wal)?
         }
     }
     fail .Bind("No DuckDB table 'main.$table'")

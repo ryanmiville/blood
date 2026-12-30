@@ -1,0 +1,156 @@
+namespace bduck
+
+// DuckDB v2.0.1 src/storage/{write_ahead_log,wal_replay}.cpp. The WAL
+// version record has no checksum. It binds the log to a checkpoint using
+// its database identifier and iteration. Each later record is framed.
+priv fn read_wal_header(mut r: Metadata, bytes: [u8], db: Checkpoint) fails { Error } {
+    if Metadata.property(mut r, 100)? != 98 || Metadata.property(mut r, 101)? != 2 { fail .Unsupported("Expected DuckDB WAL version 2") }
+    if Metadata.property(mut r, 102)? != 16 { fail .Invalid("Invalid WAL database ID length") }
+    for i in 0..16 {
+        if Metadata.number(mut r)? != bytes[124 + i].to_u64() { fail .Invalid("WAL database ID mismatch") }
+    }
+    if Metadata.property(mut r, 103)? != db.iteration { fail .Invalid("WAL checkpoint iteration mismatch") }
+    Metadata.end(mut r)?
+}
+
+priv fn read_wal_frame(mut r: Metadata) -> Metadata from { r } fails { Error } {
+    if r.data.len() - r.at < 16 { fail .Invalid("Truncated DuckDB WAL frame") }
+    let size = Metadata.fixed(mut r, 8)?
+    let checksum = Metadata.fixed(mut r, 8)?
+    if size < 5 || size > r.data.len() - r.at { fail .Invalid("Invalid DuckDB WAL frame size") }
+    let at = Metadata.take(mut r, size)?
+    let body = r.data[at..r.at]
+    if duckdb_payload_checksum(body) != checksum { fail .Invalid("WAL checksum mismatch") }
+    Metadata { data: body }
+}
+
+priv fn read_wal_vector(mut r: Metadata, kind: u64, rows: u64, mut out: Vec<Value>, mut remaining: u64) fails { Error } {
+    let mask = Metadata.property(mut r, 100)?
+    if mask > 1 { fail .Invalid("Invalid WAL validity flag") }
+    let validity: u64 = 0
+    if mask == 1 {
+        let len = Metadata.property(mut r, 101)?
+        if len != (rows + 63) / 64 * 8 { fail .Invalid("Invalid WAL validity size") }
+        validity = Metadata.take(mut r, len)?
+    }
+    if kind == 25 {
+        let size = Metadata.property(mut r, 107)?
+        if Metadata.property(mut r, 108)? != rows * 4 { fail .Invalid("Invalid WAL string lengths") }
+        let lengths = Metadata.take(mut r, rows * 4)?
+        if Metadata.property(mut r, 109)? != size { fail .Invalid("Invalid WAL string data size") }
+        let start = Metadata.take(mut r, size)?
+        let offset = start
+        for i in 0..rows {
+            let len = std.bytes.load_u32_le(r.data, lengths + i * 4).to_u64()
+            if len > r.at - offset { fail .Invalid("WAL string outside data") }
+            if mask == 1 && packed_field(r.data, 1, validity * 8 + i)? == 0 {
+                if len != 0 { fail .Invalid("Nonempty null WAL string") }
+                out.push(.Null)
+            } else { push_duckdb_text(r.data[offset..offset + len], mut remaining, mut out)? }
+            offset += len
+        }
+        if offset != r.at { fail .Invalid("Unexpected WAL string data") }
+    } else {
+        let width = scalar_width(kind)?
+        if Metadata.property(mut r, 102)? != rows * width { fail .Invalid("Invalid WAL data size") }
+        for i in 0..rows {
+            let raw = Metadata.fixed(mut r, width)?
+            if mask == 1 && packed_field(r.data, 1, validity * 8 + i)? == 0 {
+                out.push(.Null)
+                continue
+            }
+            if kind == 10 && raw > 1 { fail .Invalid("Invalid WAL Boolean") }
+            out.push(scalar_value(kind, raw)?)
+        }
+    }
+    Metadata.end(mut r)?
+}
+
+priv fn read_wal_chunk(mut r: Metadata, table: StoredTable, mut batch: Batch, mut remaining: u64) fails { Error } {
+    Metadata.field(mut r, 101)?
+    let rows = Metadata.property(mut r, 100)?
+    let count = table.columns.len()
+    if rows < 1 || rows > 2048 || count != Metadata.property(mut r, 101)? { fail .Invalid("Invalid WAL chunk dimensions") }
+    for col in table.columns {
+        let ty = Metadata.column_type(mut r, "")?
+        if ty.sql_type != col.sql_type { fail .Invalid("WAL column schema mismatch") }
+        Metadata.end(mut r)?
+    }
+    if Metadata.property(mut r, 102)? != count { fail .Invalid("WAL column count mismatch") }
+    let slots = rows * count * std.mem.size_of<Value>()
+    if slots > remaining { fail .Limit("WAL expansion limit") }
+    remaining -= slots
+    for i in 0..count {
+        let kind = physical_kind(table.columns[i].kind)
+        read_wal_vector(mut r, kind, rows, mut batch.columns[i].values, mut remaining)?
+    }
+    Metadata.end(mut r)?
+    batch.rows += rows
+}
+
+// WAL_FLUSH commits the preceding set of records. Appends stay private
+// until the full log validates. No partial transaction can escape on error.
+priv fn replay_inserts(
+    bytes: [u8], wal: [u8], db: Checkpoint, table: StoredTable, mut batch: Batch, mut remaining: u64,
+) fails { Error } {
+    if db.version != 69 { fail .Unsupported("WAL import requires DuckDB storage version 69") }
+    if batch.columns.len() != table.columns.len() { fail .Unsupported("WAL import requires every column") }
+    let r = Metadata { data: wal }
+    read_wal_header(mut r, bytes, db)?
+    let state: InsertState = .Start
+    let records: u64 = 0
+    while r.at < wal.len() {
+        records += 1
+        if records > 65536 { fail .Limit("DuckDB WAL exceeds 65536 entries") }
+        let entry = read_wal_frame(mut r)?
+        let op = Metadata.property(mut entry, 100)?
+        match op {
+            25 => {
+                if !(state is .Start | .Committed) { fail .Invalid("Unexpected WAL USE_TABLE") }
+                Metadata.field(mut entry, 103)?
+                if Metadata.property(mut entry, 100)? != 2 || Metadata.text(mut entry)? != table.schema || Metadata.text(mut entry)? != table.name {
+                    fail .Unsupported("DuckDB WAL writes to another table")
+                }
+                Metadata.end(mut entry)?
+                state = .Selected
+            },
+            26 => {
+                if !(state is .Selected | .Inserted) { fail .Invalid("WAL INSERT without USE_TABLE") }
+                read_wal_chunk(mut entry, table, mut batch, mut remaining)?
+                state = .Inserted
+            },
+            100 => {
+                if !(state is .Inserted) { fail .Invalid("WAL_FLUSH without inserts") }
+                state = .Committed
+            },
+            _ => fail .Unsupported("Unsupported DuckDB WAL record $op"),
+        }
+        Metadata.end(mut entry)?
+        if entry.at != entry.data.len() { fail .Invalid("DuckDB WAL entry trailing data") }
+    }
+    if !(state is .Committed) { fail .Invalid("DuckDB WAL requires a final WAL_FLUSH") }
+}
+
+@derive(Copy)
+priv enum InsertState { Start, Selected, Inserted, Committed }
+
+/// Imports a main-schema table from an immutable DuckDB storage 69 database
+/// and its matching unencrypted version 2 WAL. Supply a complete pair from
+/// a closed database with no checkpoint or recovery sidecars. Both inputs
+/// are borrowed. The returned Batch owns its values. No file is opened.
+///
+/// Accepts only transactions containing USE_TABLE for this table, one or
+/// more flat INSERT_TUPLE chunks of 1–2048 rows and a final WAL_FLUSH.
+/// Rejects other tables, unsupported records, incomplete tails and mismatched
+/// database IDs or checkpoint iterations. Validates the catalog, selected
+/// table blocks and all WAL frames. Other tables' row data is not read.
+///
+/// The WAL is limited to 64 MiB and 65536 frames after its header. The
+/// checkpoint and cumulative metadata reads are each limited to 256 MiB.
+/// The combined batch has a 512 MiB limit on value slots and UTF-8 bytes.
+/// Column types and catalog limits are the same as read_duckdb.
+pub fn read_duckdb_snapshot(database: [u8], wal: [u8], table: str) -> Batch fails { Error } {
+    if wal.is_empty() { fail .Invalid("Expected a DuckDB WAL") }
+    if wal.len() > 64 * 1024 * 1024 { fail .Limit("DuckDB WAL exceeds 64 MiB") }
+    scan_duckdb(database, table, Scan { all: true }, wal)?
+}
