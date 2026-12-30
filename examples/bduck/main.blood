@@ -372,6 +372,43 @@ test "reuse a saved delivery report with per-session ordering" {
     }
 }
 
+test "interpolate hourly estimates from CSV readings with two date formats" {
+    provide { std.sys.MemFs } {
+        let db = bduck.Database.memory()
+        std.sys.Fs.write("/readings.csv", std.bytes.of_str("raw,units\n01/12/2025 09:05,2\n2025-12-01 11:15,8\n"))?
+        let report = db.query_params("""
+            WITH readings AS (
+                SELECT time_bucket(INTERVAL '1 hour', try_strptime(raw, ['%d/%m/%Y %H:%M','%Y-%m-%d %H:%M'])) AS bucket,
+                       max(units) AS units
+                FROM read_csv(?) GROUP BY 1
+            )
+            SELECT strftime(t, '%H:%M') AS hour_label, fill(units ORDER BY t) OVER () AS estimate
+            FROM generate_series(TIMESTAMP '2025-12-01 09:00:00', TIMESTAMP '2025-12-01 12:00:00', INTERVAL '1 hour') hours(t)
+            LEFT JOIN readings ON bucket=t ORDER BY t
+            """, [.Text("/readings.csv")])?
+        assert report.rows == 4
+        assert report.columns[0].values[1].format() == "10:00"
+        assert report.columns[1].values[1] is .Int(5)
+        assert report.columns[1].values[3] is .Int(11)
+    }
+}
+
+test "aggregate reopened sales across different stored integer widths" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let writer = bduck.Database.open("/units.bduck")?
+        let _ = writer.query("""
+            CREATE TABLE orders AS SELECT i AS units FROM range(8192) t(i);
+            CHECKPOINT;
+            INSERT INTO orders VALUES (90000);
+            INSERT INTO orders VALUES (5000000000)
+        """)?
+        let db = bduck.Database.open("/units.bduck")?
+        let summary = db.query_parallel("SELECT count(*),sum(units) FROM orders WHERE units>?", [.Int(8191)], 3)?
+        assert summary.columns[0].values[0] is .Int(2)
+        assert summary.columns[1].values[0].format() == "5000090000"
+    }
+}
+
 test "combine two regional exports and read the result in Arrow batches" {
     provide { std.sys.MemFs } {
         let db = bduck.Database.memory()
