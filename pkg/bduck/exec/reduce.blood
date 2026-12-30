@@ -247,14 +247,17 @@ priv fn group_scan(nodes: [Expr], plan: GroupPlan, input: Batch, params: [Value]
     scan
 }
 
-// A scan has one state per group, including a single implicit group for
-// global aggregates on empty inputs. Distinct counts charge each unique
-// key to the same budget. Requested external grouping stays on its own path.
-priv fn reduce_parquet(
-    nodes: [Expr], q: Query, params: [Value], file: ParquetPlan, options: Options,
-    read_group: (u64, [parquet.Projection]) -> Vec<parquet.Column> fails E,
-) -> Option<Batch> fails { Error, E } {
-    if !allow_vectors(q, options) || !needs_grouping(nodes, q) || q.sources.len() != 1 ||
+priv struct ParquetReduction {
+    priv bound: Vec<Expr>,
+    priv query: Query,
+    priv plan: GroupPlan,
+}
+
+// Bind once before choosing how to store groups. Both paths use the
+// original logical types for grouping, naming and aggregate signatures.
+priv fn prepare_reduction(nodes: [Expr], q: Query, params: [Value], file: ParquetPlan)
+    -> Option<ParquetReduction> fails { Error } {
+    if !needs_grouping(nodes, q) || q.sources.len() != 1 ||
         q.receiver.is_some() || !q.subqueries.is_empty() || q.qualify.is_some() || query_has_window(nodes, q) {
         return .None
     }
@@ -274,8 +277,23 @@ priv fn reduce_parquet(
     let plan = plan_groups(mut bound, query, file.schema, params)?
     if plan.keys.is_empty() && plan.calls.is_empty() { return .None }
     for agg in plan.aggregates {
-        if agg.distinct && (agg.kind != .Count || options.group_rows != 0) { return .None }
+        if agg.distinct && agg.kind != .Count { return .None }
         if agg.kind is .StringAgg | .Quantile { return .None }
+    }
+    .Some(ParquetReduction { bound: move bound, query: move query, plan: move plan })
+}
+
+// A scan has one state per group, including a single implicit group for
+// global aggregates on empty inputs. Distinct counts charge each unique
+// key to the same budget. Requested external grouping stays on its own path.
+priv fn reduce_parquet(
+    nodes: [Expr], q: Query, params: [Value], file: ParquetPlan, options: Options,
+    read_group: (u64, [parquet.Projection]) -> Vec<parquet.Column> fails E,
+) -> Option<Batch> fails { Error, E } {
+    if !allow_vectors(q, options) { return .None }
+    let .Some(ParquetReduction { bound, query, plan }) = prepare_reduction(nodes, q, params, file)? else { return .None }
+    if options.group_rows != 0 {
+        for agg in plan.aggregates { if agg.distinct { return .None } }
     }
     let scan = group_scan(bound, plan, file.schema, params)?
     let columns = lower_lengths(mut bound, plan, file, q.filter)

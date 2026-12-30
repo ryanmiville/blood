@@ -1,0 +1,125 @@
+namespace bduck
+
+// A distinct count places its argument between the grouping keys and
+// the source ordinal. Only allow companion states independent of that
+// change in order. In particular, preserve floating point sum order.
+priv fn sorted_aggregates(aggregates: [Aggregate]) -> bool {
+    let distinct = false
+    for agg in aggregates {
+        if agg.distinct {
+            if distinct || agg.kind != .Count || agg.arg.is_none() { return false }
+            distinct = true
+        }
+    }
+    if !distinct { return true }
+    for agg in aggregates {
+        match agg.kind {
+            .Count | .CountIf | .BoolAnd | .BoolOr => (),
+            .Sum | .Avg if agg.source is .Int | .Bool => (),
+            .Min | .Max if agg.source != .Real => (),
+            _ => return false,
+        }
+    }
+    true
+}
+
+// Scratch stores just the bound expressions consumed by the fold. A
+// filter-only column can be released with its input vector. Repeated
+// expressions such as min(x), max(x) share one physical field.
+priv struct GroupFields {
+    priv items: Vec<Item> = [],
+    priv keys: Vec<u64> = [],
+    priv distinct: Option<u64> = .None,
+    priv count: u64 = 0,
+}
+
+priv fn GroupFields.slot(mut fields: GroupFields, nodes: [Expr], id: u64) -> u64 {
+    for i in 0..fields.items.len() {
+        if same_expr(nodes, fields.items[i].id, id) { return i }
+    }
+    let slot = fields.items.len()
+    fields.items.push(Item { id, alias: "c$slot" })
+    slot
+}
+
+priv fn GroupFields.reference(mut fields: GroupFields, mut nodes: Vec<Expr>, arg: Option<u64>) -> Option<u64> {
+    let .Some(id) = arg else { return .None }
+    let slot = fields.slot(nodes, id)
+    let index = nodes.len()
+    nodes.push(Expr { kind: .Column, args: [slot] })
+    .Some(index)
+}
+
+priv fn group_fields(mut nodes: Vec<Expr>, mut plan: GroupPlan) -> GroupFields {
+    let fields = GroupFields {}
+    for id in plan.keys {
+        let slot = fields.slot(nodes, id)
+        fields.keys.push(slot)
+    }
+    for agg in mut plan.aggregates {
+        if agg.distinct && agg.arg is .Some(id) { fields.distinct = .Some(fields.slot(nodes, id)) }
+        agg.arg = fields.reference(mut nodes, agg.arg)
+        agg.by = fields.reference(mut nodes, agg.by)
+        agg.filter = fields.reference(mut nodes, agg.filter)
+    }
+    fields
+}
+
+priv fn GroupFields.rows(mut fields: GroupFields, nodes: [Expr], filter: Option<u64>, input: Batch, params: [Value])
+    -> Batch fails { Error } {
+    let rows = if filter is .Some(id) {
+        let selected = select_rows(nodes, id, input, params)?
+        if selected.is_empty() { return Batch {} }
+        project(nodes, fields.items, take_rows(input, selected), params)?
+    } else { project(nodes, fields.items, input, params)? }
+    if rows.rows > std.i64.MAX.to_u64() - fields.count { fail .Limit("COUNT exceeds BIGINT") }
+    let position = Column { name: "ordinal", ty: .Int, values: Vec.with_capacity(rows.rows) }
+    for i in 0..rows.rows { position.values.push(.Int((fields.count + i).to_i64())) }
+    fields.count += rows.rows
+    rows.columns.push(move position)
+    rows
+}
+
+priv fn spill_parquet_groups(
+    nodes: [Expr], q: Query, params: [Value], file: ParquetPlan, options: Options,
+    read_group: (u64, [parquet.Projection]) -> Vec<parquet.Column> fails E,
+) -> Option<Batch> needs { std.sys.Fs } fails { Error, E } {
+    if options.group_rows == 0 || options.scratch.is_empty() || file.meta.num_rows.to_u64() <= options.group_rows ||
+        q.limit.is_none() || q.distinct || q.compound.is_some() { return .None }
+    let .Some(ParquetReduction { bound, query, plan }) = prepare_reduction(nodes, q, params, file)? else { return .None }
+    if plan.keys.is_empty() || !sorted_aggregates(plan.aggregates) { return .None }
+    let schema = group_schema(bound, plan, file.schema, params)?
+    let .Some(output) = group_output(bound, query, plan, schema, params)? else { return .None }
+    let columns = lower_lengths(mut bound, plan, file, q.filter)
+    let fields = group_fields(mut bound, mut plan)
+    let order = fields.keys.clone()
+    if fields.distinct is .Some(slot) { order.push(slot) }
+    order.push(fields.items.len())
+    let started = false
+    with_scratch(options.scratch) { fd =>
+        started = true
+        let runs = GroupRuns { rows_per_run: options.group_rows, order: order.clone() }
+        visit_parquet(file, { rg => read_group(rg, columns)? }) { input =>
+            let rows = fields.rows(bound, q.filter, input, params)?
+            if rows.rows != 0 { push_group_rows(mut runs, fd, rows)? }
+        }?
+        let fold = GroupFold { grouped: empty_like(schema), keys: fields.keys.clone(), distinct: fields.distinct }
+        visit_group_runs(move runs, fd) { input =>
+            fold_group_rows(mut fold, bound, plan, params, input) { grouped, ordinals =>
+                emit_group_rows(mut output, grouped, ordinals, params)?
+            }?
+        }?
+        finish_group_rows(mut fold, plan) { grouped, ordinals =>
+            emit_group_rows(mut output, grouped, ordinals, params)?
+        }?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            // A highly selective filter may fit without scratch. If open
+            // failed before any reads, let the normal threshold decide.
+            if !started { return .None }
+            fail Error.Io("GROUP BY scratch directory '${options.scratch}': $kind")
+        },
+        _ => ?,
+    }
+    .Some(finish_group_output(move output))
+}

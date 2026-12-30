@@ -1,0 +1,137 @@
+namespace bduck
+
+test "sorted groups apply FILTER before DISTINCT across batches and restore the earliest key" {
+    let input = Batch { rows: 8, columns: [
+        Column { name: "g", ty: .Real, values: [
+            .Real(0.0), .Real(0.0), .Real(0.0), .Real(-0.0), .Real(0.0), .Real(0.0), .Real(0.0), .Null,
+        ] },
+        Column { name: "x", ty: .Int, values: [.Int(2), .Int(4), .Int(6), .Int(8), .Int(10), .Int(12), .Null, .Int(2)] },
+        Column { name: "d", ty: .Text, values: [
+            .Text("a"), .Text("a"), .Text("a"), .Text("b"), .Text("c"), .Null, .Text("b"), .Text("b"),
+        ] },
+        Column { name: "p", ty: .Bool, values: [
+            .Bool(false), .Bool(true), .Bool(true), .Bool(true), .Null, .Bool(true), .Bool(true), .Bool(true),
+        ] },
+    ] }
+    let p = Parser { tokens: tokenize("""
+        SELECT g, x % 2, count(DISTINCT d) FILTER (WHERE p), count(*), sum(x), min(d)
+        GROUP BY 1, 2
+        """)? }
+    let id = parse_query(mut p)?
+    let plan = plan_groups(mut p.nodes, p.queries[id], input, [])?
+    let schema = group_schema(p.nodes, plan, input, [])?
+    let fold = GroupFold { grouped: move schema, keys: [0, 4], distinct: .Some(2) }
+    input.columns.push(Column { name: "k", ty: .Int, values: [
+        .Int(0), .Int(0), .Int(0), .Int(0), .Int(0), .Int(0), .Null, .Int(0),
+    ] })
+    input.columns.push(Column { name: "ordinal", ty: .Int, values: [
+        .Int(3), .Int(5), .Int(6), .Int(0), .Int(2), .Int(7), .Int(4), .Int(1),
+    ] })
+    for row in 0..input.rows {
+        fold_group_rows(mut fold, p.nodes, plan, [], take_rows(input, [row])) { _, _ =>
+            fail Error.Invalid("Premature group emission")
+        }?
+        assert fold.states[0].seen.is_empty()
+    }
+    let emitted: u64 = 0
+    finish_group_rows(mut fold, plan) { batch, ordinals =>
+        emitted += batch.rows
+        assert batch.rows == 3
+        assert ordinals.to_vec() == [0, 4, 1]
+        assert batch.columns[0].values[0] is .Real(x) && x.to_bits() == std.f64.SIGN
+        assert batch.columns[1].values[1] is .Null
+        assert batch.columns[0].values[2] is .Null
+        assert batch.columns[2].values[0] is .Int(2)
+        assert batch.columns[2].values[1] is .Int(1)
+        assert batch.columns[2].values[2] is .Int(1)
+        assert batch.columns[3].values[0] is .Int(6)
+        assert batch.columns[4].values[0] is .HugeInt(n) && n == uint.I128.from_i64(42)
+        assert batch.columns[4].values[1] is .Null
+        assert batch.columns[5].values[0] is .Text(s) && s == "a"
+    }?
+    assert emitted == 3
+}
+
+test "sorted groups emit bounded chunks with aligned ordinals and no phantom group" {
+    let input = Batch { columns: [Column { name: "g", ty: .Int }, Column { name: "ordinal", ty: .Int }] }
+    let p = Parser { tokens: tokenize("SELECT g GROUP BY g")? }
+    let id = parse_query(mut p)?
+    let plan = plan_groups(mut p.nodes, p.queries[id], input, [])?
+    let schema = group_schema(p.nodes, plan, input, [])?
+    let fold = GroupFold { grouped: move schema, keys: [0], distinct: .None }
+    fold_group_rows(mut fold, p.nodes, plan, [], input) { _, _ => fail Error.Invalid("Unexpected empty input group") }?
+    finish_group_rows(mut fold, plan) { _, _ => fail Error.Invalid("Unexpected empty input group") }?
+    input.rows = VECTOR_ROWS + 1
+    for row in 0..input.rows {
+        input.columns[0].values.push(.Int(row.to_i64()))
+        input.columns[1].values.push(.Int((VECTOR_ROWS - row).to_i64()))
+    }
+    let emitted: u64 = 0
+    fold_group_rows(mut fold, p.nodes, plan, [], input) { batch, ordinals =>
+        emitted += batch.rows
+        assert batch.rows == VECTOR_ROWS
+        assert ordinals.len() == batch.rows
+        for row in 0..batch.rows {
+            assert batch.columns[0].values[row] is .Int(n) && n == row.to_i64()
+            assert ordinals[row] == VECTOR_ROWS - row
+        }
+    }?
+    assert emitted == VECTOR_ROWS
+    finish_group_rows(mut fold, plan) { batch, ordinals =>
+        emitted += batch.rows
+        assert batch.rows == 1
+        assert ordinals.len() == 1 && ordinals[0] == 0
+        assert batch.columns[0].values[0] is .Int(n) && n == VECTOR_ROWS.to_i64()
+    }?
+    assert emitted == input.rows
+}
+
+test "sorted groups keep aggregate order across batches and propagate a consumer error" {
+    let input = Batch { rows: 4, columns: [
+        Column { name: "g", ty: .Text, values: [.Text("a"), .Text("a"), .Text("a"), .Text("b")] },
+        Column { name: "x", ty: .Int, values: [.Null, .Int(3), .Int(1), .Int(5)] },
+        Column { name: "ordinal", ty: .Int, values: [.Int(0), .Int(1), .Int(3), .Int(2)] },
+    ] }
+    let p = Parser { tokens: tokenize("SELECT g, first(x), last(x), avg(x), count(x) FILTER (x > ?) GROUP BY g")? }
+    let id = parse_query(mut p)?
+    let params: Vec<Value> = [.Int(2)]
+    let plan = plan_groups(mut p.nodes, p.queries[id], input, params)?
+    let schema = group_schema(p.nodes, plan, input, params)?
+    let fold = GroupFold { grouped: move schema, keys: [0], distinct: .None }
+    for rows in [[0u64, 1], [2u64, 3]] {
+        fold_group_rows(mut fold, p.nodes, plan, params, take_rows(input, rows)) { _, _ =>
+            fail Error.Invalid("Premature group emission")
+        }?
+    }
+    let result = try finish_group_rows(mut fold, plan) { batch, ordinals =>
+        assert ordinals.to_vec() == [0, 2]
+        assert batch.columns[1].values[0] is .Null
+        assert batch.columns[2].values[0] is .Int(1)
+        assert batch.columns[3].values[0] is .Real(x) && x == 2.0
+        assert batch.columns[4].values[0] is .Int(1)
+        fail Error.Io("consume")
+    }
+    assert result is .Err(.Io)
+}
+
+test "sorted groups split wide text results before the row limit" {
+    let input = Batch { rows: 2, columns: [
+        Column { name: "g", ty: .Int, values: [.Int(1), .Int(2)] },
+        Column { name: "x", ty: .Text, values: [.Text("a".repeat(GROUP_PAGE_BYTES / 2)), .Text("b".repeat(GROUP_PAGE_BYTES / 2))] },
+        Column { name: "ordinal", ty: .Int, values: [.Int(1), .Int(0)] },
+    ] }
+    let p = Parser { tokens: tokenize("SELECT g, min(x) GROUP BY g")? }
+    let id = parse_query(mut p)?
+    let plan = plan_groups(mut p.nodes, p.queries[id], input, [])?
+    let schema = group_schema(p.nodes, plan, input, [])?
+    let fold = GroupFold { grouped: move schema, keys: [0], distinct: .None }
+    fold_group_rows(mut fold, p.nodes, plan, [], input) { _, _ => fail Error.Invalid("Premature group emission") }?
+    let emitted: u64 = 0
+    finish_group_rows(mut fold, plan) { batch, ordinals =>
+        assert batch.rows == 1 && ordinals.len() == 1
+        assert ordinals[0] == 1 - emitted
+        assert batch.columns[1].values[0] is .Text(s) && s.len() == GROUP_PAGE_BYTES / 2
+        emitted += 1
+    }?
+    assert emitted == 2
+}

@@ -1,0 +1,155 @@
+namespace bduck
+
+priv fn group_run_input(start: u64, count: u64) -> Batch {
+    let input = Batch { rows: count, columns: [
+        Column { name: "key", ty: .Int }, Column { name: "ordinal", ty: .Int },
+    ] }
+    for i in start..start + count {
+        input.columns[0].values.push(.Int((i % 17).to_i64()))
+        input.columns[1].values.push(.Int(i.to_i64()))
+    }
+    input
+}
+
+test "group runs merge more than two levels of single-row runs and uneven pages in ordinal order" {
+    provide { std.sys.MemFs } {
+        for (limit, n) in [(1u64, 1089u64), (2100u64, 4847u64), (5000u64, 4847u64)] {
+            let actual: Vec<i64> = []
+            let expected: Vec<i64> = []
+            for key in 0..17 {
+                for i in 0..n {
+                    if i % 17 == key { expected.push(i.to_i64()) }
+                }
+            }
+            with_scratch("/") { fd =>
+                let runs = GroupRuns { rows_per_run: limit, order: [0, 1] }
+                push_group_rows(mut runs, fd, group_run_input(0, 13))?
+                push_group_rows(mut runs, fd, Batch {})?
+                push_group_rows(mut runs, fd, group_run_input(13, n - 13))?
+                visit_group_runs(move runs, fd) { page =>
+                    assert page.rows > 0 && page.rows <= VECTOR_ROWS
+                    for value in page.columns[1].values {
+                        let .Int(ordinal) = value else { fail Error.Invalid("Missing ordinal") }
+                        actual.push(ordinal)
+                    }
+                }?
+                assert (std.sys.Fs.size(fd)? == 0) == (limit >= n)
+            }?
+            assert actual == expected
+            assert std.sys.Fs.list("/")?.is_empty()
+        }
+    }
+}
+
+test "group runs preserve native temporal, decimal and huge values and SQL null and NaN ordering" {
+    provide { std.sys.MemFs } {
+        let infinite = Temporal.parse(.Date, "-infinity")?
+        let midnight = Temporal.parse(.TimeNs, "24:00:00")?
+        let amount = decimal.Decimal.parse("12.34")?
+        let input = Batch { rows: 5, columns: [
+            Column { name: "text", ty: .Text, values: [.Null, .Text(""), .Text("λ"), .Text(""), .Text("")] },
+            Column { name: "float", ty: .Real, values: [.Real(3.0), .Real(std.f64.NAN), .Null, .Real(-0.0), .Real(0.0)] },
+            Column { name: "date", ty: .Temporal(.Date), values: Vec.filled(5, Value.Temporal(infinite)) },
+            Column { name: "time", ty: .Temporal(.TimeNs), values: Vec.filled(5, Value.Temporal(midnight)) },
+            Column { name: "huge", ty: .HugeInt, values: Vec.filled(5, Value.HugeInt(uint.I128.MIN)) },
+            Column { name: "price", ty: .Decimal(2), precision: .Some(8), values: Vec.filled(5, Value.Decimal(amount)) },
+            Column { name: "bool", ty: .Bool, values: Vec.filled(5, Value.Bool(false)) },
+            Column { name: "null", ty: .Null, values: Vec.filled(5, Value.Null) },
+            Column { name: "ordinal", ty: .Int, values: [.Int(0), .Int(1), .Int(2), .Int(3), .Int(4)] },
+            Column { name: "inferred", ty: .Decimal(2), values: Vec.filled(5, Value.Decimal(amount)) },
+        ] }
+        let expected = take_rows(input, [3, 4, 1, 2, 0])
+        let seen: u64 = 0
+        with_scratch("/") { fd =>
+            let runs = GroupRuns { rows_per_run: 2, order: [0, 1, 2, 3, 4, 5, 6, 7, 8] }
+            push_group_rows(mut runs, fd, input)?
+            visit_group_runs(move runs, fd) { page =>
+                for slot in 0..page.columns.len() {
+                    assert page.columns[slot].ty == expected.columns[slot].ty
+                    assert page.columns[slot].precision == expected.columns[slot].precision
+                    for row in 0..page.rows {
+                        assert compare(page.columns[slot].values[row], expected.columns[slot].values[seen + row])? == .Equal
+                    }
+                }
+                seen += page.rows
+            }?
+        }?
+        assert seen == 5
+    }
+}
+
+test "wide group rows get single-row pages and reduce the merge fan-in" {
+    provide { std.sys.MemFs } {
+        let input = group_run_input(0, 25)
+        let payload = Column { name: "payload", ty: .Text, values: Vec.filled(25, Value.Null) }
+        payload.values[17] = .Text("a".repeat(GROUP_PAGE_BYTES * 2 + 1))
+        input.columns.push(move payload)
+        let seen: u64 = 0
+        let pages: u64 = 0
+        with_scratch("/") { fd =>
+            let runs = GroupRuns { rows_per_run: 1, order: [0, 1] }
+            push_group_rows(mut runs, fd, input)?
+            assert GROUP_MERGE_BYTES / runs.page_limit < runs.count + 1
+            visit_group_runs(move runs, fd) { page =>
+                if seen == 1 {
+                    assert page.rows == 1 && page.columns[1].values[0] is .Int(17)
+                    assert page.columns[2].values[0] is .Text(text) && text.len() == GROUP_PAGE_BYTES * 2 + 1
+                }
+                seen += page.rows
+                pages += 1
+            }?
+        }?
+        assert seen == 25 && pages == 3
+    }
+}
+
+test "group runs handle empty inputs and reject oversized rows and bad extents" {
+    provide { std.sys.MemFs } {
+        with_scratch("/") { fd =>
+            let runs = GroupRuns { rows_per_run: 1, order: [0, 1] }
+            push_group_rows(mut runs, fd, Batch {})?
+            visit_group_runs(move runs, fd) { _ => fail Error.Invalid("Unexpected empty callback") }?
+            let invalid = GroupRuns { rows_per_run: 1, order: [3, 1] }
+            let bad_slot = try {
+                push_group_rows(mut invalid, fd, group_run_input(0, 2))?
+                false
+            } catch { Error.Invalid => true, _ => ? }
+            assert bad_slot
+            let wide = GroupRuns { rows_per_run: 1, order: [0, 1] }
+            let input = Batch { rows: 1, columns: [
+                Column { name: "text", ty: .Text, values: [.Text("x".repeat(GROUP_MERGE_BYTES / 2))] },
+                Column { name: "ordinal", ty: .Int, values: [.Int(1)] },
+            ] }
+            let too_wide = try {
+                push_group_rows(mut wide, fd, input)?
+                false
+            } catch { Error.Limit => true, _ => ? }
+            assert too_wide
+            assert (try group_extent(std.sys.MAX_FILE_LEN - 1, 2)) is .Err(.Limit)
+            assert std.sys.Fs.size(fd)? == 0
+        }?
+    }
+}
+
+test "group run corruption or consumer failure stops the merge and releases scratch" {
+    provide { std.sys.MemFs } {
+        for corrupt in [true, false] {
+            let seen: u64 = 0
+            let caught = try {
+                with_scratch("/") { fd =>
+                    let runs = GroupRuns { rows_per_run: 1100, order: [0, 1] }
+                    push_group_rows(mut runs, fd, group_run_input(0, 3029))?
+                    if corrupt { write_group_header(fd, GROUP_HEADER, std.u64.MAX, 1)? }
+                    visit_group_runs(move runs, fd) { page =>
+                        seen += page.rows
+                        fail Error.Invalid("stop after one page")
+                    }?
+                }?
+                false
+            } catch { Error.Io => corrupt, Error.Invalid => !corrupt, _ => ? }
+            assert caught
+            assert seen == (if corrupt { 0 } else { VECTOR_ROWS })
+            assert std.sys.Fs.list("/")?.is_empty()
+        }
+    }
+}

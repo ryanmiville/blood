@@ -9,15 +9,15 @@ priv struct TopRows {
 }
 
 // Borrow the incoming keys to avoid copying strings or allocating a key
-// vector for each discarded row. All peers already in the heap came first.
-priv fn beats_root(plan: SortPlan, input: Batch, row: u64, root: RankedRow) -> bool fails { Error } {
+// vector for each discarded row. Spilled groups can arrive in any order.
+priv fn beats_root(plan: SortPlan, input: Batch, row: u64, ordinal: u64, root: RankedRow) -> bool fails { Error } {
     for i in 0..plan.order.len() {
         let slot = plan.columns[i] ?? fail .Bind("Expected a column sort key")
         let values: [Value] = input.columns[slot].values
         let c = compare_order(plan.order[i..i + 1], values[row..row + 1], root.keys[i..i + 1])?
         if c != .Equal { return c == .Less }
     }
-    false
+    ordinal < root.row
 }
 
 // Charge both the source row and the copies made by rank_row, including
@@ -39,15 +39,19 @@ priv fn top_row_bytes(plan: SortPlan, input: Batch, row: u64) -> u64 fails { Err
     MAX_MATERIALIZED_BYTES - left + std.mem.size_of<RankedRow>()
 }
 
-priv fn keep_top_rows(mut top: TopRows, plan: SortPlan, input: Batch, filter: Option<u64>) fails { Error } {
+priv fn keep_top_rows(
+    mut top: TopRows, plan: SortPlan, input: Batch, filter: Option<u64>, ordinals: Option<[u64]> = .None,
+) fails { Error } {
+    if top.keep == 0 { return }
     let start = top.seen
     top.seen = start.checked_add(input.rows) catch { std.Overflow => fail .Limit("too many Parquet rows") }
     for row in 0..input.rows {
         if filter is .Some(id) && !truth(eval(plan.nodes, id, input, row, plan.params)?)? { continue }
+        let ordinal = if ordinals is .Some(ids) { ids[row] } else { start + row }
         let full = top.heap.len() == top.keep
         let slot = top.saved.rows
         if full {
-            if !beats_root(plan, input, row, top.heap[0])? { continue }
+            if !beats_root(plan, input, row, ordinal, top.heap[0])? { continue }
             slot = top.heap[0].slot
             top.remaining += top_row_bytes(plan, top.saved, slot)?
         }
@@ -55,7 +59,7 @@ priv fn keep_top_rows(mut top: TopRows, plan: SortPlan, input: Batch, filter: Op
         if bytes > top.remaining { fail .Limit("ORDER BY exceeds the materialization limit") }
         top.remaining -= bytes
         let entry = rank_row(plan, input, row)?
-        entry.row = start + row
+        entry.row = ordinal
         entry.slot = slot
         for i in 0..input.columns.len() {
             let value = input.columns[i].values[row].clone()
@@ -73,9 +77,9 @@ priv fn keep_top_rows(mut top: TopRows, plan: SortPlan, input: Batch, filter: Op
     }
 }
 
-// The normal SELECT pipeline will project, order and slice this input.
+// The normal SELECT pipeline will order and slice the retained rows.
 // Restore source order in place so stable ties survive slot reuse.
-priv fn TopRows.finish(move top: TopRows) -> Batch {
+priv fn finish_top_rows(move top: TopRows) -> Batch {
     top.heap.sort_by { a, b => a.row.cmp(b.row) }
     for i in 0..top.heap.len() {
         let at = i
@@ -127,5 +131,5 @@ priv fn topk_parquet(
     }
     let top = TopRows { keep, saved: empty_like(file.schema) }
     visit_parquet(file, read_group) { input => keep_top_rows(mut top, plan, input, q.filter)? }?
-    .Some(top.finish())
+    .Some(finish_top_rows(move top))
 }

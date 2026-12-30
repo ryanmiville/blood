@@ -1,0 +1,92 @@
+namespace bduck
+
+priv fn plan_test_output(sql: str, params: [Value] = []) -> Option<GroupOutput> fails { Error } {
+    let p = Parser { tokens: tokenize(sql)? }
+    let id = parse_query(mut p)?
+    let q = p.queries[id].clone()
+    let input = Batch { columns: [Column { name: "g", ty: .Int }, Column { name: "x", ty: .Int }] }
+    let _ = add_sort_keys(p.nodes, mut q)?
+    expand_aliases(mut p.nodes, q, input)?
+    q.items = expand_stars(mut p.nodes, q.items, input)?
+    let plan = plan_groups(mut p.nodes, q, input, params)?
+    let schema = group_schema(p.nodes, plan, input, params)?
+    group_output(p.nodes, q, plan, schema, params)?
+}
+
+test "spilled group peers use the first source ordinal across chunks, projection and HAVING" {
+    let later = Batch { rows: 3, columns: [
+        Column { name: "g", ty: .Int, values: [.Int(1), .Int(2), .Int(3)] },
+        Column { name: "max(x)", ty: .Int, values: [.Int(10), .Int(10), .Int(20)] },
+    ] }
+    let earlier = Batch { rows: 3, columns: [
+        Column { name: "g", ty: .Int, values: [.Int(4), .Int(5), .Int(6)] },
+        Column { name: "max(x)", ty: .Int, values: [.Null, .Int(10), .Int(10)] },
+    ] }
+    let params: Vec<Value> = [.Int(6)]
+    for sql in [
+        "SELECT g, max(x) AS peak GROUP BY g HAVING peak >= ? ORDER BY peak DESC",
+        "SELECT g, max(x) GROUP BY g ORDER BY 2 DESC NULLS LAST",
+        "SELECT g GROUP BY g ORDER BY max(x) DESC NULLS LAST",
+        "SELECT g GROUP BY g ORDER BY max(x)+0 DESC NULLS LAST",
+        "SELECT g, max(x) GROUP BY g ORDER BY max(x) DESC NULLS LAST",
+    ] {
+        let .Some(output) = plan_test_output("$sql LIMIT 2 OFFSET 1", params)? else {
+            fail Error.Invalid("Expected a bounded group output")
+        }
+        emit_group_rows(mut output, later, [1000,100,80], params)?
+        emit_group_rows(mut output, earlier, [200,10,60], params)?
+        let batch = finish_group_output(move output)
+        assert batch.rows == 3
+        assert batch.columns.len() == 2
+        assert batch.columns[0].values[0] is .Int(5)
+        assert batch.columns[0].values[1] is .Int(6)
+        assert batch.columns[0].values[2] is .Int(3)
+        assert batch.columns[1].values[2] is .Int(20)
+    }
+}
+
+test "without ORDER BY a bounded group output retains the earliest source ordinals" {
+    let .Some(output) = plan_test_output("SELECT g GROUP BY g LIMIT 2")? else {
+        fail Error.Invalid("Expected a bounded group output")
+    }
+    let grouped = Batch { rows: 4, columns: [
+        Column { name: "g", ty: .Int, values: [.Int(1), .Int(2), .Int(3), .Int(4)] },
+    ] }
+    emit_group_rows(mut output, grouped, [50,30,40,10], [])?
+    let batch = finish_group_output(move output)
+    assert batch.rows == 2
+    assert batch.columns[0].values[0] is .Int(4)
+    assert batch.columns[0].values[1] is .Int(2)
+}
+
+test "LIMIT zero and empty grouped scans preserve projected names and types" {
+    for limit in [0u64, 1u64] {
+        let .Some(output) = plan_test_output("SELECT g+1 AS k GROUP BY g ORDER BY max(x) LIMIT $limit OFFSET 2")? else {
+            fail Error.Invalid("Expected a bounded group output")
+        }
+        if limit == 0 {
+            let grouped = Batch { rows: 1, columns: [
+                Column { name: "g", ty: .Int, values: [.Int(42)] },
+                Column { name: "max(x)", ty: .Int, values: [.Int(4)] },
+            ] }
+            emit_group_rows(mut output, grouped, [4], [])?
+        }
+        let batch = finish_group_output(move output)
+        assert batch.rows == 0
+        assert batch.columns.len() == 2
+        assert batch.columns[0].name == "k"
+        assert batch.columns[0].ty == .Int
+        assert batch.columns[1].ty == .Int
+    }
+}
+
+test "group output declines unbounded and unsupported ordering before reading groups" {
+    for sql in [
+        "SELECT g GROUP BY g ORDER BY g",
+        "SELECT DISTINCT g GROUP BY g LIMIT 2",
+        "SELECT g AS k GROUP BY g ORDER BY k+1 LIMIT 2",
+        "SELECT g, row_number() OVER () GROUP BY g LIMIT 2",
+    ] {
+        assert plan_test_output(sql)?.is_none()
+    }
+}

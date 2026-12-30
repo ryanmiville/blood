@@ -1,0 +1,86 @@
+namespace bduck
+
+test "Parquet external groups apply projection, HAVING and stable limits across sorted runs" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            COPY (SELECT i, CASE WHEN i%4=1 THEN NULL ELSE i%5 END AS k,
+                         CASE WHEN i%4=0 THEN 'é' WHEN i%4=2 THEN 'β' ELSE '' END AS s,
+                         DATE '1969-12-31' + (i%7) AS d, (i%3)::DECIMAL(8,2) AS x
+                  FROM range(71) t(i)) TO '/data.parquet'
+            """)?
+        for limit in [1u64, 7, 24] {
+            for sql in [
+                "SELECT k, count(*), min(s), max(d) FROM '/data.parquet' GROUP BY k LIMIT 4 OFFSET 1",
+                "SELECT s, count(*) AS n FROM '/data.parquet' GROUP BY s ORDER BY n DESC LIMIT 2",
+                "SELECT d, sum(x), first(s), last(k) FROM '/data.parquet' GROUP BY 1 ORDER BY sum(i) DESC LIMIT 3 OFFSET 1",
+                "SELECT k, count(DISTINCT s), sum(i), avg(i) FROM '/data.parquet' GROUP BY k ORDER BY 2 DESC LIMIT 6",
+                "SELECT s, count(DISTINCT k) FILTER (i%5>1) AS n FROM '/data.parquet' GROUP BY s HAVING n>0 ORDER BY n DESC LIMIT 3",
+                "SELECT k, count(*), sum(strlen(s)) FROM '/data.parquet' GROUP BY k ORDER BY k NULLS FIRST LIMIT 7",
+                "SELECT i%11 AS b, count_if(i%3=1), sum(i::hugeint) FROM '/data.parquet' GROUP BY b ORDER BY 1 DESC LIMIT 4",
+                "SELECT k, s, sum(i) FILTER (d>=DATE '1970-01-01') FROM '/data.parquet' GROUP BY ALL ORDER BY k, s LIMIT 11",
+                "SELECT s, count(*) FROM '/data.parquet' WHERE i<0 GROUP BY s LIMIT 5",
+                "SELECT k FROM '/data.parquet' GROUP BY k ORDER BY count(*) LIMIT 0",
+            ] {
+                compare_group_paths(sql, limit)?
+                assert std.sys.Fs.list("/")?.len() == 1
+            }
+        }
+    }
+}
+
+test "Parquet grouping consumes pruned vectors once and cleans scratch after late errors" {
+    provide { std.sys.MemFs } {
+        let bytes = reduction_file()?
+        let file = plan_parquet(bytes, [], [])?
+        let p = Parser { tokens: tokenize("SELECT label, sum(amount) FROM 'data.parquet' GROUP BY label ORDER BY 2 DESC LIMIT 2")? }
+        let id = parse_query(mut p)?
+        let options = Options { group_rows: 128, scratch: "/" }
+        let reads: Vec<u64> = []
+        let out = spill_parquet_groups(p.nodes, p.queries[id], [], file, options) { rg, _ =>
+            reads.push(rg)
+            parquet.read_row_group_slice(bytes, file.meta, rg, file.indices)?
+        }?
+        assert reads == [0, 1]
+        let .Some(result) = out else { fail Error.Invalid("Expected a streamed grouped result") }
+        assert result.rows == 2
+        assert result.columns[0].values[0] is .Text(s) && s == "first"
+        assert result.columns[0].values[1] is .Text(s) && s == "final"
+        assert std.sys.Fs.list("/")?.is_empty()
+        reads.clear()
+        let failure = try spill_parquet_groups(p.nodes, p.queries[id], [], file, options) { rg, _ =>
+            reads.push(rg)
+            if rg == 1 { fail Error.Invalid("late page") }
+            parquet.read_row_group_slice(bytes, file.meta, rg, file.indices) catch { e => fail Error.Invalid("$e") }
+        }
+        assert reads == [0, 1] && failure is .Err(Error.Invalid(s)) && s == "late page"
+        assert std.sys.Fs.list("/")?.is_empty()
+    }
+}
+
+test "Parquet grouped spill binds parameters, preserves short filtered inputs and declines unsafe reorderings" {
+    provide { std.sys.MemFs } {
+        let bytes = reduction_file()?
+        std.sys.Fs.write("/orders.parquet", bytes)?
+        let db = Database.memory()
+        let sql = "SELECT label, sum(units) FROM '/orders.parquet' WHERE units > ? GROUP BY label LIMIT 2"
+        db.options = Options { group_rows: 1, scratch: "/missing" }
+        assert db.query_params(sql, [.Int(3)])?.rows == 1
+        assert (try db.query_params(sql, [.Int(1)])) is .Err(.Io)
+        db.options.scratch = "/"
+        assert db.query_params(sql, [.Int(1)])?.rows == 2
+        let file = plan_parquet(bytes, [], [])?
+        for items in ["count(DISTINCT label), first(amount)", "count(DISTINCT units), count(DISTINCT amount)",
+            "string_agg(label, ',')", "count(DISTINCT label), sum(amount)", "median(amount)"] {
+            let p = Parser { tokens: tokenize("SELECT units, $items FROM '/orders.parquet' GROUP BY units LIMIT 2")? }
+            let id = parse_query(mut p)?
+            let reads: u64 = 0
+            let out = spill_parquet_groups(p.nodes, p.queries[id], [], file, db.options) { rg, _ =>
+                reads += 1
+                parquet.read_row_group_slice(bytes, file.meta, rg, file.indices)?
+            }?
+            assert out.is_none() && reads == 0
+        }
+        assert std.sys.Fs.list("/")?.len() == 1
+    }
+}

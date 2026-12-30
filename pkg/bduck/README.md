@@ -119,15 +119,17 @@ Set `db.options.scratch` to an existing private directory before setting the fol
 | --- | --- |
 | `sort_rows` | Row IDs for sorted runs and merging |
 | `join_rows` | Hash buckets, chains and match flags for large joins |
-| `group_rows` | Sorted row IDs and per-row markers for distinct reductions |
+| `group_rows` | Projected values for bounded grouped Parquet scans, or sorted row IDs and per-row markers for other grouped plans |
 
 Local Parquet scans can compute global and grouped aggregates such as `sum`, `avg`, `count`, `min` and `max` across row groups. Eligible queries retain the footer, one projected row group, a vector of SQL values and state for each distinct group. The hash aggregation path charges group keys, retained strings and reduction states against the batch limit. For `COUNT(DISTINCT expression)` the scan retains one key per distinct non-null value per group. High cardinality can exhaust the limit. The hash table's spare capacity and the active row group add to process memory. Other distinct aggregates, quantiles, string aggregation, windows and plans that request grouping spill can require materialization.
 
+For a single local Parquet source, setting `group_rows` and `scratch` lets an eligible `GROUP BY … LIMIT` query sort the filtered grouping keys and aggregate inputs in a private scratch file. It merges these runs in pages, accumulates one group at a time and retains the best `OFFSET + LIMIT` rows. Ties use each group's first input position. `HAVING`, aggregate filters and one `COUNT(DISTINCT …)` with order-independent companion aggregates can use this path. A run holds at most `group_rows` rows or 128 MiB of logical data and sort indexes. Individual spill rows above 32 MiB are rejected. The file can contain two passes of uncompressed Arrow pages during merging. Provide sufficient space for both.
+
 For eligible integer scans and reductions, `strlen` and `octet_length` can read UTF-8 byte lengths directly. The decoder validates the referenced text and preserves nulls. A query that also needs the original text receives strings for that column. `length` counts Unicode scalar values.
 
-For a single local Parquet source with direct column projections and sort keys, `ORDER BY … LIMIT n OFFSET m` can retain just the best `n + m` rows while scanning. Earlier rows win ties. Computed keys, windows, grouping and `DISTINCT` use the general executor.
+For a single local Parquet source with direct column projections and sort keys, `ORDER BY … LIMIT n OFFSET m` can retain just the best `n + m` rows while scanning. Earlier rows win ties. Computed sort keys, windows and `SELECT DISTINCT` can require the general executor.
 
-Spill operators keep their input and output batches resident. A single group's strings or quantile samples can still grow with the group. These settings do not impose a process memory limit.
+Outside the grouped Parquet path, spill operators keep their input and output batches resident. A single group's strings or quantile samples can still grow with the group. These settings do not impose a process memory limit.
 
 ## Embedding and verification
 

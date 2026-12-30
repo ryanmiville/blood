@@ -1,0 +1,60 @@
+namespace bduck
+
+// The fold visits groups in key order. Rank their projected values, but use
+// the first source row of each group to break ties and restore encounter order.
+priv struct GroupOutput {
+    priv nodes: Vec<Expr>,
+    priv items: Vec<Item>,
+    priv having: Option<u64>,
+    priv order: Vec<Sort>,
+    priv columns: Vec<Option<u64>>,
+    priv top: TopRows,
+}
+
+priv fn group_output(nodes: [Expr], q: Query, plan: GroupPlan, schema: Batch, params: [Value])
+    -> Option<GroupOutput> fails { Error } {
+    let .Some(limit) = q.limit else { return .None }
+    if q.distinct || q.compound.is_some() || q.qualify.is_some() || query_has_window(nodes, q) { return .None }
+    let keep = if limit == 0 { 0 } else { limit.checked_add(q.offset) catch { std.Overflow => return .None } }
+    let bound = nodes.to_vec()
+    let query = q.clone()
+    // ORDER BY may share a subtree with an aggregate in the SELECT list.
+    // Match it to the projected column before rewriting the aggregate calls.
+    resolve_order(mut bound, mut query)
+    bind_group_slots(mut bound, plan, schema)
+    if q.having is .Some(id) { let _ = infer(bound, id, schema, params)? }
+    let saved = project(bound, plan.items, schema, params)?
+    let columns: Vec<Option<u64>> = []
+    for term in query.order {
+        let expr: view Expr = bound[term.id]
+        if expr.kind != .Column && !(expr.kind == .Literal && expr.value is .Int) { return .None }
+        let .Some(slot) = sort_column(bound, term.id, saved, params)? else { return .None }
+        columns.push(.Some(slot))
+    }
+    .Some(GroupOutput {
+        nodes: move bound, items: plan.items.clone(), having: q.having,
+        order: move query.order, columns: move columns, top: TopRows { keep, saved: move saved },
+    })
+}
+
+priv fn emit_group_rows(mut output: GroupOutput, grouped: Batch, ordinals: [u64], params: [Value]) fails { Error } {
+    if ordinals.len() != grouped.rows { fail .Invalid("Missing group ordinals") }
+    let selected: Vec<u64> = []
+    let projected = if output.having is .Some(id) {
+        let rows = select_rows(output.nodes, id, grouped, params)?
+        for row in rows { selected.push(ordinals[row]) }
+        project(output.nodes, output.items, take_rows(grouped, rows), params)?
+    } else {
+        project(output.nodes, output.items, grouped, params)?
+    }
+    let ids: [u64] = if output.having.is_some() { selected.view_of() } else { ordinals }
+    let sort = SortPlan {
+        nodes: output.nodes, params, order: output.order, columns: std.mem.take(mut output.columns),
+    }
+    keep_top_rows(mut output.top, sort, projected, .None, .Some(ids))?
+    output.columns = move sort.columns
+}
+
+priv fn finish_group_output(move output: GroupOutput) -> Batch {
+    finish_top_rows(move output.top)
+}

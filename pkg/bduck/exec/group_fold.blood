@@ -1,0 +1,105 @@
+namespace bduck
+
+// The active group spans input batches. Completed groups and their first
+// source ordinals leave together in bounded, borrowed output batches.
+priv struct GroupFold {
+    priv grouped: Batch,
+    priv keys: Vec<u64>,
+    priv distinct: Option<u64>,
+    priv current: Vec<Value> = [],
+    priv first: u64 = 0,
+    priv states: Vec<Accumulator> = [],
+    priv ordinals: Vec<u64> = [],
+    priv bytes: u64 = 0,
+}
+
+priv fn GroupFold.matches(fold: GroupFold, input: Batch, row: u64) -> bool fails { Error } {
+    if fold.current.is_empty() { return false }
+    for i in 0..fold.keys.len() {
+        if compare(fold.current[i], input.columns[fold.keys[i]].values[row])? != .Equal { return false }
+    }
+    true
+}
+
+priv fn GroupFold.flush(mut fold: GroupFold, emit: (Batch, [u64]) -> () fails E) fails E {
+    if fold.grouped.rows == 0 { return }
+    emit(fold.grouped, fold.ordinals)?
+    for column in mut fold.grouped.columns { column.values.clear() }
+    fold.grouped.rows = 0
+    fold.ordinals.clear()
+    fold.bytes = 0
+}
+
+priv fn GroupFold.complete(mut fold: GroupFold, plan: GroupPlan, emit: (Batch, [u64]) -> () fails E) fails { Error, E } {
+    if fold.current.is_empty() { return }
+    // A row of long strings can fill a batch before the vector is full.
+    let left = check_batch_size(1, fold.grouped.columns.len())?
+    for key in fold.current {
+        if key is .Text(s) {
+            left = left.checked_sub(s.len()) ?? fail .Limit("GROUP BY strings exceed the materialization limit")
+        }
+    }
+    for i in 0..fold.states.len() {
+        if plan.aggregates[i].ty == .Text && fold.states[i].value is .Text(s) {
+            left = left.checked_sub(s.len()) ?? fail .Limit("GROUP BY strings exceed the materialization limit")
+        }
+    }
+    let bytes = MAX_MATERIALIZED_BYTES - left
+    if full_group_page(fold.grouped.rows, fold.bytes, bytes) { fold.flush(emit)? }
+    fold.bytes += bytes
+    for i in 0..fold.current.len() {
+        fold.grouped.columns[i].values.push(std.mem.replace(mut fold.current[i], Value.Null))
+    }
+    fold.current.clear()
+    finish_group(fold.states, plan, mut fold.grouped)?
+    fold.states.clear()
+    fold.grouped.rows += 1
+    fold.ordinals.push(fold.first)
+    if fold.grouped.rows == VECTOR_ROWS { fold.flush(emit)? }
+}
+
+/// Rows are sorted by the nonempty group key, optionally the COUNT DISTINCT
+/// argument, then the source ordinal. With DISTINCT, companion aggregates
+/// must be independent of input order. All aggregates have fixed-size state.
+priv fn fold_group_rows(
+    mut fold: GroupFold, nodes: [Expr], plan: GroupPlan, params: [Value], input: Batch,
+    emit: (Batch, [u64]) -> () fails E,
+) fails { Error, E } {
+    for row in 0..input.rows {
+        let .Int(n) = input.columns[input.columns.len() - 1].values[row] else { fail .Invalid("Missing group row ordinal") }
+        if n < 0 { fail .Invalid("Negative group row ordinal") }
+        let ordinal = n.to_u64()
+        if !fold.matches(input, row)? {
+            fold.complete(plan, emit)?
+            for _ in plan.aggregates { fold.states.push(Accumulator {}) }
+        }
+        // Sorting by the distinct argument can bring a later source row
+        // first. Preserve the earliest representative of equal keys.
+        if fold.current.is_empty() || ordinal < fold.first {
+            fold.first = ordinal
+            fold.current.clear()
+            for slot in fold.keys { fold.current.push(input.columns[slot].values[row].clone()) }
+        }
+        for i in 0..plan.aggregates.len() {
+            let agg: view Aggregate = plan.aggregates[i]
+            if !agg.distinct {
+                accumulate(mut fold.states[i], agg, nodes, input, row, params)?
+                continue
+            }
+            let .Some(slot) = fold.distinct else { fail .Invalid("Missing sorted DISTINCT argument") }
+            let value: view Value = input.columns[slot].values[row]
+            if !aggregate_accepts(agg.filter, nodes, input, row, params)? || value is .Null { continue }
+            // COUNT only needs the last accepted value in this group.
+            if compare(fold.states[i].value, value)? == .Equal { continue }
+            fold.states[i].value = value.to_owned()
+            fold.states[i].count += 1
+        }
+    }
+}
+
+priv fn finish_group_rows(
+    mut fold: GroupFold, plan: GroupPlan, emit: (Batch, [u64]) -> () fails E,
+) fails { Error, E } {
+    fold.complete(plan, emit)?
+    fold.flush(emit)?
+}

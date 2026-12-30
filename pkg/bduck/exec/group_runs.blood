@@ -1,0 +1,321 @@
+namespace bduck
+
+// Each run is a sequence of independently readable native Arrow pages.
+// Runs and pages have the same two-word prefix (payload bytes, row count).
+// Relative lengths permit a whole pass to be moved without rewriting it.
+// No list of runs or page offsets grows with the size of the input.
+priv const GROUP_HEADER: u64 = 16
+priv const GROUP_RUN_BYTES: u64 = 128 * 1024 * 1024
+priv const GROUP_PAGE_BYTES: u64 = 2 * 1024 * 1024
+priv const GROUP_MERGE_BYTES: u64 = 64 * 1024 * 1024
+
+priv struct GroupRuns {
+    priv rows_per_run: u64,
+    // Physical sort slots, ascending NULLS LAST. The last slot is the
+    // unique source ordinal, preserving ties through every merge pass.
+    priv order: Vec<u64>,
+    priv pending: Batch = Batch {},
+    priv bytes: u64 = 0,
+    priv page_limit: u64 = GROUP_PAGE_BYTES,
+    priv count: u64 = 0,
+    priv end: u64 = 0,
+}
+
+priv fn group_row_bytes(input: Batch, row: u64) -> u64 fails { Error } {
+    let bytes = input.columns.len() * std.mem.size_of<Value>()
+    for column in input.columns {
+        if column.values[row] is .Text(text) { bytes += text.len() }
+    }
+    // A wide row may have a page to itself. Even two such readers must
+    // fit in the merge budget or the sort cannot make progress.
+    if bytes > GROUP_MERGE_BYTES / 2 { fail .Limit("GROUP BY spill row exceeds 32 MiB") }
+    bytes
+}
+
+priv fn compare_group_rows(order: [u64], a: Batch, i: u64, b: Batch, j: u64) -> Ordering fails { Error } {
+    for slot in order {
+        let result = compare(a.columns[slot].values[i], b.columns[slot].values[j])?
+        if result != .Equal { return result }
+    }
+    .Equal
+}
+
+priv fn group_extent(at: u64, size: u64) -> u64 fails { Error } {
+    if at > std.sys.MAX_FILE_LEN || size > std.sys.MAX_FILE_LEN - at {
+        fail .Limit("GROUP BY runs exceed the scratch file size limit")
+    }
+    at + size
+}
+
+priv fn write_group_header(fd: std.os.Fd, at: u64, size: u64, rows: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let header = std.bytes.Bytes.new()
+    header.push_u64_le(size)
+    header.push_u64_le(rows)
+    let _ = std.sys.Fs.write_at(fd, at, header)?
+}
+
+priv fn write_group_page(fd: std.os.Fd, at: u64, page: Batch) -> u64
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let data = encode_arrow(page, .Native)?
+    if data.len() > GROUP_MERGE_BYTES { fail .Limit("GROUP BY encoded page exceeds 64 MiB") }
+    let body = group_extent(at, GROUP_HEADER)?
+    let end = group_extent(body, data.len())?
+    write_group_header(fd, at, data.len(), page.rows)?
+    let _ = std.sys.Fs.write_at(fd, body, data)?
+    end
+}
+
+// Charge the row permutation with the run. Only the permutation is sorted,
+// so repeated comparisons never allocate copies of long text keys.
+priv fn sort_group_run(order: [u64], input: Batch) -> Vec<u64> fails { Error } {
+    let ids: Vec<u64> = Vec.with_capacity(input.rows)
+    for i in 0..input.rows { ids.push(i) }
+    ids.sort_by({ a, b => compare_group_rows(order, input, a, input, b)? })?
+    ids
+}
+
+priv fn full_group_page(rows: u64, bytes: u64, next: u64) -> bool {
+    rows == VECTOR_ROWS || (rows != 0 && bytes + next > GROUP_PAGE_BYTES)
+}
+
+priv fn visit_sorted_group_run(order: [u64], input: Batch, visit: (Batch) -> () fails E)
+    fails { Error, E } {
+    let ids = sort_group_run(order, input)?
+    let first: u64 = 0
+    let bytes: u64 = 0
+    for i in 0..ids.len() {
+        let next = group_row_bytes(input, ids[i])?
+        if full_group_page(i - first, bytes, next) {
+            visit(take_rows(input, ids[first..i]))?
+            first = i
+            bytes = 0
+        }
+        bytes += next
+    }
+    visit(take_rows(input, ids[first..ids.len()]))?
+}
+
+priv fn flush_group_run(mut runs: GroupRuns, fd: std.os.Fd) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let start = runs.end
+    let at = group_extent(start, GROUP_HEADER)?
+    visit_sorted_group_run(runs.order, runs.pending) { page =>
+        at = write_group_page(fd, at, page)?
+    }?
+    write_group_header(fd, start, at - start - GROUP_HEADER, runs.pending.rows)?
+    runs.end = at
+    runs.count += 1
+    for column in mut runs.pending.columns { column.values.clear() }
+    runs.pending.rows = 0
+    runs.bytes = 0
+}
+
+priv fn check_group_schema(schema: Batch, input: Batch, stored: bool) fails { Error } {
+    if schema.columns.len() != input.columns.len() { fail .Invalid("GROUP BY run column count changed") }
+    for i in 0..schema.columns.len() {
+        let expected: view Column = schema.columns[i]
+        let column: view Column = input.columns[i]
+        let precision = expected.precision
+        if stored && expected.ty is .Decimal && precision.is_none() { precision = .Some(29) }
+        if expected.name != column.name || expected.ty != column.ty || precision != column.precision ||
+            column.values.len() != input.rows { fail .Invalid("Invalid GROUP BY run column $i") }
+    }
+}
+
+priv fn push_group_rows(mut runs: GroupRuns, fd: std.os.Fd, input: Batch)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if input.rows == 0 { return }
+    if runs.rows_per_run == 0 || runs.order.is_empty() { fail .Invalid("Missing GROUP BY run size or sort keys") }
+    if runs.pending.columns.is_empty() {
+        for slot in runs.order {
+            if slot >= input.columns.len() { fail .Invalid("Invalid GROUP BY run sort slot") }
+        }
+        runs.pending = empty_like(input)
+        let _ = check_table(runs.pending)?
+    }
+    check_group_schema(runs.pending, input, false)?
+    let ordinal = runs.order[runs.order.len() - 1]
+    for row in 0..input.rows {
+        if !(input.columns[ordinal].values[row] is .Int) { fail .Invalid("Expected GROUP BY source ordinal") }
+        let size = group_row_bytes(input, row)?
+        runs.page_limit = std.num.max(runs.page_limit, size)
+        // The stable slice sort uses two u32 index planes in addition
+        // to the permutation itself.
+        let bytes = size + std.mem.size_of<u64>() + 2 * std.mem.size_of<u32>()
+        if runs.pending.rows == runs.rows_per_run || runs.bytes + bytes > GROUP_RUN_BYTES {
+            flush_group_run(mut runs, fd)?
+        }
+        for i in 0..input.columns.len() {
+            runs.pending.columns[i].values.push(input.columns[i].values[row].clone())
+        }
+        runs.pending.rows += 1
+        runs.bytes += bytes
+    }
+}
+
+// At most one page per active run. Headers are checked against the enclosing
+// extent before any read or allocation controlled by the file.
+priv struct GroupCursor {
+    priv at: u64,
+    priv end: u64,
+    priv remaining: u64,
+    priv page: Batch = Batch {},
+    priv row: u64 = 0,
+}
+
+priv fn read_group_extent(fd: std.os.Fd, at: u64, end: u64) -> GroupCursor
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if at > end || end - at < GROUP_HEADER { fail Error.Io("Truncated GROUP BY run header") }
+    let bytes = std.sys.Fs.read_exact_at(fd, at, GROUP_HEADER)?
+    let size = std.bytes.load_u64_le(bytes, 0)
+    let rows = std.bytes.load_u64_le(bytes, 8)
+    let body = at + GROUP_HEADER
+    if size == 0 || size > end - body || rows == 0 { fail Error.Io("Invalid GROUP BY run extent") }
+    GroupCursor { at: body, end: body + size, remaining: rows }
+}
+
+priv fn next_group_page(mut cursor: GroupCursor, fd: std.os.Fd, schema: Batch, limit: u64) -> bool
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if cursor.at == cursor.end {
+        if cursor.remaining != 0 { fail Error.Io("Missing GROUP BY run rows") }
+        return false
+    }
+    let part = read_group_extent(fd, cursor.at, cursor.end)?
+    let size = part.end - part.at
+    if part.remaining > cursor.remaining || part.remaining > VECTOR_ROWS || size > GROUP_MERGE_BYTES {
+        fail Error.Io("Invalid GROUP BY run page")
+    }
+    let bytes = std.sys.Fs.read_exact_at(fd, part.at, size)?
+    let (layout, decoded) = inspect_arrow(bytes)?
+    if layout.num_rows() != part.remaining || decoded > limit || (decoded > GROUP_PAGE_BYTES && part.remaining > 1) {
+        fail Error.Io("Invalid GROUP BY page dimensions")
+    }
+    let page = load_stored(bytes, layout, [])?
+    check_group_schema(schema, page, true)?
+    cursor.page = move page
+    cursor.row = 0
+    cursor.at = part.end
+    cursor.remaining -= part.remaining
+    true
+}
+
+priv fn cursor_before(a: GroupCursor, b: GroupCursor, order: [u64]) -> bool fails { Error } {
+    compare_group_rows(order, a.page, a.row, b.page, b.row)? == .Less
+}
+
+// The root is the next row to emit. Replacing just this head preserves all
+// sibling subheaps and needs logarithmically many fallible SQL comparisons.
+priv fn sift_group_runs(mut heap: Vec<GroupCursor>, order: [u64], start: u64) fails { Error } {
+    let i = start
+    while i < heap.len() / 2 {
+        let child = i * 2 + 1
+        if child + 1 < heap.len() && cursor_before(heap[child + 1], heap[child], order)? { child += 1 }
+        if !cursor_before(heap[child], heap[i], order)? { break }
+        heap.swap(i, child)
+        i = child
+    }
+}
+
+// One pass merges adjacent runs. Its last pass streams directly to the
+// reduction operator and never writes a fully sorted copy of the input.
+priv fn merge_group_pass(
+    runs: GroupRuns, fd: std.os.Fd, first: u64, fan: u64, final_pass: bool, visit: (Batch) -> () fails E,
+) -> (u64, u64) needs { std.sys.Fs } fails { Error, std.sys.IoError, E } {
+    let pos = first
+    let dest = runs.end
+    let left = runs.count
+    let count: u64 = 0
+    while left != 0 {
+        let width = std.num.min(left, fan)
+        let heap: Vec<GroupCursor> = Vec.with_capacity(width)
+        for _ in 0..width {
+            let reader = read_group_extent(fd, pos, runs.end)?
+            pos = reader.end
+            let _ = next_group_page(mut reader, fd, runs.pending, runs.page_limit)?
+            heap.push(move reader)
+        }
+        let i = heap.len() / 2
+        while i != 0 {
+            i -= 1
+            sift_group_runs(mut heap, runs.order, i)?
+        }
+        let start = dest
+        if !final_pass { dest = group_extent(start, GROUP_HEADER)? }
+        let out = empty_like(runs.pending)
+        let bytes: u64 = 0
+        let rows: u64 = 0
+        while !heap.is_empty() {
+            let row = heap[0].row
+            let size = group_row_bytes(heap[0].page, row)?
+            if full_group_page(out.rows, bytes, size) {
+                if final_pass { visit(out)? }
+                else { dest = write_group_page(fd, dest, out)? }
+                for col in mut out.columns { col.values.clear() }
+                out.rows = 0
+                bytes = 0
+            }
+            for slot in 0..out.columns.len() {
+                let value = std.mem.replace(mut heap[0].page.columns[slot].values[row], Value.Null)
+                out.columns[slot].values.push(move value)
+            }
+            out.rows += 1
+            bytes += size
+            rows += 1
+            heap[0].row += 1
+            if heap[0].row == heap[0].page.rows && !next_group_page(mut heap[0], fd, runs.pending, runs.page_limit)? {
+                let _ = heap.swap_remove(0) ?? fail Error.Io("Missing GROUP BY run")
+            }
+            sift_group_runs(mut heap, runs.order, 0)?
+        }
+        if final_pass { visit(out)? }
+        else {
+            dest = write_group_page(fd, dest, out)?
+            write_group_header(fd, start, dest - start - GROUP_HEADER, rows)?
+        }
+        count += 1
+        left -= width
+    }
+    if pos != runs.end { fail Error.Io("Unexpected trailing GROUP BY data") }
+    (count, dest)
+}
+
+// Keep at most two passes in one private file. Moving from a higher offset
+// to a lower one in forward order also works when the two extents overlap.
+priv fn compact_group_pass(fd: std.os.Fd, start: u64, end: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = start
+    while at < end {
+        let n = std.num.min(end - at, GROUP_PAGE_BYTES)
+        let data = std.sys.Fs.read_exact_at(fd, at, n)?
+        let _ = std.sys.Fs.write_at(fd, at - start, data)?
+        at += n
+    }
+    std.sys.Fs.truncate(fd, end - start)?
+}
+
+priv fn visit_group_runs(move runs: GroupRuns, fd: std.os.Fd, visit: (Batch) -> () fails E)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError, E } {
+    if runs.pending.rows == 0 { return }
+    if runs.count == 0 {
+        visit_sorted_group_run(runs.order, runs.pending, visit)?
+        return
+    }
+    flush_group_run(mut runs, fd)?
+    // Release the backing arrays before loading merge pages.
+    runs.pending = empty_like(runs.pending)
+    let fan = GROUP_MERGE_BYTES / runs.page_limit
+    let first: u64 = 0
+    while runs.count > fan {
+        let (count, end) = merge_group_pass(runs, fd, first, fan, false, visit)?
+        runs.count = count
+        if count <= fan {
+            // The last pass only reads. Leave these runs in place.
+            first = runs.end
+            runs.end = end
+        } else {
+            compact_group_pass(fd, runs.end, end)?
+            runs.end = end - runs.end
+        }
+    }
+    let _ = merge_group_pass(runs, fd, first, fan, true, visit)?
+}
