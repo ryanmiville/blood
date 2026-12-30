@@ -1,0 +1,274 @@
+namespace bduck
+
+// A civil day and a clock are kept separately. A nanosecond timestamp
+// alone cannot represent the full range of SQL dates or TIMESTAMP values.
+@derive(Copy)
+priv struct CalendarStamp {
+    priv date: std.time.Date,
+    priv ns: i64 = 0,
+    priv clock_only: bool = false,
+}
+
+priv const DAY_NS: i64 = 86_400_000_000_000
+
+priv fn calendar_day(text: str, bc: bool) -> std.time.Date fails { Error } {
+    if !bc && text.len() == 10 && !text.contains("/") {
+        return std.time.parse_date(text) catch { std.Malformed => fail .Invalid("invalid date '$text'") }
+    }
+    let fields = text.split(if text.contains("/") { "/" } else { "-" })
+    if fields.len() != 3 || fields[0].len() > 7 || fields[1].len() > 2 || fields[2].len() > 2 {
+        fail .Invalid("invalid date '$text'")
+    }
+    let year = std.num.parse_u64(fields[0]) ?? fail .Invalid("invalid date '$text'")
+    let month = std.num.parse_u64(fields[1]) ?? fail .Invalid("invalid date '$text'")
+    let day = std.num.parse_u64(fields[2]) ?? fail .Invalid("invalid date '$text'")
+    if bc {
+        if year == 0 { fail .Invalid("invalid date '$text'") }
+        return checked_date(1 - year.to_i64(), month.to_i64(), day.to_i64())?
+    }
+    checked_date(year.to_i64(), month.to_i64(), day.to_i64())?
+}
+
+// SQL TIMESTAMP is a local civil value. Validate a supplied offset but do
+// not shift the clock. Anchor the clock at the epoch for RFC 3339 parsing.
+priv fn calendar_clock(time: str) -> i64 fails { Error } {
+    let zone = std.num.min(time.find("+") ?? time.len(), time.find("-") ?? time.len())
+    if time.ends_with("Z") { zone = time.len() - 1 }
+    let local = "1970-01-01T${time[0..zone]}"
+    if zone == 5 { local.push(":00") }
+    if zone < time.len() && time.byte(zone) != 'Z' {
+        let suffix = time[zone..time.len()]
+        let zoned = "$local$suffix"
+        if suffix.len() == 3 { zoned.push(":00") }
+        if suffix.len() == 5 && std.text.is_ascii_digit(suffix.byte(1)) && std.text.is_ascii_digit(suffix.byte(2)) {
+            zoned = "$local${suffix[0..3]}:${suffix[3..5]}"
+        }
+        let _ = std.time.parse_rfc3339(zoned) catch { std.Malformed => fail .Invalid("invalid time '$time'") }
+    }
+    if local == "1970-01-01T24:00:00" { return DAY_NS }
+    if local.starts_with("1970-01-01T24:00:00.") && local.len() > 20 {
+        for i in 20..local.len() {
+            if local.byte(i) != '0' { fail .Invalid("invalid time '$time'") }
+        }
+        return DAY_NS
+    }
+    local.push("Z")
+    let instant = std.time.parse_rfc3339(local) catch { std.Malformed => fail .Invalid("invalid time '$time'") }
+    instant.ns
+}
+
+priv fn calendar_stamp(value: Value) -> CalendarStamp fails { Error } {
+    let text = value.format().trim()
+    let era = text.find(" (BC)") ?? text.len()
+    let end = std.num.min(text[0..era].find(" ") ?? era, text.find("T") ?? era)
+    if text[0..end].contains(":") {
+        return CalendarStamp { date: std.time.civil_from_days(0), ns: calendar_clock(text)?, clock_only: true }
+    }
+    let bc = era < text.len()
+    if bc && end != era { fail .Invalid("invalid date '$text'") }
+    let date = calendar_day(text[0..end], bc)?
+    let separator = if bc { era + 5 } else { end }
+    if separator == text.len() { return CalendarStamp { date } }
+    if text.byte(separator) != ' ' && text.byte(separator) != 'T' { fail .Invalid("invalid date '$text'") }
+    let ns = calendar_clock(text[separator + 1..text.len()].trim())?
+    if ns == DAY_NS {
+        if std.time.days_from_civil(date) == 2147483646 { fail .Invalid("date outside supported range") }
+        return CalendarStamp { date: std.time.add_days(date, 1) }
+    }
+    CalendarStamp { date, ns }
+}
+
+priv fn calendar_date(value: Value) -> std.time.Date fails { Error } {
+    let stamp = calendar_stamp(value)?
+    if stamp.clock_only { fail .Invalid("A time has no date") }
+    stamp.date
+}
+
+priv fn checked_date(year: i64, month: i64, day: i64) -> std.time.Date fails { Error } {
+    if year < -5877641 || year > 5881580 || month < 1 || month > 12 || day < 1 || day > 31 {
+        fail .Invalid("invalid date components")
+    }
+    let date = std.time.date(year.to_i32(), std.time.Month(month.to_u8()), std.time.Day(day.to_u8())) catch {
+        std.Malformed => fail .Invalid("invalid date components"),
+    }
+    // DuckDB's signed day count reserves both endpoints for infinity.
+    let days = std.time.days_from_civil(date)
+    if days <= -2147483647 || days >= 2147483647 { fail .Invalid("date outside supported range") }
+    date
+}
+
+priv fn format_calendar_date(date: std.time.Date) -> str {
+    if date.year > 0 { return std.time.format_date(date) }
+    let bc = std.time.Date { year: 1 - date.year, month: date.month, day: date.day }
+    "${std.time.format_date(bc)} (BC)"
+}
+
+priv fn monday(date: std.time.Date) -> std.time.Date {
+    let days = std.time.days_from_civil(date)
+    let offset = (days + 3).rem_floor(7)
+    std.time.add_days(date, -offset)
+}
+
+priv fn date_unit(name: str) -> str {
+    match name {
+        "years" | "y" => "year"
+        "quarters" => "quarter"
+        "months" | "mon" => "month"
+        "weeks" | "w" | "weekofyear" => "week"
+        "days" | "d" | "dayofmonth" => "day"
+        "weekday" | "dayofweek" => "dow"
+        "dayofyear" => "doy"
+        "hours" | "h" => "hour"
+        "minutes" | "min" | "mins" | "m" => "minute"
+        "seconds" | "sec" | "secs" | "s" => "second"
+        "milliseconds" | "msec" | "msecs" | "ms" => "millisecond"
+        "microseconds" | "usec" | "usecs" | "us" => "microsecond"
+        _ => name.clone()
+    }
+}
+
+priv fn date_part(unit: str, date: std.time.Date) -> i64 fails { Error } {
+    let year = date.year.to_i64()
+    let month = date.month.to_i64()
+    let day = date.day.to_i64()
+    let days = std.time.days_from_civil(date)
+    match unit {
+        "year" => year,
+        "decade" => year / 10,
+        "century" => if year > 0 { (year + 99) / 100 } else { (year - 100) / 100 },
+        "millennium" => if year > 0 { (year + 999) / 1000 } else { (year - 1000) / 1000 },
+        "era" => if year > 0 { 1 } else { 0 },
+        "month" => month,
+        "quarter" => (month - 1) / 3 + 1,
+        "day" => day,
+        "dow" => (days + 4).rem_floor(7),
+        "isodow" => (days + 3).rem_floor(7) + 1,
+        "doy" => {
+            let january = std.time.Date { year: date.year, month: std.time.Month(1), day: std.time.Day(1) }
+            days - std.time.days_from_civil(january) + 1
+        },
+        "week" | "yearweek" | "isoyear" => {
+            // ISO weeks belong to the year containing their Thursday.
+            let thursday = std.time.add_days(monday(date), 3)
+            if unit == "isoyear" { return thursday.year.to_i64() }
+            let january = std.time.Date { year: thursday.year, month: std.time.Month(1), day: std.time.Day(1) }
+            let week = (std.time.days_from_civil(thursday) - std.time.days_from_civil(january)) / 7 + 1
+            if unit == "yearweek" {
+                let iso_year = thursday.year.to_i64()
+                if iso_year > 0 { iso_year * 100 + week } else { iso_year * 100 - week }
+            } else { week }
+        },
+        _ => fail .Unsupported("unknown date part '$unit'"),
+    }
+}
+
+priv fn clock_width(unit: str) -> Option<i64> {
+    match unit {
+        "hour" => .Some(3_600_000_000_000),
+        "minute" => .Some(60_000_000_000),
+        "second" => .Some(1_000_000_000),
+        "millisecond" => .Some(1_000_000),
+        "microsecond" => .Some(1_000),
+        _ => .None,
+    }
+}
+
+priv fn calendar_part(unit: str, stamp: CalendarStamp) -> Value fails { Error } {
+    if clock_width(unit) is .Some(width) {
+        let part = stamp.ns / width
+        if unit == "hour" { return .Int(part) }
+        if unit == "minute" || unit == "second" { return .Int(part % 60) }
+        // Subsecond parts include the whole seconds within the minute.
+        return .Int(part % (60_000_000_000 / width))
+    }
+    let days = std.time.days_from_civil(stamp.date)
+    if unit == "epoch" {
+        // Keep time immediately before the epoch exact through cancellation.
+        let micros = stamp.ns / 1000
+        let whole = days.checked_mul(86_400_000_000) catch {
+            std.Overflow => return .Real(days.to_f64() * 86400.0 + micros.to_f64() / 1_000_000.0),
+        }
+        let total = whole.checked_add(micros) catch {
+            std.Overflow => return .Real(days.to_f64() * 86400.0 + micros.to_f64() / 1_000_000.0),
+        }
+        return .Real(total.to_f64() / 1_000_000.0)
+    }
+    if stamp.clock_only { fail .Bind("A time has no '$unit' date part") }
+    if unit == "julian" { return .Real((days + 2440588).to_f64() + stamp.ns.to_f64() / DAY_NS.to_f64()) }
+    .Int(date_part(unit, stamp.date)?)
+}
+
+priv fn truncate_date(unit: str, date: std.time.Date) -> std.time.Date fails { Error } {
+    let month = date.month.to_i64()
+    let year = date.year
+    let start = match unit {
+        "decade" | "century" | "millennium" => {
+            let width: i32 = if unit == "decade" { 10 } else if unit == "century" { 100 } else { 1000 }
+            year = year / width * width
+            1i64
+        },
+        "year" => 1i64,
+        "quarter" => (month - 1) / 3 * 3 + 1,
+        "month" => month,
+        "week" => return monday(date),
+        "day" => return date,
+        _ => fail .Unsupported("unknown date unit '$unit'"),
+    }
+    std.time.Date { year, month: std.time.Month(start.to_u8()), day: std.time.Day(1) }
+}
+
+priv fn truncate_stamp(unit: str, stamp: CalendarStamp) -> str fails { Error } {
+    if stamp.clock_only { fail .Bind("DATE_TRUNC requires a date or timestamp") }
+    let date = stamp.date
+    let ns: i64 = 0
+    if clock_width(unit) is .Some(width) { ns = stamp.ns / width * width }
+    else { date = truncate_date(unit, date)? }
+    "${format_calendar_date(date)} ${format_calendar_time(ns)}"
+}
+
+priv fn date_difference(unit: str, first: CalendarStamp, last: CalendarStamp) -> i64 fails { Error } {
+    if first.clock_only != last.clock_only { fail .Bind("DATE_DIFF requires matching temporal inputs") }
+    let start = first.date
+    let end = last.date
+    let years = end.year.to_i64() - start.year.to_i64()
+    let days = std.time.days_from_civil(end) - std.time.days_from_civil(start)
+    if clock_width(unit) is .Some(width) {
+        // Count boundaries crossed, including the last tick before midnight.
+        let whole = days.checked_mul(DAY_NS / width) ?? fail .Invalid("date difference overflow")
+        return whole.checked_add(last.ns / width - first.ns / width) ?? fail .Invalid("date difference overflow")
+    }
+    if first.clock_only { fail .Bind("A time has no '$unit' date part") }
+    match unit {
+        "year" => years,
+        "decade" | "century" | "millennium" => date_part(unit, end)? - date_part(unit, start)?,
+        "quarter" => years * 4 + date_part("quarter", end)? - date_part("quarter", start)?,
+        "month" => years * 12 + end.month.to_i64() - start.month.to_i64(),
+        "week" => days / 7,
+        "day" => days,
+        _ => fail .Unsupported("unknown date unit '$unit'"),
+    }
+}
+
+priv fn calendar_scalar(name: str, args: [Value]) -> Value fails { Error } {
+    if name == "make_date" {
+        let date = checked_date(scalar_integer(args[0])?, scalar_integer(args[1])?, scalar_integer(args[2])?)?
+        return .Text(format_calendar_date(date))
+    }
+    let unit = date_unit(if args.len() > 1 { std.text.ascii_lower_str(args[0].format()) } else { name.clone() })
+    let stamp = calendar_stamp(args[if args.len() > 1 { 1 } else { 0 }])?
+    let date = stamp.date
+    if stamp.clock_only && (name == "last_day" || name == "dayname" || name == "monthname") {
+        fail .Bind("$name requires a date or timestamp")
+    }
+    match name {
+        "date_trunc" | "datetrunc" => .Text(truncate_stamp(unit, stamp)?),
+        "date_diff" | "datediff" => .Int(date_difference(unit, stamp, calendar_stamp(args[2])?)?),
+        "last_day" => {
+            let day = std.time.days_in_month(date.year, date.month)
+            .Text(format_calendar_date(std.time.Date { year: date.year, month: date.month, day: std.time.Day(day) }))
+        },
+        "dayname" => .Text(std.time.weekday_long(std.time.weekday(date))),
+        "monthname" => .Text(std.time.month_long(date.month)),
+        _ => calendar_part(unit, stamp)?,
+    }
+}

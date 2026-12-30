@@ -3,6 +3,20 @@ namespace bduck
 @derive(Copy, Eq)
 priv enum TemporalUnit { Date, Time, TimeNs, TimestampS, TimestampMs, Timestamp, TimestampNs }
 
+// The caller has split out the date and supplied a nanosecond clock.
+priv fn format_calendar_time(ns: i64) -> str {
+    if ns == DAY_NS { return "24:00:00" }
+    let dt = std.time.utc(std.time.Timestamp { ns })
+    let time = std.time.format_time(dt.time)
+    if dt.time.nano > 0 {
+        let fraction = std.time.format_civil(dt, ".%N")
+        let end = fraction.len()
+        while fraction.byte(end - 1) == '0' { end -= 1 }
+        time.push(fraction[0..end])
+    }
+    time
+}
+
 // Dates are signed epoch days. Unqualified times and timestamps use
 // microseconds. The storage format owns any sentinel values.
 priv fn temporal_text(unit: TemporalUnit, raw: i64) -> str fails { Error } {
@@ -19,21 +33,14 @@ priv fn temporal_text(unit: TemporalUnit, raw: i64) -> str fails { Error } {
     let per_day = 86400 * ticks
     let clock = unit is .Time | .TimeNs
     if clock {
-        if raw == per_day { return "24:00:00" }
+        if raw == per_day { return format_calendar_time(DAY_NS) }
         if raw < 0 || raw > per_day { fail .Invalid("Invalid time") }
     }
     // Split before scaling so pre-epoch timestamps floor to the previous day
     // and timestamps outside the nanosecond range never overflow.
     let days = std.i64.div_floor(raw, per_day)
     let ns = std.i64.rem_floor(raw, per_day) * (1_000_000_000 / ticks)
-    let dt = std.time.utc(std.time.Timestamp { ns })
-    let time = std.time.format_time(dt.time)
-    if dt.time.nano > 0 {
-        let fraction = std.time.format_civil(dt, ".%N")
-        let end = fraction.len()
-        while fraction.byte(end - 1) == '0' { end -= 1 }
-        time.push(fraction[0..end])
-    }
+    let time = format_calendar_time(ns)
     if clock { return time }
     if days <= -2147483647 || days >= 2147483647 { fail .Unsupported("timestamp outside the calendar range") }
     "${format_calendar_date(std.time.civil_from_days(days))} $time"

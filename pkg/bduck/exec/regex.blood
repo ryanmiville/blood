@@ -1,0 +1,202 @@
+namespace bduck
+
+priv struct Substitution {
+    priv pattern: regex.Pike,
+    priv groups: u64,
+    priv global: bool,
+}
+
+priv fn push_regex_literal(mut source: str, text: str) {
+    let start: u64 = 0
+    for i in 0..text.len() {
+        match text.byte(i) {
+            '\\' | '^' | '$' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' => {
+                source.push(text[start..i])
+                source.push("\\")
+                start = i
+            }
+            _ => {}
+        }
+    }
+    source.push(text[start..text.len()])
+}
+
+// RE2 shorthands and word boundaries use ASCII even when literals, dot,
+// properties and case folding operate on Unicode scalars.
+priv fn push_regex_pattern(mut source: str, pattern: str) {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i + 1 < pattern.len() {
+        if pattern.byte(i) != '\\' { i += 1; continue }
+        let escape = pattern.byte(i + 1)
+        let translated = match escape {
+            'd' => "[[:digit:]]"
+            'D' => "[[:^digit:]]"
+            'w' => "[[:word:]]"
+            'W' => "[[:^word:]]"
+            's' => r"[\t\n\f\r ]"
+            'S' => r"[^\t\n\f\r ]"
+            'b' => r"(?-u:\b)"
+            'B' => r"(?-u:\B)"
+            'Q' => {
+                source.push(pattern[start..i])
+                let end = pattern.find_from(r"\E", i + 2) ?? pattern.len()
+                push_regex_literal(mut source, pattern[i + 2..end])
+                if end == pattern.len() { return }
+                i = end + 2
+                start = i
+                continue
+            }
+            _ => { i += 2; continue }
+        }
+        source.push(pattern[start..i])
+        source.push(translated)
+        i += 2
+        start = i
+    }
+    source.push(pattern[start..pattern.len()])
+}
+
+@derive(Copy)
+priv struct RegexOptions {
+    priv global: bool = false,
+    priv literal: bool = false,
+    priv fold: bool = false,
+    priv dot_all: bool = false,
+}
+
+priv fn regex_options(options: str) -> RegexOptions fails { Error } {
+    let flags = RegexOptions {}
+    for i in 0..options.len() {
+        let flag = options.byte(i)
+        match flag {
+            'g' => flags.global = true
+            'l' => flags.literal = true
+            'i' => flags.fold = true
+            'c' => flags.fold = false
+            's' => flags.dot_all = true
+            'm' | 'n' | 'p' => flags.dot_all = false
+            _ => if !std.text.is_ascii_space(flag) { fail .Invalid("Invalid regexp_replace options '$options'") }
+        }
+    }
+    flags
+}
+
+priv fn compile_substitution(pattern: str, flags: RegexOptions) -> Substitution fails { Error } {
+    let source = ""
+    if flags.fold { source.push("(?i)") }
+    if flags.dot_all { source.push("(?s)") }
+    if flags.literal { push_regex_literal(mut source, pattern) }
+    else { push_regex_pattern(mut source, pattern) }
+    let parsed = regex.parse_unicode(source) catch {
+        regex.Refused { why, .. } => fail .Invalid("Invalid regular expression: $why")
+    }
+    let info = parsed.info()
+    if info.has_lookaround { fail .Invalid("Lookaround is not supported in regexp_replace") }
+    let program = regex.pike_from_parsed(parsed) catch {
+        regex.Refused { why, .. } => fail .Invalid("Invalid regular expression: $why")
+    }
+    Substitution { pattern: move program, groups: info.captures, global: flags.global }
+}
+
+/// Only prepare successful literal compilations. A pattern error in a skipped
+/// CASE branch must stay dormant until its expression is evaluated.
+priv fn prepare_substitution(nodes: [Expr], expr: Expr) -> Option<Box<Substitution>> {
+    if expr.args.len() != 3 && expr.args.len() != 4 { return .None }
+    let pattern: view Expr = nodes[expr.args[1]]
+    if pattern.kind != .Literal { return .None }
+    let .Text(source) = pattern.value else { return .None }
+    let options = RegexOptions {}
+    if expr.args.len() == 4 {
+        let arg: view Expr = nodes[expr.args[3]]
+        if arg.kind != .Literal { return .None }
+        let .Text(flags) = arg.value else { return .None }
+        options = regex_options(flags) ?? return .None
+    }
+    let compiled = compile_substitution(source, options) ?? return .None
+    .Some(Box.new(move compiled))
+}
+
+priv fn append_substitution(mut out: std.bytes.Bytes, bytes: [u8]) fails { Error } {
+    if bytes.len() > 16777216 - out.len() { fail .Limit("regexp_replace exceeds 16 MiB") }
+    out.push_bytes(bytes)
+}
+
+// DuckDB recognizes only \\ and \0 through \9. Validate references even if
+// there is no match, and bound every expansion before copying any capture.
+priv fn expand_replacement(mut out: std.bytes.Bytes, text: str, groups: u64, bytes: [u8], captures: Option<regex.Captures>) fails { Error } {
+    let rewrite: [u8] = text
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let byte = text.byte(i)
+        i += 1
+        if byte != '\\' { continue }
+        if i == text.len() { fail .Invalid("Replacement ends with a backslash") }
+        let next = text.byte(i)
+        i += 1
+        if next == '\\' {
+            if captures.is_some() { append_substitution(mut out, rewrite[start..i - 1])? }
+        } else {
+            if !std.text.is_ascii_digit(next) { fail .Invalid("Expected a digit or backslash in replacement") }
+            let group = (next - '0').to_u64()
+            if group > groups { fail .Invalid("Replacement refers to missing group $group") }
+            if captures is .Some(found) {
+                append_substitution(mut out, rewrite[start..i - 2])?
+                if found.get(group) is .Some(span) { append_substitution(mut out, bytes[span.lo..span.hi])? }
+            }
+        }
+        start = i
+    }
+    if captures.is_some() { append_substitution(mut out, rewrite[start..rewrite.len()])? }
+}
+
+priv fn substitute(compiled: Substitution, value: Value, replacement: Value) -> Value fails { Error } {
+    if value is .Null || replacement is .Null { return .Null }
+    let .Text(text) = value else { fail .Bind("regexp_replace requires text input") }
+    let .Text(rewrite) = replacement else { fail .Bind("regexp_replace requires a text replacement") }
+    let work = compiled.pattern.work()
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = text
+    let copied: u64 = 0
+    let at: u64 = 0
+    let matched = false
+    // Stream matches so global replacements retain only one set of captures.
+    while at <= bytes.len() {
+        let captures = regex.captures_bytes(compiled.pattern, mut work, bytes, at)
+        let .Some(found) = captures else { break }
+        let .Some(span) = found.get(0) else { fail .Invalid("Missing regular expression match") }
+        if !matched || span.lo != copied || span.lo != span.hi {
+            append_substitution(mut out, bytes[copied..span.lo])?
+            expand_replacement(mut out, rewrite, compiled.groups, bytes, captures)?
+            matched = true
+            copied = span.hi
+        }
+        if !compiled.global { break }
+        at = span.hi
+        if span.lo == span.hi {
+            if at == text.len() { break }
+            if !text.is_char_boundary(at) { fail .Invalid("Regular expression split a UTF-8 character") }
+            at += std.text.decode_char(text, at).len
+        }
+    }
+    if !matched {
+        expand_replacement(mut out, rewrite, compiled.groups, bytes, .None)?
+        return value.clone()
+    }
+    append_substitution(mut out, bytes[copied..bytes.len()])?
+    .Text(out.to_str() ?? fail .Invalid("Regular expression split a UTF-8 character"))
+}
+
+priv fn regexp_replace(args: [Value]) -> Value fails { Error } {
+    let flags = RegexOptions {}
+    if args.len() == 4 {
+        if args[3] is .Null { fail .Invalid("regexp_replace options must not be NULL") }
+        let .Text(options) = args[3] else { fail .Bind("regexp_replace requires text options") }
+        flags = regex_options(options)?
+    }
+    if args[1] is .Null { return .Null }
+    let .Text(pattern) = args[1] else { fail .Bind("regexp_replace requires a text pattern") }
+    let compiled = compile_substitution(pattern, flags)?
+    substitute(compiled, args[0], args[2])?
+}

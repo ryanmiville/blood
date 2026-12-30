@@ -8,6 +8,7 @@ priv enum Scalar {
     Concat,
     Gcd,
     Lcm,
+    RegexpReplace,
     Text(Type),
     Numeric(Type),
     Calendar(Type),
@@ -27,6 +28,7 @@ priv fn scalar_signature(name: str, count: u64) -> Scalar fails { Error } {
         "concat_ws" if count >= 2 => .Concat
         "gcd" | "greatest_common_divisor" if two => .Gcd
         "lcm" | "least_common_multiple" if two => .Lcm
+        "regexp_replace" if three || count == 4 => .RegexpReplace
         "length" | "len" | "char_length" | "character_length" | "strlen" | "octet_length" |
         "ascii" | "unicode" if one => .Text(.Int)
         "position" | "strpos" | "instr" if two => .Text(.Int)
@@ -48,6 +50,7 @@ priv fn scalar_signature(name: str, count: u64) -> Scalar fails { Error } {
         "year" | "quarter" | "month" | "day" | "dayofmonth" | "dayofyear" | "dayofweek" | "dow" |
         "isodow" | "week" | "weekofyear" | "isoyear" | "doy" | "weekday" | "yearweek" |
         "decade" | "century" | "millennium" | "era" if one => .Calendar(.Int)
+        "hour" | "minute" | "second" | "millisecond" | "microsecond" if one => .Calendar(.Int)
         "epoch" | "julian" if one => .Calendar(.Real)
         "last_day" | "dayname" | "monthname" if one => .Calendar(.Text)
         "date_part" | "datepart" if two => .Calendar(.Int)
@@ -68,6 +71,12 @@ priv fn scalar_type(name: str, args: [Type], places: i64 = 0) -> Type fails { Er
         }
         .NullIf => args[0]
         .Concat => .Text
+        .RegexpReplace => {
+            for arg in args {
+                if !(arg is .Text | .Null) { fail .Bind("regexp_replace requires text arguments") }
+            }
+            .Text
+        }
         .Gcd | .Lcm => {
             for arg in args {
                 if !(arg is .Int | .Null) { fail .Bind("$name requires two integers") }
@@ -99,6 +108,9 @@ priv fn round_places(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> O
 }
 
 priv fn scalar_call_type(nodes: [Expr], expr: Expr, args: [Type], input: Batch, params: [Value]) -> Type fails { Error } {
+    if expr.name == "regexp_replace" && args.len() == 4 && references_column(nodes, expr.args[3]) {
+        fail .Bind("regexp_replace options must be constant")
+    }
     // Only a single text literal can take its integer type from the other argument.
     if args.len() == 2 && (args[0] == .Text || args[1] == .Text) &&
         scalar_signature(expr.name, args.len())? is .Gcd | .Lcm {
@@ -154,6 +166,7 @@ priv fn scalar(name: str, args: [Value]) -> Value fails { Error } {
         }
         .Extremum => extremum(name, args)?
         .Concat => concatenate(name, args)
+        .RegexpReplace => regexp_replace(args)?
         .Gcd | .Lcm | .Text(_) | .Numeric(_) | .Calendar(_) => {
             for arg in args { if arg is .Null { return .Null } }
             if signature is .Gcd | .Lcm { return gcd_or_lcm(signature, args)? }
@@ -466,177 +479,5 @@ priv fn numeric_scalar(name: str, args: [Value]) -> Value fails { Error } {
         "degrees" => .Real(x * (180.0 / std.f64.PI)),
         "radians" => .Real(x * (std.f64.PI / 180.0)),
         _ => fail .Unsupported("unknown numeric function $name"),
-    }
-}
-
-priv fn calendar_date(value: Value) -> std.time.Date fails { Error } {
-    let text = value.format().trim()
-    let era = text.find(" (BC)") ?? text.len()
-    let end = std.num.min(text[0..era].find(" ") ?? era, text.find("T") ?? era)
-    let date = text[0..end].clone()
-    let separator = if era < text.len() { era + 5 } else { end }
-    if separator < text.len() {
-        let time = text[separator + 1..text.len()].trim()
-        let stamp = "1970-01-01T$time"
-        if time.len() == 5 { stamp.push(":00") }
-        if !time.ends_with("Z") && !time.contains("+") && !time.contains("-") { stamp.push("Z") }
-        let _ = std.time.parse_rfc3339(stamp) catch { std.Malformed => fail .Invalid("invalid date '$text'") }
-    }
-    if era == text.len() && date.len() == 10 && !date.contains("/") {
-        return std.time.parse_date(date) catch { std.Malformed => fail .Invalid("invalid date '$text'") }
-    }
-    let fields = date.split(if date.contains("/") { "/" } else { "-" })
-    if fields.len() != 3 || fields[0].len() > 7 || fields[1].len() > 2 || fields[2].len() > 2 {
-        fail .Invalid("invalid date '$text'")
-    }
-    let year = std.num.parse_u64(fields[0]) ?? fail .Invalid("invalid date '$text'")
-    let month = std.num.parse_u64(fields[1]) ?? fail .Invalid("invalid date '$text'")
-    let day = std.num.parse_u64(fields[2]) ?? fail .Invalid("invalid date '$text'")
-    if era < text.len() {
-        if year == 0 || end != era { fail .Invalid("invalid date '$text'") }
-        return checked_date(1 - year.to_i64(), month.to_i64(), day.to_i64())?
-    }
-    checked_date(year.to_i64(), month.to_i64(), day.to_i64())?
-}
-
-priv fn checked_date(year: i64, month: i64, day: i64) -> std.time.Date fails { Error } {
-    if year < -5877641 || year > 5881580 || month < 1 || month > 12 || day < 1 || day > 31 {
-        fail .Invalid("invalid date components")
-    }
-    let date = std.time.date(year.to_i32(), std.time.Month(month.to_u8()), std.time.Day(day.to_u8())) catch {
-        std.Malformed => fail .Invalid("invalid date components"),
-    }
-    // DuckDB's signed day count reserves both endpoints for infinity.
-    let days = std.time.days_from_civil(date)
-    if days <= -2147483647 || days >= 2147483647 { fail .Invalid("date outside supported range") }
-    date
-}
-
-priv fn format_calendar_date(date: std.time.Date) -> str {
-    if date.year > 0 { return std.time.format_date(date) }
-    let bc = std.time.Date { year: 1 - date.year, month: date.month, day: date.day }
-    "${std.time.format_date(bc)} (BC)"
-}
-
-priv fn monday(date: std.time.Date) -> std.time.Date {
-    let days = std.time.days_from_civil(date)
-    let offset = (days + 3).rem_floor(7)
-    std.time.add_days(date, -offset)
-}
-
-priv fn date_unit(name: str) -> str {
-    match name {
-        "years" | "y" => "year"
-        "quarters" => "quarter"
-        "months" | "mon" => "month"
-        "weeks" | "w" | "weekofyear" => "week"
-        "days" | "d" | "dayofmonth" => "day"
-        "weekday" | "dayofweek" => "dow"
-        "dayofyear" => "doy"
-        "hours" | "h" => "hour"
-        "minutes" | "m" => "minute"
-        "seconds" | "s" => "second"
-        "milliseconds" | "ms" => "millisecond"
-        "microseconds" | "us" => "microsecond"
-        _ => name.clone()
-    }
-}
-
-priv fn date_part(unit: str, date: std.time.Date) -> i64 fails { Error } {
-    let year = date.year.to_i64()
-    let month = date.month.to_i64()
-    let day = date.day.to_i64()
-    let days = std.time.days_from_civil(date)
-    match unit {
-        "year" => year,
-        "decade" => year / 10,
-        "century" => if year > 0 { (year + 99) / 100 } else { (year - 100) / 100 },
-        "millennium" => if year > 0 { (year + 999) / 1000 } else { (year - 1000) / 1000 },
-        "era" => if year > 0 { 1 } else { 0 },
-        "month" => month,
-        "quarter" => (month - 1) / 3 + 1,
-        "day" => day,
-        "dow" => (days + 4).rem_floor(7),
-        "isodow" => (days + 3).rem_floor(7) + 1,
-        "doy" => {
-            let january = std.time.Date { year: date.year, month: std.time.Month(1), day: std.time.Day(1) }
-            days - std.time.days_from_civil(january) + 1
-        },
-        "week" | "yearweek" | "isoyear" => {
-            // ISO weeks belong to the year containing their Thursday.
-            let thursday = std.time.add_days(monday(date), 3)
-            if unit == "isoyear" { return thursday.year.to_i64() }
-            let january = std.time.Date { year: thursday.year, month: std.time.Month(1), day: std.time.Day(1) }
-            let week = (std.time.days_from_civil(thursday) - std.time.days_from_civil(january)) / 7 + 1
-            if unit == "yearweek" {
-                let iso_year = thursday.year.to_i64()
-                if iso_year > 0 { iso_year * 100 + week } else { iso_year * 100 - week }
-            } else { week }
-        },
-        "epoch" => days * 86400,
-        "julian" => days + 2440588,
-        "hour" | "minute" | "second" | "millisecond" | "microsecond" => 0,
-        _ => fail .Unsupported("unknown date part '$unit'"),
-    }
-}
-
-priv fn truncate_date(unit: str, date: std.time.Date) -> std.time.Date fails { Error } {
-    let month = date.month.to_i64()
-    let year = date.year
-    let start = match unit {
-        "decade" | "century" | "millennium" => {
-            let width: i32 = if unit == "decade" { 10 } else if unit == "century" { 100 } else { 1000 }
-            year = year / width * width
-            1i64
-        },
-        "year" => 1i64,
-        "quarter" => (month - 1) / 3 * 3 + 1,
-        "month" => month,
-        "week" => return monday(date),
-        "day" | "hour" | "minute" | "second" | "millisecond" | "microsecond" => return date,
-        _ => fail .Unsupported("unknown date unit '$unit'"),
-    }
-    std.time.Date { year, month: std.time.Month(start.to_u8()), day: std.time.Day(1) }
-}
-
-priv fn date_difference(unit: str, start: std.time.Date, end: std.time.Date) -> i64 fails { Error } {
-    let years = end.year.to_i64() - start.year.to_i64()
-    let days = std.time.days_from_civil(end) - std.time.days_from_civil(start)
-    match unit {
-        "year" => years,
-        "decade" | "century" | "millennium" => date_part(unit, end)? - date_part(unit, start)?,
-        "quarter" => years * 4 + date_part("quarter", end)? - date_part("quarter", start)?,
-        "month" => years * 12 + end.month.to_i64() - start.month.to_i64(),
-        "week" => days / 7,
-        "day" => days,
-        "hour" => days * 24,
-        "minute" => days * 1440,
-        "second" => days * 86400,
-        "millisecond" => days * 86400000,
-        "microsecond" => days.checked_mul(86400000000) ?? fail .Invalid("date difference overflow"),
-        _ => fail .Unsupported("unknown date unit '$unit'"),
-    }
-}
-
-priv fn calendar_scalar(name: str, args: [Value]) -> Value fails { Error } {
-    if name == "make_date" {
-        let date = checked_date(scalar_integer(args[0])?, scalar_integer(args[1])?, scalar_integer(args[2])?)?
-        return .Text(format_calendar_date(date))
-    }
-    let unit = date_unit(if args.len() > 1 { std.text.ascii_lower_str(args[0].format()) } else { name.clone() })
-    let date = calendar_date(args[if args.len() > 1 { 1 } else { 0 }])?
-    match name {
-        "date_trunc" | "datetrunc" => .Text("${format_calendar_date(truncate_date(unit, date)?)} 00:00:00"),
-        "date_diff" | "datediff" => .Int(date_difference(unit, date, calendar_date(args[2])?)?),
-        "last_day" => {
-            let day = std.time.days_in_month(date.year, date.month)
-            .Text(format_calendar_date(std.time.Date { year: date.year, month: date.month, day: std.time.Day(day) }))
-        },
-        "dayname" => .Text(std.time.weekday_long(std.time.weekday(date))),
-        "monthname" => .Text(std.time.month_long(date.month)),
-        _ => {
-            let part = date_part(unit, date)?
-            if unit == "epoch" || unit == "julian" { .Real(part.to_f64()) } else { .Int(part) }
-        },
     }
 }

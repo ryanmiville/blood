@@ -1,0 +1,96 @@
+namespace bduck
+
+test "timestamp extraction includes seconds in subsecond parts and preserves NULLs" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT extract(hour FROM ts), extract(minute FROM ts), second(ts),
+                   date_part('milliseconds', ts), microsecond(ts), epoch(ts), julian(ts)
+            FROM (VALUES ('2024-02-29 23:57:43.987654'), ('1969-12-31 23:59:59.999999'),
+                         ('1970-01-01 00:00:00.000001'), (NULL)) t(ts)
+            """)?
+        assert out.columns[0].values[0] is .Int(23)
+        assert out.columns[1].values[0] is .Int(57)
+        assert out.columns[2].values[0] is .Int(43)
+        assert out.columns[3].values[0] is .Int(43987)
+        assert out.columns[4].values[0] is .Int(43987654)
+        assert out.columns[5].values[0] is .Real(x) && x == 1709251063.987654
+        assert out.columns[6].values[0] is .Real(j) && j == 2460370.998425783
+        assert out.columns[5].values[1] is .Real(before) && before == -0.000001
+        assert out.columns[5].values[2] is .Real(after) && after == 0.000001
+        for column in out.columns { assert column.values[3] is .Null }
+    }
+}
+
+test "minute extraction and truncation produce distinct grouping keys" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT extract(minute FROM EventTime) AS m, date_trunc('minute', EventTime) AS bucket, count(*)
+            FROM (VALUES ('2013-07-14 08:23:11'), ('2013-07-14 08:24:23'),
+                         ('2013-07-14 08:24:59.5'), (NULL)) hits(EventTime)
+            GROUP BY m, bucket ORDER BY m
+            """)?
+        assert out.rows == 3
+        assert out.columns[0].values[0] is .Int(23)
+        assert out.columns[0].values[1] is .Int(24)
+        assert out.columns[1].values[0].format() == "2013-07-14 08:23:00"
+        assert out.columns[1].values[1].format() == "2013-07-14 08:24:00"
+        assert out.columns[2].values[1] is .Int(2)
+        assert out.columns[0].values[2] is .Null
+        assert out.columns[1].values[2] is .Null
+    }
+}
+
+test "timestamp truncation keeps the requested precision and civil time" {
+    let ts = Value.Text("2024-02-29T23:57:43.987654+02:30")
+    assert scalar("date_trunc", [.Text("hour"), ts.clone()])?.format() == "2024-02-29 23:00:00"
+    assert scalar("date_trunc", [.Text("min"), ts.clone()])?.format() == "2024-02-29 23:57:00"
+    assert scalar("date_trunc", [.Text("second"), ts.clone()])?.format() == "2024-02-29 23:57:43"
+    assert scalar("date_trunc", [.Text("ms"), ts.clone()])?.format() == "2024-02-29 23:57:43.987"
+    assert scalar("date_trunc", [.Text("us"), ts.clone()])?.format() == "2024-02-29 23:57:43.987654"
+    assert scalar("date_trunc", [.Text("day"), ts.clone()])?.format() == "2024-02-29 00:00:00"
+    assert scalar("date_trunc", [.Text("quarter"), ts.clone()])?.format() == "2024-01-01 00:00:00"
+    assert scalar("date_trunc", [.Text("minute"), .Text("2024-02-29 24:00:00")])?.format() == "2024-03-01 00:00:00"
+    assert scalar("minute", [.Text("2024-02-29 23:57")])? is .Int(57)
+    assert scalar("minute", [.Text("2024-02-29 23:57Z")])? is .Int(57)
+    assert scalar("minute", [.Text("2024-02-29 23:57-0730")])? is .Int(57)
+    assert scalar("minute", [.Text("2024-02-29 23:57+01")])? is .Int(57)
+    assert scalar("hour", [.Text("2024-02-29 24:00:00.000000")])? is .Int(0)
+    assert scalar("hour", [.Text("2024-02-29")])? is .Int(0)
+    assert scalar("date_part", [.Text("minute"), .Null])? is .Null
+    assert scalar("date_trunc", [.Null, ts.clone()])? is .Null
+}
+
+test "date differences count boundaries for times on either side of midnight" {
+    let before = Value.Text("2024-02-29 23:59:59.999999")
+    let after = Value.Text("2024-03-01 00:00:00")
+    for unit in ["hour", "minute", "second", "millisecond", "microsecond"] {
+        assert scalar("date_diff", [.Text(unit.clone()), before.clone(), after.clone()])? is .Int(1)
+        assert scalar("date_diff", [.Text(unit.clone()), after.clone(), before.clone()])? is .Int(x) && x == -1
+    }
+    assert scalar("date_diff", [.Text("second"), before.clone(), .Text("2024-02-29 23:59:59.999998")])? is .Int(0)
+    assert scalar("date_diff", [.Text("microsecond"), before.clone(), .Text("2024-02-29 23:59:59.999998")])? is .Int(x) && x == -1
+    assert scalar("date_diff", [.Text("minute"), .Text("23:59:59.999999"), .Text("00:00:00")])? is .Int(n) && n == -1439
+    assert scalar("date_diff", [.Text("hour"), before.clone(), .Null])? is .Null
+}
+
+test "time-only values and wide calendar dates retain their independent clocks" {
+    assert scalar("hour", [.Text("24:00:00")])? is .Int(24)
+    assert scalar("minute", [.Text("12:34:56.123456")])? is .Int(34)
+    assert scalar("epoch", [.Text("23:57:43.987654")])? is .Real(seconds) && seconds == 86263.987654
+    assert scalar("minute", [.Text("0002-01-01 (BC) 12:34:56")])? is .Int(34)
+    assert scalar("year", [.Text("0002-01-01 (BC) 12:34:56")])? is .Int(year) && year == -1
+    assert scalar("minute", [.Text("5881580-07-10 12:34:56")])? is .Int(34)
+    assert scalar("microsecond", [.Text(temporal_text(.TimestampNs, -1)?)])? is .Int(59999999)
+    assert (try scalar("date_trunc", [.Text("minute"), .Text("12:34:56")])) is .Err(.Bind)
+    assert (try scalar("day", [.Text("12:34:56")])) is .Err(.Bind)
+    assert (try calendar_date(.Text("12:34:56"))) is .Err(.Invalid)
+    for invalid in [
+        "2023-02-29 12:34:56", "2024-02-29 25:00:00", "2024-02-29 12:60:00", "2024-02-29 24:00:01",
+        "2024-02-29 12:34:56.", "2024-02-29 12:34:56+25:00", "2024-02-29 12:34:56 garbage",
+        "5881580-07-10 24:00:00", "2024-02-29 24:00:00.001", "2024-02-29 12:34:56+🚲",
+    ] {
+        assert (try scalar("minute", [.Text(invalid.clone())])) is .Err(.Invalid)
+    }
+}

@@ -330,6 +330,10 @@ priv fn bind_expr(mut nodes: Vec<Expr>, id: u64, input: Batch) fails { Error } {
         let value = eval(nodes, id, input, 0, []) ?? Value.Null
         nodes[id].value = move value
     }
+    if nodes[id].kind == .Call && nodes[id].name == "regexp_replace" && nodes[id].substitution.is_none() {
+        let prepared = prepare_substitution(nodes, nodes[id])
+        nodes[id].substitution = move prepared
+    }
     if nodes[id].window.clone() is .Some(window) {
         for part in window.partition { bind_expr(mut nodes, part, input)? }
         for sort in window.order { bind_expr(mut nodes, sort.id, input)? }
@@ -369,6 +373,11 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
     let expr: view Expr = nodes[id]
     if expr.probe is .Some(probe) { return probe_value(probe.view(), nodes, expr.args, input, row, params)? }
     check_scalar_call(expr)?
+    if expr.substitution is .Some(compiled) {
+        let text = eval(nodes, expr.args[0], input, row, params)?
+        let replacement = eval(nodes, expr.args[2], input, row, params)?
+        return substitute(compiled.view(), text, replacement)?
+    }
     match expr.name {
         "like_escape" | "ilike_escape" => {
             let value = eval(nodes, expr.args[0], input, row, params)?

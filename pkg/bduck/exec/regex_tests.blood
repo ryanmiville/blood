@@ -1,0 +1,85 @@
+namespace bduck
+
+test "regexp_replace uses the first successful alternative and replaces once unless global" {
+    assert evaluate_expression("regexp_replace('ab ab', 'a|ab', 'x')")?.format() == "xb ab"
+    assert evaluate_expression("regexp_replace('ab ab', 'a|ab', 'x', 'g')")?.format() == "xb xb"
+    assert evaluate_expression("regexp_replace('abc', 'z', 'x')")?.format() == "abc"
+    assert evaluate_expression("regexp_replace('é🦆', '.', 'x', 'g')")?.format() == "xx"
+    assert evaluate_expression("regexp_replace('Été', 'é', 'x', 'gi')")?.format() == "xtx"
+    assert evaluate_expression("regexp_replace('aAa', 'A', 'x', 'igc')")?.format() == "axa"
+    assert evaluate_expression("regexp_replace('aAa', 'A', 'x', 'c i g')")?.format() == "xxx"
+    assert evaluate_expression("regexp_replace('a.*b', '.*', 'X', 'l')")?.format() == "aXb"
+    assert evaluate_expression("regexp_replace('a\nb', 'a.b', 'x', 'ms')")?.format() == "x"
+    for flags in ["m", "n", "p", "sm"] {
+        assert evaluate_expression("regexp_replace('a\nb', 'a.b', 'x', '$flags')")?.format() == "a\nb"
+    }
+}
+
+test "regexp_replace expands RE2 digits, optional groups and literal dollars and slashes" {
+    assert evaluate_expression(r"regexp_replace('abc', '(b)', '<\0>-\1-$1')")?.format() == r"a<b>-b-$1c"
+    assert evaluate_expression(r"regexp_replace('abc', '(b)', '\11')")?.format() == "ab1c"
+    assert evaluate_expression(r"regexp_replace('abc', '(c)?a', '\1X')")?.format() == "Xbc"
+    assert evaluate_expression(r"regexp_replace('abc', '(b)', 'a\\b')")?.format() == r"aa\bc"
+    assert evaluate_expression(r"regexp_replace('abc', '(b)', '\\\1\\')")?.format() == r"a\b\c"
+    assert evaluate_expression(r"regexp_replace('a1 b2', '([a-z])([0-9])', '\2\1', 'g')")?.format() == "1a 2b"
+}
+
+test "regexp_replace advances after empty matches by one Unicode scalar" {
+    assert evaluate_expression("regexp_replace('a🦆é', '', '|', 'g')")?.format() == "|a|🦆|é|"
+    assert evaluate_expression("regexp_replace('abc', '.*', 'x', 'g')")?.format() == "x"
+    assert evaluate_expression("regexp_replace('aba', 'a*', 'x', 'g')")?.format() == "xbx"
+    assert evaluate_expression("regexp_replace('abc', '^|$', '!', 'g')")?.format() == "!abc!"
+    assert evaluate_expression("regexp_replace('', '', 'x', 'g')")?.format() == "x"
+}
+
+test "RE2 character shortcuts use ASCII while literal and property matches use Unicode" {
+    assert evaluate_expression(r"regexp_replace('éa٣7 ', '\w', 'x', 'g')")?.format() == "éx٣x "
+    assert evaluate_expression(r"regexp_replace('éa٣7 ', '\W', 'x', 'g')")?.format() == "xax7x"
+    assert evaluate_expression(r"regexp_replace('éa٣7 ', '[\d]', 'x', 'g')")?.format() == "éa٣x "
+    assert evaluate_expression(r"regexp_replace('éa٣7 ', '\b', 'x', 'g')")?.format() == "éxax٣x7x "
+    assert evaluate_expression(r"regexp_replace('a🍎é', '\p{L}', 'x', 'g')")?.format() == "x🍎x"
+    assert evaluate_expression(r"regexp_replace('\w 3', '\\w', 'x')")?.format() == "x 3"
+    assert evaluate_expression(r"regexp_replace('ab.c', '\Qb.\E', 'x')")?.format() == "axc"
+}
+
+test "regexp_replace handles NULLs, invalid syntax and constant flags" {
+    assert evaluate_expression("regexp_replace(null, 'a', 'b')")? is .Null
+    assert evaluate_expression("regexp_replace('a', null, 'b')")? is .Null
+    assert evaluate_expression("regexp_replace('a', 'a', null)")? is .Null
+    for sql in [
+        "regexp_replace('a', '[', '')",
+        "regexp_replace('a', '(?!a)', '')",
+        "regexp_replace('a', '(?=a)', '')",
+        "regexp_replace('a', 'x', 'y', 'z')",
+        "regexp_replace('a', null, 'y', 'z')",
+        "regexp_replace('a', 'x', 'y', null)",
+        r"regexp_replace('abc', '(b)', '\2')",
+        r"regexp_replace('abc', 'd', '\1')",
+        r"regexp_replace('abc', 'b', '\z')",
+        r"regexp_replace('abc', 'b', '\')",
+    ] {
+        assert (try evaluate_expression(sql)) is .Err(.Invalid)
+    }
+    assert (try evaluate_expression("regexp_replace('a', 'x')")) is .Err(.Bind)
+    assert (try evaluate_expression("regexp_replace(1, 'x', 'y')")) is .Err(.Bind)
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        assert (try db.query("SELECT regexp_replace('a', 'x', 'y', f) FROM (VALUES ('i')) t(f)")) is .Err(.Bind)
+        let lazy = db.query("SELECT CASE WHEN false THEN regexp_replace('a', '[', '') ELSE 'ok' END")?
+        assert lazy.columns[0].values[0].format() == "ok"
+    }
+}
+
+test "regexp_replace extracts ClickBench domains with a bound pattern or a row specific pattern" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let groups = db.query(r"SELECT regexp_replace(url, '^https?://(?:www\.)?([^/]+)/.*$', '\1') AS domain, count(*) FROM (VALUES ('https://www.example.org/a'), ('http://example.org/b'), ('https://other.com/')) t(url) GROUP BY domain ORDER BY domain")?
+        assert groups.rows == 2
+        assert groups.columns[0].values[0].format() == "example.org"
+        assert groups.columns[1].values[0] is .Int(2)
+        assert groups.columns[0].values[1].format() == "other.com"
+        let rows = db.query("SELECT regexp_replace('abc', p, r) FROM (VALUES ('b', 'x'), ('c', 'y')) t(p, r)")?
+        assert rows.columns[0].values[0].format() == "axc"
+        assert rows.columns[0].values[1].format() == "aby"
+    }
+}
