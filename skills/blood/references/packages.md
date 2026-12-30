@@ -64,9 +64,9 @@ dependency's `extern service` in its `needs`.
 
 | Package | Purpose | Authority |
 |---|---|---|
-| `bduck` (early) | columnar SQL with a subset of DuckDB syntax for CSV, Parquet and Arrow | `Fs` |
-| `bduck.cabi` (early, workspace-only) | in-memory `bduck` sessions for C and WebAssembly | `Fs`, `ffi` |
-| `bduck.compat` (early, workspace-only) | native DuckDB C API subset for in-memory `bduck` | `Fs`, `ffi` |
+| `bduck` (early) | columnar SQL with a subset of DuckDB syntax for CSV, Parquet and Arrow | `Fs`, `Scheduler` |
+| `bduck.cabi` (early, workspace-only) | in-memory `bduck` sessions for C and WebAssembly | `Fs`, `Scheduler`, `ffi` |
+| `bduck.compat` (early, workspace-only) | native DuckDB C API subset for in-memory `bduck` | `Fs`, `Scheduler`, `ffi` |
 | `bduck.remote` (early) | reads selected Parquet row groups and columns over HTTP(S) | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
 | `bsqlite` | reads and writes SQLite 3 files, also from C and WebAssembly | `Clock`, `Fs`, `Stdio` |
 | `bsqlite.cabi` (workspace-only) | reads and writes SQLite 3 files, also from C and WebAssembly | `Clock`, `Fs`, `Stdio`, `ffi` |
@@ -76,7 +76,7 @@ dependency's `extern service` in its `needs`.
 | `sql` | SQL interface for `bsqlite`, `pg` and `bduck` | `Clock` |
 | `sql.sqlite` | `sql.Db` adapter for `bsqlite` | `Clock`, `Fs`, `Stdio` |
 | `sql.pg` | `sql.Db` adapter for PostgreSQL | `Clock`, `Fs`, `Net`, `Random` |
-| `sql.duckdb` (early) | `sql.Db` adapter for `bduck` | `Clock`, `Fs` |
+| `sql.duckdb` (early) | `sql.Db` adapter for `bduck` | `Clock`, `Fs`, `Scheduler` |
 
 ## Networking
 

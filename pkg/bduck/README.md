@@ -11,7 +11,7 @@ blood build bduckcli.main -o /tmp/bduck
 
 The totals are 18, 12 and 15. To save a table, give the [CLI](../../apps/bduck/README.md) a file name in place of `:memory:`. Use a separate path for each database format.
 
-In a Blood workspace add `Dep { name: "bduck", caps: [.Fs] }`. The filesystem provider controls what SQL can read and write. A memory database can still access files if its provider allows it. For a private in-memory session without host file access, use `std.sys.Fs.Empty`.
+In a Blood workspace add `Dep { name: "bduck", caps: [.Fs, .Scheduler] }`. The package declares the scheduler for parallel queries. Ordinary database calls need only a filesystem provider. A memory database can still access files if its provider allows it. For a private in-memory session without host file access, use `std.sys.Fs.Empty`.
 
 ```blood
 provide { std.sys.Fs.Empty } {
