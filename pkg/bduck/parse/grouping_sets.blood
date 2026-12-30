@@ -1,0 +1,116 @@
+namespace bduck
+
+// Bound every intermediate product before expansion, even if the SELECT
+// will later apply a LIMIT. Repeated masks are distinct result branches.
+priv const MAX_GROUPING_SETS: u64 = 65535
+
+priv fn group_element(mut p: Parser, mut keys: Vec<u64>, mut advanced: bool) -> u64 fails { Error } {
+    if peek(p) == "(" && peek(p, 1) == ")" {
+        p.at += 2
+        advanced = true
+        return 0
+    }
+    let id = parse_expr(mut p)?
+    let start = keys.len()
+    // The normal expression parser represents both (a,b) and ROW(a,b)
+    // as row constructors. These keys enter a ROLLUP or CUBE together.
+    if p.nodes[id].kind == .Call && p.nodes[id].name == "row" && p.nodes[id].window.is_none() {
+        if p.nodes[id].args.is_empty() || p.nodes[id].distinct { fail .Bind("Expected grouping expressions") }
+        for child in p.nodes[id].args { keys.push(child) }
+    } else { keys.push(id) }
+    // Ordinary grouping has no mask width limit.
+    let mask: u64 = 0
+    for i in start..keys.len() {
+        if i < 64 { mask |= 1u64 << i }
+    }
+    mask
+}
+
+priv fn grouping_options(mut p: Parser, mut keys: Vec<u64>, mut advanced: bool) -> Vec<u64> fails { Error } {
+    let word = peek(p)
+    let union = word == "grouping" && peek(p, 1) == "sets"
+    if !union && !((word == "rollup" || word == "cube") && peek(p, 1) == "(") {
+        return [group_element(mut p, mut keys, mut advanced)?]
+    }
+    enter_parse(mut p)?
+    defer p.depth -= 1
+    advanced = true
+    p.at += if union { 2 } else { 1 }
+    expect(mut p, "(")?
+    if peek(p) == ")" { fail .Syntax("Expected at least one grouping element") }
+    let masks: Vec<u64> = []
+    if !union { masks.push(0) }
+    loop {
+        if union {
+            let choices = grouping_options(mut p, mut keys, mut advanced)?
+            if choices.len() > MAX_GROUPING_SETS - masks.len() { fail .Limit("Too many grouping sets") }
+            masks.append_move(move choices)
+        } else {
+            let unit = group_element(mut p, mut keys, mut advanced)?
+            let n = masks.len()
+            if word == "cube" {
+                if n > MAX_GROUPING_SETS / 2 { fail .Limit("Too many grouping sets") }
+                for i in 0..n {
+                    let next = masks[i] | unit
+                    masks.push(next)
+                }
+            } else {
+                if n == MAX_GROUPING_SETS { fail .Limit("Too many grouping sets") }
+                let next = masks[n - 1] | unit
+                masks.push(next)
+            }
+        }
+        if !eat(mut p, ",") { break }
+    }
+    expect(mut p, ")")?
+    if !union { masks.reverse() }
+    move masks
+}
+
+priv fn parse_group_clause(mut p: Parser, mut q: Query) fails { Error } {
+    let advanced = false
+    let masks: Vec<u64> = [0]
+    loop {
+        let choices = grouping_options(mut p, mut q.groups, mut advanced)?
+        if advanced && q.groups.len() > 64 { fail .Limit("Grouping sets support up to 64 key expressions") }
+        if masks.len() > MAX_GROUPING_SETS / choices.len() { fail .Limit("Too many grouping sets") }
+        if choices.len() == 1 {
+            for mask in mut masks { mask |= choices[0] }
+        } else {
+            let combined: Vec<u64> = Vec.with_capacity(masks.len() * choices.len())
+            for a in masks {
+                for b in choices { combined.push(a | b) }
+            }
+            masks = move combined
+        }
+        if !eat(mut p, ",") { break }
+    }
+    if advanced { finish_group_sets(p.nodes, mut q, masks) }
+}
+
+// Repeated expressions share a grouping bit. Compare before binding, as
+// a SELECT position and a named column can occupy distinct grouping slots
+// even when both bind to the same input.
+priv fn finish_group_sets(nodes: [Expr], mut q: Query, sets: [u64]) {
+    let keys: Vec<u64> = []
+    let sources: Vec<u64> = []
+    for i in 0..q.groups.len() {
+        let id = q.groups[i]
+        let slot = for j in 0..keys.len() {
+            if same_expr(nodes, keys[j], id) { break j }
+        } else { keys.len() }
+        if slot == keys.len() {
+            keys.push(id)
+            sources.push(0)
+        }
+        sources[slot] |= 1u64 << i
+    }
+    for set in sets {
+        let mask: u64 = 0
+        for i in 0..sources.len() {
+            if (set & sources[i]) != 0 { mask |= 1u64 << i }
+        }
+        q.group_sets.push(mask)
+    }
+    q.groups = move keys
+}

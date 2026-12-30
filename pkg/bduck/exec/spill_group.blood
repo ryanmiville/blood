@@ -142,6 +142,10 @@ priv fn reduce_on_disk(
     fd: std.os.Fd, mut nodes: Vec<Expr>, mut plan: GroupPlan, input: Batch, params: [Value], run_size: u64, mut grouped: Batch,
 ) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let layout = group_layout(input.rows, plan.aggregates)?
+    // Pair DISTINCT comparisons append temporary casts below. Each
+    // grouping set reuses the original bound expression arena.
+    let before = nodes.len()
+    defer { nodes.truncate(before) }
     std.sys.Fs.truncate(fd, layout.positions + input.rows * 8)?
     let keys: Vec<Sort> = []
     for id in plan.keys { keys.push(Sort { id }) }
@@ -179,12 +183,19 @@ priv fn reduce_on_disk(
 priv fn spill_groups(mut nodes: Vec<Expr>, q: Query, input: Batch, params: [Value], options: Options) -> Batch
     needs { std.sys.Fs } fails { Error } {
     let plan = plan_groups(mut nodes, q, input, params)?
+    let grouped = reduce_group_sets(mut nodes, mut plan, q, input, params) { bound, subset =>
+        spill_group_set(mut bound, mut subset, q, input, params, options)?
+    }?
+    project_groups(mut nodes, plan, q, move grouped, params)?
+}
+
+priv fn spill_group_set(mut nodes: Vec<Expr>, mut plan: GroupPlan, q: Query, input: Batch, params: [Value], options: Options)
+    -> Batch needs { std.sys.Fs } fails { Error } {
     let needs_sort = for agg in plan.aggregates {
         if agg.distinct || !agg.order.is_empty() { break true }
     } else { false }
     if plan.keys.is_empty() && !needs_sort {
-        let grouped = hash_aggregate(nodes, plan, q, input, params)?
-        return project_groups(mut nodes, plan, q, move grouped, params)?
+        return hash_aggregate(nodes, plan, q, input, params)?
     }
     let grouped = group_schema(nodes, plan, input, params)?
     if options.scratch.is_empty() { fail .Limit("GROUP BY needs a scratch directory to spill groups") }
@@ -194,5 +205,5 @@ priv fn spill_groups(mut nodes: Vec<Expr>, q: Query, input: Batch, params: [Valu
         std.sys.IoError { kind, .. } => fail .Io("GROUP BY scratch directory '${options.scratch}': $kind"),
         _ => ?,
     }
-    project_groups(mut nodes, plan, q, move grouped, params)?
+    move grouped
 }

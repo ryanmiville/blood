@@ -1,0 +1,102 @@
+namespace bduck
+
+priv struct GroupingCall {
+    priv id: u64,
+    priv keys: Vec<u64> = [],
+}
+
+// A positional GROUP BY names its SELECT item directly. Other references
+// resolve to the last matching bound key, including in GROUPING arguments.
+priv fn group_key_slot(nodes: [Expr], keys: [u64], id: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..keys.len() {
+        if id == keys[i] { return .Some(i) }
+        if same_expr(nodes, keys[i], id) { found = .Some(i) }
+    }
+    found
+}
+
+priv fn bind_grouping(mut plan: GroupPlan, nodes: [Expr], id: u64) fails { Error } {
+    if plan.keys.is_empty() { fail .Bind("GROUPING requires grouping keys") }
+    for call in plan.grouping { if call.id == id { return } }
+    let call = GroupingCall { id }
+    if nodes[id].args.is_empty() {
+        for i in 0..plan.keys.len() { call.keys.push(i) }
+    } else {
+        for arg in nodes[id].args {
+            let slot = group_key_slot(nodes, plan.keys, arg) ?? fail .Bind("GROUPING arguments must be grouping keys")
+            call.keys.push(slot)
+        }
+    }
+    if call.keys.len() > 63 { fail .Bind("GROUPING supports up to 63 arguments") }
+    plan.grouping.push(move call)
+}
+
+// The rightmost argument is the low bit. An included key whose value
+// happens to be SQL NULL contributes zero, like any other included key.
+priv fn grouping_id(call: GroupingCall, mask: u64) -> Value {
+    let bits: u64 = 0
+    for i in call.keys {
+        bits <<= 1
+        if (mask & (1u64 << i)) == 0 { bits |= 1 }
+    }
+    .Int(bits.to_i64())
+}
+
+// Expand only the reduced rows. Each branch owns its aggregate states
+// and DISTINCT sets. HAVING, windows and projection see the combined
+// batch with one stable slot per logical key, aggregate and GROUPING.
+priv fn reduce_group_sets(
+    mut nodes: Vec<Expr>, mut plan: GroupPlan, q: Query, input: Batch, params: [Value],
+    reduce: (mut Vec<Expr>, mut GroupPlan) -> Batch fails E,
+) -> Batch fails { Error, E } {
+    if q.group_sets.is_empty() {
+        let result = reduce(mut nodes, mut plan)?
+        if !plan.grouping.is_empty() {
+            let _ = check_batch_size(result.rows, result.columns.len() + plan.grouping.len())?
+            for call in plan.grouping {
+                result.columns.push(Column {
+                    name: expr_name(nodes, call.id), ty: .Int, values: Vec.filled(result.rows, Value.Int(0)),
+                })
+            }
+        }
+        return move result
+    }
+    let output = group_schema(nodes, plan, input, params)?
+    for call in plan.grouping { output.columns.push(Column { name: expr_name(nodes, call.id), ty: .Int }) }
+    let remaining = MAX_MATERIALIZED_BYTES
+    for mask in q.group_sets {
+        let subset = GroupPlan { keys: [], items: [], calls: plan.calls.clone(), aggregates: plan.aggregates.clone() }
+        for i in 0..plan.keys.len() {
+            if (mask & (1u64 << i)) != 0 { subset.keys.push(plan.keys[i]) }
+        }
+        let part = reduce(mut nodes, mut subset)?
+        let bytes = MAX_MATERIALIZED_BYTES - check_batch_size(part.rows, output.columns.len())?
+        remaining = remaining.checked_sub(bytes) ?? fail .Limit("Grouping sets exceed the materialization limit")
+        for column in part.columns {
+            for value in column.values {
+                remaining = remaining.checked_sub(payload_bytes(value)) ?? fail .Limit("Grouping sets exceed the materialization limit")
+            }
+        }
+        let source: u64 = 0
+        let width = plan.keys.len() + plan.calls.len()
+        for i in 0..width {
+            if i < plan.keys.len() && (mask & (1u64 << i)) == 0 {
+                for _ in 0..part.rows { output.columns[i].values.push(.Null) }
+            } else {
+                let values = std.mem.take(mut part.columns[source].values)
+                output.columns[i].values.append_move(move values)
+                source += 1
+            }
+        }
+        for i in 0..plan.grouping.len() {
+            let value = grouping_id(plan.grouping[i], mask)
+            for _ in 0..part.rows { output.columns[width + i].values.push(value.clone()) }
+        }
+        output.rows += part.rows
+        // Without a key, aggregate or HAVING, explicit empty grouping
+        // yields one constant row, even if the input has no rows.
+        if width == 0 && q.having.is_none() { break }
+    }
+    move output
+}

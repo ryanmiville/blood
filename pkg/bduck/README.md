@@ -383,6 +383,12 @@ Declare a named window before `QUALIFY`, as in `SELECT sum(x) OVER w FROM t WIND
 
 Ranking and navigation functions except `dense_rank` also accept their own `ORDER BY`. For example, `rank(ORDER BY score DESC) OVER (ORDER BY played_at)` ranks each score against the games through that timestamp. Tied scores share a rank. `lead` and `lag` use the frame when given their own ordering and the whole partition otherwise. With a function-level ordering, only `first_value`, `last_value` and `nth_value` allow exclusions among these functions. Navigation functions accept `IGNORE NULLS` or `RESPECT NULLS` after the arguments and any ordering. The default is `RESPECT NULLS`.
 
+`GROUPING SETS` computes multiple groupings over one filtered input. `ROLLUP(region, city)` produces `(region, city)`, `(region)` and the grand total `()`. `CUBE(region, city)` also groups by city alone. Parenthesized keys enter or leave a rollup or cube together. Comma-separated items form a Cartesian product. Repeated sets produce repeated rows.
+
+`GROUPING(region, city)` and `GROUPING_ID(region, city)` return a BIGINT. The low bit is set when city is omitted and the next bit when region is omitted. A NULL in an included key leaves its bit clear. With no arguments, both functions use all grouping keys in declaration order. Up to 63 arguments are supported.
+
+Grouping sets accept up to 64 key expressions and expand to at most 65,535 sets. Each set can spill independently with `group_rows` and `scratch`. The input and combined results must each fit the batch limit. Correlated subqueries with grouping sets and parallel reduction across grouping sets are unsupported.
+
 `GROUP BY ALL` groups by the selected nonaggregate expressions that reference input columns. Query-level `ORDER BY ALL` sorts the visible result columns from left to right, including columns with repeated labels. A direction and null placement, as in `ORDER BY ALL DESC NULLS FIRST`, apply to every key. A lone `*` in place of `ALL` works in both clauses. `OFFSET` can precede or follow `LIMIT`.
 
 `UNION BY NAME` and `UNION ALL BY NAME` match output names case-insensitively. Each branch needs unique names. The result keeps the left branch's names and order, appends new names from the right and fills missing values with typed NULLs. Matching columns use the same type conversions as `UNION`. Omit `ALL` to remove duplicate rows after alignment. Query-level `ORDER BY` accepts a column position written as `2` or `#2`.

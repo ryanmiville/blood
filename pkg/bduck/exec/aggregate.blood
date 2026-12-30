@@ -51,7 +51,7 @@ priv fn is_aggregate(name: str) -> bool {
 priv fn aggregate_call(nodes: [Expr], id: u64) -> bool {
     let expr: view Expr = nodes[id]
     if expr.kind == .Column { return false }
-    if expr.kind == .Call && expr.window.is_none() && is_aggregate(expr.name) { return true }
+    if expr.kind == .Call && expr.window.is_none() && (expr.name == "grouping" || is_aggregate(expr.name)) { return true }
     for arg in expr.args {
         if aggregate_call(nodes, arg) { return true }
     }
@@ -642,6 +642,7 @@ priv fn group_keys(mut nodes: Vec<Expr>, q: Query, input: Batch) -> Vec<u64> fai
 
 priv struct GroupPlan {
     priv keys: Vec<u64>,
+    priv grouping: Vec<GroupingCall> = [],
     priv items: Vec<Item>,
     priv aggregates: Vec<Aggregate> = [],
     priv calls: Vec<u64> = [],
@@ -652,15 +653,17 @@ priv struct GroupPlan {
 // subtree with another expression or refer to an argument of an aggregate.
 priv fn group_slots(mut plan: GroupPlan, nodes: [Expr], id: u64) fails { Error } {
     if plan.slots.contains(id) { return }
-    for i in 0..plan.keys.len() {
-        if same_expr(nodes, id, plan.keys[i]) {
-            plan.slots.insert(id, i)
-            return
-        }
+    if group_key_slot(nodes, plan.keys, id) is .Some(slot) {
+        plan.slots.insert(id, slot)
+        return
     }
     let expr: view Expr = nodes[id]
     if expr.kind == .Column {
         fail .Bind("Column '${expr.name}' must appear in GROUP BY or be part of an aggregate")
+    }
+    if expr.kind == .Call && expr.name == "grouping" {
+        bind_grouping(mut plan, nodes, id)?
+        return
     }
     if expr.kind == .Call && expr.window.is_none() && is_aggregate(expr.name) {
         for i in 0..plan.calls.len() {
@@ -753,16 +756,21 @@ priv fn plan_groups(mut nodes: Vec<Expr>, q: Query, input: Batch, params: [Value
         group_slots(mut plan, nodes, id)?
     }
 
+    if q.group_all && !plan.grouping.is_empty() { fail .Bind("GROUPING requires explicit grouping keys") }
+    for i in 0..plan.grouping.len() {
+        plan.slots.insert(plan.grouping[i].id, plan.keys.len() + plan.calls.len() + i)
+    }
     for id in plan.calls {
         let agg = plan_aggregate(nodes, id, input, params)?
         if agg.kind == .Avg && agg.source is .Decimal {
             agg.avg_via_sum = decimal_average_uses_sum(nodes, plan.keys, plan.calls, agg)
         }
         if !agg.order.is_empty() {
-            // A grouping key cannot distinguish two members of a group.
+            // A grouping key is constant within a group only when that
+            // set includes it. Keep the order for multi-set reductions.
             agg.order.retain { term =>
                 for key in plan.keys {
-                    if same_expr(nodes, term.id, key) { break false }
+                    if q.group_sets.len() <= 1 && same_expr(nodes, term.id, key) { break false }
                 } else { true }
             }
             // DuckDB's ordered LAST chooses the first input row tied at
@@ -801,7 +809,7 @@ priv fn hash_aggregate(nodes: [Expr], plan: GroupPlan, q: Query, input: Batch, p
         let index: Map<str, u64> = Map.new()
         hash_groups(nodes, plan.keys, input, params, selection, mut index, mut grouped)?
     }
-    if plan.keys.is_empty() && plan.calls.is_empty() && q.having.is_none() {
+    if plan.keys.is_empty() && plan.calls.is_empty() && q.having.is_none() && q.group_sets.is_empty() {
         // GROUP BY ALL with only constants has no grouping operation.
         grouped.rows = count
     }
@@ -871,6 +879,8 @@ priv fn project_groups(mut nodes: Vec<Expr>, plan: GroupPlan, q: Query, move gro
 
 priv fn aggregate(mut nodes: Vec<Expr>, q: Query, input: Batch, params: [Value], selection: Option<[u64]> = .None) -> Batch fails { Error } {
     let plan = plan_groups(mut nodes, q, input, params)?
-    let grouped = hash_aggregate(nodes, plan, q, input, params, selection)?
+    let grouped = reduce_group_sets(mut nodes, mut plan, q, input, params) { bound, subset =>
+        hash_aggregate(bound, subset, q, input, params, selection)?
+    }?
     project_groups(mut nodes, plan, q, move grouped, params)?
 }
