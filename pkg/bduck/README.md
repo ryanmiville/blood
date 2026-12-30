@@ -315,7 +315,7 @@ SELECT * FROM duckdb_file_columns('sales.duckdb');
 SELECT count(*) FROM read_duckdb('sales.duckdb', 'orders');
 ```
 
-With `read_duckdb(path, table)`, eligible aggregates and unordered projections through `Database.query_batches` decode one projected row group at a time. Persisted deletions are applied before filtering, offsets and aggregation. A result can span more rows than fit in one batch. Each decoded group and the accumulated aggregate state must still fit their budgets. A consumer that returns false stops the scan before the next group.
+Eligible aggregates and unordered projections through `Database.query_batches` decode one projected row group at a time from `read_duckdb(path, table)`, an open DuckDB checkpoint or a read-only attachment. `Database.query_parallel` can also reduce integer expressions on checkpoint tables in these snapshots. Persisted deletions are applied before filtering, offsets and aggregation. A result can span more rows than fit in one batch. Each decoded group and the accumulated aggregate state must still fit their budgets. A consumer that returns false stops the scan before the next group.
 
 For a trusted, closed local file larger than 256 MiB, use `read_duckdb('sales.duckdb', 'orders', immutable = true)` or `duckdb_file_columns('sales.duckdb', immutable = true)` with SystemFs on macOS or Linux. The literal option maps a single-link file of up to 64 GiB for the query. Metadata, decompression and result limits still apply. The default file reads, byte APIs and WAL operations keep their existing limits.
 

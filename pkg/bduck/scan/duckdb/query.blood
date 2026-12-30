@@ -78,21 +78,25 @@ priv fn checkpoint_partition(
     IntPartition { plan: move plan, groups: move groups }
 }
 
+priv fn open_checkpoint_table(bytes: [u8], relation: str) -> (Checkpoint, StoredTable) fails { Error } {
+    let db = decode_checkpoint(bytes)?
+    let table = checkpoint_relation(mut db, bytes, relation)?
+    (move db, move table)
+}
+
 priv fn query_checkpoint_table(
-    bytes: [u8], relation: str, scan: Scan, nodes: [Expr], q: Query, source: Source, params: [Value], options: Options,
+    mut file: Checkpoint, bytes: [u8], table: StoredTable, scan: Scan, nodes: [Expr], q: Query, source: Source, params: [Value], options: Options,
 ) -> Scanned fails { Error } {
-    execute_checkpoint(bytes, relation, scan, nodes, q, source, params, options, false) {
+    execute_checkpoint(mut file, bytes, table, scan, nodes, q, source, params, options, false) {
         mut db, vectors, range, move plan, budget =>
         checkpoint_partition(mut db, vectors, range, move plan, budget)?
     }?
 }
 
 priv fn execute_checkpoint(
-    bytes: [u8], relation: str, scan: Scan, nodes: [Expr], q: Query, source: Source, params: [Value], options: Options,
+    mut db: Checkpoint, bytes: [u8], table: StoredTable, scan: Scan, nodes: [Expr], q: Query, source: Source, params: [Value], options: Options,
     vectors_only: bool, run: (mut Checkpoint, CheckpointVectors, CheckpointRange, move IntPlan, u64) -> IntPartition fails E,
 ) -> Scanned fails { Error, E } {
-    let db = decode_checkpoint(bytes)?
-    let table = checkpoint_relation(mut db, bytes, relation)?
     if q.sources.len() == 1 && allow_vectors(q, options) && needs_grouping(nodes, q) {
         let (input, indices) = checkpoint_input(table, scan, source)?
         let candidate = prepare_reduction(nodes, q, params, input, options.group_rows == 0)?
@@ -124,13 +128,21 @@ priv fn parallel_checkpoint(nodes: [Expr], q: Query, params: [Value], options: O
     let path = scan_path(nodes, source, params)?
     let (relation, immutable, scan) = checkpoint_arguments(nodes, q, source, params)?
     with_checkpoint_file<Batch>(path, immutable) { bytes =>
-        let result = execute_checkpoint(bytes, relation, scan, nodes, q, source, params, options, true) {
-            mut db, vectors, range, move plan, budget =>
-            checkpoint_partitions(mut db, vectors, range, move plan, budget, threads)?
-        }?
-        let .Projected(batch) = move result else { fail Error.Unsupported("Expected a reduction over read_duckdb") }
-        move batch
+        let (file, table) = open_checkpoint_table(bytes, relation)?
+        parallel_checkpoint_table(mut file, bytes, table, scan, nodes, q, params, options, threads)?
     }?
+}
+
+priv fn parallel_checkpoint_table(
+    mut file: Checkpoint, bytes: [u8], table: StoredTable, scan: Scan, nodes: [Expr], q: Query, params: [Value],
+    options: Options, threads: u64,
+) -> Batch needs { std.tasks.Tasks } fails { Error } {
+    let result = execute_checkpoint(mut file, bytes, table, scan, nodes, q, q.sources[0], params, options, true) {
+        mut db, vectors, range, move plan, budget =>
+        checkpoint_partitions(mut db, vectors, range, move plan, budget, threads)?
+    }?
+    let .Projected(batch) = move result else { fail .Unsupported("Expected a DuckDB checkpoint reduction") }
+    move batch
 }
 
 priv fn checkpoint_partitions(

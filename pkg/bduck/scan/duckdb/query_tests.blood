@@ -1,5 +1,53 @@
 namespace bduck
 
+test "open and attached checkpoints share projected workers and stream from their pinned snapshots" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let sample = deletion_sample()?
+        std.sys.Fs.write("/sales.duckdb", sample[0..143360].to_vec())?
+        let open = Database.open_duckdb("/sales.duckdb")?
+        let session = Database.memory()
+        session.attach_read_only("/sales.duckdb", "sales")?
+        let _ = session.query("CREATE TABLE expected AS SELECT * FROM read_duckdb('/sales.duckdb','t')")?
+        std.sys.Fs.remove("/sales.duckdb")?
+        for sql in [
+            "SELECT count(*) FROM ",
+            "SELECT count(*),sum(id),avg(id),min(id),max(id) FROM ",
+        ] {
+            let expected = session.query("${sql}expected")?
+            check_vector_batch(open.query("${sql}t")?, expected)?
+            check_vector_batch(session.query("${sql}sales.t")?, expected)?
+            check_vector_batch(open.query_parallel("${sql}t", [], 3)?, expected)?
+            check_vector_batch(session.query_parallel("${sql}sales.t", [], 3)?, expected)?
+        }
+        let start = "SELECT k%3 AS g,count(*) AS n,sum(k) AS total FROM "
+        let end = " x(k) WHERE k>=? GROUP BY 1 ORDER BY g DESC"
+        let params: Vec<Value> = [.Int(500)]
+        let expected = session.query_params("${start}expected$end", params)?
+        check_vector_batch(open.query_params("${start}t$end", params)?, expected)?
+        check_vector_batch(session.query_parallel("${start}sales.t$end", params, 3)?, expected)?
+        let terms = " x(k) WHERE k > 400 LIMIT 13 OFFSET 2200"
+        let reference = session.query("SELECT k FROM expected$terms")?
+        let index = 0u64
+        let delivered = session.query_batches("SELECT k FROM sales.t$terms", []) { batch =>
+            let values = Batch.from_arrow(batch)?
+            for cell in values.columns[0].values {
+                assert cell.format() == reference.columns[0].values[index].format()
+                index += 1
+            }
+            true
+        }?
+        assert delivered == 13 && index == delivered
+        let stopped = open.query_batches("SELECT CASE WHEN id>16000 THEN CAST('bad' AS INT) ELSE id END FROM t", []) { _ => false }?
+        assert stopped > 0 && stopped <= VECTOR_ROWS
+        let empty = open.query_batches("SELECT id FROM t LIMIT 0", []) { batch =>
+            assert batch.num_rows() == 0 && batch.num_columns() == 1
+            true
+        }?
+        assert empty == 0
+        assert (try open.query_parallel("SELECT min(rowid) FROM t", [], 3)) is .Err(.Unsupported)
+    }
+}
+
 test "checkpoint integer reductions compact deletes before filtering and merge groups in source order" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let sample = deletion_sample()?
@@ -93,7 +141,8 @@ test "checkpoint workers can retry uneven shares without multiplying group or me
         let id = parse_query(mut p)?
         let q: view Query = p.queries[id]
         let scan = Scan { all: true }
-        let result = execute_checkpoint(bytes, "t", scan, p.nodes, q, q.sources[0], [], Options {}, true) {
+        let (file, table) = open_checkpoint_table(bytes, "t")?
+        let result = execute_checkpoint(mut file, bytes, table, scan, p.nodes, q, q.sources[0], [], Options {}, true) {
             mut db, vectors, range, move plan, _ =>
             let ranges = checkpoint_ranges(db, vectors, range, 2)? ?? fail Error.Invalid("Expected two ranges")
             assert ranges.len() == 2 && ranges[0].start == 0 && ranges[1].start == 16384 && ranges[1].end == 17000

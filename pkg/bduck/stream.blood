@@ -163,9 +163,14 @@ priv fn stream_stored(
     let catalog: view Database = catalog_database(db, source.catalog)?
     if sql_view(catalog, source.catalog, name).is_some() { return .None }
     let .Some(table) = catalog.tables.get_view(name) else { return .None }
-    let .Stored { at, len, layout: stored } = table.data else { return .None }
     let scan = table_projection(nodes, q, source, name, params)?
     if scan.rowid { return .None }
+    if table.data is .Duckdb(relation) {
+        if !source.columns.is_empty() { scan.all = true }
+        let file = checkpoint(catalog.snapshot)?
+        return .Some(stream_checkpoint_batches(mut file, catalog.snapshot, relation, scan, mut nodes, q, params, consume)?)
+    }
+    let .Stored { at, len, layout: stored } = table.data else { return .None }
     let (_, input, slots) = match stored {
         .Flat(layout) => stored_projection(layout, scan, source)?,
         .Frames { parts, .. } => stored_projection(parts[0].layout, scan, source)?,
@@ -215,17 +220,16 @@ priv fn stream_checkpoint(
     let path = scan_path(nodes, source, params)?
     let (relation, immutable, scan) = checkpoint_arguments(nodes, q, source, params)?
     with_checkpoint_file<u64>(path, immutable) { bytes =>
-        stream_checkpoint_batches(bytes, relation, scan, mut nodes, q, params, consume)?
+        let (file, table) = open_checkpoint_table(bytes, relation)?
+        stream_checkpoint_batches(mut file, bytes, table, scan, mut nodes, q, params, consume)?
     }?
 }
 
 priv fn stream_checkpoint_batches(
-    bytes: [u8], relation: str, scan: Scan, mut nodes: Vec<Expr>, q: Query, params: [Value],
+    mut db: Checkpoint, bytes: [u8], table: StoredTable, scan: Scan, mut nodes: Vec<Expr>, q: Query, params: [Value],
     consume: (Batch) -> bool fails E,
 ) -> u64 fails { Error, E } {
     let source: view Source = q.sources[0]
-    let db = decode_checkpoint(bytes)?
-    let table = checkpoint_relation(mut db, bytes, relation)?
     let (input, indices) = checkpoint_input(table, scan, source)?
     let plan = bind_projection(mut nodes, q, input, params)?
     if plan.limit == 0 { return plan.finish(consume)? }

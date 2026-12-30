@@ -238,6 +238,11 @@ priv fn scan_table(
     let table = lookup_table(catalog, name)?
     let scan = table_projection(nodes, q, source, name, params)?
     let single = !scan.rowid && q.sources.len() == 1
+    if single && table.data is .Duckdb(stored) && needs_grouping(nodes, q) && allow_vectors(q, db.options) {
+        if !source.columns.is_empty() { scan.all = true }
+        let file = checkpoint(catalog.snapshot)?
+        return query_checkpoint_table(mut file, catalog.snapshot, stored, scan, nodes, q, source, params, db.options)?
+    }
     let lookup = single && source.columns.is_empty() && q.receiver.is_none()
     if lookup && table.primary is .Some(order) && q.filter is .Some(id) && table.data is .Loaded(batch) {
         let key: view Column = batch.columns[order.slot]
@@ -366,7 +371,8 @@ priv fn scan_file(mut nodes: Vec<Expr>, q: Query, source: Source, params: [Value
     if table {
         let (relation, immutable, scan) = checkpoint_arguments(nodes, q, source, params)?
         return with_checkpoint_file<Scanned>(path, immutable) { bytes =>
-            query_checkpoint_table(bytes, relation, scan, nodes, q, source, params, options)?
+            let (file, stored) = open_checkpoint_table(bytes, relation)?
+            query_checkpoint_table(mut file, bytes, stored, scan, nodes, q, source, params, options)?
         }?
     }
     let bytes = std.sys.Fs.read(path) catch { e => fail .Io("$e") }
