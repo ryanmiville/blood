@@ -33,7 +33,11 @@ priv struct Backing {
     priv identity: Option<std.sys.FileId>,
 }
 
-priv enum Transaction { Idle, Reading, Writing(Map<str, Table>) }
+/// Whether a transaction may change the database catalog or its rows.
+@derive(Copy, Eq)
+pub enum AccessMode { ReadWrite, ReadOnly }
+
+priv enum Transaction { Idle, ReadOnly, Reading, Writing(Map<str, Table>) }
 
 pub fn Database.memory() -> Database { Database {} }
 
@@ -202,18 +206,22 @@ priv fn publish_file(path: str, bytes: [u8], mode: PublishMode)
 
 pub fn Database.in_transaction(db: Database) -> bool { !(db.transaction is .Idle) }
 
-/// True for a session reading an upstream checkpoint.
-pub fn Database.is_read_only(db: Database) -> bool { db.read_only }
+/// True on an upstream checkpoint or during a read-only transaction.
+pub fn Database.is_read_only(db: Database) -> bool { db.read_only || db.transaction is .ReadOnly }
 
 priv fn require_writable(db: Database) fails { Error } {
     if db.read_only { fail .Unsupported("DuckDB checkpoints are read-only. Use COPY TO to export a new file") }
+    if db.transaction is .ReadOnly { fail .Unsupported("Cannot modify the database in a read-only transaction") }
     if db.uncertain { fail .Io("Prior commit outcome uncertain. Reopen the database before writing") }
 }
 
-pub fn Database.begin(mut db: Database) fails { Error } {
-    require_writable(db)?
+/// Start a transaction on the current snapshot. Read-only mode also works
+/// on a DuckDB checkpoint. Filesystem operations retain their normal authority.
+pub fn Database.begin(mut db: Database, access: AccessMode = .ReadWrite) fails { Error } {
     if db.in_transaction() { fail .Invalid("A transaction is already active") }
-    db.transaction = .Reading
+    if access == .ReadWrite { require_writable(db)? }
+    else if db.uncertain { fail .Io("Prior commit outcome uncertain. Reopen the database before starting a transaction") }
+    db.transaction = if access == .ReadOnly { .ReadOnly } else { .Reading }
 }
 
 /// Failures before publication leave the transaction active. If the commit
@@ -231,7 +239,7 @@ pub fn Database.rollback(mut db: Database) fails { Error } {
     let previous = std.mem.replace(mut db.transaction, .Idle)
     match move previous {
         .Idle => fail .Invalid("No transaction to roll back"),
-        .Reading => (),
+        .Reading | .ReadOnly => (),
         .Writing(tables) => db.tables = move tables,
     }
 }

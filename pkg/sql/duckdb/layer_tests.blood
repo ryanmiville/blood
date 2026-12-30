@@ -76,8 +76,8 @@ test "batches see earlier writes and rollback follows a transaction body error" 
 
 test "an active transaction rejects unrelated calls and stale handles even on empty batches" {
     provide { Memory } {
-        assert (try sql.Db.begin(.ReadOnly)) is .Err(.Usage)
         let first = sql.Db.begin(.Immediate)?
+        assert (try sql.Db.begin(.ReadOnly)) is .Err(.Busy)
         assert (try sql.Db.begin(.Deferred)) is .Err(.Busy)
         assert (try sql.Db.run_batch(.Auto, [])) is .Err(.Busy)
         assert (try sql.exec_script("SELECT 1")) is .Err(.Busy)
@@ -140,9 +140,33 @@ test "opening a DuckDB checkpoint exposes read-only SQL tables" {
         let _ = db.query("COPY (SELECT 7 AS v) TO '/demo.duckdb'")?
         provide { Open("/demo.duckdb") } {
             assert sql.scalar<i64>("SELECT v FROM data", [])? == 7
+            let value = sql.tx_with(.ReadOnly) { mut tx =>
+                tx.scalar<i64>(sql"SELECT v FROM data")?
+            }?
+            assert value == 7
             assert (try sql.exec("DELETE FROM data", [])) is .Err
             assert sql.scalar<i64>("SELECT v FROM data", [])? == 7
         }
+    }
+}
+
+test "read-only SQL transactions reject mutations through every result kind and release the connection" {
+    provide { Memory } {
+        sql.exec_script("CREATE TABLE t(x BIGINT); INSERT INTO t VALUES (42)")?
+        let id = sql.Db.begin(.ReadOnly)?
+        for kind in [sql.BatchKind.Exec, sql.BatchKind.Query, sql.BatchKind.Returning] {
+            assert (try sql.Db.run(.In(id), kind, "INSERT INTO t VALUES(3) RETURNING x", [], 0)) is .Err(.Usage)
+        }
+        assert (try sql.Db.run(.In(id), .Exec, "DROP TABLE t", [], 0)) is .Err(.Usage)
+        assert (try sql.Db.run(.In(id), .Exec, "START TRANSACTION READ WRITE", [], 0)) is .Err(.Usage)
+        sql.Db.commit(id)?
+        assert (try sql.Db.run(.In(id), .Query, "SELECT 1", [], 0)) is .Err(.Transaction)
+        let result = try sql.tx_with(.ReadOnly) { mut tx =>
+            tx.exec(sql"DELETE FROM t")?
+        }
+        assert result is .Err(.Usage)
+        assert sql"SELECT sum(x) FROM t".scalar<i64>()? == 42
+        assert sql"UPDATE t SET x=1".exec()? == 1
     }
 }
 

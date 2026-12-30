@@ -1,5 +1,54 @@
 namespace bduck
 
+test "read-only transactions pin the catalog and guard SQL mutations and Arrow registration" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/events.bduck")?
+        let _ = db.query("CREATE TABLE events(id BIGINT); INSERT INTO events VALUES(7)")?
+        let writer = Database.open("/events.bduck")?
+        let ipc = encode_arrow(db.query("SELECT 1 AS id")?)?
+        db.begin(.ReadOnly)?
+        assert db.is_read_only() && db.in_transaction()
+        let _ = writer.query("INSERT INTO events VALUES(8)")?
+        for sql in [
+            "INSERT INTO events VALUES(4) RETURNING id", "UPDATE events SET id=42",
+            "DELETE FROM events", "TRUNCATE events", "DROP TABLE events",
+            "CREATE TABLE t AS SELECT 1 AS x", "CHECKPOINT",
+        ] {
+            assert (try db.query(sql)) is .Err(.Unsupported)
+        }
+        assert (try db.register_ipc("events", ipc)) is .Err(.Unsupported)
+        assert (try db.refresh()).is_err()
+        assert db.query("SELECT * FROM events")?.rows == 1
+        db.commit()?
+        assert !db.in_transaction() && !db.is_read_only()
+        db.refresh()?
+        assert db.query("SELECT * FROM events")?.rows == 2
+        let _ = db.query("BEGIN READ WRITE; INSERT INTO events VALUES(9); COMMIT")?
+        assert db.query("SELECT * FROM events")?.rows == 3
+    }
+}
+
+test "read-only transaction syntax binds completely before changing the session" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        for sql in ["START TRANSACTION READ ONLY", "BEGIN TRANSACTION READ ONLY", "BEGIN READ ONLY"] {
+            let _ = db.query(sql)?
+            assert db.is_read_only()
+            assert (try db.query("BEGIN READ WRITE")) is .Err(.Invalid)
+            assert (try db.query_params("COMMIT", [])) is .Err(.Unsupported)
+            db.rollback()?
+            assert !db.is_read_only()
+        }
+        for sql in ["START READ ONLY", "BEGIN READ", "BEGIN READ ONLY WRITE", "BEGIN TRANSACTION READ MAYBE"] {
+            assert (try db.query(sql)) is .Err(.Syntax)
+            assert !db.in_transaction()
+        }
+        assert (try db.query_params("START TRANSACTION", [])) is .Err(.Unsupported)
+        let _ = db.query("START TRANSACTION READ ONLY; COPY (SELECT 1) TO '/out.csv' (FORMAT CSV); END")?
+        assert std.sys.Fs.exists("/out.csv")?
+    }
+}
+
 test "a row-only scan preserves counts, aliases, joins, and empty inputs" {
     provide { std.sys.MemFs } {
         let db = Database.open("counts.bduck")?

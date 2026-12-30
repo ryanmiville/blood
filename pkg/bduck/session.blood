@@ -116,12 +116,19 @@ priv fn statement(mut db: Database, mut p: Parser, params: [Value], mode: Mode) 
             db.checkpoint()?
             Batch {}
         },
-        "begin" | "commit" | "rollback" | "end" => {
+        "begin" | "start" | "commit" | "rollback" | "end" => {
             if mode == .Bound { fail .Unsupported("Transaction control requires a session") }
             p.at += 1
-            let _ = eat(mut p, "transaction")
+            if command == "start" { expect(mut p, "transaction")? }
+            else { let _ = eat(mut p, "transaction") }
+            let begin = command == "begin" || command == "start"
+            let access = AccessMode.ReadWrite
+            if begin && eat(mut p, "read") {
+                if eat(mut p, "only") { access = .ReadOnly }
+                else { expect(mut p, "write")? }
+            }
             end_statement(p)?
-            if command == "begin" { db.begin()? }
+            if begin { db.begin(access)? }
             else if command == "rollback" { db.rollback()? }
             else { db.commit()? }
             Batch {}
