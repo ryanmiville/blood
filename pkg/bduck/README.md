@@ -56,14 +56,21 @@ For a writable database use `Database.open("sales.bduck")`. A path ending in `.d
 
 ```sql
 CREATE TABLE items(
-    tenant INT, id BIGINT, label VARCHAR NOT NULL, sku VARCHAR,
+    tenant INT, id BIGINT, label VARCHAR DEFAULT 'new' NOT NULL, sku VARCHAR,
     PRIMARY KEY (tenant, id), UNIQUE (tenant, sku)
 );
+INSERT INTO items (tenant, id) VALUES (1, 10);
+INSERT INTO items VALUES (1, 11, DEFAULT, 'a');
+UPDATE items SET label = DEFAULT WHERE id = 11;
 ```
+
+`DEFAULT` accepts deterministic scalar expressions, including casts, arithmetic and built-in scalar functions. The engine evaluates and converts the expression at table creation. An invalid constant can therefore fail earlier than in DuckDB. Columns, parameters, subqueries, aggregates, windows, sequences and time-dependent defaults are unsupported. The native catalog stores the resulting constant and checks its type on recovery.
+
+An omitted column receives its default, including in `INSERT BY NAME`. Use `INSERT INTO t DEFAULT VALUES` for one row of defaults. In a direct `VALUES` list or `UPDATE SET` assignment, `DEFAULT` must occupy the whole expression. A column without a default receives NULL. An explicit NULL stays NULL. Constraints apply after these substitutions.
 
 Each write checks the entire proposed table before publication. A violation rejects the statement and leaves earlier changes in place. Duplicate keys raise `Error.UniqueViolation` and missing required values raise `Error.NotNullViolation`. Open and refresh validate stored rows in new or changed constrained tables. Each key check sorts a temporary row permutation. There is no persistent index. `CREATE TABLE AS` copies data without constraints.
 
-The journal tags constrained tables. Older readers reject journals containing any tagged entry. After dropping all constrained tables, run `CHECKPOINT` to remove their history before using an older reader. Unconstrained tables retain their existing format.
+The journal tags constrained tables, including those with defaults. Readers that predate constraints reject journals containing any tagged entry. Readers that recognize keys but predate defaults reject tables with a default. After dropping all constrained tables, run `CHECKPOINT` to remove their history before using an older reader. Unconstrained tables retain their existing format.
 
 `db.begin(.ReadOnly)` and `BEGIN TRANSACTION READ ONLY` start a read-only transaction on the current snapshot, including an upstream checkpoint. The engine rejects changes to tables and Arrow registrations until commit or rollback. Read-only mode still allows file scans and exports through the supplied filesystem provider.
 

@@ -2,8 +2,10 @@ namespace bduck
 
 // Stored ordinals refer to the physical table, never a projection or the
 // virtual rowid. PRIMARY KEY always implies NOT NULL for every member.
-@derive(Copy, Eq, bind.Pack)
-priv enum Constraint.Kind { NotNull, PrimaryKey, Unique }
+// Append new kinds. Earlier readers of tagged tables must reject an
+// unknown kind instead of treating the column as unconstrained.
+@derive(Eq, bind.Pack)
+priv enum Constraint.Kind { NotNull, PrimaryKey, Unique, Default(Option<str>) }
 
 priv struct Constraint {
     priv kind: Constraint.Kind,
@@ -14,7 +16,17 @@ priv struct Constraint {
 // changes within a multi-row statement and permits swaps of two keys.
 priv fn check_constraints(batch: Batch, constraints: [Constraint]) fails { Error } {
     let primary = false
+    let defaults: Set<u64> = Set.new()
     for rule in constraints {
+        if rule.kind is .Default(literal) {
+            if rule.slots.len() != 1 || rule.slots[0] >= batch.columns.len() {
+                fail .Invalid("Invalid DEFAULT column")
+            }
+            let slot = rule.slots[0]
+            if !defaults.insert(slot) { fail .Invalid("Repeated DEFAULT column") }
+            let _ = default_value(batch.columns[slot], literal)?
+            continue
+        }
         if rule.kind == .PrimaryKey {
             if primary { fail .Invalid("Only one PRIMARY KEY is allowed per table") }
             primary = true
@@ -58,6 +70,7 @@ priv fn parse_table_columns(mut p: Parser, mut table: Batch) -> Vec<Constraint> 
     let pending: Vec<(Constraint.Kind, Vec<str>)> = []
     loop {
         if peek(p) == "primary" || peek(p) == "unique" || peek(p) == "constraint" {
+            parse_constraint_label(mut p)?
             let kind = parse_constraint_kind(mut p)?
             if kind == .NotNull { fail .Syntax("NOT NULL requires a column") }
             expect(mut p, "(")?
@@ -79,10 +92,19 @@ priv fn parse_table_columns(mut p: Parser, mut table: Batch) -> Vec<Constraint> 
             let _ = parse_count(mut p)?
             expect(mut p, ")")?
         }
+        let has_default = false
         while peek(p) != ")" && peek(p) != "," {
+            parse_constraint_label(mut p)?
             if eat(mut p, "null") { continue }
-            if peek(p) == "default" || peek(p) == "generated" {
-                fail .Unsupported("Default and generated expressions on '$name' are not supported")
+            if eat(mut p, "default") {
+                if has_default { fail .Syntax("Duplicate DEFAULT for '$name'") }
+                has_default = true
+                let value = parse_default(mut p, ty, precision)?
+                pending.push((.Default(move value), [name.clone()]))
+                continue
+            }
+            if peek(p) == "generated" {
+                fail .Unsupported("Generated expressions on '$name' are not supported")
             }
             pending.push((parse_constraint_kind(mut p)?, [name.clone()]))
         }
@@ -92,7 +114,7 @@ priv fn parse_table_columns(mut p: Parser, mut table: Batch) -> Vec<Constraint> 
     expect(mut p, ")")?
     if table.columns.is_empty() { fail .Syntax("Expected at least one table column") }
     let constraints: Vec<Constraint> = []
-    for (kind, names) in pending {
+    for (kind, names) in move pending {
         let slots: Vec<u64> = []
         for name in names { slots.push(column_index(table, "", name)?) }
         constraints.push(Constraint { kind, slots: move slots })
@@ -100,9 +122,12 @@ priv fn parse_table_columns(mut p: Parser, mut table: Batch) -> Vec<Constraint> 
     constraints
 }
 
-priv fn parse_constraint_kind(mut p: Parser) -> Constraint.Kind fails { Error } {
+priv fn parse_constraint_label(mut p: Parser) fails { Error } {
     // Like DuckDB, accept a label but bind the constraint by its columns.
     if eat(mut p, "constraint") { let _ = identifier(mut p)? }
+}
+
+priv fn parse_constraint_kind(mut p: Parser) -> Constraint.Kind fails { Error } {
     if eat(mut p, "primary") {
         expect(mut p, "key")?
         return .PrimaryKey
@@ -138,6 +163,13 @@ priv fn constraint_bytes(constraints: [Constraint]) -> u64 {
     let used = constraints.len() * std.mem.size_of<Constraint>()
     for rule in constraints {
         size += 1 + bind.varint_len(rule.slots.len())
+        if rule.kind is .Default(literal) {
+            size += 1
+            if literal is .Some(text) {
+                size += bind.varint_len(text.len()) + text.len()
+                used += text.len()
+            }
+        }
         for slot in rule.slots { size += bind.varint_len(slot) }
         used += rule.slots.len() * std.mem.size_of<u64>()
     }
@@ -157,6 +189,7 @@ priv fn unpack_constraints(value: str, width: u64, mut budget: u64) -> Vec<Const
     let constraints: Vec<Constraint> = Vec.with_capacity(count)
     for _ in 0..count {
         let kind: Constraint.Kind = bind.Pack.unpack(bytes, mut reader)?
+        if kind is .Default(.Some(text)) { charge_catalog(mut budget, text.len())? }
         let len = bind.unsigned(bytes, mut reader, width)?
         if len == 0 || len > bytes.len() - reader.at { fail .Invalid("Invalid key width") }
         charge_catalog(mut budget, len * std.mem.size_of<u64>())?

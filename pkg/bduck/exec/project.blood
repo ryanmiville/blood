@@ -190,21 +190,28 @@ priv fn combine_batches(move left: Batch, move right: Batch, op: SetOperation) -
 priv fn values_batch(nodes: [Expr], source: Source, params: [Value]) -> Batch fails { Error } {
     let rows = source.values.view_of()
     if rows.is_empty() { fail .Bind("VALUES requires rows") }
-    let typed = !source.value_types.is_empty()
-    if typed && source.value_types.len() != rows[0].len() {
-        fail .Bind("Expected ${source.value_types.len()} columns but got ${rows[0].len()}")
+    let typed = !source.targets.is_empty()
+    if typed && source.targets.len() != rows[0].len() {
+        fail .Bind("Expected ${source.targets.len()} columns but got ${rows[0].len()}")
     }
+    let remaining = check_batch_size(rows.len(), rows[0].len())?
     let unit = Batch { rows: 1 }
     let out = Batch { rows: rows.len() }
     for c in 0..rows[0].len() {
         let types = ResultTypes {}
         for row in rows {
+            if typed && nodes[row[c]].kind == .Default { continue }
             let (ty, p) = infer_info(nodes, row[c], unit, params)?
             if !typed { include_result(mut types, nodes, row[c], ty, false, p)? }
         }
-        let (ty, precision) = if typed { source.value_types[c] } else { (types.ty, types.precision) }
+        let (ty, precision) = if typed { (source.targets[c].ty, source.targets[c].precision) } else { (types.ty, types.precision) }
         let values: Vec<Value> = Vec.with_capacity(rows.len())
         for row in rows {
+            if typed && nodes[row[c]].kind == .Default {
+                charge_default(mut remaining, source.targets[c].fallback, 1)?
+                values.push(source.targets[c].fallback.clone())
+                continue
+            }
             let value = eval(nodes, row[c], unit, 0, params)?
             let source_type = if ty == .Text && value is .Real { infer(nodes, row[c], unit, params)? } else { Type.Null }
             values.push(cast_result(value, ty, precision, source_type)?)

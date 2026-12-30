@@ -34,13 +34,16 @@ priv fn mutate(mut db: Database, mut p: Parser, params: [Value]) -> Batch
     require_table_target(db, name)?
     let table = get_table(db, name)?
     let ids = lookup_table(db, name)?.ids.clone()
+    let defaults = if command == "insert" || command == "update" {
+        column_defaults(table, lookup_table(db, name)?.constraints)?
+    } else { [] }
     let alias = if command != "truncate" && eat(mut p, "as") { identifier(mut p)? } else { name.clone() }
     qualify(mut table, alias, [])?
     // Stage values and row IDs together so a failing expression or RETURNING
     // clause cannot consume an ID or leave a gap in the published table.
     let result = if command == "insert" {
         let before = table.rows
-        let inserted = insert_rows(db, mut p, mut table, params)?
+        let inserted = insert_rows(db, mut p, mut table, params, move defaults)?
         append_ids(mut ids, before, inserted.changed, db.in_transaction())?
         move inserted
     } else if command == "truncate" {
@@ -50,7 +53,7 @@ priv fn mutate(mut db: Database, mut p: Parser, params: [Value]) -> Batch
         table = empty_like(table)
         Batch { changed: count }
     } else {
-        change_rows(mut p, mut table, mut ids, command, params)?
+        change_rows(mut p, mut table, mut ids, command, params, defaults)?
     }
     if result.changed != 0 {
         qualify(mut table, "", [])?
@@ -150,7 +153,7 @@ priv fn insert_values_query(p: Parser, root: u64) -> Option<u64> {
     }
 }
 
-priv fn insert_rows(db: Database, mut p: Parser, mut table: Batch, params: [Value]) -> Batch
+priv fn insert_rows(db: Database, mut p: Parser, mut table: Batch, params: [Value], move defaults: Vec<Value>) -> Batch
     needs { std.sys.Fs } fails { Error } {
     let names: Vec<str> = if !starts_insert_values(mut p) && eat(mut p, "(") { parse_names(mut p)? } else { [] }
     let by_name = eat(mut p, "by") && !eat(mut p, "position")
@@ -161,6 +164,8 @@ priv fn insert_rows(db: Database, mut p: Parser, mut table: Batch, params: [Valu
     let values = starts_insert_values(mut p)
     let query: Option<u64> = if eat(mut p, "default") {
         expect(mut p, "values")?
+        if !names.is_empty() { fail .Syntax("DEFAULT VALUES conflicts with an explicit column list") }
+        if by_name { fail .Bind("DEFAULT VALUES conflicts with BY NAME") }
         .None
     } else {
         .Some(parse_query(mut p)?)
@@ -171,14 +176,19 @@ priv fn insert_rows(db: Database, mut p: Parser, mut table: Batch, params: [Valu
     let width = if names.is_empty() { table.columns.len() } else { names.len() }
     if direct is .Some(id) {
         if by_name { fail .Bind("INSERT BY NAME requires a SELECT source") }
-        let targets: Vec<(Type, Option<u8>)> = Vec.filled(width, (Type.Null, Option<u8>.None))
+        let targets = Vec.filled(width, InsertTarget {})
         for i in 0..slots.len() {
-            if slots[i] is .Some(j) { targets[j] = (table.columns[i].ty, table.columns[i].precision) }
+            if slots[i] is .Some(j) {
+                targets[j] = InsertTarget {
+                    ty: table.columns[i].ty, precision: table.columns[i].precision,
+                    fallback: std.mem.replace(mut defaults[i], .Null),
+                }
+            }
         }
-        p.queries[id].sources[0].value_types = move targets
+        p.queries[id].sources[0].targets = move targets
     }
     let source = if query is .Some(id) { run_query(db, mut p, id, params)? } else { Batch { rows: 1 } }
-    let _ = check_batch_size(table.rows + source.rows, table.columns.len())?
+    let remaining = check_batch_size(table.rows + source.rows, table.columns.len())?
     if by_name {
         for column in source.columns { names.push(column.name.clone()) }
         slots = insert_slots(table, names)?
@@ -194,10 +204,11 @@ priv fn insert_rows(db: Database, mut p: Parser, mut table: Batch, params: [Valu
             continue
         }
         let ty = table.columns[i].ty
+        if query.is_none() || slots[i].is_none() { charge_default(mut remaining, defaults[i], source.rows)? }
         for row in 0..source.rows {
             let value: Value = if query.is_some() && slots[i] is .Some(j) {
                 cast_result(source.columns[j].values[row], ty, .None, source.columns[j].ty)?
-            } else { .Null }
+            } else { defaults[i].clone() }
             table.columns[i].values.push(move value)
         }
     }
@@ -211,7 +222,7 @@ priv fn insert_rows(db: Database, mut p: Parser, mut table: Batch, params: [Valu
     result
 }
 
-priv fn change_rows(mut p: Parser, mut table: Batch, mut ids: RowIds, command: str, params: [Value]) -> Batch fails { Error } {
+priv fn change_rows(mut p: Parser, mut table: Batch, mut ids: RowIds, command: str, params: [Value], defaults: [Value]) -> Batch fails { Error } {
     // Resolve targets and expand RETURNING stars against the physical schema.
     // An actual column named rowid remains an ordinary writable column.
     let width = table.columns.len()
@@ -240,7 +251,7 @@ priv fn change_rows(mut p: Parser, mut table: Batch, mut ids: RowIds, command: s
     }
     if with_id { append_rowid(mut table, ids)? }
     for assignment in assignments {
-        if assignment is .Some(id) { let _ = infer(p.nodes, id, table, params)? }
+        if assignment is .Some(id) && p.nodes[id].kind != .Default { let _ = infer(p.nodes, id, table, params)? }
     }
     let rows: Vec<u64> = []
     if filter is .Some(id) {
@@ -264,8 +275,14 @@ priv fn change_rows(mut p: Parser, mut table: Batch, mut ids: RowIds, command: s
         let original = take_rows(table, rows)
         // UPDATE RETURNING sees only the newly written physical columns.
         table.columns.truncate(width)
+        let remaining = check_batch_size(table.rows, width)?
         for i in 0..assignments.len() {
             let .Some(id) = assignments[i] else { continue }
+            if p.nodes[id].kind == .Default {
+                charge_default(mut remaining, defaults[i], rows.len())?
+                for row in rows { table.columns[i].values[row] = defaults[i].clone() }
+                continue
+            }
             let ty = table.columns[i].ty
             let source = if ty == .Text { infer(p.nodes, id, original, params)? } else { Type.Null }
             for j in 0..rows.len() {
