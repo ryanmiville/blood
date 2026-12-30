@@ -54,7 +54,8 @@ priv fn mutate(mut db: Database, mut p: Parser, params: [Value]) -> Batch
     }
     if result.changed != 0 {
         qualify(mut table, "", [])?
-        put_table(mut db, name, .Some(move table), move ids)?
+        let constraints = lookup_table(db, name)?.constraints.clone()
+        put_table(mut db, name, .Some(move table), move ids, move constraints)?
     }
     result
 }
@@ -72,14 +73,15 @@ priv fn create_table(mut db: Database, mut p: Parser, params: [Value]) -> Batch
     }
     let name = std.text.ascii_lower_str(identifier(mut p)?)
     let table = Batch {}
+    let constraints: Vec<Constraint> = []
     let aliases: Vec<str> = []
     if eat(mut p, "(") {
         // CTAS names are bare. In a schema declaration the first name
         // is followed by its type.
-        if p.at + 1 < p.tokens.len() && p.tokens[p.at + 1].kind == .Symbol {
+        if p.at + 1 < p.tokens.len() && (p.tokens[p.at + 1].text == "," || p.tokens[p.at + 1].text == ")") {
             aliases = parse_names(mut p)?
         } else {
-            table.columns = parse_table_columns(mut p)?
+            constraints = parse_table_columns(mut p, mut table)?
         }
     }
     let query: Option<u64> = if table.columns.is_empty() {
@@ -104,39 +106,8 @@ priv fn create_table(mut db: Database, mut p: Parser, params: [Value]) -> Batch
     let count = table.rows
     let ids = RowIds {}
     append_ids(mut ids, 0, count, db.in_transaction())?
-    put_table(mut db, name, .Some(move table), move ids)?
+    put_table(mut db, name, .Some(move table), move ids, move constraints)?
     Batch { changed: count }
-}
-
-priv fn parse_table_columns(mut p: Parser) -> Vec<Column> fails { Error } {
-    let columns: Vec<Column> = []
-    loop {
-        let name = identifier(mut p)?
-        let spelling = parse_type_name(mut p)?
-        let ty = parse_type(spelling)?
-        let precision: Option<u8> = .None
-        if ty is .Decimal {
-            let (width, scale) = parse_decimal_type(mut p)?
-            precision = .Some(width)
-            ty = .Decimal(scale)
-        }
-        if ty is .Text && eat(mut p, "(") {
-            let _ = parse_count(mut p)?
-            expect(mut p, ")")?
-        }
-        let _ = eat(mut p, "null")
-        match peek(p) {
-            "primary" | "unique" | "not" | "check" | "references" | "constraint" =>
-                fail .Unsupported("Constraints on column '$name' are not supported"),
-            "default" | "generated" =>
-                fail .Unsupported("Default and generated expressions on '$name' are not supported"),
-            _ => (),
-        }
-        columns.push(Column { name: move name, ty, precision })
-        if !eat(mut p, ",") { break }
-    }
-    expect(mut p, ")")?
-    columns
 }
 
 priv fn parse_returning(mut p: Parser, table: Batch) -> Vec<Item> fails { Error } {

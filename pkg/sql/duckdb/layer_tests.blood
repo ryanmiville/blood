@@ -1,5 +1,60 @@
 namespace sql.duckdb
 
+test "native migrations track checksums across reopen and undo a failed version" {
+    provide { std.sys.MemFs } {
+        let steps = [
+            sql.Migration { version: 1, name: "accounts", up: "CREATE TABLE accounts(id BIGINT PRIMARY KEY, name VARCHAR NOT NULL)" },
+            sql.Migration { version: 2, name: "seed", up: "INSERT INTO accounts VALUES (1,'Ada')" },
+        ]
+        provide { Open("/migrations.bduck") } {
+            assert sql.migrate(steps)? == 2
+            let broken = sql.Migration {
+                version: 3, name: "more", up: "INSERT INTO accounts VALUES (2,'Lin'); INSERT INTO accounts VALUES (1,'Ada')",
+            }
+            assert (try sql.migrate([broken])) is .Err(.UniqueViolation)
+            sql.exec_script("CHECKPOINT")?
+        }
+        provide { Open("/migrations.bduck") } {
+            assert sql.migrate(steps)? == 0
+            assert sql"SELECT count(*) FROM accounts".scalar<i64>()? == 1
+            assert sql"SELECT max(version) FROM schema_migrations".scalar<i64>()? == 2
+            let changed = sql.Migration { version: 2, name: "seed", up: "DELETE FROM accounts" }
+            assert (try sql.migrate([changed])) is .Err(.MigrationMismatch)
+            let fixed = sql.Migration { version: 3, name: "more", up: "INSERT INTO accounts VALUES (2,'Lin')" }
+            assert sql.migrate([fixed])? == 1
+            assert sql"SELECT count(*) FROM accounts".scalar<i64>()? == 2
+        }
+    }
+}
+
+test "typed constraint errors survive transaction rollback and a disjoint native commit" {
+    provide { std.sys.MemFs } {
+        let path = "/constraints.bduck"
+        let peer = bduck.Database.open(path)?
+        let _ = peer.query("CREATE TABLE events(id BIGINT PRIMARY KEY, tag VARCHAR UNIQUE, n INT NOT NULL)")?
+        let _ = peer.query("BEGIN; CREATE TABLE ledger(k INT PRIMARY KEY); INSERT INTO ledger VALUES (1)")?
+        provide { Open(path) } {
+            let row = sql"INSERT INTO events VALUES (1,'ready',9)"
+            assert row.exec()? == 1
+            assert (try row.exec()) is .Err(.UniqueViolation)
+            assert (try sql"INSERT INTO events VALUES (NULL,'missing',1)".exec()) is .Err(.Constraint)
+            let aborted = try sql.tx { mut tx =>
+                let _ = tx.exec(sql"INSERT INTO events VALUES (2,NULL,1)")?
+                tx.exec(sql"INSERT INTO events VALUES (3,'ready',2)")?
+            }
+            assert aborted is .Err(.UniqueViolation)
+            assert sql"SELECT count(*) FROM events".scalar<i64>()? == 1
+        }
+        peer.commit()?
+        assert (try peer.query("INSERT INTO events VALUES (1,NULL,2)")) is .Err(.UniqueViolation)
+        provide { Open(path) } {
+            assert (try sql"UPDATE events SET n=NULL".exec()) is .Err(.Constraint)
+            assert (try sql"INSERT INTO ledger VALUES (1)".exec()) is .Err(.UniqueViolation)
+            assert sql"SELECT n FROM events JOIN ledger ON id=k".scalar<i64>()? == 9
+        }
+    }
+}
+
 @derive(Eq, Show, sql.Row)
 priv struct Reading {
     priv id: i64,

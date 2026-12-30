@@ -168,12 +168,14 @@ priv fn export_database(db: Database, mut p: Parser) -> Batch needs { std.sys.Fs
 priv fn copy_to(db: Database, mut p: Parser, params: [Value]) -> Batch needs { std.sys.Fs } fails { Error } {
     expect(mut p, "copy")?
     let table = "data"
+    let source: Option<str> = .None
     let id = if eat(mut p, "(") {
         let query = parse_query(mut p)?
         expect(mut p, ")")?
         query
     } else {
         let name = identifier(mut p)?
+        source = .Some(std.text.ascii_lower_str(name))
         table = name.clone()
         let q = select_all(mut p, Source { name: move name })?
         append_query(mut p, move q)
@@ -182,6 +184,9 @@ priv fn copy_to(db: Database, mut p: Parser, params: [Value]) -> Batch needs { s
     let path = export_path(mut p)?
     let format = parse_copy_format(mut p, path, mut table)?
     end_statement(p)?
+    if format == .Duckdb && source is .Some(name) && db.tables.get_view(name) is .Some(relation) {
+        check_duckdb_export(relation, name)?
+    }
     let batch = run_query(db, mut p, id, params)?
     if format != .Duckdb { let _ = check_table(batch)? }
     let bytes = match format {

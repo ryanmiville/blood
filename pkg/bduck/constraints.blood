@@ -1,0 +1,182 @@
+namespace bduck
+
+// Stored ordinals refer to the physical table, never a projection or the
+// virtual rowid. PRIMARY KEY always implies NOT NULL for every member.
+@derive(Copy, Eq, bind.Pack)
+priv enum Constraint.Kind { NotNull, PrimaryKey, Unique }
+
+priv struct Constraint {
+    priv kind: Constraint.Kind,
+    priv slots: Vec<u64>,
+}
+
+// Check the complete candidate before publishing it. This also checks
+// changes within a multi-row statement and permits swaps of two keys.
+priv fn check_constraints(batch: Batch, constraints: [Constraint]) fails { Error } {
+    let primary = false
+    for rule in constraints {
+        if rule.kind == .PrimaryKey {
+            if primary { fail .Invalid("Only one PRIMARY KEY is allowed per table") }
+            primary = true
+        }
+        if rule.slots.is_empty() || (rule.kind == .NotNull && rule.slots.len() != 1) {
+            fail .Invalid("Invalid number of constraint columns")
+        }
+        let seen: Set<u64> = Set.new()
+        for slot in rule.slots {
+            if slot >= batch.columns.len() { fail .Invalid("Invalid constraint column index") }
+            let column: view Column = batch.columns[slot]
+            if !seen.insert(slot) { fail .Invalid("Repeated key column '${column.name}'") }
+            if rule.kind != .Unique {
+                for value in column.values {
+                    if value is .Null { fail .NotNullViolation("NOT NULL constraint failed for '${column.name}'") }
+                }
+            }
+        }
+        if rule.kind == .NotNull || batch.rows < 2 { continue }
+        // The same SQL comparator as GROUP BY handles NaN, signed zero,
+        // wide numbers and strings without constructing a key per row.
+        let rows = sort_group_run(rule.slots, .None, batch)?
+        for i in 1..rows.len() {
+            let row = rows[i].to_u64()
+            if compare_group_rows(rule.slots, batch, rows[i - 1].to_u64(), batch, row)? != .Equal { continue }
+            // A nullable UNIQUE tuple conflicts only when every part is present.
+            let missing = for slot in rule.slots {
+                if batch.columns[slot].values[row] is .Null { break true }
+            } else { false }
+            if missing { continue }
+            let names: Vec<str> = []
+            for slot in rule.slots { names.push(batch.columns[slot].name.clone()) }
+            let kind = if rule.kind == .Unique { "UNIQUE" } else { "PRIMARY KEY" }
+            fail .UniqueViolation("Duplicate key violates $kind (${std.text.join(names, ", ")})")
+        }
+    }
+}
+
+priv fn parse_table_columns(mut p: Parser, mut table: Batch) -> Vec<Constraint> fails { Error } {
+    // A table key may precede the columns it names.
+    let pending: Vec<(Constraint.Kind, Vec<str>)> = []
+    loop {
+        if peek(p) == "primary" || peek(p) == "unique" || peek(p) == "constraint" {
+            let kind = parse_constraint_kind(mut p)?
+            if kind == .NotNull { fail .Syntax("NOT NULL requires a column") }
+            expect(mut p, "(")?
+            pending.push((kind, parse_names(mut p)?))
+            if !eat(mut p, ",") { break }
+            continue
+        }
+        if peek(p) == "foreign" || peek(p) == "check" { fail .Unsupported("Unsupported table constraint '${peek(p)}'") }
+        let name = identifier(mut p)?
+        let spelling = parse_type_name(mut p)?
+        let ty = parse_type(spelling)?
+        let precision: Option<u8> = .None
+        if ty is .Decimal {
+            let (width, scale) = parse_decimal_type(mut p)?
+            precision = .Some(width)
+            ty = .Decimal(scale)
+        }
+        if ty is .Text && eat(mut p, "(") {
+            let _ = parse_count(mut p)?
+            expect(mut p, ")")?
+        }
+        while peek(p) != ")" && peek(p) != "," {
+            if eat(mut p, "null") { continue }
+            if peek(p) == "default" || peek(p) == "generated" {
+                fail .Unsupported("Default and generated expressions on '$name' are not supported")
+            }
+            pending.push((parse_constraint_kind(mut p)?, [name.clone()]))
+        }
+        table.columns.push(Column { name: move name, ty, precision })
+        if !eat(mut p, ",") { break }
+    }
+    expect(mut p, ")")?
+    if table.columns.is_empty() { fail .Syntax("Expected at least one table column") }
+    let constraints: Vec<Constraint> = []
+    for (kind, names) in pending {
+        let slots: Vec<u64> = []
+        for name in names { slots.push(column_index(table, "", name)?) }
+        constraints.push(Constraint { kind, slots: move slots })
+    }
+    constraints
+}
+
+priv fn parse_constraint_kind(mut p: Parser) -> Constraint.Kind fails { Error } {
+    // Like DuckDB, accept a label but bind the constraint by its columns.
+    if eat(mut p, "constraint") { let _ = identifier(mut p)? }
+    if eat(mut p, "primary") {
+        expect(mut p, "key")?
+        return .PrimaryKey
+    }
+    if eat(mut p, "unique") { return .Unique }
+    if eat(mut p, "not") {
+        expect(mut p, "null")?
+        return .NotNull
+    }
+    match peek(p) {
+        "check" | "foreign" | "references" => fail .Unsupported("Unsupported constraint '${peek(p)}'"),
+        _ => fail .Syntax("Expected a constraint at token ${p.at + 1}"),
+    }
+}
+
+// Only tagged native catalog tables carry this entry. An encoded list
+// must be nonempty so an absent entry can never masquerade as a list.
+priv const TABLE_CONSTRAINTS: str = "bduck.constraints"
+
+priv fn constraint_metadata(constraints: [Constraint]) -> arrow.MetadataEntry {
+    let bytes: Vec<u8> = []
+    bind.Pack.pack(constraints.len(), mut bytes.items)
+    for rule in constraints {
+        bind.Pack.pack(rule.kind, mut bytes.items)
+        bind.Pack.pack(rule.slots, mut bytes.items)
+    }
+    arrow.MetadataEntry { key: TABLE_CONSTRAINTS, value: std.enc.base64_str(bytes, .Standard) }
+}
+
+priv fn constraint_bytes(constraints: [Constraint]) -> u64 {
+    if constraints.is_empty() { return 0 }
+    let size = bind.varint_len(constraints.len())
+    let used = constraints.len() * std.mem.size_of<Constraint>()
+    for rule in constraints {
+        size += 1 + bind.varint_len(rule.slots.len())
+        for slot in rule.slots { size += bind.varint_len(slot) }
+        used += rule.slots.len() * std.mem.size_of<u64>()
+    }
+    used + TABLE_CONSTRAINTS.len() + std.enc.base64_encoded_len(size, .Standard)
+}
+
+priv fn unpack_constraints(value: str, width: u64, mut budget: u64) -> Vec<Constraint> fails { Error, std.Malformed } {
+    charge_catalog(mut budget, TABLE_CONSTRAINTS.len() + value.len())?
+    let bytes = std.enc.base64_decode_vec(value, .Standard)?
+    let reader = bind.reader_with_limit(bytes, MAX_CATALOG_BYTES) catch {
+        bind.TooLarge => fail .Limit("Oversized constraint metadata"),
+    }
+    // At least one kind, a nonzero count and one column per constraint.
+    let count = bind.unsigned(bytes, mut reader, bytes.len() / 3)?
+    if count == 0 { fail .Invalid("Empty constraint metadata") }
+    charge_catalog(mut budget, count * std.mem.size_of<Constraint>())?
+    let constraints: Vec<Constraint> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let kind: Constraint.Kind = bind.Pack.unpack(bytes, mut reader)?
+        let len = bind.unsigned(bytes, mut reader, width)?
+        if len == 0 || len > bytes.len() - reader.at { fail .Invalid("Invalid key width") }
+        charge_catalog(mut budget, len * std.mem.size_of<u64>())?
+        let slots: Vec<u64> = Vec.with_capacity(len)
+        for _ in 0..len { slots.push(bind.unsigned(bytes, mut reader, width - 1)?) }
+        constraints.push(Constraint { kind, slots: move slots })
+    }
+    bind.finished(bytes, reader)?
+    constraints
+}
+
+priv fn read_constraints(schema: arrow.Schema, mut remaining: u64) -> Vec<Constraint> fails { Error } {
+    let constraints: Vec<Constraint> = []
+    for entry in schema.metadata {
+        if entry.key == ROW_ID_GAPS { continue }
+        if entry.key != TABLE_CONSTRAINTS || !constraints.is_empty() { fail .Invalid("Unexpected native table metadata") }
+        constraints = unpack_constraints(entry.value, schema.fields.len(), mut remaining) catch {
+            std.Malformed => fail .Invalid("Malformed constraint metadata"),
+            _ => ?,
+        }
+    }
+    constraints
+}

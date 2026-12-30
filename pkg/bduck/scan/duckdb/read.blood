@@ -30,6 +30,7 @@ priv struct StoredTable {
     priv schema: str,
     priv name: str,
     priv columns: Vec<StoredColumn>,
+    priv constrained: bool,
     priv pointer: MetadataPointer,
     priv rows: u64,
 }
@@ -251,8 +252,9 @@ pub fn Metadata.column_type(mut r: Metadata, move name: str) -> StoredColumn fai
     }
 }
 
-priv fn Metadata.constraints(mut r: Metadata) fails { Error } {
-    for _ in 0..r.number()? {
+priv fn Metadata.constraints(mut r: Metadata) -> bool fails { Error } {
+    let count = r.number()?
+    for _ in 0..count {
         r.present()?
         let kind = r.property(100)?
         match kind {
@@ -268,6 +270,7 @@ priv fn Metadata.constraints(mut r: Metadata) fails { Error } {
         }
         r.end()?
     }
+    count != 0
 }
 
 // A full table scan ignores the index pages but must consume the allocator
@@ -327,7 +330,7 @@ priv fn Metadata.table(mut r: Metadata, move schema: str, expected: Option<str>)
         columns.push(move definition)
     }
     r.end()?
-    if r.optional(202)? { r.constraints()? }
+    let constrained = r.optional(202)? && r.constraints()?
     r.end()?
     r.field(101)?
     let pointer = r.pointer()?
@@ -339,7 +342,7 @@ priv fn Metadata.table(mut r: Metadata, move schema: str, expected: Option<str>)
     } else if r.version >= 69 { fail .Invalid("Missing DuckDB index list") }
     if r.version >= 69 { let _ = r.property(105)? }
     r.end()?
-    StoredTable { schema: move schema, name: move name, columns: move columns, pointer, rows }
+    StoredTable { schema: move schema, name: move name, columns: move columns, constrained, pointer, rows }
 }
 
 priv fn Checkpoint.tables(mut db: Checkpoint, bytes: [u8]) -> Vec<StoredTable> fails { Error } {

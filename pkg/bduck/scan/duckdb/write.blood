@@ -431,9 +431,15 @@ pub fn encode_duckdb(batch: Batch, table: str) -> Vec<u8> fails { Error } {
     db.finish(move catalog)?
 }
 
+priv fn check_duckdb_export(table: Table, name: str) fails { Error } {
+    if !table.constraints.is_empty() || (table.data is .Duckdb(source) && source.constrained) {
+        fail .Unsupported("DuckDB export cannot preserve constraints on '$name'. Use COPY (SELECT ...) for data only")
+    }
+}
+
 /// Encodes tables, including uncommitted edits, into a fresh DuckDB checkpoint
 /// in memory. Temporary views are omitted. Tables use bduck's column types and names.
-/// Constraints and indexes are not exported. The limits of [[encode_duckdb]]
+/// Constrained tables are rejected. Indexes are omitted. The limits of [[encode_duckdb]]
 /// apply per table, with one metadata block and file size limit shared by
 /// the entire snapshot. Only publish to a new path without WAL files.
 pub fn Database.encode_duckdb(db: Database) -> Vec<u8> fails { Error } {
@@ -443,6 +449,7 @@ pub fn Database.encode_duckdb(db: Database) -> Vec<u8> fails { Error } {
     names.sort()
     for name in names {
         let .Some(table) = db.tables.get_view(name) else { fail .Invalid("Missing table '$name'") }
+        check_duckdb_export(table, name)?
         if table.data is .Loaded(batch) {
             catalog.add_table(mut writer, batch, name)?
         } else {

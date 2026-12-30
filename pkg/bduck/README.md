@@ -42,7 +42,7 @@ COPY (SELECT * FROM orders ORDER BY id) TO 'orders.arrow' (FORMAT ARROW);
 * CSV input expects a header. Inference examines all records. Use `all_varchar = true` to preserve leading zeros before casting. Plain empty fields are NULL and quoted empty fields are empty strings.
 * [Parquet](../parquet/README.md) supports selected flat columns, projection and row-group filtering using statistics. The engine reads the footer and requests the column chunks it needs. A count from metadata can succeed without inspecting data pages. Use `read_parquet(?, binary_as_string=true)` for unannotated byte arrays that contain UTF-8 text. The decoder validates strings as it reads them. Explicit annotations such as BSON keep their original interpretation.
 * Use `db.query_params("CREATE TEMP VIEW sales AS SELECT * FROM read_parquet(?)", [.Text(path)])?` to name a local file for this session. Queries reopen it through the caller's filesystem. Keep the file stable during reads. If its identity or metadata changes, use `DROP VIEW sales` and create the view again. Create and drop views outside transactions. Checkpoints and exports of the database omit them.
-* `read_arrow` accepts Arrow IPC files and streams. Use `Database.register` for an Arrow record batch or `register_ipc` for bytes. Both replace the named table. `Batch.to_arrow` returns a record batch.
+* `read_arrow` accepts Arrow IPC files and streams. Use `Database.register` for an Arrow record batch or `register_ipc` for bytes. Both can replace an unconstrained table. `Batch.to_arrow` returns a record batch.
 * Arrow and native storage preserve `HUGEINT` and `UHUGEINT` using the `bduck.hugeint` and `bduck.uhugeint` extensions. Each stores 16 little-endian bytes, with two’s complement for signed values. Readers without these extensions see binary data. Parquet export follows DuckDB 2.0.1 and writes these integers as `DOUBLE`, which can lose precision. Use Arrow, a DuckDB checkpoint or an explicit cast to `VARCHAR` to preserve every digit.
 * `COPY TO` creates a new CSV, Parquet, Arrow or DuckDB file. It refuses to overwrite an existing path. A database rollback does not undo an exported file.
 * [Delta Lake](scan/delta.md) and [Iceberg](scan/iceberg.md) scans read supported local, unpartitioned Parquet snapshots. Keep directories stable during a scan.
@@ -51,6 +51,19 @@ COPY (SELECT * FROM orders ORDER BY id) TO 'orders.arrow' (FORMAT ARROW);
 ## Opening databases
 
 For a writable database use `Database.open("sales.bduck")`. A path ending in `.duckdb` opens an existing upstream file read-only. All other paths open or create a **BDUCK v2** database. Each handle sees a stable snapshot. `BEGIN`, `COMMIT` and `ROLLBACK` group changes within a writable handle. Earlier autocommits survive an error in a script.
+
+`CREATE TABLE` accepts `NOT NULL` on a column and `PRIMARY KEY` or `UNIQUE` on a column or list of columns. A table may have one primary key and every part must be non-null. A unique key permits repeated tuples if any part is null. Constraint labels are accepted and discarded. `CHECK` and foreign keys are unsupported.
+
+```sql
+CREATE TABLE items(
+    tenant INT, id BIGINT, label VARCHAR NOT NULL, sku VARCHAR,
+    PRIMARY KEY (tenant, id), UNIQUE (tenant, sku)
+);
+```
+
+Each write checks the entire proposed table before publication. A violation rejects the statement and leaves earlier changes in place. Duplicate keys raise `Error.UniqueViolation` and missing required values raise `Error.NotNullViolation`. Open and refresh validate stored rows in new or changed constrained tables. Each key check sorts a temporary row permutation. There is no persistent index. `CREATE TABLE AS` copies data without constraints.
+
+The journal tags constrained tables. Older readers reject journals containing any tagged entry. After dropping all constrained tables, run `CHECKPOINT` to remove their history before using an older reader. Unconstrained tables retain their existing format.
 
 `db.begin(.ReadOnly)` and `BEGIN TRANSACTION READ ONLY` start a read-only transaction on the current snapshot, including an upstream checkpoint. The engine rejects changes to tables and Arrow registrations until commit or rollback. Read-only mode still allows file scans and exports through the supplied filesystem provider.
 
@@ -64,7 +77,7 @@ The journal starts with a checkpoint and appends checksummed transactions contai
 
 Commits request an ordered flush of the body and a stable flush of the commit marker. Creation and checkpoint replacement also sync the parent directory. Durability depends on the operating system, filesystem and device. Errors before publication leave an explicit transaction active. An uncertain commit ends the transaction and blocks further writes on the handle. Reopen and check the committed state before retrying.
 
-The file limit is 256 MiB. Decoded value slots and text payloads are limited to 512 MiB per materialized batch and across the native catalog. These limits exclude other working memory. There is no row-level concurrent update or automatic refresh.
+The file limit is 256 MiB. Decoded value slots and text payloads are limited to 512 MiB per materialized batch and across the native catalog. The catalog limit also includes row ID and constraint metadata. These limits exclude other working memory. There is no row-level concurrent update or automatic refresh.
 
 To read an existing **DuckDB** database, checkpoint it and close its writer first. `Database.open_duckdb(path)` opens the main schema read-only regardless of the file extension. Column data are checked when queried. To import individual tables into a writable session, use the following SQL.
 
@@ -79,7 +92,7 @@ Given an immutable copy of a closed storage 69 checkpoint and its matching versi
 
 Replay accepts complete transactions with inserts, deletes and scalar updates across tables. Each chunk holds up to 2,048 rows. Update and delete IDs must increase within a chunk and span at most 2,048 positions. Bulk row groups, schema changes and incomplete tails are rejected. The WAL limit is 64 MiB and 65,536 records. Loaded tables and staged edits share a 512 MiB expansion budget.
 
-To exchange data in the other direction, use the bduck export syntax below. The output is a new DuckDB checkpoint containing uncompressed tables in the `main` schema. `COPY orders` preserves the source name. Query exports use `data` by default. `EXPORT DATABASE` includes all tables visible to the session, including uncommitted edits. A rollback leaves the exported file in place. Exports use bduck's names and types and omit constraints and indexes.
+To exchange data in the other direction, use the bduck export syntax below. The output is a new DuckDB checkpoint containing uncompressed tables in the `main` schema. `COPY orders` preserves the source name. Query exports use `data` by default. `EXPORT DATABASE` includes all tables visible to the session, including uncommitted edits. A rollback leaves the exported file in place. The DuckDB writer omits indexes and rejects named tables with constraints, including tables in a read-only upstream checkpoint. Use `COPY (SELECT …)` for a data-only export. CSV, Parquet and Arrow outputs also carry data only.
 
 ```sql
 COPY orders TO 'orders.duckdb';
