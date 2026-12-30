@@ -125,6 +125,17 @@ All 22 query outputs matched byte for byte between the two builds. Each row belo
 | `SELECT 1` | 52.26 ms | 47.26 ms | 104.7 MiB | 81.4 MiB |
 | TPC-H query 1 | 146.13 ms | 139.28 ms | 117.2 MiB | 94.0 MiB |
 
+### Comparing one and four native workers
+
+On the same dictionary-encoded database, [parallel SELECT execution](https://github.com/ryanmiville/blood/commit/dae7c1880) gave the following results for TPC-H query 1. Each comparison used eight paired runs after warmup. `blood profile --against` verified matching output. The Blood commands used `--threads 4` and `--threads 1`. The upstream CLI read the equivalent DuckDB file with its default thread settings. Both comparisons include database open and result printing.
+
+| Pair | Four-worker median | Other median | Four-worker RSS | Other RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Blood with four workers and Blood with one worker | 102.75 ms | 180.02 ms | 96.9 MiB | 94.2 MiB |
+| Blood with four workers and DuckDB 2.0.1 | 112.48 ms | 26.23 ms | 96.9 MiB | 38.9 MiB |
+
+Four workers finished ahead of one worker in all eight pairs. DuckDB finished ahead of the four-worker Blood build in all eight pairs of the second comparison. The CLI binaries occupied 5,028,730 and 59,709,960 bytes respectively, with different feature coverage.
+
 ## Streaming Parquet scans on 30 December 2026 UTC
 
 The [streaming revision](https://github.com/ryanmiville/blood/commit/32a11785a5123c23a3e95f258e3086ed6977a7e9) built a 3,468,386-byte CLI. The DuckDB 2.0.1 executable was 59,709,960 bytes. The two executables have different feature coverage. Both used one execution thread for the queries below on a Mac with 24 GiB of physical RAM. File generation ran separately in DuckDB.
@@ -269,6 +280,32 @@ On the full dataset, both follow-up runs matched the DuckDB output byte for byte
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 24 | 80.47 | 36.50 | 1.25 | 344 | 792 |
 | 34 | 117.56 | 87.82 | 5.88 | 748 | 3,460 |
+
+### Text scans and grouped results on one million rows
+
+The following paired measurements use the first million rows, the same explicit sort keys as the full run, and the default in-memory grouping settings. Each row covers eight alternating pairs after warmup. The earlier executable included the pivot and attachment changes through [16e834ca6](https://github.com/ryanmiville/blood/commit/16e834ca6). Queries 13, 17, 29 and 34 compare it with [a09f41df5](https://github.com/ryanmiville/blood/commit/a09f41df5), which includes regex and grouping changes. Query 24 adds the [sparse projection and text filter changes](https://github.com/ryanmiville/blood/commit/97e4cbaa5). Each pair had identical output.
+
+| Query | Earlier median | Updated median | Earlier RSS | Updated RSS |
+| --- | ---: | ---: | ---: | ---: |
+| 13 | 52.51 ms | 21.84 ms | 14.8 MiB | 12.2 MiB |
+| 17 | 81.40 ms | 40.38 ms | 45.6 MiB | 36.4 MiB |
+| 24 | 332.46 ms | 237.00 ms | 23.4 MiB | 18.9 MiB |
+| 29 | 433.84 ms | 254.41 ms | 25.6 MiB | 25.8 MiB |
+| 34 | 204.77 ms | 114.49 ms | 179.2 MiB | 97.3 MiB |
+
+Grouping in memory retains one copy of each plain text key and can use compact codes for a second text or integer key. The external grouping path still builds sorted runs. A wide top-k projection with an eligible text filter avoids allocating rejected strings while checking every page and charging all projected bytes.
+
+### Five full-scale checks
+
+These are separate single runs on 99,997,497 rows under the full-dataset settings above, with other builds running. DuckDB 2.0.1 ran first in each pair. All five ordered outputs matched byte for byte. Blood spent more time and used less peak RSS than DuckDB on each of these queries. The small-input benchmark above cannot predict the cost of spilling to disk.
+
+| Query | Blood s | DuckDB s | Blood MiB | DuckDB MiB |
+| --- | ---: | ---: | ---: | ---: |
+| 13 | 9.45 | 1.98 | 311 | 1,309 |
+| 17 | 33.59 | 2.22 | 327 | 2,693 |
+| 24 | 34.25 | 1.11 | 278 | 721 |
+| 29 | 131.80 | 18.30 | 668 | 2,830 |
+| 34 | 105.34 | 5.89 | 687 | 3,723 |
 
 ## Moving windows on 30 December 2026 UTC
 
