@@ -1,0 +1,106 @@
+namespace bduck
+
+test "streaming distinct counts keep independent filtered sets across vectors and row groups" {
+    let data = reduction_file()?
+    let file = plan_parquet(data, [], [])?
+    let p = Parser { tokens: tokenize("""
+        SELECT units, count(DISTINCT units), count(DISTINCT label), count(DISTINCT amount),
+               count(DISTINCT label) FILTER (amount IS NULL), count(DISTINCT amount) FILTER (amount < 0),
+               count(DISTINCT units + 1), count(*)
+        FROM 'orders.parquet' WHERE units >= ? GROUP BY units
+        """)? }
+    let id = parse_query(mut p)?
+    let reads: Vec<u64> = []
+    let result = reduce_parquet(p.nodes, p.queries[id], [.Int(2)], file, Options {}) { rg, _ =>
+        reads.push(rg)
+        parquet.read_row_group_slice(data, file.meta, rg, file.indices)?
+    }?
+    let .Some(out) = result else { fail Error.Invalid("Expected a streaming distinct count") }
+    assert reads == [0, 1]
+    assert out.rows == 3
+    let expected: Vec<Vec<i64>> = [
+        [2, 1, 2, 3, 1, 1, 1, 2051],
+        [3, 1, 1, 1, 0, 0, 1, 1],
+        [4, 1, 1, 0, 1, 0, 1, 1],
+    ]
+    for row in 0..out.rows {
+        for i in 0..out.columns.len() {
+            assert out.columns[i].ty == .Int
+            assert out.columns[i].values[row] is .Int(n) && n == expected[row][i]
+        }
+    }
+}
+
+test "streaming distinct counts use SQL equality for nullable typed values and expressions" {
+    provide { std.sys.MemFs } {
+        let data = parquet.encode([
+            parquet.Field { name: "g", column_type: .Int64, nullable: true },
+            parquet.Field { name: "s", column_type: .String, nullable: true },
+            parquet.Field { name: "r", column_type: .Double },
+        ], [
+            parquet.Column { values: .Int64([1, 1, 1, 1, 0, 0]), valid: .Some([true, true, true, true, false, false]) },
+            parquet.Column { values: .String(["", "abc", "abc", "a\x00bc", "", ""]), valid: .Some([true, true, true, true, false, true]) },
+            parquet.Column { values: .Double([0.0, -0.0, std.f64.NAN, std.f64.NAN, 0.0, -0.0]) },
+        ])?
+        std.sys.Fs.write("/values.parquet", data)?
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE samples AS SELECT * FROM '/values.parquet'")?
+        for tail in ["", "WHERE g > 3", "GROUP BY g", "GROUP BY g HAVING count(DISTINCT s) > 1"] {
+            let sql = """
+                SELECT count(DISTINCT g), count(DISTINCT s), count(DISTINCT r),
+                       count(DISTINCT strlen(s)), count(DISTINCT g = 1), count(DISTINCT g) FILTER (s = '')
+                """
+            let actual = db.query("$sql FROM '/values.parquet' $tail")?
+            let expected = db.query("$sql FROM samples $tail")?
+            check_vector_batch(actual, expected)?
+        }
+        let empty = db.query("SELECT count(DISTINCT s) FROM '/values.parquet' WHERE g > 3")?
+        assert empty.columns[0].values[0] is .Int(0)
+        let rejected = "SELECT count(DISTINCT cast(s AS BIGINT)) FILTER (false) FROM '/values.parquet'"
+        assert (try db.query(rejected)) is .Err(.Invalid)
+    }
+}
+
+test "streaming distinct counts charge each retained key once and share a byte budget" {
+    let p = Parser { tokens: tokenize("""
+        SELECT count(DISTINCT x), count(DISTINCT s), count(DISTINCT x + 1),
+               count(DISTINCT x) FILTER (false)
+        """)? }
+    let id = parse_query(mut p)?
+    let q = p.queries[id].clone()
+    let long = "this string occupies more than one inline slot"
+    let input = Batch { rows: 4, columns: [
+        Column { name: "x", ty: .Int, values: [.Int(0), .Int(0), .Null, .Int(1)] },
+        Column { name: "s", ty: .Text, values: [.Text(long.clone()), .Text(long.clone()), .Null, .Text("")] },
+    ] }
+    let plan = plan_groups(mut p.nodes, q, input, [])?
+    // Two integers, two strings and two short canonical expression keys.
+    let keys = 2 * std.mem.size_of<i64>() + 4 * std.mem.size_of<str>() + long.len()
+    for budget in [keys, keys - 1, 0u64] {
+        let scan = group_scan(p.nodes, plan, input, [])?
+        scan.remaining = budget
+        let result = try consume_groups(mut scan, p.nodes, plan, .None, input, [])
+        if budget == keys {
+            assert result.is_ok() && scan.remaining == 0
+            consume_groups(mut scan, p.nodes, plan, .None, input, [])?
+            assert scan.remaining == 0
+        } else {
+            assert result is .Err(.Limit)
+        }
+    }
+}
+
+test "explicit spill settings decline streaming distinct counts before any reads" {
+    let data = reduction_file()?
+    let file = plan_parquet(data, [], [])?
+    for tail in ["", "GROUP BY units"] {
+        let p = Parser { tokens: tokenize("SELECT count(DISTINCT units) FROM 'orders.parquet' $tail")? }
+        let id = parse_query(mut p)?
+        let reads: u64 = 0
+        let result = reduce_parquet(p.nodes, p.queries[id], [], file, Options { group_rows: 1 }) { rg, _ =>
+            reads += 1
+            parquet.read_row_group_slice(data, file.meta, rg, file.indices)?
+        }?
+        assert result.is_none() && reads == 0
+    }
+}

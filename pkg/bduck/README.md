@@ -108,7 +108,7 @@ Set `db.options.scratch` to an existing private directory before setting the fol
 | `join_rows` | Hash buckets, chains and match flags for large joins |
 | `group_rows` | Sorted row IDs and per-row markers for distinct reductions |
 
-Local Parquet scans can compute global and grouped aggregates such as `sum`, `avg`, `count`, `min` and `max` across row groups. Eligible queries retain the footer, one projected row group, a vector of SQL values and state for each distinct group. The hash aggregation path charges group keys, retained strings and reduction states against the batch limit. High cardinality can still exhaust it. Aggregate `DISTINCT`, quantiles, string aggregation, windows and plans that request grouping spill can require materialization.
+Local Parquet scans can compute global and grouped aggregates such as `sum`, `avg`, `count`, `min` and `max` across row groups. Eligible queries retain the footer, one projected row group, a vector of SQL values and state for each distinct group. The hash aggregation path charges group keys, retained strings and reduction states against the batch limit. For `COUNT(DISTINCT expression)` the scan retains one key per distinct non-null value per group. High cardinality can exhaust the limit. The hash table's spare capacity and the active row group add to process memory. Other distinct aggregates, quantiles, string aggregation, windows and plans that request grouping spill can require materialization.
 
 For eligible integer scans and reductions, `strlen` and `octet_length` can read UTF-8 byte lengths directly. The decoder validates the referenced text and preserves nulls. A query that also needs the original text receives strings for that column. `length` counts Unicode scalar values.
 

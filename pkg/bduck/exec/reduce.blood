@@ -4,9 +4,19 @@ namespace bduck
 // particular the exact integer total needs a non-null count even for SUM,
 // since an empty group and a zero sum have different SQL results.
 @derive(Copy, Eq)
-priv enum GroupStorage { Count, Integer, Extremum, General }
+priv enum GroupStorage { Count, Integer, Extremum, DistinctInt(u64), DistinctText(u64), General }
 
-priv fn group_storage(agg: Aggregate) -> GroupStorage {
+priv fn group_storage(agg: Aggregate, nodes: [Expr], input: Batch) -> GroupStorage fails { Error } {
+    if agg.distinct {
+        // A bound column has one physical type. All other expressions
+        // keep the aggregate evaluator's canonical cross-type key.
+        if agg.arg is .Some(id) && nodes[id].kind == .Column {
+            let slot = resolve_column(input, nodes[id])?
+            if agg.source == .Int { return .DistinctInt(slot) }
+            if agg.source == .Text { return .DistinctText(slot) }
+        }
+        return .General
+    }
     if agg.kind == .Count { return .Count }
     if agg.source is .Int | .HugeInt | .Bool {
         if agg.kind is .Sum | .Avg | .CountIf { return .Integer }
@@ -21,6 +31,8 @@ priv struct GroupReduction {
     priv counts: Vec<i64> = [],
     priv totals: Vec<uint.I128> = [],
     priv extrema: Vec<Value> = [],
+    priv integers: Vec<std.Set<i64>> = [],
+    priv strings: Vec<std.Set<str>> = [],
     priv states: Vec<Accumulator> = [],
 }
 
@@ -30,6 +42,8 @@ priv fn GroupStorage.extra_bytes(storage: GroupStorage) -> u64 {
         .Integer => std.mem.size_of<i64>() + std.mem.size_of<uint.I128>(),
         // The extrema vector becomes the already charged output column.
         .Extremum => 0,
+        .DistinctInt => std.mem.size_of<std.Set<i64>>(),
+        .DistinctText => std.mem.size_of<std.Set<str>>(),
         .General => std.mem.size_of<Accumulator>(),
     }
 }
@@ -50,6 +64,14 @@ priv fn GroupReduction.grow(mut reduction: GroupReduction, groups: u64) {
         .Extremum => {
             reduction.extrema.reserve(groups - reduction.extrema.len())
             while reduction.extrema.len() < groups { reduction.extrema.push(.Null) }
+        },
+        .DistinctInt => {
+            reduction.integers.reserve(groups - reduction.integers.len())
+            while reduction.integers.len() < groups { reduction.integers.push(std.Set.new()) }
+        },
+        .DistinctText => {
+            reduction.strings.reserve(groups - reduction.strings.len())
+            while reduction.strings.len() < groups { reduction.strings.push(std.Set.new()) }
         },
         .General => {
             reduction.states.reserve(groups - reduction.states.len())
@@ -72,6 +94,18 @@ priv struct GroupedScan {
 priv fn retained_text(state: Accumulator) -> u64 {
     let value = if state.value is .Text(s) { s.len() } else { 0u64 }
     if state.best is .Text(s) { value + s.len() } else { value }
+}
+
+// A short string's payload is inline in its set slot. Longer strings
+// retain their UTF-8 bytes alongside the slot.
+priv fn distinct_string_bytes(text: str) -> u64 {
+    let slot = std.mem.size_of<str>()
+    if text.len() < slot { slot } else { slot + text.len() }
+}
+
+priv fn charge_distinct(mut remaining: u64, bytes: u64) fails { Error } {
+    if bytes > remaining { fail .Limit("COUNT(DISTINCT) exceeds the materialization limit") }
+    remaining -= bytes
 }
 
 // Charge new keys once, including both the encoded lookup key and the
@@ -124,6 +158,19 @@ priv fn consume_groups(
             let group: u64 = if groups.is_empty() { 0 } else { groups[pos] }
             let row = if selection is .Some(ids) { ids[pos] } else { pos }
             match reduction.storage {
+                .DistinctInt(slot) | .DistinctText(slot) => {
+                    let .Some(value) = input.columns[slot].values.get_view(row) else { fail .Invalid("Missing row $row in column $slot") }
+                    if !aggregate_accepts(agg.filter, nodes, input, row, params)? || value is .Null { continue }
+                    if reduction.storage is .DistinctInt && value is .Int(n) {
+                        if reduction.integers[group].insert(n) {
+                            charge_distinct(mut scan.remaining, std.mem.size_of<i64>())?
+                        }
+                    } else if reduction.storage is .DistinctText && value is .Text(s) {
+                        if reduction.strings[group].insert_str_view(s) {
+                            charge_distinct(mut scan.remaining, distinct_string_bytes(s))?
+                        }
+                    } else { fail .Invalid("Unexpected DISTINCT column type") }
+                },
                 .Count | .Integer => {
                     let state = reduction.counted(group)
                     accumulate(mut state, agg, nodes, input, row, params)?
@@ -140,7 +187,12 @@ priv fn consume_groups(
                 },
                 .General => {
                     scan.remaining += retained_text(reduction.states[group])
+                    let before = reduction.states[group].seen.len()
                     accumulate(mut reduction.states[group], agg, nodes, input, row, params)?
+                    if agg.distinct && reduction.states[group].seen.len() > before {
+                        let encoded: view str = reduction.states[group].seen.items_view()[before]
+                        charge_distinct(mut scan.remaining, distinct_string_bytes(encoded))?
+                    }
                     let bytes = retained_text(reduction.states[group])
                     if bytes > scan.remaining { fail .Limit("GROUP BY strings exceed the materialization limit") }
                     scan.remaining -= bytes
@@ -153,7 +205,11 @@ priv fn consume_groups(
 priv fn GroupReduction.finish(mut reduction: GroupReduction, agg: Aggregate, rows: u64) -> Vec<Value> fails { Error } {
     if reduction.storage == .Extremum { return std.mem.take(mut reduction.extrema) }
     let values: Vec<Value> = Vec.with_capacity(rows)
-    if reduction.storage == .General {
+    if reduction.storage is .DistinctInt {
+        for seen in reduction.integers { values.push(.Int(seen.len().to_i64())) }
+    } else if reduction.storage is .DistinctText {
+        for seen in reduction.strings { values.push(.Int(seen.len().to_i64())) }
+    } else if reduction.storage == .General {
         for state in reduction.states { values.push(finish_aggregate(state, agg)?) }
     } else {
         for group in 0..rows {
@@ -182,7 +238,7 @@ priv fn group_scan(nodes: [Expr], plan: GroupPlan, input: Batch, params: [Value]
         let shared = for reduction in scan.totals.reductions {
             if reduction.outputs.contains(i) { break true }
         } else { false }
-        if !shared { scan.ordinary.push(GroupReduction { output: i, storage: group_storage(plan.aggregates[i]) }) }
+        if !shared { scan.ordinary.push(GroupReduction { output: i, storage: group_storage(plan.aggregates[i], nodes, input)? }) }
     }
     if plan.keys.is_empty() {
         scan.grouped.rows = 1
@@ -192,8 +248,8 @@ priv fn group_scan(nodes: [Expr], plan: GroupPlan, input: Batch, params: [Value]
 }
 
 // A scan has one state per group, including a single implicit group for
-// global aggregates on empty inputs. Input-sized aggregates and requested
-// external grouping continue through the materialized executor.
+// global aggregates on empty inputs. Distinct counts charge each unique
+// key to the same budget. Requested external grouping stays on its own path.
 priv fn reduce_parquet(
     nodes: [Expr], q: Query, params: [Value], file: ParquetPlan, options: Options,
     read_group: (u64, [parquet.Projection]) -> Vec<parquet.Column> fails E,
@@ -218,7 +274,8 @@ priv fn reduce_parquet(
     let plan = plan_groups(mut bound, query, file.schema, params)?
     if plan.keys.is_empty() && plan.calls.is_empty() { return .None }
     for agg in plan.aggregates {
-        if agg.distinct || agg.kind is .StringAgg | .Quantile { return .None }
+        if agg.distinct && (agg.kind != .Count || options.group_rows != 0) { return .None }
+        if agg.kind is .StringAgg | .Quantile { return .None }
     }
     let scan = group_scan(bound, plan, file.schema, params)?
     let columns = lower_lengths(mut bound, plan, file, q.filter)
