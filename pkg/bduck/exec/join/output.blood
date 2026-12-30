@@ -57,7 +57,7 @@ priv fn visit_group_results(
             else { build_join_output(db, nodes, q, params, target)? }
         let .Some(plan) = move output else { return }
         handled = true
-        deliver_group_results(move plan, target, hidden, q.offset, consume)?
+        deliver_ordered_results(move plan.runs, plan.top.saved, target, hidden, q.offset, consume)?
     } catch {
         GroupDelivery.Stop => return true,
         std.sys.IoError { kind, .. } => {
@@ -69,15 +69,15 @@ priv fn visit_group_results(
     handled
 }
 
-priv fn deliver_group_results(
-    move plan: GroupOutput, target: std.os.Fd, hidden: u64, offset: u64, consume: (move Batch) -> bool fails E,
+priv fn deliver_ordered_results(
+    move runs: GroupRuns, saved: Batch, target: std.os.Fd, hidden: u64, offset: u64, consume: (move Batch) -> bool fails E,
 ) needs { std.sys.Fs } fails { Error, std.sys.IoError, GroupDelivery, E } {
-    let schema = empty_like(plan.top.saved)
+    let schema = empty_like(saved)
     let width = schema.columns.len() - hidden
     schema.columns.truncate(width)
     let skip = offset
     let emitted = false
-    visit_group_runs(move plan.runs, target) { page =>
+    visit_group_runs(move runs, target) { page =>
         let from = std.num.min(skip, page.rows)
         skip -= from
         if from < page.rows {

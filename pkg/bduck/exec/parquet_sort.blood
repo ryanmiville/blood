@@ -1,0 +1,90 @@
+namespace bduck
+
+priv struct SortedProjection {
+    priv plan: Projection,
+    priv runs: GroupRuns,
+}
+
+priv fn sorted_projection(mut nodes: Vec<Expr>, q: Query, input: Batch, params: [Value], rows: u64)
+    -> Option<SortedProjection> fails { Error } {
+    let plan = bind_projection(mut nodes, q, input, params)?
+    // OFFSET belongs to the final merge. All qualifying rows participate
+    // in the sort, including the first rows of every input file.
+    plan.skip = 0
+    let .Some((_, runs)) = output_order(mut nodes, mut plan.order, plan.schema, params, rows)? else { return .None }
+    .Some(SortedProjection { plan: move plan, runs: move runs })
+}
+
+priv fn SortedProjection.push(mut sort: SortedProjection, fd: std.os.Fd, nodes: [Expr], move input: Batch, params: [Value])
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let first = sort.plan.sent
+    let .Some(page) = project_vector(mut sort.plan, nodes, move input, params)? else { return }
+    if sort.plan.sent > std.i64.MAX.to_u64() { fail .Limit("ORDER BY exceeds BIGINT row ordinals") }
+    let ids = Vec.from_fn(page.rows) { i => first + i }
+    push_ordered_page(mut sort.runs, fd, move page, ids)?
+}
+
+// Finish validating the source, including a temporary view's stamp,
+// before delivering any sorted output. Only the bounded run survives.
+priv fn sort_parquet_files(
+    files: ParquetFiles, mut nodes: Vec<Expr>, q: Query, params: [Value], rows: u64, target: std.os.Fd,
+) -> Option<SortedProjection> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let source: view Source = q.sources[0]
+    if single_parquet_file(files, nodes, q, source, params)? {
+        let path: view str = files.paths[0]
+        return with_parquet_file<Option<SortedProjection>>(path, files.expected) { fd =>
+            let (file, size, _) = parquet_scan_plan(fd, path, files.binary_as_string, mut nodes, q, source, params)?
+            let .Some(sort) = sorted_projection(mut nodes, q, file.schema, params, rows)? else { return .None }
+            let range = ParquetRange {}
+            let _ = visit_parquet_vectors(file, fd, size, path, files.expected, mut range) { move input =>
+                sort.push(target, nodes, move input, params)?
+                true
+            }?
+            .Some(move sort)
+        }?
+    }
+    let (layout, _) = parquet_files_layout(files, mut nodes, q, source, params)?
+    let .Some(sort) = sorted_projection(mut nodes, q, layout.schema, params, rows)? else { return .None }
+    visit_parquet_files(files, layout, ParquetRange {}) { move input =>
+        sort.push(target, nodes, move input, params)?
+        true
+    }?
+    .Some(move sort)
+}
+
+priv fn stream_parquet_order(
+    db: Database, nodes: [Expr], query: Query, params: [Value], consume: (arrow.RecordBatch) -> bool fails E,
+) -> Option<u64> needs { std.sys.Fs } fails { Error, E } {
+    if db.options.sort_rows == 0 || db.options.scratch.is_empty() || query.order.is_empty() || query.limit.is_some() ||
+        query.receiver.is_some() || query.reshape.is_some() || !query.outer_keys.is_empty() ||
+        !simple_projection(nodes, query) || modified_stars(nodes, query) {
+        return .None
+    }
+    if query.filter is .Some(id) && (has_window(nodes, id) || aggregate_call(nodes, id)) { return .None }
+    let .Some(files) = parquet_source(db, nodes, query.sources[0], params)? else { return .None }
+    let q = query.clone()
+    let hidden = add_sort_keys(nodes, mut q)?
+    if !simple_projection(nodes, q) { return .None }
+    let started = false
+    let sent: u64 = 0
+    let handled = false
+    with_scratch(db.options.scratch) { target =>
+        started = true
+        let bound = nodes.to_vec()
+        let .Some(sort) = sort_parquet_files(files, mut bound, q, params, db.options.sort_rows, target)? else { return }
+        handled = true
+        deliver_ordered_results(move sort.runs, sort.plan.schema, target, hidden, query.offset) { move page =>
+            sent += page.rows
+            consume(page.to_arrow()?)?
+        }?
+    } catch {
+        GroupDelivery.Stop => return .Some(sent),
+        std.sys.IoError { kind, .. } => {
+            // If opening scratch failed, the regular sort may still fit.
+            if !started { return .None }
+            fail Error.Io("ORDER BY scratch directory '${db.options.scratch}': $kind")
+        },
+        _ => ?,
+    }
+    if handled { .Some(sent) } else { .None }
+}

@@ -1,0 +1,100 @@
+namespace bduck
+
+test "external Parquet ORDER BY streams stable ties across merge passes, NULLs and hidden slots" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/scores.parquet", topk_file()?)?
+        let db = Database.memory()
+        // 2055 qualifying rows at seven per run exceed the 256-way merge.
+        for sql in [
+            "SELECT id, label FROM '/scores.parquet' WHERE id>=? ORDER BY score DESC NULLS FIRST OFFSET 3",
+            "SELECT score AS s, id FROM '/scores.parquet' WHERE id>=? ORDER BY s NULLS LAST, 2 DESC",
+            "SELECT id%3 AS n, id AS n FROM '/scores.parquet' WHERE id>=? ORDER BY ALL DESC",
+            "SELECT * FROM '/scores.parquet' WHERE id>=? ORDER BY 2 DESC NULLS LAST OFFSET 2051",
+            "SELECT id FROM '/scores.parquet' WHERE id>=? ORDER BY label OFFSET 9999",
+            "SELECT id FROM '/scores.parquet' WHERE id<? ORDER BY label",
+        ] {
+            db.options = Options {}
+            let args: Vec<Value> = [.Int(0)]
+            let expected = db.query_params(sql, args)?
+            db.options = Options { sort_rows: 7, scratch: "/" }
+            let calls: u64 = 0
+            let seen: u64 = 0
+            let count = db.query_batches(sql, args) { batch =>
+                // The run file is live during delivery, even for an empty result.
+                assert std.sys.Fs.list("/")?.len() == 2
+                assert batch.num_rows() <= VECTOR_ROWS
+                let actual = Batch.from_arrow(batch)?
+                check_vector_batch(actual, slice_batch(expected, seen, actual.rows))?
+                calls += 1
+                seen += actual.rows
+                true
+            }?
+            assert count == expected.rows && seen == count
+            if count > VECTOR_ROWS { assert calls > 1 }
+            if count == 0 { assert calls == 1 }
+            assert std.sys.Fs.list("/")?.len() == 1
+        }
+    }
+}
+
+test "ordered Parquet lists preserve input order across file boundaries and release runs on sink exit" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        write_parquet_parts(mut db)?
+        let paths = "['/a.parquet','/c.parquet','/b.parquet','/a.parquet']"
+        let source = "read_parquet($paths, filename=true, union_by_name=true)"
+        let sql = "SELECT b, filename, a FROM $source ORDER BY c DESC NULLS FIRST"
+        let expected = db.query(sql)?
+        db.options = Options { sort_rows: 1, scratch: "/" }
+        let n = db.query_batches(sql, []) { batch =>
+            assert std.sys.Fs.list("/")?.len() == 5
+            check_vector_batch(Batch.from_arrow(batch)?, expected)?
+            true
+        }?
+        assert n == 4 && std.sys.Fs.list("/")?.len() == 4
+        std.sys.Fs.write("/scores.parquet", topk_file()?)?
+        let query = "SELECT id FROM '/scores.parquet' ORDER BY score"
+        db.options.sort_rows = 100
+        assert db.query_batches(query, [], { _ => false })? == VECTOR_ROWS
+        assert std.sys.Fs.list("/")?.len() == 5
+        let stopped = db.query_batches(query, []) { _ =>
+            fail std.sys.io(.Denied, "consumer")
+        } catch {
+            std.sys.IoError { kind: .Denied, path } => {
+                assert path == "consumer"
+                0u64
+            },
+            _ => ?,
+        }
+        assert stopped == 0 && std.sys.Fs.list("/")?.len() == 5
+    }
+}
+
+test "Parquet ordering checks every page and the view stamp before first output" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let data = view_fixture()?
+        std.sys.Fs.write("/x.parquet", data)?
+        let _ = db.query("CREATE TEMP VIEW v AS SELECT * FROM '/x.parquet'")?
+        db.options = Options { sort_rows: 1, scratch: "/missing" }
+        let sql = "SELECT k FROM v ORDER BY k"
+        assert (try db.query_batches(sql, [], { _ => false })) is .Err(.Io)
+        assert db.query_batches("SELECT k FROM v WHERE k=2 ORDER BY k", [], { _ => true })? == 1
+        db.options.scratch = "/"
+        let called = false
+        provide { RejectGroupWrite } {
+            assert (try db.query_batches(sql, [], { _ => called = true; false })) is .Err(.Io)
+        }
+        assert !called && std.sys.Fs.list("/")?.len() == 1
+        provide { ChangedDuringScan } {
+            assert (try db.query_batches(sql, [], { _ => called = true; false })) is .Err(.Io)
+        }
+        let meta = parquet.read_metadata_slice(data)?
+        let .Some(chunk) = meta.row_groups[1].columns[0].meta_data else { fail Error.Invalid("Missing chunk") }
+        data[chunk.data_page_offset.to_u64()] = 0
+        std.sys.Fs.write("/x.parquet", data)?
+        let broken = "SELECT k FROM '/x.parquet' ORDER BY k"
+        assert (try db.query_batches(broken, [], { _ => called = true; false })) is .Err(.Invalid)
+        assert !called && std.sys.Fs.list("/")?.len() == 2
+    }
+}

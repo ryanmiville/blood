@@ -619,6 +619,8 @@ For a top-level grouped Parquet scan or supported inner join without `LIMIT`, th
 
 For eligible integer scans and reductions, `strlen` and `octet_length` can read UTF-8 byte lengths directly. The decoder validates the referenced text and preserves nulls. A query that also needs the original text receives strings for that column. `length` counts Unicode scalar values.
 
+For a simple ordered Parquet projection without a limit, `query_batches` can write sorted runs and stream the final merge. Set `sort_rows` and `scratch`. This works for local files, file lists and captured views. Sort keys may be hidden from the output. Edited stars and unsupported expressions can require materialization.
+
 For a single local Parquet source with direct column projections and sort keys, `ORDER BY … LIMIT n OFFSET m` can retain just the best `n + m` rows while scanning. Earlier rows win ties. The reader can delay copying wide payloads until it knows which rows survived each group. It still validates the projected pages and charges the full group against the projection budget. Computed sort keys, windows and `SELECT DISTINCT` can require the general executor.
 
 Outside the grouped Parquet path, spill operators keep their input and output batches resident. A single group's strings or quantile samples can still grow with the group. These settings do not impose a process memory limit.

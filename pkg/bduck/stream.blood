@@ -45,6 +45,7 @@ priv fn run_query_batches(
             return stream_parquet_files(files, mut p.nodes, q, params, consume)?
         }
     }
+    if stream_parquet_order(db, p.nodes, q, params, consume)? is .Some(count) { return count }
     let sent: u64 = 0
     let handled = visit_group_results(db, p.nodes, q, params) { move page =>
         sent += page.rows
@@ -66,8 +67,12 @@ priv fn send_batches(result: Batch, consume: (arrow.RecordBatch) -> bool fails E
 }
 
 priv fn stream_projection(nodes: [Expr], q: Query) -> bool {
+    q.order.is_empty() && simple_projection(nodes, q)
+}
+
+priv fn simple_projection(nodes: [Expr], q: Query) -> bool {
     if q.sources.len() != 1 || q.distinct || q.compound.is_some() || q.qualify.is_some() ||
-        !q.order.is_empty() || !q.ctes.is_empty() || !q.subqueries.is_empty() || needs_grouping(nodes, q) {
+        !q.ctes.is_empty() || !q.subqueries.is_empty() || needs_grouping(nodes, q) {
         return false
     }
     for item in q.items {
@@ -87,6 +92,7 @@ priv fn slice_batch(input: Batch, at: u64, count: u64) -> Batch {
 
 priv struct Projection {
     priv items: Vec<Item>,
+    priv order: Vec<Sort>,
     priv filter: Option<u64>,
     priv schema: Batch,
     priv skip: u64,
@@ -102,10 +108,14 @@ priv fn bind_projection(mut nodes: Vec<Expr>, q: Query, input: Batch, params: [V
         bind_expr(mut nodes, id, input)?
         let _ = infer(nodes, id, input, params)?
     }
-    let items = expand_stars(mut nodes, query.items, input)?
-    for item in items { bind_expr(mut nodes, item.id, input)? }
-    let schema = project(nodes, items, input, params)?
-    Projection { items: move items, filter: query.filter, schema: move schema, skip: q.offset, limit: q.limit ?? std.u64.MAX }
+    query.items = expand_stars(mut nodes, query.items, input)?
+    if !query.order.is_empty() { resolve_order(mut nodes, mut query) }
+    for item in query.items { bind_expr(mut nodes, item.id, input)? }
+    let schema = project(nodes, query.items, input, params)?
+    Projection {
+        items: move query.items, order: move query.order, filter: query.filter, schema: move schema,
+        skip: q.offset, limit: q.limit ?? std.u64.MAX,
+    }
 }
 
 priv fn project_vector(mut plan: Projection, nodes: [Expr], move input: Batch, params: [Value])

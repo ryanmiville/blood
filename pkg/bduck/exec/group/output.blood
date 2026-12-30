@@ -34,24 +34,32 @@ priv fn group_output(nodes: [Expr], q: Query, plan: GroupPlan, schema: Batch, pa
     for i in 0..plan.items.len() {
         if plan.slots.lookup(plan.items[i].id) != .Some(i) { identity = false }
     }
+    let .Some((columns, runs)) = output_order(mut bound, mut query.order, saved, params, run_rows)? else { return .None }
+    .Some(GroupOutput {
+        nodes: move bound, items: plan.items.clone(), identity, having: q.having,
+        order: move query.order, columns: move columns, top: TopRows { keep, saved: move saved }, runs: move runs,
+    })
+}
+
+// Both grouped and projected pages use the last physical slot for the
+// encounter ordinal. A run can only compare keys present in the page.
+priv fn output_order(mut nodes: Vec<Expr>, mut order: Vec<Sort>, schema: Batch, params: [Value], run_rows: u64)
+    -> Option<(Vec<Option<u64>>, GroupRuns)> fails { Error } {
     let columns: Vec<Option<u64>> = []
-    expand_order_all(mut bound, mut query.order, saved.columns.len())
-    for term in query.order {
-        let expr: view Expr = bound[term.id]
+    expand_order_all(mut nodes, mut order, schema.columns.len())
+    for term in order {
+        let expr: view Expr = nodes[term.id]
         if expr.kind != .Column && !(expr.kind == .Literal && expr.value is .Int) { return .None }
-        let .Some(slot) = sort_column(bound, term.id, saved, params)? else { return .None }
+        let .Some(slot) = sort_column(nodes, term.id, schema, params)? else { return .None }
         columns.push(.Some(slot))
     }
     let runs = GroupRuns { rows_per_run: run_rows, order: [] }
     if run_rows != 0 {
         for slot in columns { if slot is .Some(index) { runs.order.push(index) } }
-        runs.terms = query.order.clone()
-        runs.order.push(saved.columns.len())
+        runs.terms = order.clone()
+        runs.order.push(schema.columns.len())
     }
-    .Some(GroupOutput {
-        nodes: move bound, items: plan.items.clone(), identity, having: q.having,
-        order: move query.order, columns: move columns, top: TopRows { keep, saved: move saved }, runs: move runs,
-    })
+    .Some((move columns, move runs))
 }
 
 priv fn rank_group_rows(mut output: GroupOutput, rows: Batch, ordinals: Option<[u64]>, params: [Value]) fails { Error } {
@@ -116,12 +124,17 @@ priv fn write_group_output(
     if ordinals.len() != grouped.rows { fail .Invalid("Missing group ordinals") }
     let selected: Vec<u64> = []
     let page = project_group_page(output, grouped, ordinals, params, mut selected)?
-    for i in 0..page.columns.len() { page.columns[i].name = "c$i" }
     let ids: [u64] = if output.having.is_some() { selected.view_of() } else { ordinals }
+    push_ordered_page(mut output.runs, fd, move page, ids)?
+}
+
+priv fn push_ordered_page(mut runs: GroupRuns, fd: std.os.Fd, move page: Batch, ids: [u64])
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    for i in 0..page.columns.len() { page.columns[i].name = "c$i" }
     let position = Column { name: "ordinal", ty: .Int, values: Vec.with_capacity(ids.len()) }
     for id in ids { position.values.push(.Int(id.to_i64())) }
     page.columns.push(move position)
-    push_group_rows(mut output.runs, fd, move page)?
+    push_group_rows(mut runs, fd, move page)?
 }
 
 priv fn finish_group_output(move output: GroupOutput) -> Batch {
