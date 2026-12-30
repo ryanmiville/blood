@@ -1,0 +1,63 @@
+namespace bduck
+
+// The caller has ruled out CTE shadowing. Keep the dimension in memory and
+// use the normal source planner for both projections, including join keys.
+priv fn reduce_parquet_join(db: Database, nodes: [Expr], q: Query, params: [Value])
+    -> Option<Batch> needs { std.sys.Fs } fails { Error } {
+    let fact: view Source = q.sources[0]
+    let dim: view Source = q.sources[1]
+    if !fact.function || (fact.name != "read_parquet" && fact.name != "parquet_scan") ||
+        dim.join != .Inner || dim.on.is_none() || dim.function || dim.query.is_some() || !dim.values.is_empty() ||
+        q.group_all || !q.groups.is_empty() || q.receiver.is_some() || !q.subqueries.is_empty() ||
+        !q.outer_keys.is_empty() || !needs_grouping(nodes, q) { return .None }
+    let name = std.text.ascii_lower_str(dim.name)
+    let .Some(table) = db.tables.get_view(name) else { return .None }
+    let .Loaded(data) = table.data else { return .None }
+    if db.options.join_rows != 0 && data.rows > db.options.join_rows { return .None }
+    let path = scan_path(nodes, fact, params)?
+    let strings = scan_flag(nodes, fact, params, "binary_as_string")?
+    let fd = open_parquet(path, .None)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let (file, size) = local_parquet(fd, path, scan_plan(nodes, q, fact, params)?, fact, strings)?
+    // FIRST, LAST and floating sums observe the ordinary hash join's probe
+    // order. If that join would index the file, use it unchanged.
+    let rows: u64 = 0
+    for group in file.meta.row_groups {
+        rows = rows.checked_add(group.num_rows.to_u64()) ?? fail .Limit("too many Parquet rows")
+    }
+    if rows < data.rows { return .None }
+    let scanned = scan_table(db, nodes, q, dim, name, params)?
+    let .Input(right) = move scanned else { return .None }
+    qualify(mut right, if dim.alias.is_empty() { name } else { dim.alias }, dim.columns)?
+    let joined = join_schema(file.schema, right)
+    let condition = join_condition(nodes, dim, file.schema, right, joined, params)?
+    if condition.keys.is_empty() { return .None }
+    let reduction = prepare_reduction(nodes, q, params, joined, db.options.group_rows == 0)?
+    let .Some(ParquetReduction { bound, query, plan }) = move reduction else { return .None }
+    let scan = group_scan(bound, plan, joined, params)?
+    let index = join_index(condition.keys, right, .Right)?
+    let columns = parquet_columns(file)
+    let text: u64 = 0
+    visit_parquet(file, { rg => read_local_group(file, fd, size, rg, columns)? }) { left =>
+        for i in 0..left.rows {
+            if right.rows == 0 { break }
+            let .Some(k) = join_key(condition.keys, left, .Left, i)? else { continue }
+            let candidate = index.heads.lookup(k)
+            while candidate is .Some(j) {
+                candidate = index.next[j]
+                if !append_match(nodes, condition.residual, params, left, right, i, j, mut joined, mut text)? { continue }
+                // Flush inside the chain. One fact row can have more than
+                // a vector's worth of matches even on a small dimension.
+                if joined.rows == VECTOR_ROWS {
+                    consume_groups(mut scan, bound, plan, q.filter, joined, params)?
+                    for column in mut joined.columns { column.values.clear() }
+                    joined.rows = 0
+                    text = 0
+                }
+            }
+        }
+    }?
+    if joined.rows != 0 { consume_groups(mut scan, bound, plan, q.filter, joined, params)? }
+    let grouped = finish_groups(move scan, plan)?
+    .Some(project_groups(mut bound, plan, query, move grouped, params)?)
+}

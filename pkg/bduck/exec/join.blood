@@ -247,11 +247,16 @@ priv fn merge_using(mut out: Batch, keys: [JoinKey], width: u64, join: Join) fai
     }
 }
 
-priv fn join_batches(nodes: [Expr], source: Source, left: Batch, right: Batch, params: [Value], options: Options = Options {})
-    -> Batch needs { std.sys.Fs } fails { Error } {
+priv fn join_schema(left: Batch, right: Batch) -> Batch {
     let out = empty_like(left)
     let rhs = empty_like(right)
     out.columns.append_move(move rhs.columns)
+    out
+}
+
+priv fn join_batches(nodes: [Expr], source: Source, left: Batch, right: Batch, params: [Value], options: Options = Options {})
+    -> Batch needs { std.sys.Fs } fails { Error } {
+    let out = join_schema(left, right)
     let condition = join_condition(nodes, source, left, right, out, params)?
     if source.join is .Cross { check_cross(left, right)? }
     let budget = options.join_rows
@@ -277,6 +282,22 @@ priv fn join_batches(nodes: [Expr], source: Source, left: Batch, right: Batch, p
         merge_using(mut out, condition.keys, left.columns.len(), source.join)?
     }
     out
+}
+
+priv fn append_match(
+    nodes: [Expr], residual: [u64], params: [Value], left: Batch, right: Batch, i: u64, j: u64,
+    mut out: Batch, mut text: u64, existence: bool = false,
+) -> bool fails { Error } {
+    if existence && residual.is_empty() { return true }
+    let before = text
+    append_pair(mut out, mut text, left, right, .Some(i), .Some(j))?
+    let passes = passes_join(nodes, residual, out, params)?
+    if !passes || existence {
+        text = before
+        out.rows -= 1
+        for col in mut out.columns { col.values.truncate(out.rows) }
+    }
+    passes
 }
 
 priv fn match_pairs(nodes: [Expr], condition: Join.Condition, join: Join, left: Batch, right: Batch, params: [Value],
@@ -326,17 +347,7 @@ priv fn match_pairs(nodes: [Expr], condition: Join.Condition, join: Join, left: 
             let i = if build_left { build } else { probe }
             let j = if build_left { probe } else { build }
             if existence && matched(matched_left, i, disk)? { continue }
-            if !existence || !condition.residual.is_empty() {
-                let before = text
-                append_pair(mut out, mut text, left, right, .Some(i), .Some(j))?
-                let passes = passes_join(nodes, condition.residual, out, params)?
-                if !passes || existence {
-                    text = before
-                    out.rows -= 1
-                    for col in mut out.columns { col.values.truncate(out.rows) }
-                }
-                if !passes { continue }
-            }
+            if !append_match(nodes, condition.residual, params, left, right, i, j, mut out, mut text, existence)? { continue }
             if keep_left { mark_match(mut matched_left, i, disk)? }
             if keep_right { mark_match(mut matched_right, j, disk)? }
             if existence && !build_left { break }

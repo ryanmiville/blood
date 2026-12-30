@@ -222,7 +222,7 @@ priv fn GroupReduction.finish(mut reduction: GroupReduction, agg: Aggregate, row
     values
 }
 
-priv fn GroupedScan.finish(move scan: GroupedScan, plan: GroupPlan) -> Batch fails { Error } {
+priv fn finish_groups(move scan: GroupedScan, plan: GroupPlan) -> Batch fails { Error } {
     finish_decimal_totals(scan.totals, plan, mut scan.grouped)?
     for i in 0..scan.ordinary.len() {
         let output = scan.ordinary[i].output
@@ -256,12 +256,12 @@ priv struct ParquetReduction {
     priv plan: GroupPlan,
 }
 
-// Bind once before choosing how to store groups. Both paths use the
-// original logical types for grouping, naming and aggregate signatures.
-priv fn prepare_reduction(nodes: [Expr], q: Query, params: [Value], file: ParquetPlan)
+// Bind once against the operator's logical schema, before lowering file
+// columns or feeding joined vectors into the same group accumulators.
+priv fn prepare_reduction(nodes: [Expr], q: Query, params: [Value], schema: Batch, allow_distinct: bool = true)
     -> Option<ParquetReduction> fails { Error } {
     if needs_group_order_binding(nodes, q) { return .None }
-    if !needs_grouping(nodes, q) || q.sources.len() != 1 ||
+    if !needs_grouping(nodes, q) ||
         q.receiver.is_some() || !q.subqueries.is_empty() || q.qualify.is_some() || query_has_window(nodes, q) {
         return .None
     }
@@ -270,20 +270,20 @@ priv fn prepare_reduction(nodes: [Expr], q: Query, params: [Value], file: Parque
     }
     for id in q.distinct_on { if nodes[id].kind == .Star { return .None } }
     let bound = nodes.to_vec()
-    expand_aliases(mut bound, q, file.schema)?
+    expand_aliases(mut bound, q, schema)?
     if q.filter is .Some(id) {
         if has_window(nodes, id) || aggregate_call(nodes, id) { return .None }
-        bind_expr(mut bound, id, file.schema)?
-        let _ = infer(bound, id, file.schema, params)?
+        bind_expr(mut bound, id, schema)?
+        let _ = infer(bound, id, schema, params)?
     }
     // Match execute_select: HAVING can refer to an implicit output name.
     let query = q.clone()
-    query.items = expand_stars(mut bound, q.items, file.schema)?
-    let plan = plan_groups(mut bound, query, file.schema, params)?
+    query.items = expand_stars(mut bound, q.items, schema)?
+    let plan = plan_groups(mut bound, query, schema, params)?
     if plan.keys.is_empty() && plan.calls.is_empty() { return .None }
     for agg in plan.aggregates {
         if !agg.order.is_empty() { return .None }
-        if agg.distinct && agg.kind != .Count { return .None }
+        if agg.distinct && (!allow_distinct || agg.kind != .Count) { return .None }
         if agg.kind is .StringAgg | .Quantile { return .None }
     }
     .Some(ParquetReduction { bound: move bound, query: move query, plan: move plan })
@@ -296,16 +296,14 @@ priv fn reduce_parquet(
     nodes: [Expr], q: Query, params: [Value], file: ParquetPlan, options: Options,
     read_group: (u64, [parquet.Projection]) -> Vec<parquet.Column> fails E,
 ) -> Option<Batch> fails { Error, E } {
-    if !allow_vectors(q, options) { return .None }
-    let .Some(ParquetReduction { bound, query, plan }) = prepare_reduction(nodes, q, params, file)? else { return .None }
-    if options.group_rows != 0 {
-        for agg in plan.aggregates { if agg.distinct { return .None } }
-    }
+    if q.sources.len() != 1 || !allow_vectors(q, options) { return .None }
+    let reduction = prepare_reduction(nodes, q, params, file.schema, options.group_rows == 0)?
+    let .Some(ParquetReduction { bound, query, plan }) = move reduction else { return .None }
     let scan = group_scan(bound, plan, file.schema, params)?
     let columns = lower_lengths(mut bound, plan, file, q.filter)
     visit_parquet(file, { rg => read_group(rg, columns)? }) { input =>
         consume_groups(mut scan, bound, plan, q.filter, input, params)?
     }?
-    let grouped = scan.finish(plan)?
+    let grouped = finish_groups(move scan, plan)?
     .Some(project_groups(mut bound, plan, query, move grouped, params)?)
 }
