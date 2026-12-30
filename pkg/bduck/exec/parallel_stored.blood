@@ -74,16 +74,19 @@ priv fn merge_grouped_scan(mut scan: GroupedScan, part: GroupedScan, plan: Group
     }
 }
 
+priv fn limit_group_partition(mut scan: GroupedScan, budget: u64, workers: u64) fails { Error } {
+    let used = MAX_MATERIALIZED_BYTES - scan.remaining
+    if used > budget { fail .Limit("Initial groups exceed partition budget") }
+    scan.remaining = budget - used
+    scan.totals.prefix_limit = .Some(std.i64.MAX / workers.to_i64())
+}
+
 priv fn stored_partition(
     source: StoredVectors, move scan: GroupedScan, input: Batch, workers: u64, start: u64, end: u64,
 ) -> GroupedScan fails { Error } {
     // Share the grouping budget between workers. Reserve half for the
     // merged state while partial states are still live.
-    let budget = MAX_MATERIALIZED_BYTES / 2 / workers
-    let used = MAX_MATERIALIZED_BYTES - scan.remaining
-    if used > budget { fail .Limit("Initial groups exceed partition budget") }
-    scan.remaining = budget - used
-    scan.totals.prefix_limit = .Some(std.i64.MAX / workers.to_i64())
+    limit_group_partition(mut scan, MAX_MATERIALIZED_BYTES / 2 / workers, workers)?
     consume_stored(source, mut scan, input.clone(), start, end)?
     move scan
 }

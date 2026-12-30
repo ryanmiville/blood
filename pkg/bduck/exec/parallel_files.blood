@@ -1,58 +1,66 @@
 namespace bduck
 
-// File lists use the logical projection across all files. Uniform integer
-// columns can go directly into lanes. Virtual columns and combination
-// casts use the same alignment as the streaming SQL reader.
+// File scans share logical reductions and ordered partition merging.
+// A uniform integer projection can go directly into writable lanes.
 priv enum FileReduction { Integers(IntPartition), Aligned(GroupedScan) }
 
-priv struct FileWork {
-    priv file: view ParquetPlan,
-    priv fd: view std.os.Fd,
-    priv size: u64,
-    priv path: view str,
-    priv layout: view ParquetLayout,
-    priv slots: [ParquetSlot],
-    priv reduction: view BoundReduction,
-    priv params: [Value],
-    priv direct: bool,
+priv enum FileSource {
+    Arrow(view ArrowScan),
+    Parquet {
+        file: view ParquetPlan, size: u64, path: view str, layout: view ParquetLayout,
+        slots: [ParquetSlot], selected: [u64], direct: bool,
+    },
 }
 
-priv fn visit_aligned_groups(work: FileWork, selected: [u64], visit: (Batch) -> () fails E)
+priv struct FileWork {
+    priv source: FileSource,
+    priv fd: view std.os.Fd,
+    priv reduction: view BoundReduction,
+    priv params: [Value],
+}
+
+priv fn visit_aligned_groups(work: FileWork, start: u64, count: u64, workers: u64, visit: (Batch) -> () fails E)
     needs { std.sys.Fs } fails { Error, E } {
-    let rows = ParquetRange {}
-    let _ = visit_parquet_vectors(work.file, work.fd, work.size, work.path, .None, mut rows, { move input =>
-        visit(align_parquet_batch(move input, work.layout, work.slots)?)?
-        true
-    }, .Some(selected))?
+    match work.source {
+        .Arrow(file) => visit_arrow_range(work.fd, file, start, count, workers) { move page =>
+            visit(page)?
+            true
+        }?,
+        .Parquet { file, size, path, layout, slots, selected, .. } => {
+            let rows = ParquetRange {}
+            let _ = visit_parquet_vectors(file, work.fd, size, path, .None, mut rows, { move input =>
+                visit(align_parquet_batch(move input, layout, slots)?)?
+                true
+            }, .Some(selected[start..start + count]))?
+        },
+    }
 }
 
 priv fn reduce_file_range(
-    work: FileWork, selected: [u64], move state: FileReduction, budget: Option<u64>,
+    work: FileWork, start: u64, count: u64, workers: u64, move state: FileReduction, budget: Option<u64>,
 ) -> FileReduction needs { std.sys.Fs } fails { Error } {
     match move state {
         .Integers(part) => {
             if budget is .Some(bytes) { part.groups.remaining = bytes }
-            if work.direct {
-                let columns = parquet_columns(work.file)
-                let ok = consume_parquet_partition(mut part.plan, mut part.groups, work.file, columns, selected) { rg, requested =>
-                    read_local_group(work.file, work.fd, work.size, rg, requested)?
+            if work.source is .Parquet { file, size, selected, direct: true, .. } {
+                let columns = parquet_columns(file)
+                let groups = selected[start..start + count]
+                let ok = consume_parquet_partition(mut part.plan, mut part.groups, file, columns, groups) { rg, requested =>
+                    read_local_group(file, work.fd, size, rg, requested)?
                 }?
                 if !ok { fail .Unsupported("Expected physical integer columns in Parquet list") }
             } else {
                 let batch = IntBatch { input: [] }
-                visit_aligned_groups(work, selected) { input =>
+                visit_aligned_groups(work, start, count, workers) { input =>
                     consume_integer_batch(input, mut batch, mut part.plan, mut part.groups)?
                 }?
             }
             .Integers(move part)
         },
         .Aligned(scan) => {
-            if budget is .Some(bytes) {
-                let used = MAX_MATERIALIZED_BYTES - scan.remaining
-                scan.remaining = bytes.checked_sub(used) ?? fail .Limit("Initial groups exceed partition budget")
-            }
+            if budget is .Some(bytes) { limit_group_partition(mut scan, bytes, workers)? }
             let reduction = work.reduction
-            visit_aligned_groups(work, selected) { batch =>
+            visit_aligned_groups(work, start, count, workers) { batch =>
                 consume_groups(mut scan, reduction.bound, reduction.plan, reduction.query.filter, batch, work.params)?
             }?
             .Aligned(move scan)
@@ -82,9 +90,13 @@ priv fn merge_file_ranges(
 }
 
 priv fn reduce_file_groups(
-    work: FileWork, selected: [u64], initial: FileReduction, move state: FileReduction, threads: u64,
+    work: FileWork, initial: FileReduction, move state: FileReduction, threads: u64,
 ) -> FileReduction needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    let workers = partition_count(threads, selected.len())
+    let units = match work.source {
+        .Arrow(file) => file.reader.num_batches(),
+        .Parquet { selected, .. } => selected.len(),
+    }
+    let workers = partition_count(threads, units)
     if workers > 1 {
         let remaining = match state {
             .Integers(part) => part.groups.remaining,
@@ -93,8 +105,8 @@ priv fn reduce_file_groups(
         // Leave room for the ordered merge while the partials are live.
         let budget = remaining / 2 / workers
         let results = std.tasks.run_workers<std.Result<FileReduction, Error>>(workers) { worker =>
-            let (start, n) = partition_range(selected.len(), workers, worker)
-            try reduce_file_range(work, selected[start..start + n], initial.clone(), .Some(budget))
+            let (start, n) = partition_range(units, workers, worker)
+            try reduce_file_range(work, start, n, workers, initial.clone(), .Some(budget))
         }
         if !results.view_of().any({ result => result is .Err(.Limit) }) {
             return merge_file_ranges(move state, move results, work.reduction.plan)?
@@ -102,7 +114,7 @@ priv fn reduce_file_groups(
     }
     // A skewed worker can exhaust its share while the combined groups fit.
     // Release all provisional states before retrying this descriptor.
-    reduce_file_range(work, selected, move state, .None)?
+    reduce_file_range(work, 0, units, 1, move state, .None)?
 }
 
 // Reorder only the requested physical roots. Keep their declared widths
@@ -123,6 +135,45 @@ priv fn order_file_integers(mut file: ParquetPlan, layout: ParquetLayout, slots:
     true
 }
 
+priv fn initial_file_reduction(nodes: [Expr], q: Query, params: [Value], schema: Batch, reduction: BoundReduction,
+    move scan: GroupedScan) -> FileReduction {
+    if plan_integer_reduction(nodes, q, params, schema, reduction) is .Some(plan) {
+        let groups = initial_groups(mut plan)
+        groups.state_bytes = group_state_bytes(scan, reduction.plan.keys.len())
+        groups.remaining = scan.remaining
+        FileReduction.Integers(IntPartition { plan: move plan, groups: move groups })
+    } else { FileReduction.Aligned(move scan) }
+}
+
+priv fn finish_file_reduction(move result: FileReduction, move reduction: BoundReduction, params: [Value])
+    -> Batch fails { Error } {
+    match move result {
+        .Integers(part) => finish_partition(move part)?,
+        .Aligned(groups) => project_reduction(move reduction, move groups, params)?,
+    }
+}
+
+priv fn parallel_arrow_file(nodes: [Expr], q: Query, params: [Value], threads: u64)
+    -> Batch needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if !needs_grouping(nodes, q) { fail .Unsupported("Expected an Arrow file reduction") }
+    let source: view Source = q.sources[0]
+    let path = scan_path(nodes, source, params)?
+    let .Some((fd, file)) = open_arrow_file(path, nodes, q, source, params)? else {
+        fail .Unsupported("Parallel Arrow scans require a random-access IPC file")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Some(reduction) = prepare_reduction(nodes, q, params, file.schema, false)? else {
+        fail .Unsupported("Expected grouped or global Arrow aggregates")
+    }
+    let scan = group_scan(reduction.bound, reduction.plan, file.schema, params)?
+    check_parallel_reductions(scan, reduction.plan)?
+    let initial = initial_file_reduction(nodes, q, params, file.schema, reduction, move scan)
+    let work = FileWork { source: .Arrow(file), fd, reduction, params }
+    let result = reduce_file_groups(work, initial, initial.clone(), threads)?
+    check_arrow_file(fd, file.stamp)?
+    finish_file_reduction(move result, move reduction, params)?
+}
+
 priv fn parallel_parquet_files(nodes: [Expr], q: Query, params: [Value], files: ParquetFiles, threads: u64)
     -> Batch needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     if modified_stars(nodes, q) || !needs_grouping(nodes, q) { fail .Unsupported("Expected a Parquet list reduction") }
@@ -134,14 +185,9 @@ priv fn parallel_parquet_files(nodes: [Expr], q: Query, params: [Value], files: 
     let scan = group_scan(reduction.bound, reduction.plan, layout.schema, params)?
     check_parallel_reductions(scan, reduction.plan)?
     if !scan.totals.reductions.is_empty() { fail .Unsupported("Parallel file lists require integer totals") }
-    let initial = if plan_integer_reduction(bound, q, params, layout.schema, reduction) is .Some(plan) {
-        let groups = initial_groups(mut plan)
-        groups.state_bytes = group_state_bytes(scan, reduction.plan.keys.len())
-        groups.remaining = scan.remaining
-        FileReduction.Integers(IntPartition { plan: move plan, groups: move groups })
-    } else {
-        if layout.inputs.is_empty() { fail .Unsupported("Expected COUNT(*) for an empty projection") }
-        FileReduction.Aligned(move scan)
+    let initial = initial_file_reduction(bound, q, params, layout.schema, reduction, move scan)
+    if initial is .Aligned && layout.inputs.is_empty() {
+        fail .Unsupported("Expected COUNT(*) for an empty projection")
     }
     let combined = Option.Some(initial.clone())
     let total: i64 = 0
@@ -155,14 +201,12 @@ priv fn parallel_parquet_files(nodes: [Expr], q: Query, params: [Value], files: 
             }
             total = total.checked_add(rows) ?? fail Error.Limit("COUNT exceeds BIGINT")
         }
-        let work = FileWork { file, fd, size, path, layout, slots, reduction, params, direct }
+        let source = FileSource.Parquet { file, size, path, layout, slots, selected, direct }
+        let work = FileWork { source: move source, fd, reduction, params }
         let current = std.mem.take(mut combined) ?? fail Error.Invalid("Missing Parquet group state")
-        combined = .Some(reduce_file_groups(work, selected, initial, move current, threads)?)
+        combined = .Some(reduce_file_groups(work, initial, move current, threads)?)
         true
     }?
     let result = combined ?? fail .Invalid("Missing Parquet group state")
-    match move result {
-        .Integers(part) => finish_partition(move part)?,
-        .Aligned(groups) => project_reduction(move reduction, move groups, params)?,
-    }
+    finish_file_reduction(move result, move reduction, params)?
 }

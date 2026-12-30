@@ -298,21 +298,22 @@ priv fn FileReader.read_batch_with_budget(
     if src.len() < r.footer_start { fail .UnexpectedEof }
     let data_region: [u8] = src[0u64..r.footer_start]
     let block = r.record_blocks[idx]
-    r.decode_file_record(data_region, block, mut budget, required_compression)?
+    decode_file_record(r.schema, r.dicts, r.options, mut r.scratch, data_region, block, mut budget, required_compression)?
 }
 
-priv fn FileReader.decode_file_record(mut r: FileReader, data_region: [u8], block: FileBlock,
+priv fn decode_file_record(schema: Schema, dicts: [DictEntry], options: IpcReadOptions,
+    mut scratch: IpcDecompressScratch, data_region: [u8], block: FileBlock,
     mut budget: RecordBudget, required_compression: Option<IpcCompression>) -> RecordBatch fails { Error } {
-    let (msg, root) = parse_file_block_root(data_region, block, FB_MSG_RECORD_BATCH, r.options)?
+    let (msg, root) = parse_file_block_root(data_region, block, FB_MSG_RECORD_BATCH, options)?
     let .Some(rb) = root.get_table(8)? else { fail .InvalidBatch }
     if required_compression is .Some(codec) && decode_body_compression(rb)? != codec { fail .UnsupportedCompression }
     let body: [u8] = data_region[msg.body_start..msg.body_start + msg.body_len]
     decode_record_batch_ipc_with_budget(
-        r.schema,
+        schema,
         rb,
         body,
-        mut r.scratch,
-        r.dicts.view_of(),
+        mut scratch,
+        dicts,
         mut budget,
         .AlreadyValidated,
     )?
@@ -320,13 +321,20 @@ priv fn FileReader.decode_file_record(mut r: FileReader, data_region: [u8], bloc
 
 /// Decode one record from the same stable file used at open. Bound its
 /// encoded span before calling read, then enforce the per-record limits.
-pub fn FileReader.read_batch_range(mut r: FileReader, idx: u64, max_block_bytes: u64,
+/// Workers can share the index and dictionaries with independent scratch.
+/// Limits can only tighten the original metadata and materialization budgets.
+pub fn FileReader.read_batch_range(r: FileReader, idx: u64, max_block_bytes: u64,
+    limits: IpcReadOptions, mut scratch: IpcDecompressScratch,
     read: (u64, u64) -> Vec<u8> fails E) -> RecordBatch fails { Error, E } {
     if idx >= r.record_blocks.len() { fail .OutOfBounds }
+    let options = IpcReadOptions {
+        max_message_bytes: std.num.min(limits.max_message_bytes, r.options.max_message_bytes),
+        max_decompressed_bytes: std.num.min(limits.max_decompressed_bytes, r.options.max_decompressed_bytes),
+    }
     let block = r.record_blocks[idx]
-    let data = read_file_block(mut block, r.options, max_block_bytes, read)?
-    let budget = record_budget(r.options)
-    r.decode_file_record(data, block, mut budget, .None)?
+    let data = read_file_block(mut block, options, max_block_bytes, read)?
+    let budget = record_budget(options)
+    decode_file_record(r.schema, r.dicts, options, mut scratch, data, block, mut budget, .None)?
 }
 
 /// Random-access owned decode of RecordBatch `idx`, enforcing per-batch data and metadata limits.

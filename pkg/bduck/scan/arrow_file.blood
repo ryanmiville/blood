@@ -46,15 +46,29 @@ priv fn open_arrow_file(path: str, nodes: [Expr], q: Query, source: Source, para
 // across SQL vectors, including repeated dictionary entries and nested values.
 priv fn visit_arrow_vectors(fd: std.os.Fd, move file: ArrowScan, consume: (move Batch) -> bool fails E)
     needs { std.sys.Fs } fails { Error, E } {
-    for i in 0..file.reader.num_batches() {
-        let record = file.reader.read_batch_range(i, MAX_MATERIALIZED_BYTES) { at, len =>
+    visit_arrow_range(fd, file, 0, file.reader.num_batches(), 1, consume)?
+}
+
+// The file index and dictionary cache belong to the shared reader. Each
+// worker owns only its decompression scratch, one record and one SQL vector.
+priv fn visit_arrow_range(fd: std.os.Fd, file: ArrowScan, offset: u64, count: u64, workers: u64,
+    consume: (move Batch) -> bool fails E) needs { std.sys.Fs } fails { Error, E } {
+    let scratch = arrow.IpcDecompressScratch.new()
+    let limits = arrow.IpcReadOptions {
+        max_message_bytes: arrow.DEFAULT_MAX_MESSAGE_BYTES / workers,
+        max_decompressed_bytes: arrow.DEFAULT_MAX_DECOMPRESSED_BYTES / workers,
+    }
+    let share = MAX_MATERIALIZED_BYTES / workers
+    for i in offset..offset + count {
+        let record = file.reader.read_batch_range(i, share, limits, mut scratch) { at, len =>
             std.sys.Fs.read_exact_at(fd, at, len)?
         } catch {
             std.sys.IoError { kind, .. } => fail .Io("Reading Arrow record $i: $kind"),
             e => fail arrow_error(e),
         }
         check_arrow_file(fd, file.stamp)?
-        let remaining = check_batch_size(record.num_rows(), file.schema.columns.len())?
+        let available = check_batch_size(record.num_rows(), file.schema.columns.len())?
+        let remaining = available.checked_sub(MAX_MATERIALIZED_BYTES - share) ?? fail .Limit("Arrow record exceeds worker budget")
         let start: u64 = 0
         while start < record.num_rows() {
             let page = empty_like(file.schema)
@@ -85,10 +99,9 @@ priv fn scan_arrow_file(path: str, mut nodes: Vec<Expr>, q: Query, source: Sourc
     }
     let candidate = prepare_reduction(nodes, q, params, file.schema, options.group_rows == 0)?
     let .Some(reduction) = move candidate else { return .None }
-    let groups = group_scan(reduction.bound, reduction.plan, file.schema, params)?
-    visit_arrow_vectors(fd, move file) { move page =>
-        consume_groups(mut groups, reduction.bound, reduction.plan, reduction.query.filter, page, params)?
-        true
-    }?
-    .Some(project_reduction(move reduction, move groups, params)?)
+    let scan = group_scan(reduction.bound, reduction.plan, file.schema, params)?
+    let initial = initial_file_reduction(nodes, q, params, file.schema, reduction, move scan)
+    let work = FileWork { source: .Arrow(file), fd, reduction, params }
+    let result = reduce_file_range(work, 0, file.reader.num_batches(), 1, move initial, .None)?
+    .Some(finish_file_reduction(move result, move reduction, params)?)
 }

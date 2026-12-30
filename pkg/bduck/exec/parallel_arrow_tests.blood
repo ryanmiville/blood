@@ -1,0 +1,163 @@
+namespace bduck
+
+test "serial and parallel Arrow reductions preserve nullable integer widths, cancellation and group order" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bduck-arrow")?
+        defer dir.close_quiet()
+        let path = "${dir.path()}/ints.arrow"
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE t AS SELECT
+                CASE WHEN i%17=0 THEN NULL ELSE (i%13)::TINYINT END AS k,
+                CASE WHEN i%5=0 THEN NULL ELSE (i-4096)::SMALLINT END AS v,
+                CASE WHEN i=1 THEN 9223372036854775807 WHEN i=4097 THEN -9223372036854775807 ELSE 1 END AS x,
+                (4294967295-i)::UINTEGER AS u
+            FROM range(8197) t(i);
+            COPY t TO '$path'
+            """)?
+        for (select, suffix) in [
+            ("count(*),count(k),sum(x),min(x),max(x),sum(u),avg(v)", ""),
+            ("k,sum(v),count(v),avg(v),min(u),max(u)", "GROUP BY k"),
+            ("k,count(*),sum(v)", "WHERE v>0 GROUP BY k ORDER BY sum(x), k LIMIT 4 OFFSET 1"),
+            ("sum(v),sum(v+1),min(k),count(*)", "WHERE k IS NULL"),
+            ("count(*),sum(v),min(k)", "WHERE u=0"),
+            ("k,v%3 AS bucket,sum(x),count(*)", "GROUP BY k,bucket"),
+            ("count(*) FILTER (v>0),sum(x) FILTER (k IS NULL)", ""),
+        ] {
+            let expected = db.query("SELECT $select FROM t $suffix")?
+            let sql = "SELECT $select FROM read_arrow('$path') $suffix"
+            check_vector_batch(db.query(sql)?, expected)?
+            for workers in [1u64, 2, 4, std.u64.MAX] {
+                check_vector_batch(db.query_parallel(sql, [], workers)?, expected)?
+            }
+        }
+        let sql = "SELECT a, sum(b) FROM read_arrow(?) z(a,b,c,d) WHERE b>? GROUP BY a ORDER BY a"
+        let params: Vec<Value> = [.Text(path.clone()), .Int(100)]
+        check_vector_batch(db.query_parallel(sql, params, 3)?, db.query_params(sql, params)?)?
+        let bad = "SELECT sum(x+1) FROM '$path'"
+        assert (try db.query(bad)) is .Err(.Invalid)
+        assert (try db.query_parallel(bad, [], 4)) is .Err(.Invalid)
+        for expr in ["k", "count(DISTINCT v)", "first(x)", "sum(x::DOUBLE)"] {
+            let query = "SELECT $expr FROM '$path'"
+            let _ = db.query(query)?
+            assert (try db.query_parallel(query, [], 3)) is .Err(.Unsupported)
+        }
+    }
+}
+
+// Re-reading either the footer or the dictionary in a worker is a bug.
+priv layer OneArrowIndex(trailer: u64, dictionary: u64): std.sys.Fs needs { std.sys.Fs } {
+    let tails: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let dictionaries: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if (at == trailer && tails.fetch_add(1, .Relaxed) != 0) ||
+            (at == dictionary && dictionaries.fetch_add(1, .Relaxed) != 0) {
+            fail std.sys.io(.Invalid, "duplicate Arrow index read")
+        }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+priv layer ChangedArrowIdentity(): std.sys.Fs needs { std.sys.Fs } {
+    let checks: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let info = std.sys.Fs.stat_fd(fd)?
+        if checks.fetch_add(1, .Relaxed) >= 2 { info.inode_hi += 1 }
+        info
+    }
+    ..
+}
+
+test "parallel Arrow workers share the footer and dictionaries and check file identity while reading" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let db = Database.memory()
+        let .Primitive(keys) = arrow.Array.from_u8s([0,1,2,3,1,2]) else { assert false }
+        let entries = arrow.Array.from_i64_options([.Some(std.i64.MIN),.Some(std.i64.MAX),.None,.Some(1)])
+        let column = arrow.Array.Dictionary(arrow.DictionaryArray.from_parts(.UInt8, false, move keys, move entries)?)
+        let schema = arrow.Schema.new([arrow.Field.new_dict("n", column.data_type(), true, 17)])
+        let record = arrow.RecordBatch.new(schema.clone(), [move column])?
+        let sql = "SELECT count(*),count(n),min(n),max(n),sum(n) FROM '/dict.arrow'"
+        for compression in [arrow.IpcCompression.None, .Zstd, .Lz4Frame] {
+            let bytes = arrow.write_file_with(schema, Vec.filled(8, record.clone()), arrow.IpcWriteOptions { compression })?
+            let .Some(header) = arrow.parse_encapsulated_message(bytes, 8, arrow.IpcReadOptions {})? else { assert false }
+            let trailer = bytes.len() - 10
+            std.sys.Fs.write("/dict.arrow", bytes.into_vec())?
+            let expected = db.query(sql)?
+            assert expected.columns[0].values[0] is .Int(48) && expected.columns[1].values[0] is .Int(32)
+            assert expected.columns[4].values[0].format() == "73786976294838206456"
+            for workers in [1u64, 2, 4] {
+                provide { OneArrowIndex(trailer, header.next_pos) } {
+                    check_vector_batch(db.query_parallel(sql, [], workers)?, expected)?
+                }
+            }
+            provide { ChangedArrowIdentity() } {
+                assert (try db.query_parallel(sql, [], 3)) is .Err(.Io)
+            }
+        }
+        std.sys.Fs.write("/empty.arrow", arrow.write_file(schema, [])?.into_vec())?
+        let empty = "SELECT count(*),sum(n) FROM '/empty.arrow'"
+        check_vector_batch(db.query_parallel(empty, [], 4)?, db.query(empty)?)?
+        std.sys.Fs.write("/stream.arrow", arrow.write_stream(schema, [record.clone()])?.into_vec())?
+        assert (try db.query_parallel("SELECT sum(n) FROM '/stream.arrow'", [], 2)) is .Err(.Unsupported)
+    }
+}
+
+test "Arrow decimal reductions retry unsafe partition prefixes and preserve serial overflow" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bduck-arrow-decimal")?
+        defer dir.close_quiet()
+        let db = Database.memory()
+        let x = decimal.Decimal128.MAX
+        for overflow in [false, true] {
+            let a = if overflow { x } else { x.neg() }
+            let source = Batch { rows: 3, columns: [
+                Column { name: "amount", ty: .Decimal(0), precision: .Some(38),
+                    values: [.Decimal(a), .Decimal(x), .Decimal(a.neg())] },
+            ] }
+            let record = source.to_arrow()?
+            let data = arrow.write_file(record.schema(), [record.slice(0, 1)?, record.slice(1, 2)?])?
+            let path = "${dir.path()}/params.arrow"
+            std.sys.Fs.write(path, data.into_vec())?
+            let sql = "SELECT sum(amount) FROM '$path'"
+            if overflow {
+                assert (try db.query(sql)) is .Err(.Invalid("DECIMAL accumulator overflow"))
+            } else {
+                assert db.query(sql)?.columns[0].values[0] is .Decimal(d) && d.exact_eq(x)
+            }
+            for workers in [1u64, 2, 4] {
+                if overflow {
+                    assert (try db.query_parallel(sql, [], workers)) is .Err(.Invalid("DECIMAL accumulator overflow"))
+                } else {
+                    assert db.query_parallel(sql, [], workers)?.columns[0].values[0] is .Decimal(d) && d.exact_eq(x)
+                }
+            }
+        }
+    }
+}
+
+test "parallel Arrow mixed reductions retain string keys and decimal totals" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bduck-arrow-keys")?
+        defer dir.close_quiet()
+        let path = "${dir.path()}/sales.arrow"
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE sales AS SELECT
+                CASE WHEN i%17=0 THEN NULL WHEN i%2=0 THEN '東京' ELSE 'a' END AS city,
+                (i%7)::INTEGER AS bucket, CASE WHEN i%11=0 THEN NULL ELSE i::DECIMAL(15,2) END AS cost
+            FROM range(12693) t(i);
+            COPY sales TO '$path'
+            """)?
+        for (select, suffix) in [
+            ("city,bucket,sum(cost),avg(cost),min(cost),count(*)", "GROUP BY city,bucket"),
+            ("city,sum(cost),count(cost)", "GROUP BY city HAVING sum(cost)>0 ORDER BY avg(cost) LIMIT 2"),
+            ("count(*),sum(cost),max(bucket)", "WHERE city IS NULL"),
+        ] {
+            let expected = db.query("SELECT $select FROM sales $suffix")?
+            let sql = "SELECT $select FROM '$path' $suffix"
+            check_vector_batch(db.query(sql)?, expected)?
+            for workers in [1u64, 2, 4] { check_vector_batch(db.query_parallel(sql, [], workers)?, expected)? }
+        }
+    }
+}
