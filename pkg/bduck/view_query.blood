@@ -14,27 +14,51 @@ priv fn run_view(db: Database, definition: SqlView, ordering: OrderDefaults, dep
     result
 }
 
+priv fn native_table_schema(relation: Table) -> Batch fails { Error } {
+    match relation.data {
+        .Loaded(batch) => empty_like(batch),
+        .Stored { layout, .. } => with_stored_schema<Batch>(layout) { schema => arrow_columns(schema, 0)? }?,
+        .Duckdb => fail .Unsupported("Expected a native relation"),
+    }
+}
+
 // Bind CREATE and DESCRIBE using only empty source schemas. A stored
 // definition is never run as part of journal recovery or refresh.
-priv fn view_schema(db: Database, definition: SqlView) -> Batch needs { std.sys.Fs } fails { Error } {
+@derive(Copy, Eq)
+priv enum SchemaRead { Verify, Catalog }
+
+priv fn view_schema(db: Database, definition: SqlView, mode: SchemaRead = .Verify) -> Batch needs { std.sys.Fs } fails { Error } {
     let inputs = Database.memory()
     for name in definition.dependencies {
         if inputs.tables.contains(name) { continue }
         let schema = if sql_view(db, .Any, name) is .Some(child) {
-            view_schema(db, child)?
+            view_schema(db, child, mode)?
         } else if db.parquet_views.get_view(name) is .Some(v) {
-            parquet_view_schema(v)?
+            if mode == .Catalog { empty_like(v.schema) } else { parquet_view_schema(v)? }
         } else {
-            let relation = lookup_table(db, name)?
-            match relation.data {
-                .Loaded(batch) => empty_like(batch),
-                .Stored { layout, .. } => with_stored_schema<Batch>(layout) { schema => arrow_columns(schema, 0)? }?,
-                .Duckdb => fail .Unsupported("Views require native relations"),
-            }
+            native_table_schema(lookup_table(db, name)?)?
         }
         inputs.tables.insert(name.clone(), Table { data: .Loaded(move schema), used: 0 })
     }
     empty_like(run_view(inputs, definition, order_defaults(db.ordering))?)
+}
+
+priv enum TemporaryDefinition { Sql(SqlView), Parquet(ParquetView) }
+
+priv fn put_temporary_view(mut db: Database, name: str, move definition: TemporaryDefinition) fails { Error } {
+    let sql = db.temp_views.remove(name)
+    let file = db.parquet_views.remove(name)
+    match move definition {
+        .Sql(v) => db.temp_views.insert(name.clone(), move v),
+        .Parquet(v) => db.parquet_views.insert(name.clone(), move v),
+    }
+    errdefer {
+        let _ = db.temp_views.remove(name)
+        let _ = db.parquet_views.remove(name)
+        if sql is .Some(old) { db.temp_views.insert(name.clone(), old.clone()) }
+        if file is .Some(old) { db.parquet_views.insert(name.clone(), old.clone()) }
+    }
+    validate_views(db)?
 }
 
 priv fn create_view(mut db: Database, mut p: Parser, params: [Value], temporary: bool, replace: bool)
@@ -65,8 +89,7 @@ priv fn create_view(mut db: Database, mut p: Parser, params: [Value], temporary:
     if temporary && aliases.is_empty() && peek(p) == "select" && peek(p, 1) == "*" && peek(p, 2) == "from" &&
         (peek(p, 3) == "<string>" || (peek(p, 3) is "read_parquet" | "parquet_scan" && peek(p, 4) == "(")) {
         let parquet = bind_parquet_view(mut p, params)?
-        let _ = db.temp_views.remove(name)
-        db.parquet_views.insert(move name, move parquet)
+        put_temporary_view(mut db, name, .Parquet(move parquet))?
         return Batch {}
     }
     let start = p.at
@@ -94,16 +117,7 @@ priv fn create_view(mut db: Database, mut p: Parser, params: [Value], temporary:
     let _ = view_cost(db, name, definition, scope, mut path, mut costs)?
     let _ = view_schema(db, definition)?
     if temporary {
-        let previous = db.temp_views.replace(name.clone(), move definition)
-        let file = db.parquet_views.remove(name)
-        validate_views(db) catch {
-            e => {
-                if previous is .Some(old) { db.temp_views.insert(name.clone(), old.clone()) }
-                else { let _ = db.temp_views.remove(name) }
-                if file is .Some(old) { db.parquet_views.insert(name.clone(), old.clone()) }
-                fail move e
-            },
-        }
+        put_temporary_view(mut db, name, .Sql(move definition))?
     } else {
         put_view(mut db, name, .Some(move definition))?
     }

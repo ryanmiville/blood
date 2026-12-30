@@ -190,54 +190,43 @@ priv fn MetadataWriter.column(mut w: MetadataWriter, column: Column, checkpoint:
     w.end()
 }
 
+// The same logical type identifiers appear in duckdb_columns() and on disk.
+priv fn duckdb_logical_id(ty: Type) -> u64 {
+    match ty {
+        .Null => 1, .Bool => 10, .TinyInt => 11, .SmallInt => 12, .Integer => 13, .Int => 14,
+        .HugeInt => 50, .UTinyInt => 28, .USmallInt => 29, .UInteger => 30, .UBigInt => 31,
+        .UHugeInt => 49, .Float => 22, .Real => 23, .Decimal => 21, .Blob => 26, .Interval => 27,
+        .Text | .NoCaseText | .Json => 25,
+        .List(list) => if list.length().is_some() { 108 } else { 101 },
+        .Map => 102, .Struct => 100,
+        .Temporal(unit) => match unit {
+            .Date => 15, .Time => 16, .TimestampS => 17, .TimestampMs => 18,
+            .Timestamp => 19, .TimestampNs => 20, .TimeNs => 35,
+        },
+    }
+}
+
 pub fn MetadataWriter.logical_type(mut w: MetadataWriter, column: Column) fails { Error } {
+    if column.ty is .Json | .List | .Struct | .Map { fail .Unsupported("Expected a supported scalar DuckDB type") }
+    // Untyped NULL exports as VARCHAR.
+    w.property(100, if column.ty == .Null { duckdb_logical_id(.Text) } else { duckdb_logical_id(column.ty) })
     match column.ty {
-        .Bool => w.property(100, 10),
-        .TinyInt => w.property(100, 11),
-        .SmallInt => w.property(100, 12),
-        .Integer => w.property(100, 13),
-        .Int => w.property(100, 14),
-        .HugeInt => w.property(100, 50),
-        .UTinyInt => w.property(100, 28),
-        .USmallInt => w.property(100, 29),
-        .UInteger => w.property(100, 30),
-        .UBigInt => w.property(100, 31),
-        .UHugeInt => w.property(100, 49),
-        .Float => w.property(100, 22),
-        .Real => w.property(100, 23),
-        .Text | .Null => w.property(100, 25),
         .NoCaseText => {
-            w.property(100, 25)
             w.property(101, 1)
             w.property(100, 3)
             w.field(200)
             w.text("nocase")
             w.end()
         },
-        .Blob => w.property(100, 26),
-        .Json | .List | .Struct | .Map => fail .Unsupported("Expected a supported scalar DuckDB type"),
-        .Interval => w.property(100, 27),
-        .Temporal(unit) => {
-            let kind: u64 = match unit {
-                .Date => 15,
-                .Time => 16,
-                .TimestampS => 17,
-                .TimestampMs => 18,
-                .Timestamp => 19,
-                .TimestampNs => 20,
-                .TimeNs => 35,
-            }
-            w.property(100, kind)
-        },
         .Decimal(scale) => {
             let precision = duckdb_precision(column)?
-            w.property(100, 21)
             w.property(101, 1)
             w.property(100, 2)
             w.property(200, precision)
             w.property(201, scale.to_u64())
             w.end()
         },
+        _ => (),
     }
     w.end()
 }
@@ -572,15 +561,11 @@ priv fn duckdb_map_entry(map: MapType) -> Type {
 // DuckDB 2.0.1 serialize_types.cpp. WAL vectors stay scalar.
 priv fn MetadataWriter.checkpoint_type(mut w: MetadataWriter, ty: Type, precision: Option<u8>,
     mut remaining: u64) fails { Error } {
-    let kind: u64 = match ty {
-        .List(list) => if list.length().is_some() { 108 } else { 101 },
-        .Map => 102,
-        .Struct => 100,
-        _ => {
-            w.logical_type(Column { name: "", ty: ty.clone(), precision })?
-            return
-        },
+    if !(ty is .List | .Map | .Struct) {
+        w.logical_type(Column { name: "", ty: ty.clone(), precision })?
+        return
     }
+    let kind = duckdb_logical_id(ty)
     w.property(100, kind)
     w.property(101, 1)
     w.property(100, duckdb_nested_info(kind) ?? fail .Invalid("Missing DuckDB nested type info"))

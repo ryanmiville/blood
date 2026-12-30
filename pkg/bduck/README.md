@@ -322,6 +322,12 @@ Given an immutable copy of a closed storage 69 checkpoint and its matching versi
 
 Replay accepts complete transactions with ordinary table definitions, inserts, deletes and scalar updates across tables. All table definitions must precede row changes within a transaction. Each chunk holds up to 2,048 rows. Update and delete IDs must increase within a chunk and span at most 2,048 positions. Read-only replay also accepts bulk row groups stored as constants or in complete, checksummed blocks appended to the database file. Keep the entire database file with its WAL. The reader rejects reused checkpoint blocks and overlapping ranges. Writable continuation of a log containing bulk groups is unsupported. Other schema changes and incomplete tails are rejected. The WAL limit is 64 MiB and 65,536 records. Loaded tables and staged edits share a 512 MiB expansion budget.
 
+### Querying the catalog
+
+To list columns in the current snapshot, use `SELECT table_catalog, table_name, column_name, data_type FROM information_schema.columns ORDER BY 1, 2, ordinal_position`. You can also query `information_schema.tables`, `views`, `table_constraints` and `key_column_usage`. The functions `duckdb_tables()`, `duckdb_columns()`, `duckdb_views()` and `duckdb_constraints()` expose additional metadata on user objects. Filter or join these relations like other query inputs. Object IDs are local to the snapshot.
+
+The catalog includes temporary views and attached snapshots. Registered Parquet views keep the schema from registration, so inspecting that schema does not reopen the file. File-backed views have no stored SQL text. Other definitions can differ in formatting from the original DDL. Constraint queries reject checkpoints with incomplete definitions. The name `information_schema` is reserved. Catalog relations are read-only and cannot be sources in stored views.
+
 ### SQL views
 
 ```sql

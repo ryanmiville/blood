@@ -28,6 +28,8 @@ priv fn read_source(db: Database, mut p: Parser, q: Query, source: Source, param
         else { execute_query(db, mut p, id, params, mut scope, depth + 1)? }
     } else if !source.values.is_empty() {
         values_batch(p.nodes, source, params)?
+    } else if source.catalog == .InformationSchema {
+        catalog_rows(db, information_relation(name)?)?
     } else if is_sequence(source) {
         let seq = sequence(p.nodes, source, params)?
         // The enclosing query still applies OFFSET and LIMIT. Avoid cloning
@@ -51,7 +53,11 @@ priv fn read_source(db: Database, mut p: Parser, q: Query, source: Source, param
                     .Expanded(input, items) => return .Expanded(move input, move items),
                     .Projected(result) => return .Projected(move result),
                 },
-            _ => fail .Unsupported("Unknown table function '$name'"),
+            _ => {
+                let kind = catalog_function(name)?
+                if !source.args.is_empty() { fail .Bind("$name takes no arguments") }
+                catalog_rows(db, kind)?
+            },
         }
     } else {
         let found: Option<u64> = .None

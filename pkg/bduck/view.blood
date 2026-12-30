@@ -51,7 +51,7 @@ priv fn view_dependencies(queries: [Query], id: u64, mut scope: Vec<str>, mut ou
             continue
         }
         if !source.values.is_empty() { continue }
-        if source.function || source.catalog is .Attached | .Temp {
+        if source.function || source.catalog is .Attached | .Temp | .InformationSchema {
             fail .Unsupported("Views require local named relations")
         }
         let name = std.text.ascii_lower_str(source.name)
@@ -129,8 +129,9 @@ priv fn view_cost(db: Database, name: str, v: SqlView, scope: CatalogScope, mut 
 }
 
 priv fn check_view_budget(db: Database) fails { Error } {
-    if db.views.len() + db.temp_views.len() > MAX_VIEWS { fail .Limit("Too many views") }
-    if db.views.is_empty() && db.temp_views.is_empty() { return }
+    let count = db.views.len() + db.temp_views.len() + db.parquet_views.len()
+    if count == 0 { return }
+    if count > MAX_VIEWS { fail .Limit("Too many views") }
     let remaining = MAX_MATERIALIZED_BYTES
     for table in db.tables.values_view() { charge_catalog(mut remaining, table.used)? }
     for i in 0..db.views.len() {
@@ -138,6 +139,13 @@ priv fn check_view_budget(db: Database) fails { Error } {
     }
     for i in 0..db.temp_views.len() {
         charge_catalog(mut remaining, view_bytes(db.temp_views.values_view()[i]) + db.temp_views.keys_view()[i].len())?
+    }
+    for i in 0..db.parquet_views.len() {
+        let v: view ParquetView = db.parquet_views.values_view()[i]
+        charge_catalog(mut remaining, std.mem.size_of<ParquetView>() + db.parquet_views.keys_view()[i].len() + v.path.len())?
+        for col in v.schema.columns {
+            charge_catalog(mut remaining, std.mem.size_of<Column>() + col.name.len() + col.qualifier.len() + nested_type_bytes(col.ty))?
+        }
     }
 }
 

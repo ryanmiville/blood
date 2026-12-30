@@ -1,0 +1,136 @@
+namespace bduck
+
+priv fn quoted_names(names: [str]) -> str {
+    let parts: Vec<str> = []
+    for name in names { parts.push(sql_identifier(name)) }
+    std.text.join(parts, ", ")
+}
+
+priv fn constraint_columns(rule: Constraint, fields: [CatalogColumn]) -> Vec<str> {
+    let names: Vec<str> = []
+    for slot in rule.slots { names.push(fields[slot].name.clone()) }
+    names
+}
+
+priv fn constraint_sql(rule: Constraint, names: [str], references: [str]) -> str fails { Error } {
+    match rule.kind {
+        .NotNull => "NOT NULL",
+        .PrimaryKey => "PRIMARY KEY(${quoted_names(names)})",
+        .Unique => "UNIQUE(${quoted_names(names)})",
+        .Check(sql) => "CHECK($sql)",
+        .ForeignKey(parent, _) => {
+            let suffix = if references.is_empty() { "" } else { "(${quoted_names(references)})" }
+            "FOREIGN KEY (${quoted_names(names)}) REFERENCES ${sql_identifier(parent)}$suffix"
+        },
+        .Default => fail .Invalid("A default is not a constraint"),
+    }
+}
+
+// Reconstruct executable DDL from the stored schema, including normalized
+// default values. Original whitespace and inline key placement are not kept.
+priv fn catalog_table_sql(name: str, fields: [CatalogColumn], rules: [Constraint]) -> str fails { Error } {
+    let declarations: Vec<str> = []
+    for col in fields {
+        let text = "${sql_identifier(col.name)} ${col.sql_type}"
+        if col.nocase { text.push(" COLLATE NOCASE") }
+        if col.default_sql is .Text(value) { text.push(" DEFAULT($value)") }
+        declarations.push(move text)
+    }
+    for rule in rules {
+        if rule.kind is .Default { continue }
+        if rule.kind == .NotNull { declarations[rule.slots[0]].push(" NOT NULL"); continue }
+        if rule.slots.len() == 1 && rule.kind is .PrimaryKey | .Unique {
+            declarations[rule.slots[0]].push(if rule.kind == .PrimaryKey { " PRIMARY KEY" } else { " UNIQUE" })
+            continue
+        }
+        let columns = constraint_columns(rule, fields)
+        let text = if rule.kind is .ForeignKey(_, refs) { constraint_sql(rule, columns, refs)? }
+            else { constraint_sql(rule, columns, [])? }
+        declarations.push(move text)
+    }
+    "CREATE TABLE ${sql_identifier(name)}(${std.text.join(declarations, ", ")});"
+}
+
+priv fn reference_columns(db: Database, rule: Constraint) -> Vec<str> fails { Error } {
+    let .ForeignKey(name, keys) = rule.kind else { return [] }
+    let parent = lookup_table(db, name)?
+    let schema = native_table_schema(parent)?
+    let slots = referenced_slots(schema, parent.constraints, keys)?
+    let result: Vec<str> = []
+    for slot in slots { result.push(schema.columns[slot].name.clone()) }
+    result
+}
+
+priv fn catalog_strings(names: [str]) -> Value fails { Error } {
+    let values: Vec<Value> = []
+    for name in names { values.push(.Text(name.clone())) }
+    .List(ListValue.new(ListType.new(.Text)?, move values)?)
+}
+
+priv fn emit_catalog_constraint(mut scan: CatalogScan, db: Database, obj: CatalogObject, rule: Constraint, fields: [CatalogColumn])
+    fails { Error } {
+    if scan.kind == .KeyColumns && !(rule.kind is .PrimaryKey | .Unique | .ForeignKey) { return }
+    let (kind, suffix) = match rule.kind {
+        .PrimaryKey => ("PRIMARY KEY", "pkey"), .Unique => ("UNIQUE", "key"),
+        .NotNull => ("NOT NULL", "not_null"), .Check => ("CHECK", "check"),
+        .ForeignKey => ("FOREIGN KEY", "fkey"), .Default => return,
+    }
+    let names = constraint_columns(rule, fields)
+    let refs = reference_columns(db, rule)?
+    let label = obj.name.clone()
+    for name in names { label.push("_"); label.push(std.text.ascii_lower_str(name)) }
+    for name in refs { label.push("_"); label.push(std.text.ascii_lower_str(name)) }
+    label.push("_")
+    label.push(suffix)
+    if scan.kind == .DuckConstraints {
+        let row = catalog_prefix(obj)
+        let indexes: Vec<Value> = []
+        for slot in rule.slots { indexes.push(.Int(slot.to_i64())) }
+        let expression = if rule.kind is .Check(sql) { Value.Text(sql.clone()) } else { Value.Null }
+        let target = if rule.kind is .ForeignKey(name, _) { Value.Text(name.clone()) } else { Value.Null }
+        row.append_move([
+            .Int(scan.next_constraint), .Text(kind.clone()), .Text(constraint_sql(rule, names, refs)?), move expression,
+            .List(ListValue.new(ListType.new(.Int)?, move indexes)?), catalog_strings(names)?,
+            .Text(move label), move target, catalog_strings(refs)?,
+        ])
+        emit_catalog_row(mut scan, move row)?
+        scan.next_constraint += 1
+    } else if scan.kind == .TableConstraints {
+        emit_catalog_row(mut scan, [
+            .Text(obj.database.clone()), .Text("main"), .Text(move label),
+            .Text(obj.database.clone()), .Text("main"), .Text(obj.name.clone()),
+            .Text(if rule.kind == .NotNull { "CHECK" } else { kind.clone() }),
+            .Text("NO"), .Text("NO"), .Text("YES"), .Text("YES"),
+        ])?
+    } else {
+        for i in 0..names.len() {
+            let position = i.to_i64() + 1
+            emit_catalog_row(mut scan, [
+                .Text(obj.database.clone()), .Text("main"), .Text(label.clone()),
+                .Text(obj.database.clone()), .Text("main"), .Text(obj.name.clone()),
+                .Text(names[i].clone()), .Int(position), if refs.is_empty() { Value.Null } else { Value.Int(position) },
+            ])?
+        }
+    }
+}
+
+priv fn emit_catalog_constraints(mut scan: CatalogScan, db: Database, obj: CatalogObject, table: Table, fields: [CatalogColumn])
+    fails { Error } {
+    if table.data is .Duckdb(relation) && relation.constrained {
+        fail .Unsupported("Checkpoint constraints lack complete catalog metadata")
+    }
+    let explicit: Set<u64> = Set.new()
+    for rule in table.constraints {
+        if rule.kind == .NotNull { let _ = explicit.insert(rule.slots[0]) }
+        emit_catalog_constraint(mut scan, db, obj, rule, fields)?
+    }
+    if scan.kind == .KeyColumns { return }
+    for rule in table.constraints {
+        if rule.kind != .PrimaryKey { continue }
+        for slot in rule.slots {
+            if !explicit.contains(slot) {
+                emit_catalog_constraint(mut scan, db, obj, Constraint { kind: .NotNull, slots: [slot] }, fields)?
+            }
+        }
+    }
+}

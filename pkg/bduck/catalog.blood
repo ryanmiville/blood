@@ -1,7 +1,7 @@
 namespace bduck
 
 @derive(Eq)
-priv enum CatalogScope { Any, Main, Temp, Attached(str) }
+priv enum CatalogScope { Any, Main, Temp, InformationSchema, Attached(str) }
 
 priv enum CatalogQuery {
     Tables(CatalogScope),
@@ -17,11 +17,13 @@ priv fn catalog_scope(name: str) -> CatalogScope {
     match key {
         "main" => .Main,
         "temp" => .Temp,
+        "information_schema" => .InformationSchema,
         _ => .Attached(move key),
     }
 }
 
 priv fn catalog_database(db: Database, scope: CatalogScope) -> view Database from { db } fails { Error } {
+    if scope == .InformationSchema { fail .Bind("Expected a user database") }
     let .Attached(alias) = scope else { return db }
     let .Some(snapshot) = db.attachments.get_view(alias) else { fail .Bind("Unknown database '$alias'") }
     snapshot
@@ -82,8 +84,9 @@ priv fn parse_catalog(mut p: Parser) -> CatalogQuery fails { Error } {
     .Columns { scope: move scope, name: std.text.ascii_lower_str(name), pragma }
 }
 
-priv fn show_tables(db: Database, scope: CatalogScope) -> Batch fails { Error } {
+priv fn catalog_names(db: Database, scope: CatalogScope) -> Vec<str> fails { Error } {
     let names: Vec<str> = []
+    if scope == .InformationSchema { return names }
     if scope != .Temp {
         for name in db.views.keys_view() { names.push(name.clone()) }
         for name in db.tables.keys_view() {
@@ -97,6 +100,11 @@ priv fn show_tables(db: Database, scope: CatalogScope) -> Batch fails { Error } 
         for name in db.parquet_views.keys_view() { names.push(name.clone()) }
     }
     names.sort()
+    names
+}
+
+priv fn show_tables(db: Database, scope: CatalogScope) -> Batch fails { Error } {
+    let names = catalog_names(db, scope)?
     let col = Column { name: "name", ty: .Text }
     for name in names { col.values.push(.Text(name.clone())) }
     Batch { columns: [move col], rows: names.len() }
@@ -112,6 +120,10 @@ priv struct ColumnFlags {
 priv struct CatalogColumn {
     priv name: str,
     priv sql_type: str,
+    priv logical_id: u64,
+    priv precision: Option<u8> = .None,
+    priv scale: u8 = 0,
+    priv nocase: bool = false,
     priv flags: ColumnFlags = ColumnFlags {},
     priv default_sql: Value = .Null,
 }
@@ -132,7 +144,11 @@ priv fn catalog_default(col: Column, literal: Option<str>) -> Value fails { Erro
 priv fn catalog_columns(columns: [Column], constraints: [Constraint]) -> Vec<CatalogColumn> fails { Error } {
     let fields: Vec<CatalogColumn> = []
     for col in columns {
-        fields.push(CatalogColumn { name: col.name.clone(), sql_type: sql_type_name(col.ty, col.precision) })
+        fields.push(CatalogColumn {
+            name: col.name.clone(), sql_type: sql_type_name(col.ty, col.precision),
+            logical_id: duckdb_logical_id(col.ty), precision: col.precision,
+            scale: if col.ty is .Decimal(scale) { scale } else { 0 }, nocase: col.ty == .NoCaseText,
+        })
     }
     for rule in constraints {
         if rule.kind is .Default(literal) {
@@ -147,13 +163,15 @@ priv fn catalog_columns(columns: [Column], constraints: [Constraint]) -> Vec<Cat
 
 // Native rows and DuckDB data pages are unnecessary for schema queries.
 // A temporary view still checks the file identity around its footer read.
-priv fn relation_columns(db: Database, scope: CatalogScope, name: str) -> Vec<CatalogColumn>
+priv fn relation_columns(db: Database, scope: CatalogScope, name: str, mode: SchemaRead = .Verify) -> Vec<CatalogColumn>
     needs { std.sys.Fs } fails { Error } {
+    if scope == .InformationSchema { return catalog_columns(catalog_schema(information_relation(name)?)?.columns, [])? }
     if (scope is .Any | .Temp) && db.parquet_views.get_view(name) is .Some(v) {
+        if mode == .Catalog { return catalog_columns(v.schema.columns, [])? }
         return catalog_columns(parquet_view_schema(v)?.columns, [])?
     }
     if sql_view(db, scope, name) is .Some(definition) {
-        return catalog_columns(view_schema(db, definition)?.columns, [])?
+        return catalog_columns(view_schema(db, definition, mode)?.columns, [])?
     }
     if scope == .Temp { fail .Bind("Unknown temporary view '$name'") }
     let table = lookup_table(db, name)?
@@ -165,7 +183,10 @@ priv fn relation_columns(db: Database, scope: CatalogScope, name: str) -> Vec<Ca
         .Duckdb(relation) => {
             let fields: Vec<CatalogColumn> = []
             for col in relation.columns {
-                fields.push(CatalogColumn { name: col.name.clone(), sql_type: col.sql_type.clone(), flags: col.flags })
+                fields.push(CatalogColumn {
+                    name: col.name.clone(), sql_type: col.sql_type.clone(), flags: col.flags,
+                    logical_id: col.kind, precision: col.precision, scale: col.scale, nocase: col.nocase,
+                })
             }
             move fields
         },
@@ -173,9 +194,13 @@ priv fn relation_columns(db: Database, scope: CatalogScope, name: str) -> Vec<Ca
 }
 
 priv fn catalog_result(db: Database, query: CatalogQuery) -> Batch needs { std.sys.Fs } fails { Error } {
-    if query is .Tables(scope) { return show_tables(catalog_database(db, scope)?, scope)? }
+    if query is .Tables(scope) {
+        if scope == .InformationSchema { return show_tables(db, scope)? }
+        return show_tables(catalog_database(db, scope)?, scope)?
+    }
     let .Columns { scope, name, pragma } = query else { fail .Invalid("Expected catalog columns") }
-    let fields = relation_columns(catalog_database(db, scope)?, scope, name)?
+    let fields = if scope == .InformationSchema { relation_columns(db, scope, name)? }
+        else { relation_columns(catalog_database(db, scope)?, scope, name)? }
     let result = Batch { rows: fields.len(), columns: if pragma { [
         Column { name: "cid", ty: .Integer }, Column { name: "name", ty: .Text },
         Column { name: "type", ty: .Text }, Column { name: "notnull", ty: .Bool },

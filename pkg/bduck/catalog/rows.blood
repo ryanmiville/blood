@@ -1,0 +1,194 @@
+namespace bduck
+
+priv struct CatalogScan {
+    priv kind: CatalogRelation,
+    priv batch: Batch,
+    priv remaining: u64 = MAX_MATERIALIZED_BYTES,
+    priv next_oid: i64,
+    priv next_constraint: i64 = 0,
+}
+
+// Object IDs are snapshot-local. Traverse exactly the same objects for
+// every relation so joins on database_oid, schema_oid and table_oid agree.
+priv struct CatalogObject {
+    priv database: str,
+    priv database_id: i64,
+    priv name: str,
+    priv id: i64,
+    priv temporary: bool,
+}
+
+priv fn catalog_prefix(obj: CatalogObject) -> Vec<Value> {
+    [
+        .Text(obj.database.clone()), .Int(obj.database_id), .Text("main"),
+        .Int(obj.database_id + 1), .Text(obj.name.clone()), .Int(obj.id),
+    ]
+}
+
+priv fn emit_catalog_row(mut scan: CatalogScan, move row: Vec<Value>) fails { Error } {
+    if row.len() != scan.batch.columns.len() { fail .Invalid("Wrong catalog row width") }
+    let remaining = scan.remaining
+    charge_catalog(mut remaining, row.len() * std.mem.size_of<Value>())?
+    for value in row { charge_catalog(mut remaining, payload_bytes(value))? }
+    scan.remaining = remaining
+    let i: u64 = 0
+    for value in move row {
+        scan.batch.columns[i].values.push(move value)
+        i += 1
+    }
+    scan.batch.rows += 1
+}
+
+priv fn empty_tags() -> Value fails { Error } {
+    .Map(MapValue.new(MapType.new(.Text, .Text)?, [])?)
+}
+
+priv fn catalog_numeric(col: CatalogColumn) -> (Value, Value, Value) {
+    let bits: i64 = match col.logical_id {
+        11 => 8, 12 => 16, 13 => 32, 14 => 64, 50 => 128,
+        22 => 24, 23 => 53,
+        21 => return (Value.Int((col.precision ?? 38).to_i64()), Value.Int(10), Value.Int(col.scale.to_i64())),
+        _ => return (Value.Null, Value.Null, Value.Null),
+    }
+    (Value.Int(bits), Value.Int(2), Value.Int(0))
+}
+
+priv fn CatalogScan.column(mut scan: CatalogScan, obj: CatalogObject, col: CatalogColumn, position: i64) fails { Error } {
+    let (precision, radix, scale) = catalog_numeric(col)
+    if scan.kind == .Columns {
+        // The unrepresented SQL standard attributes, such as identity
+        // sequences and domain metadata, are SQL NULL.
+        let row = Vec.filled(scan.batch.columns.len(), Value.Null)
+        row[0] = .Text(obj.database.clone())
+        row[1] = .Text("main")
+        row[2] = .Text(obj.name.clone())
+        row[3] = .Text(col.name.clone())
+        row[4] = .Int(position)
+        row[5] = col.default_sql.clone()
+        row[6] = .Text(if col.flags.not_null { "NO" } else { "YES" })
+        row[7] = .Text(col.sql_type.clone())
+        row[10] = move precision
+        row[11] = move radix
+        row[12] = move scale
+        row[41] = .Text("NEVER")
+        emit_catalog_row(mut scan, move row)?
+    } else {
+        let row = catalog_prefix(obj)
+        row.append_move([
+            .Text(col.name.clone()), .Int(position), .Null, .Bool(false), col.default_sql.clone(),
+            .Bool(!col.flags.not_null), .Text(col.sql_type.clone()), .Int(col.logical_id.to_i64()), .Null,
+            move precision, move radix, move scale, empty_tags()?, .Bool(false), .Null,
+        ])
+        emit_catalog_row(mut scan, move row)?
+    }
+}
+
+priv fn catalog_view_sql(obj: CatalogObject, db: Database, key: str) -> Value {
+    let scope = if obj.temporary { CatalogScope.Temp } else { CatalogScope.Main }
+    // File-backed views store a resolved path and a stamp. Neither is SQL.
+    let .Some(v) = sql_view(db, scope, key) else { return .Null }
+    let statement = if obj.temporary { "CREATE TEMP VIEW " } else { "CREATE VIEW " }
+    statement.push(sql_identifier(obj.name))
+    if !v.aliases.is_empty() {
+        statement.push(" (")
+        statement.push(quoted_names(v.aliases))
+        statement.push(")")
+    }
+    statement.push(" AS ")
+    statement.push(v.sql)
+    statement.push(";")
+    .Text(move statement)
+}
+
+priv fn CatalogScan.table(mut scan: CatalogScan, obj: CatalogObject, table: Table, fields: [CatalogColumn]) fails { Error } {
+    let rows = match table.data {
+        .Loaded(batch) => batch.rows,
+        .Stored { layout, .. } => stored_rows(layout),
+        .Duckdb(relation) => relation.rows,
+    }
+    let has_primary = fields.any({ field => field.flags.primary })
+    let keys: i64 = 0
+    let checks: i64 = 0
+    for rule in table.constraints {
+        if rule.kind is .Unique | .PrimaryKey | .ForeignKey { keys += 1 }
+        if rule.kind is .Check { checks += 1 }
+    }
+    let row = catalog_prefix(obj)
+    row.append_move([.Null, empty_tags()?, .Bool(false), .Bool(false), .Bool(has_primary), .Int(rows.to_i64()), .Int(fields.len().to_i64())])
+    if table.data is .Duckdb {
+        // Checkpoints expose column flags but lack the original DDL.
+        row.append_move([.Null, .Null, .Null])
+    } else {
+        row.append_move([.Int(keys), .Int(checks), .Text(catalog_table_sql(obj.name, fields, table.constraints)?)])
+    }
+    emit_catalog_row(mut scan, move row)?
+}
+
+priv fn CatalogScan.relation(mut scan: CatalogScan, db: Database, obj: CatalogObject, scope: CatalogScope)
+    needs { std.sys.Fs } fails { Error } {
+    let key = std.text.ascii_lower_str(obj.name)
+    let is_view = has_view(db, key)
+    if scan.kind == .Tables {
+        emit_catalog_row(mut scan, [
+            .Text(obj.database.clone()), .Text("main"), .Text(obj.name.clone()), .Text(if is_view { "VIEW" } else { "BASE TABLE" }),
+            .Null, .Null, .Null, .Null, .Null, .Text(if is_view { "NO" } else { "YES" }), .Text("NO"), .Null, .Null,
+        ])?
+        return
+    }
+    if scan.kind == .Views {
+        if is_view {
+            emit_catalog_row(mut scan, [
+                .Text(obj.database.clone()), .Text("main"), .Text(obj.name.clone()), catalog_view_sql(obj, db, key),
+                .Text("NONE"), .Text("NO"), .Text("NO"), .Text("NO"), .Text("NO"), .Text("NO"),
+            ])?
+        }
+        return
+    }
+    if is_view && !(scan.kind is .Columns | .DuckColumns | .DuckViews) { return }
+    if !is_view && scan.kind == .DuckViews { return }
+    let fields = relation_columns(db, scope, key, .Catalog)?
+    if scan.kind is .Columns | .DuckColumns {
+        for i in 0..fields.len() { scan.column(obj, fields[i], i.to_i64() + 1)? }
+    } else if scan.kind == .DuckViews {
+        let row = catalog_prefix(obj)
+        row.append_move([
+            .Null, empty_tags()?, .Bool(false), .Bool(obj.temporary),
+            .Int(fields.len().to_i64()), catalog_view_sql(obj, db, key), .Bool(true),
+        ])
+        emit_catalog_row(mut scan, move row)?
+    } else {
+        let table = lookup_table(db, key)?
+        if scan.kind == .DuckTables { scan.table(obj, table, fields)? }
+        else { emit_catalog_constraints(mut scan, db, obj, table, fields)? }
+    }
+}
+
+priv fn CatalogScan.database(mut scan: CatalogScan, db: Database, database: str, id: i64, scope: CatalogScope)
+    needs { std.sys.Fs } fails { Error } {
+    let names = catalog_names(db, scope)?
+    for name in move names {
+        let obj = CatalogObject {
+            database: database.clone(), database_id: id, name: move name, id: scan.next_oid, temporary: scope == .Temp,
+        }
+        scan.next_oid += 1
+        scan.relation(db, obj, scope)?
+    }
+}
+
+priv fn local_catalog_name(db: Database) -> str {
+    let .Some(file) = db.file else { return "memory" }
+    let flavor = std.path.host_flavor()
+    let name = std.path.file_name_in(flavor, file.path) ?? "memory"
+    std.path.with_extension_in(flavor, name, "") ?? name.clone()
+}
+
+priv fn catalog_rows(db: Database, kind: CatalogRelation) -> Batch needs { std.sys.Fs } fails { Error } {
+    let scan = CatalogScan { kind, batch: catalog_schema(kind)?, next_oid: db.attachments.len().to_i64() * 2 + 5 }
+    scan.database(db, local_catalog_name(db), 1, .Main)?
+    scan.database(db, "temp", 3, .Temp)?
+    for i in 0..db.attachments.len() {
+        scan.database(db.attachments.values_view()[i], db.attachments.keys_view()[i], i.to_i64() * 2 + 5, .Main)?
+    }
+    let _ = validate_batch(scan.batch)?
+    move scan.batch
+}
