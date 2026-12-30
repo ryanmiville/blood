@@ -127,11 +127,8 @@ test "streaming group state charges keys and credits replaced argument and order
     let bytes = std.mem.size_of<str>() + std.mem.size_of<u64>() + std.mem.size_of<Accumulator>() +
         2 * std.mem.size_of<Value>() + key(.Text("key")).len() + 3 + 6
     for budget in [bytes, bytes - 1, 0u64] {
-        let scan = GroupedScan {
-            grouped: group_schema(p.nodes, plan, input, [])?,
-            totals: plan_decimal_totals(p.nodes, plan, input, [], 0)?,
-            ordinary: [GroupReduction { output: 0 }], remaining: budget,
-        }
+        let scan = group_scan(p.nodes, plan, input, [])?
+        scan.remaining = budget
         let result = try consume_groups(mut scan, p.nodes, plan, .None, input, [])
         if budget == bytes {
             assert result.is_ok()
@@ -139,5 +136,68 @@ test "streaming group state charges keys and credits replaced argument and order
         } else {
             assert result is .Err(.Limit)
         }
+    }
+}
+
+test "group budgets charge only counters, exact totals and result slots for integer reductions" {
+    let p = Parser { tokens: tokenize("SELECT a, b, count(*), sum(v), avg(v), min(v), max(v) GROUP BY a, b")? }
+    let id = parse_query(mut p)?
+    let q = p.queries[id].clone()
+    let input = Batch { rows: 3, columns: [
+        Column { name: "a", ty: .Int, values: [.Int(1), .Int(1), .Int(1)] },
+        Column { name: "b", ty: .Int, values: [.Int(1), .Int(2), .Int(1)] },
+        Column { name: "v", ty: .Int, values: [.Int(std.i64.MAX), .Null, .Int(std.i64.MAX)] },
+    ] }
+    let plan = plan_groups(mut p.nodes, q, input, [])?
+    let width = 7 * std.mem.size_of<Value>() + std.mem.size_of<str>() + std.mem.size_of<u64>() +
+        3 * std.mem.size_of<i64>() + 2 * std.mem.size_of<uint.I128>()
+    let bytes = 2 * width + 3 * key(.Int(1)).len() + key(.Int(2)).len()
+    let scan = group_scan(p.nodes, plan, input, [])?
+    scan.remaining = bytes
+    consume_groups(mut scan, p.nodes, plan, .None, input, [])?
+    assert scan.remaining == 0 && scan.grouped.rows == 2
+    for reduction in scan.ordinary { assert reduction.states.is_empty() }
+    consume_groups(mut scan, p.nodes, plan, .None, input, [])?
+    assert scan.remaining == 0 && scan.grouped.rows == 2
+    let small = group_scan(p.nodes, plan, input, [])?
+    small.remaining = bytes - 1
+    assert (try consume_groups(mut small, p.nodes, plan, .None, input, [])) is .Err(.Limit)
+}
+
+test "compact Parquet reductions keep nulls, filters and wide totals across row groups" {
+    provide { std.sys.MemFs } {
+        let writer = parquet.Writer.new([
+            parquet.Field { name: "g", column_type: .Int64, nullable: true },
+            parquet.Field { name: "x", column_type: .Int64, nullable: true },
+            parquet.Field { name: "flag", column_type: .Boolean, nullable: true },
+        ])?
+        let data: Vec<u8> = []
+        for yes in [true, false] {
+            writer.write_row_group([
+                parquet.Column { values: .Int64([1, 1, 2, 0]), valid: .Some([true, true, true, false]) },
+                parquet.Column { values: .Int64([std.i64.MAX, 1, 0, std.i64.MIN]), valid: .Some([true, true, false, true]) },
+                parquet.Column { values: .Boolean([yes, false, false, false]), valid: .Some([true, true, false, true]) },
+            ], mut data)?
+        }
+        writer.finish(mut data)?
+        std.sys.Fs.write("/events.parquet", data)?
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE events AS SELECT * FROM '/events.parquet'")?
+        for items in [
+            "count(*), count(x), sum(x), avg(x), min(x), max(x)",
+            "sum(flag), count_if(flag), min(flag), max(flag), count(flag)",
+            "count(*) FILTER (flag), sum(x) FILTER (flag), avg(x) FILTER (flag), min(x) FILTER (flag)",
+            "count(x) FILTER (flag), count_if(flag) FILTER (x > 1), max(flag) FILTER (x < 0)",
+            "sum(x::HUGEINT), avg(x::HUGEINT), min(x::HUGEINT), max(x::HUGEINT)",
+        ] {
+            let sql = "SELECT g, $items FROM "
+            let actual = db.query("${sql}'/events.parquet' GROUP BY g")?
+            let expected = db.query("${sql}events GROUP BY g")?
+            check_vector_batch(actual, expected)?
+            for i in 0..actual.columns.len() { assert actual.columns[i].precision == expected.columns[i].precision }
+        }
+        let value = "CAST('170141183460469231731687303715884105727' AS HUGEINT)"
+        let overflow = "SELECT g, sum($value) FROM '/events.parquet' GROUP BY g"
+        assert (try db.query(overflow)) is .Err(.Invalid)
     }
 }

@@ -1,8 +1,61 @@
 namespace bduck
 
+// Keep only the fields that survive between calls to accumulate. In
+// particular the exact integer total needs a non-null count even for SUM,
+// since an empty group and a zero sum have different SQL results.
+@derive(Copy, Eq)
+priv enum GroupStorage { Count, Integer, Extremum, General }
+
+priv fn group_storage(agg: Aggregate) -> GroupStorage {
+    if agg.kind == .Count { return .Count }
+    if agg.source is .Int | .HugeInt | .Bool {
+        if agg.kind is .Sum | .Avg | .CountIf { return .Integer }
+        if agg.kind is .Min | .Max { return .Extremum }
+    }
+    .General
+}
+
 priv struct GroupReduction {
     priv output: u64,
+    priv storage: GroupStorage,
+    priv counts: Vec<i64> = [],
+    priv totals: Vec<uint.I128> = [],
+    priv extrema: Vec<Value> = [],
     priv states: Vec<Accumulator> = [],
+}
+
+priv fn GroupStorage.extra_bytes(storage: GroupStorage) -> u64 {
+    match storage {
+        .Count => std.mem.size_of<i64>(),
+        .Integer => std.mem.size_of<i64>() + std.mem.size_of<uint.I128>(),
+        // The extrema vector becomes the already charged output column.
+        .Extremum => 0,
+        .General => std.mem.size_of<Accumulator>(),
+    }
+}
+
+priv fn GroupReduction.counted(reduction: GroupReduction, group: u64) -> Accumulator {
+    let state = Accumulator { count: reduction.counts[group] }
+    if reduction.storage == .Integer { state.integer_total = reduction.totals[group] }
+    state
+}
+
+priv fn GroupReduction.grow(mut reduction: GroupReduction, groups: u64) {
+    match reduction.storage {
+        .Count | .Integer => {
+            reduction.counts.reserve(groups - reduction.counts.len())
+            while reduction.counts.len() < groups { reduction.counts.push(0) }
+            if reduction.storage == .Integer { extend_totals(mut reduction.totals, groups) }
+        },
+        .Extremum => {
+            reduction.extrema.reserve(groups - reduction.extrema.len())
+            while reduction.extrema.len() < groups { reduction.extrema.push(.Null) }
+        },
+        .General => {
+            reduction.states.reserve(groups - reduction.states.len())
+            while reduction.states.len() < groups { reduction.states.push(Accumulator {}) }
+        },
+    }
 }
 
 // Keys and reduction states use the same dense, first-seen group IDs.
@@ -25,11 +78,16 @@ priv fn retained_text(state: Accumulator) -> u64 {
 // projected values. Reserve space for the result alongside live states.
 priv fn GroupedScan.grow(mut scan: GroupedScan, start: u64, keys: u64) fails { Error } {
     let width = scan.grouped.columns.len() * std.mem.size_of<Value>() +
-        scan.ordinary.len() * std.mem.size_of<Accumulator>() + scan.totals.reductions.len() * std.mem.size_of<DecimalSum>() +
+        scan.totals.reductions.len() * std.mem.size_of<DecimalSum>() +
         std.mem.size_of<str>() + std.mem.size_of<u64>()
+    for reduction in scan.ordinary { width += reduction.storage.extra_bytes() }
+    let encoded: [str] = scan.index.keys_view()
     for group in start..scan.grouped.rows {
         let bytes = width
-        if keys != 0 { bytes += scan.index.keys_view()[group].len() }
+        if keys != 0 {
+            let key: view str = encoded[group]
+            bytes += key.len()
+        }
         for i in 0..keys {
             if scan.grouped.columns[i].values[group] is .Text(s) { bytes += s.len() }
         }
@@ -40,10 +98,7 @@ priv fn GroupedScan.grow(mut scan: GroupedScan, start: u64, keys: u64) fails { E
         reduction.sums.reserve(scan.grouped.rows - start)
         while reduction.sums.len() < scan.grouped.rows { reduction.sums.push(DecimalSum {}) }
     }
-    for reduction in mut scan.ordinary {
-        reduction.states.reserve(scan.grouped.rows - start)
-        while reduction.states.len() < scan.grouped.rows { reduction.states.push(Accumulator {}) }
-    }
+    for reduction in mut scan.ordinary { reduction.grow(scan.grouped.rows) }
 }
 
 priv fn consume_groups(
@@ -60,30 +115,80 @@ priv fn consume_groups(
     update_decimal_totals(mut scan.totals, nodes, input, params, groups, selection)?
     for reduction in mut scan.ordinary {
         let agg: view Aggregate = plan.aggregates[reduction.output]
-        if plan.keys.is_empty() && agg.kind == .Count && agg.arg.is_none() && agg.filter.is_none() {
-            reduction.states[0].count += n.to_i64()
+        if reduction.storage == .Count && agg.arg.is_none() && agg.filter.is_none() {
+            if plan.keys.is_empty() { reduction.counts[0] += n.to_i64() }
+            else { for group in groups { reduction.counts[group] += 1 } }
             continue
         }
         for pos in 0..n {
             let group: u64 = if groups.is_empty() { 0 } else { groups[pos] }
             let row = if selection is .Some(ids) { ids[pos] } else { pos }
-            scan.remaining += retained_text(reduction.states[group])
-            accumulate(mut reduction.states[group], agg, nodes, input, row, params)?
-            let bytes = retained_text(reduction.states[group])
-            if bytes > scan.remaining { fail .Limit("GROUP BY strings exceed the materialization limit") }
-            scan.remaining -= bytes
+            match reduction.storage {
+                .Count | .Integer => {
+                    let state = reduction.counted(group)
+                    accumulate(mut state, agg, nodes, input, row, params)?
+                    reduction.counts[group] = state.count
+                    if reduction.storage == .Integer { reduction.totals[group] = state.integer_total }
+                },
+                .Extremum => {
+                    // MIN and MAX skip nulls, so the value alone records
+                    // whether the group has seen a qualifying input.
+                    let state = Accumulator { value: reduction.extrema[group].clone() }
+                    if !(state.value is .Null) { state.count = 1 }
+                    accumulate(mut state, agg, nodes, input, row, params)?
+                    reduction.extrema[group] = move state.value
+                },
+                .General => {
+                    scan.remaining += retained_text(reduction.states[group])
+                    accumulate(mut reduction.states[group], agg, nodes, input, row, params)?
+                    let bytes = retained_text(reduction.states[group])
+                    if bytes > scan.remaining { fail .Limit("GROUP BY strings exceed the materialization limit") }
+                    scan.remaining -= bytes
+                },
+            }
         }
     }
 }
 
+priv fn GroupReduction.finish(mut reduction: GroupReduction, agg: Aggregate, rows: u64) -> Vec<Value> fails { Error } {
+    if reduction.storage == .Extremum { return std.mem.take(mut reduction.extrema) }
+    let values: Vec<Value> = Vec.with_capacity(rows)
+    if reduction.storage == .General {
+        for state in reduction.states { values.push(finish_aggregate(state, agg)?) }
+    } else {
+        for group in 0..rows {
+            values.push(finish_aggregate(reduction.counted(group), agg)?)
+        }
+    }
+    values
+}
+
 priv fn GroupedScan.finish(move scan: GroupedScan, plan: GroupPlan) -> Batch fails { Error } {
     finish_decimal_totals(scan.totals, plan, mut scan.grouped)?
-    for reduction in scan.ordinary {
-        let values: Vec<Value> = Vec.with_capacity(scan.grouped.rows)
-        for state in reduction.states { values.push(finish_aggregate(state, plan.aggregates[reduction.output])?) }
-        scan.grouped.columns[plan.keys.len() + reduction.output].values = move values
+    for i in 0..scan.ordinary.len() {
+        let output = scan.ordinary[i].output
+        let values = scan.ordinary[i].finish(plan.aggregates[output], scan.grouped.rows)?
+        scan.grouped.columns[plan.keys.len() + output].values = move values
     }
     scan.grouped
+}
+
+priv fn group_scan(nodes: [Expr], plan: GroupPlan, input: Batch, params: [Value]) -> GroupedScan fails { Error } {
+    let scan = GroupedScan {
+        grouped: group_schema(nodes, plan, input, params)?,
+        totals: plan_decimal_totals(nodes, plan, input, params, 0)?,
+    }
+    for i in 0..plan.aggregates.len() {
+        let shared = for reduction in scan.totals.reductions {
+            if reduction.outputs.contains(i) { break true }
+        } else { false }
+        if !shared { scan.ordinary.push(GroupReduction { output: i, storage: group_storage(plan.aggregates[i]) }) }
+    }
+    if plan.keys.is_empty() {
+        scan.grouped.rows = 1
+        scan.grow(0, 0)?
+    }
+    scan
 }
 
 // A scan has one state per group, including a single implicit group for
@@ -115,20 +220,7 @@ priv fn reduce_parquet(
     for agg in plan.aggregates {
         if agg.distinct || agg.kind is .StringAgg | .Quantile { return .None }
     }
-    let scan = GroupedScan {
-        grouped: group_schema(bound, plan, file.schema, params)?,
-        totals: plan_decimal_totals(bound, plan, file.schema, params, 0)?,
-    }
-    for i in 0..plan.aggregates.len() {
-        let shared = for reduction in scan.totals.reductions {
-            if reduction.outputs.contains(i) { break true }
-        } else { false }
-        if !shared { scan.ordinary.push(GroupReduction { output: i }) }
-    }
-    if plan.keys.is_empty() {
-        scan.grouped.rows = 1
-        scan.grow(0, 0)?
-    }
+    let scan = group_scan(bound, plan, file.schema, params)?
     let columns = lower_lengths(mut bound, plan, file, q.filter)
     visit_parquet(file, { rg => read_group(rg, columns)? }) { input =>
         consume_groups(mut scan, bound, plan, q.filter, input, params)?
