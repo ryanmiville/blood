@@ -74,9 +74,9 @@ after a failed prepare.
 * `duckdb_param_type` reports a direct query cast when known, then the type
   of the current binding, otherwise `DUCKDB_TYPE_INVALID`. It does not infer
   types from table schemas or surrounding arithmetic.
-* Set every slot using `duckdb_bind_null`, `duckdb_bind_boolean`,
-  `duckdb_bind_int32`, `duckdb_bind_int64`, `duckdb_bind_double`,
-  `duckdb_bind_varchar` or `duckdb_bind_varchar_length`. Text bindings
+* Set every slot using a numeric binding below, `duckdb_bind_null`,
+  `duckdb_bind_boolean`, `duckdb_bind_varchar` or
+  `duckdb_bind_varchar_length`. Text bindings
   copy UTF-8 bytes. The length form takes a byte count and can bind embedded
   NUL bytes. The NUL-terminated `duckdb_value_varchar` getter returns NULL
   for such a value.
@@ -90,6 +90,30 @@ Table mutations defer syntax checks beyond tokenization and statement
 boundaries until execution. Each execution reparses the stored SQL and
 passes the bound values separately to `Database.query_params`. Catalog
 and expression checks can fail at execution time.
+
+### Numeric bindings
+
+| Bits | Signed | Unsigned |
+| --- | --- | --- |
+| 8 | `duckdb_bind_int8` | `duckdb_bind_uint8` |
+| 16 | `duckdb_bind_int16` | `duckdb_bind_uint16` |
+| 32 | `duckdb_bind_int32` | `duckdb_bind_uint32` |
+| 64 | `duckdb_bind_int64` | `duckdb_bind_uint64` |
+| 128 (limited range) | `duckdb_bind_hugeint` | `duckdb_bind_uhugeint` |
+
+All values through 64 bits bind exactly. Pass `duckdb_hugeint` and
+`duckdb_uhugeint` by value. The maximum supported magnitude is
+`79228162514264337593543950335` (2⁹⁶ − 1). Execution uses BIGINT for
+integers in its signed range and scale-zero DECIMAL for larger magnitudes.
+`duckdb_bind_float` and `duckdb_bind_double` both execute as DOUBLE.
+An uncast parameter retains its binding type in `duckdb_param_type`.
+
+`duckdb_bind_decimal` takes a `duckdb_decimal` by value. Its signed
+unscaled integer must fit both the declared width and the same 96-bit
+magnitude limit. Widths range from 1 to 38. Scale ranges from 0 to the
+smaller of 28 and the width. Binding preserves the scale, including
+trailing zeros. Out-of-range values return `DuckDBError` and leave the
+previous binding intact.
 
 ## Boundaries
 

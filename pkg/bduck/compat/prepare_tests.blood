@@ -105,3 +105,76 @@ test "a failed prepare retains a diagnostic until destruction" {
         assert statement == 0
     }
 }
+
+test "numeric bindings preserve parameter widths while widening for execution" {
+    let database: u64 = 0
+    let connection: u64 = 0
+    let statement: u64 = 0
+    assert open(.None, mut database) == SUCCESS
+    defer close(mut database)
+    assert connect(database, mut connection) == SUCCESS
+    defer disconnect(mut connection)
+    assert prepare(connection, .Some(c"SELECT ?, ?, ?, ?, ?, ?, ?"), mut statement) == SUCCESS
+    defer destroy_prepare(mut statement)
+    assert bind_int8(statement, 1, -128) == SUCCESS
+    assert bind_int16(statement, 2, -32768) == SUCCESS
+    assert bind_uint8(statement, 3, 255) == SUCCESS
+    assert bind_uint16(statement, 4, 65535) == SUCCESS
+    assert bind_uint32(statement, 5, std.u32.MAX) == SUCCESS
+    assert bind_uint64(statement, 6, std.u64.MAX) == SUCCESS
+    assert bind_float(statement, 7, -1.125) == SUCCESS
+    assert parameter_type(statement, 1) == 2
+    assert parameter_type(statement, 2) == 3
+    assert parameter_type(statement, 3) == 6
+    assert parameter_type(statement, 4) == 7
+    assert parameter_type(statement, 5) == 8
+    assert parameter_type(statement, 6) == 9
+    assert parameter_type(statement, 7) == 10
+    provide { std.sys.Fs.Empty } {
+        let rows = run_prepared(statement)?
+        assert rows.columns[0].values[0] is .Int(-128)
+        assert rows.columns[1].values[0] is .Int(-32768)
+        assert rows.columns[2].values[0] is .Int(255)
+        assert rows.columns[3].values[0] is .Int(65535)
+        assert rows.columns[4].values[0] is .Int(4294967295)
+        assert rows.columns[5].values[0].to_u64()? == std.u64.MAX
+        assert rows.columns[6].values[0] is .Real(x) && x == -1.125
+    }
+}
+
+test "wide integer and decimal bindings reject overflow without replacing a valid value" {
+    let database: u64 = 0
+    let connection: u64 = 0
+    let statement: u64 = 0
+    assert open(.None, mut database) == SUCCESS
+    defer close(mut database)
+    assert connect(database, mut connection) == SUCCESS
+    defer disconnect(mut connection)
+    assert prepare(connection, .Some(c"SELECT ?, ?, ?, ?"), mut statement) == SUCCESS
+    defer destroy_prepare(mut statement)
+    let negative = HugeInt { lower: 1, upper: -4294967296 }
+    let positive = UnsignedHugeInt { lower: std.u64.MAX, upper: std.u32.MAX.to_u64() }
+    let amount = HugeInt { lower: (-12340i64).to_u64(), upper: -1 }
+    let one = HugeInt { lower: 1, upper: 0 }
+    assert bind_hugeint(statement, 1, negative) == SUCCESS
+    assert bind_uhugeint(statement, 2, positive) == SUCCESS
+    assert bind_decimal(statement, 3, Decimal { width: 8, scale: 3, value: amount }) == SUCCESS
+    assert bind_decimal(statement, 4, Decimal { width: 38, scale: 28, value: one }) == SUCCESS
+    assert bind_hugeint(statement, 1, HugeInt { lower: 0, upper: -4294967296 }) == ERROR
+    assert bind_hugeint(statement, 1, HugeInt { lower: 0, upper: 4294967296 }) == ERROR
+    assert bind_uhugeint(statement, 2, UnsignedHugeInt { lower: 0, upper: std.u64.MAX }) == ERROR
+    assert bind_decimal(statement, 3, Decimal { width: 4, scale: 3, value: amount }) == ERROR
+    assert bind_decimal(statement, 4, Decimal { width: 38, scale: 29, value: one }) == ERROR
+    assert bind_decimal(statement, 4, Decimal { width: 39, scale: 0, value: one }) == ERROR
+    assert parameter_type(statement, 1) == 16
+    assert parameter_type(statement, 2) == 32
+    assert parameter_type(statement, 3) == 19
+    assert parameter_type(statement, 4) == 19
+    provide { std.sys.Fs.Empty } {
+        let rows = run_prepared(statement)?
+        assert rows.columns[0].values[0].format() == "-79228162514264337593543950335"
+        assert rows.columns[1].values[0].format() == "79228162514264337593543950335"
+        assert rows.columns[2].values[0].format() == "-12.340"
+        assert rows.columns[3].values[0].format() == "0.0000000000000000000000000001"
+    }
+}

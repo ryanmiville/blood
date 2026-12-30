@@ -113,15 +113,102 @@ pub fn bind_boolean(statement: u64, index: u64, value: bool) -> i32 {
     bind(statement, index, type_code(.Bool), .Bool(value))
 }
 
+/// The ABI distinguishes integer widths before bduck widens them for execution.
+@export("duckdb_bind_int8")
+pub fn bind_int8(statement: u64, index: u64, value: i8) -> i32 {
+    bind(statement, index, 2, .Int(value.to_i64()))
+}
+
+@export("duckdb_bind_int16")
+pub fn bind_int16(statement: u64, index: u64, value: i16) -> i32 {
+    bind(statement, index, 3, .Int(value.to_i64()))
+}
+
 @export("duckdb_bind_int32")
 pub fn bind_int32(statement: u64, index: u64, value: i32) -> i32 {
-    // The ABI distinguishes INTEGER (4) from BIGINT before execution.
     bind(statement, index, 4, .Int(value.to_i64()))
 }
 
 @export("duckdb_bind_int64")
 pub fn bind_int64(statement: u64, index: u64, value: i64) -> i32 {
     bind(statement, index, type_code(.Int), .Int(value))
+}
+
+@export("duckdb_bind_uint8")
+pub fn bind_uint8(statement: u64, index: u64, value: u8) -> i32 {
+    bind(statement, index, 6, .Int(value.to_i64()))
+}
+
+@export("duckdb_bind_uint16")
+pub fn bind_uint16(statement: u64, index: u64, value: u16) -> i32 {
+    bind(statement, index, 7, .Int(value.to_i64()))
+}
+
+@export("duckdb_bind_uint32")
+pub fn bind_uint32(statement: u64, index: u64, value: u32) -> i32 {
+    bind(statement, index, 8, .Int(value.to_i64()))
+}
+
+/// DuckDB passes wide integers as two words, low word first.
+@repr(C)
+@derive(Copy)
+pub struct HugeInt {
+    pub lower: u64,
+    pub upper: i64,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct UnsignedHugeInt {
+    pub lower: u64,
+    pub upper: u64,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Decimal {
+    pub width: u8,
+    pub scale: u8,
+    pub value: HugeInt,
+}
+
+priv fn bind_integer(statement: u64, index: u64, code: i32, lower: u64, upper: i64) -> i32 {
+    let n = lower.to_i64()
+    if (upper == 0 && n >= 0) || (upper == -1 && n < 0) {
+        return bind(statement, index, code, .Int(n))
+    }
+    let .Ok(exact) = try bduck.Value.from_decimal_words(lower, upper, 0, 38) else { return ERROR }
+    bind(statement, index, code, move exact)
+}
+
+@export("duckdb_bind_uint64")
+pub fn bind_uint64(statement: u64, index: u64, value: u64) -> i32 {
+    bind_integer(statement, index, 9, value, 0)
+}
+
+@export("duckdb_bind_hugeint")
+pub fn bind_hugeint(statement: u64, index: u64, move value: HugeInt) -> i32 {
+    bind_integer(statement, index, 16, value.lower, value.upper)
+}
+
+@export("duckdb_bind_uhugeint")
+pub fn bind_uhugeint(statement: u64, index: u64, move value: UnsignedHugeInt) -> i32 {
+    if value.upper > std.u32.MAX.to_u64() { return ERROR }
+    bind_integer(statement, index, 32, value.lower, value.upper.to_i64())
+}
+
+@export("duckdb_bind_decimal")
+pub fn bind_decimal(statement: u64, index: u64, move value: Decimal) -> i32 {
+    let words = value.value
+    let .Ok(exact) = try bduck.Value.from_decimal_words(words.lower, words.upper, value.scale, value.width) else {
+        return ERROR
+    }
+    bind(statement, index, type_code(.Decimal(value.scale)), move exact)
+}
+
+@export("duckdb_bind_float")
+pub fn bind_float(statement: u64, index: u64, value: f32) -> i32 {
+    bind(statement, index, 10, .Real(value.to_f64()))
 }
 
 @export("duckdb_bind_double")
