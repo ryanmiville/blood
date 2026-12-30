@@ -1,0 +1,50 @@
+namespace bduck_trust
+
+priv fn local_identifier(name: str) -> bool {
+    if name.is_empty() || !std.text.is_ascii_alpha(name.byte(0)) { return false }
+    for i in 0..name.len() {
+        if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '_' { return false }
+    }
+    if name.starts_with("read_") || name.starts_with("duckdb_") || name.ends_with("_scan") { return false }
+    match name {
+        "recursive" | "materialized" | "copy" | "attach" | "detach" | "import" | "export" |
+        "create" | "drop" | "insert" | "update" | "delete" | "alter" | "set" | "pragma" |
+        "load" | "install" | "call" | "execute" | "prepare" => false,
+        _ => true,
+    }
+}
+
+// Admit only plain unqualified tables and a fixed set of scalar column types.
+priv fn setup_names(sql: str, names: [str]) -> Option<Vec<str>> {
+    let lower = std.text.ascii_lower_str(sql.trim())
+    let statement = (lower.strip_suffix(";") ?? lower.clone()).trim()
+    if statement.contains(";") || statement.contains("\x00") { return .None }
+    let words = statement.split_whitespace()
+    if words.len() < 3 { return .None }
+    let table = words[2].split("(")[0].clone()
+    if !local_identifier(table) { return .None }
+    let rest = statement.strip_prefix(words[0]) ?? return .None
+    let tail = rest.trim_start().strip_prefix(words[1]) ?? return .None
+    let suffix = (tail.trim_start().strip_prefix(table) ?? return .None).trim()
+    if words[0] == "drop" && words[1] == "table" && suffix.is_empty() { return .Some([]) }
+    if words[0] == "insert" && words[1] == "into" {
+        if suffix.starts_with("values") && admitted(suffix, names) { return .Some([]) }
+        return .None
+    }
+    if words[0] != "create" || words[1] != "table" { return .None }
+    if suffix.starts_with("as ") && admitted(suffix[3..suffix.len()].clone(), names) { return .Some([table]) }
+    if !suffix.starts_with("(") || !suffix.ends_with(")") { return .None }
+    let fields = suffix[1..suffix.len() - 1].clone().split(",")
+    let declared: Vec<str> = [table]
+    for field in fields {
+        let column = field.split_whitespace()
+        if column.len() != 2 || !local_identifier(column[0]) { return .None }
+        match column[1] {
+            "int" | "integer" | "bigint" | "smallint" | "tinyint" | "boolean" |
+            "double" | "float" | "varchar" | "string" | "text" | "date" => (),
+            _ => return .None,
+        }
+        declared.push(column[0].clone())
+    }
+    .Some(move declared)
+}

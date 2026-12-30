@@ -12,15 +12,47 @@ test "SQLLogicTest preserves multiline SQL and reports the header line" {
     assert cases[1].sorting == .Original
 }
 
-test "statements, labels, conditional blocks and stateful directives are skipped" {
+test "unsupported statements, labels, conditional blocks and stateful directives are skipped" {
     let input = "statement ok\nCREATE TABLE t(i INT)\n\nquery I rowsort label\nSELECT 1\n----\n1\n\nskipif duckdb\nquery I\nSELECT 1\n----\n1\n\nquery I\nSELECT 2\n----\n2\n\nloop i 1 3\nquery I\nSELECT 3\n----\n3"
     let cases = records(input)
     assert cases.len() == 5
-    assert cases[0].skip.is_some()
+    assert cases[0].kind == .Setup
+    assert cases[0].skip.is_none()
     assert cases[1].skip.is_some()
     assert cases[2].skip.is_some()
     assert cases[3].skip.is_none()
     assert cases[4].skip.is_some()
+}
+
+test "only plain expected SQL errors are admitted" {
+    let input = "statement error\nSELECT +'text'\n----\n\nstatement error\nSELECT 1\n----\nexpected diagnostic\n\nstatement error\nCOPY t TO 'file'\n----"
+    let cases = records(input)
+    assert cases[0].kind == .Rejection
+    assert cases[0].skip.is_none()
+    assert cases[1].skip.is_some()
+    assert cases[2].skip.is_some()
+}
+
+test "setup declares local names without opening up arbitrary functions or file sources" {
+    let input = "statement ok\nCREATE TABLE numbers(price DOUBLE, label STRING);\n\nstatement ok\nINSERT INTO numbers VALUES (1.25, 'hello'), (NULL, 'world')\n\nquery TR rowsort\nSELECT label, price FROM numbers WHERE label = 'hello'\n----\nhello\t1.25\n\nstatement ok\nDROP TABLE numbers;"
+    let cases = records(input)
+    assert cases.len() == 4
+    for entry in cases { assert entry.skip.is_none() }
+    assert cases[2].kind == .Query
+    assert cases[2].sorting == .Rows
+    let unsafe_statements: Vec<str> = [
+        "CREATE TABLE x AS SELECT * FROM 'file.parquet'",
+        "CREATE TABLE x AS SELECT * FROM read_csv('file.csv')",
+        "CREATE TABLE x AS SELECT 1; DROP TABLE x",
+        "CREATE TABLE x(y INT DEFAULT 1)",
+        "CREATE TABLE x.y(a INT)",
+        "INSERT INTO x SELECT * FROM read_csv('file.csv')",
+        "INSERT INTO x VALUES (1); COPY t TO 'file'",
+        "DROP TABLE x; SELECT 1",
+        "SET default_null_order='nulls_first'",
+        "PRAGMA enable_verification",
+    ]
+    for statement in unsafe_statements { assert setup_names(statement, []).is_none() }
 }
 
 test "admission accepts only the standalone SQL subset" {
@@ -28,6 +60,10 @@ test "admission accepts only the standalone SQL subset" {
     assert admitted("VALUES (1), (2)")
     assert admitted("WITH t(i) AS (VALUES (3), (NULL)) SELECT sum(i) FROM t")
     assert admitted("WITH numbers(price) AS (VALUES (2), (3)) SELECT sum(price) AS total FROM numbers")
+    assert admitted("WITH first_value AS (SELECT 1 AS x), second_value AS (SELECT x FROM first_value) SELECT * FROM second_value")
+    assert admitted("SELECT a.i FROM (VALUES (1)) AS pair(i) JOIN t a ON a.i = pair.i")
+    assert admitted("SELECT * FROM (SELECT 1) named")
+    assert admitted("SELECT other.i FROM t AS other")
     assert admitted("SELECT count(*) FROM range(3) tbl(i)")
     let denied: Vec<str> = [
         "UPDATE t SET i=1", "SELECT 1; COPY t TO 'file'", "WITH t AS (DELETE FROM t) SELECT 1",
@@ -38,6 +74,9 @@ test "admission accepts only the standalone SQL subset" {
         "SELECT * FROM read_arrow('file')", "SELECT * FROM glob('*')", "SELECT nextval('x')",
         "WITH glob AS (SELECT 1) SELECT * FROM glob('*')",
         "WITH read_csv AS (SELECT 1) SELECT * FROM read_csv('file')",
+        "SELECT * FROM (SELECT 1), glob('*')",
+        "WITH RECURSIVE t AS (SELECT 1 UNION SELECT * FROM t) SELECT * FROM t",
+        "SELECT * FROM (SELECT 1), read_csv('data.csv')",
         "SELECT 1 -- comment", "SELECT 1 /* comment */", "SELECT 'unterminated", "SELECT 1\x00", "SELECT æ",
     ]
     for sql in denied { assert !admitted(sql) }

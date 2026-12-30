@@ -3,8 +3,12 @@ namespace bduck_trust
 @derive(Copy, Eq)
 priv enum Sorting { Original, Rows, Values }
 
+@derive(Copy, Eq)
+priv enum RecordKind { Query, Setup, Rejection }
+
 priv struct Record {
     priv line: u64,
+    priv kind: RecordKind = .Query,
     priv sql: str = "",
     priv types: str = "",
     priv sorting: Sorting = .Original,
@@ -13,6 +17,22 @@ priv struct Record {
 
 priv fn parse_record(line: u64, header: [str], body: [str]) -> Record {
     let record = Record { line }
+    if header[0] == "statement" {
+        if header.len() != 2 || (header[1] != "ok" && header[1] != "error") {
+            record.skip = .Some("unsupported statement header")
+            return record
+        }
+        record.kind = if header[1] == "ok" { .Setup } else { .Rejection }
+        for i in 0..body.len() {
+            if body[i].trim() == "----" {
+                if i + 1 < body.len() { record.skip = .Some("expected diagnostic text") }
+                break
+            }
+            if !record.sql.is_empty() { record.sql.push("\n") }
+            record.sql.push(body[i])
+        }
+        return record
+    }
     if header.len() < 2 || header.len() > 3 {
         record.skip = .Some("unsupported query header or label")
         return record
@@ -35,7 +55,6 @@ priv fn parse_record(line: u64, header: [str], body: [str]) -> Record {
     for part in body {
         if part.trim() == "----" {
             if record.sql.is_empty() { record.skip = .Some("empty query") }
-            else if !admitted(record.sql) { record.skip = .Some("outside the standalone SQL subset") }
             return record
         }
         if !record.sql.is_empty() { record.sql.push("\n") }
@@ -52,6 +71,7 @@ priv fn records(text: str) -> Vec<Record> {
     let at: u64 = 0
     let conditional = false
     let controlled = false
+    let names: Vec<str> = []
     while at < lines.len() {
         let line = lines[at].trim()
         at += 1
@@ -65,13 +85,20 @@ priv fn records(text: str) -> Vec<Record> {
         }
         let start = at
         while at < lines.len() && !lines[at].trim().is_empty() { at += 1 }
-        let entry = if kind == "query" {
-            parse_record(start, header, lines[start..at])
-        } else {
-            Record { line: start, skip: .Some("statement") }
-        }
+        let entry = parse_record(start, header, lines[start..at])
         if conditional || controlled { entry.skip = .Some("conditional or stateful directive") }
         conditional = false
+        if entry.skip.is_none() {
+            if entry.kind is .Setup {
+                if setup_names(entry.sql, names) is .Some(declared) {
+                    names.append_move(move declared)
+                } else {
+                    entry.skip = .Some("outside the local setup subset")
+                }
+            } else if !admitted(entry.sql, names) {
+                entry.skip = .Some("outside the standalone SQL subset")
+            }
+        }
         out.push(move entry)
     }
     out
@@ -96,19 +123,23 @@ priv fn allowed_word(word: str) -> bool {
         "length" | "lower" | "upper" | "substr" | "substring" | "concat" |
         "rank" | "dense_rank" | "row_number" | "lag" | "lead" |
         "a" | "b" | "c" | "d" | "i" | "j" | "k" | "n" | "t" | "u" | "v" | "x" | "y" | "z" |
-        "id" | "tbl" | "t1" | "t2" => true,
+        "id" | "tbl" | "t1" | "t2" | "rowid" => true,
         _ => false,
     }
 }
 
-priv fn admitted(sql: str) -> bool {
+priv fn admitted(sql: str, names: [str] = []) -> bool {
     let lower = std.text.ascii_lower_str(sql.trim())
     if lower.contains("--") || lower.contains("/*") || lower.contains("\\") || lower.contains("\x00") { return false }
     let at: u64 = 0
     let source = false
+    let filename = false
     let aliases = std.BTreeSet.new<str>()
+    for name in names { let _ = aliases.insert(name.clone()) }
     let declaring = false
     let columns = false
+    let alias = false
+    let closed = false
     while at < lower.len() {
         let byte = lower.byte(at)
         if std.text.is_ascii_alpha(byte) || byte == '_' {
@@ -120,19 +151,24 @@ priv fn admitted(sql: str) -> bool {
             let next = at
             while next < lower.len() && std.text.is_ascii_space(lower.byte(next)) { next += 1 }
             let called = next < lower.len() && lower.byte(next) == '('
+            let qualifier = next < lower.len() && lower.byte(next) == '.'
             if !allowed_word(word) && !(aliases.contains(word) && !called) {
-                if !declaring && !columns { return false }
-                if word.starts_with("read_") || word.ends_with("_scan") || word.starts_with("duckdb_") { return false }
+                if !declaring && !columns && !qualifier && !(alias && !called) { return false }
+                if called && !declaring { return false }
+                if !local_identifier(word) { return false }
                 let _ = aliases.insert(word.clone())
             }
             if declaring && called { columns = true }
             declaring = word == "as" || word == "with"
-            if word == "from" || word == "join" { source = true }
+            alias = filename && !called
+            closed = false
+            filename = word == "from" || word == "join"
+            if filename { source = true }
         } else if at == 0 {
             return false
         } else if byte == '\'' {
             // DuckDB and bduck permit a quoted filename as a table source.
-            if source { return false }
+            if filename { return false }
             at += 1
             while at < lower.len() && lower.byte(at) != '\'' { at += 1 }
             if at == lower.len() { return false }
@@ -142,8 +178,13 @@ priv fn admitted(sql: str) -> bool {
         } else {
             if !std.text.is_ascii_space(byte) && !std.text.is_ascii_digit(byte)
                 && std.bytes.find_byte_opt("(),.+-*/%<>=!|:", byte).is_none() { return false }
-            if byte == ')' { columns = false }
-            if !std.text.is_ascii_space(byte) { declaring = false }
+            if !std.text.is_ascii_space(byte) {
+                declaring = false
+                filename = source && byte == ','
+                alias = byte == ')' || (byte == ',' && closed)
+                closed = byte == ')'
+                if closed { columns = false }
+            }
             at += 1
         }
     }
@@ -177,15 +218,55 @@ priv struct Counts {
     priv unsupported: u64 = 0,
     priv errors: u64 = 0,
     priv skipped: u64 = 0,
+    priv setup: u64 = 0,
+    priv rejected: u64 = 0,
 }
 
-priv fn compare_record(engines: Engines, record: Record, mut counts: Counts)
+priv fn missing_table(message: str) -> bool {
+    message.contains("Catalog Error: Table with name ") && message.contains("does not exist!")
+}
+
+// A failed process is a valid negative test only for an explicit SQL error.
+priv fn rejected(cmd: std.sys.Command) -> Option<bool> needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let output = std.sys.run_bytes(cmd, 1_048_576)?
+    if output.status is .Code { code: 1 } && !output.truncated && !output.timed_out && output.spawn.is_none() {
+        let stderr = std.text.from_utf8_lossy(output.stderr)
+        if missing_table(stderr) { return .None }
+        if stderr.starts_with("bduck: Error.Bind") || stderr.starts_with("bduck: Error.Syntax")
+            || stderr.starts_with("bduck: Error.Invalid") || stderr.starts_with("Binder Error:")
+            || stderr.starts_with("Parser Error:") || stderr.starts_with("Conversion Error:")
+            || stderr.starts_with("Catalog Error:") || stderr.starts_with("Out of Range Error:")
+            || stderr.starts_with("Invalid Input Error:") { return .Some(true) }
+    }
+    let _ = rows(cmd.program, output)?
+    .Some(false)
+}
+
+priv fn compare_record(engines: Engines, record: Record, mut prefix: str, mut counts: Counts)
     needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Error } {
-    let oracle = reference(engines.duckdb, record.sql)
+    let sql = "$prefix${record.sql}"
+    let oracle = reference(engines.duckdb, sql)
     oracle.args.insert(0, "-safe") ?? fail Error { message: "unable to enable DuckDB safe mode" }
+    let trial = candidate(engines, sql)
+    if record.kind is .Rejection {
+        let .Some(expected_error) = rejected(oracle)? else {
+            counts.skipped += 1
+            std.sys.Stdio.write_out("SKIP\t${record.line}\tmissing setup table\n")?
+            return
+        }
+        let .Some(actual_error) = rejected(trial)? else { fail Error { message: "missing bduck setup table" } }
+        if expected_error && actual_error {
+            counts.rejected += 1
+            std.sys.Stdio.write_out("REJECT\t${record.line}\n")?
+        } else {
+            counts.failed += 1
+            std.sys.Stdio.eprintln("FAIL\t${record.line}\n${record.sql}\nexpected SQL errors, DuckDB rejected $expected_error, bduck rejected $actual_error")
+        }
+        return
+    }
     let expected = execute(oracle) catch {
         Error { message } => {
-            if message.contains("Catalog Error: Table with name ") && message.contains("does not exist!") {
+            if missing_table(message) {
                 counts.skipped += 1
                 std.sys.Stdio.write_out("SKIP\t${record.line}\tmissing setup table\n")?
                 return
@@ -194,16 +275,14 @@ priv fn compare_record(engines: Engines, record: Record, mut counts: Counts)
         },
         _ => ?,
     }
-    let actual = execute(candidate(engines, record.sql)) catch {
-        Error { message } => {
-            if message.contains("bduck: Error.Unsupported") {
-                counts.unsupported += 1
-                std.sys.Stdio.eprintln("UNSUPPORTED\t${record.line}\n${record.sql}\n$message")
-                return
-            }
-            fail Error { message: move message }
-        },
-        _ => ?,
+    let actual = execute(trial)?
+    if record.kind is .Setup {
+        prefix.push(record.sql.trim())
+        if !prefix.ends_with(";") { prefix.push(";") }
+        prefix.push("\n")
+        counts.setup += 1
+        std.sys.Stdio.write_out("SETUP\t${record.line}\n")?
+        return
     }
     let left = normalized(record, expected.rows)?
     let right = normalized(record, actual.rows)?
@@ -221,22 +300,28 @@ priv fn run_slt(engines: Engines, file: str) -> u8
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, Error } {
     let cases = records(read_input(file)?)
     let counts = Counts {}
+    let prefix = ""
     for record in cases {
         if record.skip is .Some(reason) {
             counts.skipped += 1
             std.sys.Stdio.write_out("SKIP\t${record.line}\t$reason\n")?
             continue
         }
-        compare_record(engines, record, mut counts) catch {
+        compare_record(engines, record, mut prefix, mut counts) catch {
             Error { message } => {
-                counts.errors += 1
-                std.sys.Stdio.eprintln("ERROR\t${record.line}\n${record.sql}\n$message")
+                if message.contains("bduck: Error.Unsupported") {
+                    counts.unsupported += 1
+                    std.sys.Stdio.eprintln("UNSUPPORTED\t${record.line}\n${record.sql}\n$message")
+                } else {
+                    counts.errors += 1
+                    std.sys.Stdio.eprintln("ERROR\t${record.line}\n${record.sql}\n$message")
+                }
             },
             _ => ?,
         }
     }
-    std.sys.Stdio.write_out("slt $file\t${counts.passed} passed\t${counts.failed} failed\t${counts.unsupported} unsupported\t${counts.errors} errors\t${counts.skipped} skipped\n")?
+    std.sys.Stdio.write_out("slt $file\t${counts.passed} passed\t${counts.failed} failed\t${counts.unsupported} unsupported\t${counts.errors} errors\t${counts.skipped} skipped\t${counts.setup} setup\t${counts.rejected} expected errors\n")?
     if counts.failed + counts.errors + counts.unsupported > 0 { return 1 }
-    if counts.passed == 0 { return 2 }
+    if counts.passed + counts.rejected == 0 { return 2 }
     0
 }
