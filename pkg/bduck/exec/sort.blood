@@ -10,6 +10,8 @@ priv struct SortPlan {
 priv struct RankedRow {
     priv row: u64,
     priv keys: Vec<Value>,
+    // Streaming scans reuse payload slots while row remains the source ordinal.
+    priv slot: u64 = 0,
 }
 
 priv fn order_position(nodes: [Expr], id: u64, width: u64) -> Option<u64> fails { Error } {
@@ -66,18 +68,22 @@ priv fn sift_rank(mut heap: Vec<RankedRow>, order: [Sort], root: u64) fails { Er
     }
 }
 
+// The latest of the best LIMIT + OFFSET rows stays at the root.
+priv fn heapify_rank(mut rows: Vec<RankedRow>, order: [Sort]) fails { Error } {
+    let i = rows.len() / 2
+    while i > 0 {
+        i -= 1
+        sift_rank(mut rows, order, i)?
+    }
+}
+
 priv fn sorted_run(plan: SortPlan, input: Batch, start: u64, end: u64, keep: u64) -> Vec<RankedRow> fails { Error } {
     let rows = Vec.with_capacity<RankedRow>(keep)
     for row in start..start + keep {
         rows.push(rank_row(plan, input, row)?)
     }
     if keep < end - start {
-        // The latest of the best LIMIT + OFFSET rows stays at the root.
-        let i = keep / 2
-        while i > 0 {
-            i -= 1
-            sift_rank(mut rows, plan.order, i)?
-        }
+        heapify_rank(mut rows, plan.order)?
         for row in start + keep..end {
             let candidate = rank_row(plan, input, row)?
             if compare_rank(plan.order, candidate, rows[0])? is .Less {

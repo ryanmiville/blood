@@ -41,6 +41,7 @@ COPY (SELECT * FROM orders ORDER BY id) TO 'orders.arrow' (FORMAT ARROW);
 
 * CSV input expects a header. Inference examines all records. Use `all_varchar = true` to preserve leading zeros before casting. Plain empty fields are NULL and quoted empty fields are empty strings.
 * [Parquet](../parquet/README.md) supports selected flat columns, projection and row-group filtering using statistics. The engine reads the footer and requests the column chunks it needs. A count from metadata can succeed without inspecting data pages.
+* Use `db.query_params("CREATE TEMP VIEW sales AS SELECT * FROM read_parquet(?)", [.Text(path)])?` to name a local file for this session. Queries reopen it through the caller's filesystem. Keep the file stable during reads. If its identity or metadata changes, use `DROP VIEW sales` and create the view again. Create and drop views outside transactions. Checkpoints and exports of the database omit them.
 * `read_arrow` accepts Arrow IPC files and streams. Use `Database.register` for an Arrow record batch or `register_ipc` for bytes. Both replace the named table. `Batch.to_arrow` returns a record batch.
 * `COPY TO` creates a new CSV, Parquet, Arrow or DuckDB file. It refuses to overwrite an existing path. A database rollback does not undo an exported file.
 * [Delta Lake](scan/delta.md) and [Iceberg](scan/iceberg.md) scans read supported local, unpartitioned Parquet snapshots. Keep directories stable during a scan.
@@ -103,6 +104,8 @@ Set `db.options.scratch` to an existing private directory before setting the fol
 | `group_rows` | Sorted row IDs and per-row markers for distinct reductions |
 
 Local Parquet scans can compute global aggregates such as `sum`, `avg`, `count`, `min` and `max` across row groups. Eligible queries retain the footer, one projected row group, a vector of SQL values and the aggregate states. The scan can handle an expanded input larger than the batch limit. Grouping keys, aggregate `DISTINCT`, quantiles, string aggregation, windows and ordered results can require materialization.
+
+For a single local Parquet source with direct column projections and sort keys, `ORDER BY … LIMIT n OFFSET m` can retain just the best `n + m` rows while scanning. Earlier rows win ties. Computed keys, windows, grouping and `DISTINCT` use the general executor.
 
 Spill operators keep their input and output batches resident. A single group's strings or quantile samples can still grow with the group. These settings do not impose a process memory limit.
 

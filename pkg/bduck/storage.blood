@@ -6,6 +6,7 @@ namespace bduck
 pub struct Database {
     pub options: Options = Options {},
     priv tables: Map<str, Table> = Map.new(),
+    priv parquet_views: Map<str, ParquetView> = Map.new(),
     priv snapshot: Vec<u8> = [],
     priv file: Option<Backing> = .None,
     priv transaction: Transaction = .Idle,
@@ -151,6 +152,8 @@ priv fn load_catalog(mut db: Database, path: str) needs { std.sys.Fs } fails { E
         .Appended(image) => extend_catalog(mut db, move image)?,
         .Full { bytes, identity } => {
             let next = decode_catalog(path, move bytes, identity)?
+            check_view_conflicts(db, next.tables)?
+            next.parquet_views = std.mem.take(mut db.parquet_views)
             next.options = db.options.clone()
             db = move next
         },
@@ -273,6 +276,7 @@ priv fn put_table(mut db: Database, name: str, move table: Option<Batch>)
     needs { std.sys.Fs } fails { Error } {
     require_writable(db)?
     check_table_name(name)?
+    require_table_target(db, name)?
     let replacement: Option<Table> = match move table {
         .Some(batch) => {
             let used = check_table(batch)?

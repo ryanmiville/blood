@@ -1,0 +1,125 @@
+namespace bduck
+
+priv fn topk_file() -> Vec<u8> fails { parquet.Writer.Error } {
+    let writer = parquet.Writer.new([
+        parquet.Field { name: "id", column_type: .Int64 },
+        parquet.Field { name: "score", column_type: .Double, nullable: true },
+        parquet.Field { name: "label", column_type: .String },
+    ])?
+    let bytes: Vec<u8> = []
+    let ids: Vec<i64> = []
+    for row in 0..2050 { ids.push(row.to_i64()) }
+    let scores = Vec.filled(2050, 1.0f64)
+    let valid = Vec.filled(2050, true)
+    valid[0] = false
+    scores[2048] = std.f64.NAN
+    scores[2049] = 2.0
+    writer.write_row_group([
+        parquet.Column { values: .Int64(move ids) },
+        parquet.Column { values: .Double(move scores), valid: .Some(move valid) },
+        parquet.Column { values: .String(Vec.filled(2050, "first")) },
+    ], mut bytes)?
+    writer.write_row_group([
+        parquet.Column { values: .Int64([2050, 2051, 2052, 2053, 2054]) },
+        parquet.Column { values: .Double([std.f64.NAN, 2.0, 1.0, 0.0, 2.0]), valid: .Some([true, true, true, false, true]) },
+        parquet.Column { values: .String(["end", "last", "one", "two", "bad"]) },
+    ], mut bytes)?
+    writer.finish(mut bytes)?
+    bytes
+}
+
+test "ordered Parquet limits preserve peers across vectors, row groups and reused slots" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/scores.parquet", topk_file()?)?
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE scores AS SELECT * FROM '/scores.parquet'")?
+        for (items, tail) in [
+            ("id", "ORDER BY score DESC NULLS FIRST LIMIT 4 OFFSET 2"),
+            ("s.*", "s ORDER BY 2 DESC NULLS LAST, 1 LIMIT 5"),
+            ("s.i, s.v AS value", "s(i, v, l) WHERE i > 100 ORDER BY value DESC, l LIMIT 6 OFFSET 1"),
+            ("label AS tag, id", "ORDER BY tag, id DESC LIMIT 20 OFFSET 2"),
+            ("id", "WHERE id > 2050 ORDER BY score LIMIT 100"),
+            ("id", "WHERE id < 0 ORDER BY score LIMIT 3"),
+        ] {
+            let got = db.query("SELECT $items FROM '/scores.parquet' $tail")?
+            let expected = db.query("SELECT $items FROM scores $tail")?
+            check_vector_batch(got, expected)?
+        }
+        let result = db.query_params("SELECT id FROM '/scores.parquet' WHERE id >= ? ORDER BY score DESC LIMIT 2", [.Int(0)])?
+        assert result.columns[0].values[0] is .Int(2048)
+        assert result.columns[0].values[1] is .Int(2050)
+        assert (try db.query("SELECT id FROM '/scores.parquet' WHERE id < 0 ORDER BY absent LIMIT 1")) is .Err(.Bind)
+    }
+}
+
+test "Parquet scan retains OFFSET plus LIMIT in source order" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/scores.parquet", topk_file()?)?
+        let sql = "SELECT id FROM '/scores.parquet' ORDER BY score DESC LIMIT 2 OFFSET 1"
+        let p = Parser { tokens: tokenize(sql)? }
+        let id = parse_query(mut p)?
+        let q = p.queries[id].clone()
+        let _ = add_sort_keys(p.nodes, mut q)?
+        let scan = scan_parquet_file("/scores.parquet", p.nodes, q, q.sources[0], [], Options { sort_rows: 3 })?
+        let .Input(input) = scan else { fail Error.Invalid("Expected source rows") }
+        assert input.rows == 3
+        assert input.columns[0].values[0] is .Int(2048)
+        assert input.columns[0].values[1] is .Int(2049)
+        assert input.columns[0].values[2] is .Int(2050)
+    }
+}
+
+test "ineligible ordered limits decline before reading row groups" {
+    let bytes = topk_file()?
+    let file = plan_parquet(bytes, [], [])?
+    for sql in [
+        "SELECT id FROM '/scores.parquet' ORDER BY score DESC LIMIT 3 OFFSET 1",
+        "SELECT id FROM '/scores.parquet' ORDER BY score LIMIT 0",
+        "SELECT id FROM '/scores.parquet' ORDER BY score",
+        "SELECT DISTINCT id FROM '/scores.parquet' ORDER BY id LIMIT 1",
+        "SELECT id+1 FROM '/scores.parquet' ORDER BY score LIMIT 1",
+        "SELECT id FROM '/scores.parquet' ORDER BY id+1 LIMIT 1",
+        "SELECT row_number() OVER () FROM '/scores.parquet' ORDER BY score LIMIT 1",
+        "SELECT id FROM '/scores.parquet' WHERE id IN (SELECT 1) ORDER BY id LIMIT 1",
+    ] {
+        let p = Parser { tokens: tokenize(sql)? }
+        let id = parse_query(mut p)?
+        let q = p.queries[id].clone()
+        let _ = add_sort_keys(p.nodes, mut q)?
+        let reads: u64 = 0
+        let scan = topk_parquet(p.nodes, q, [], file, Options { sort_rows: 3 }) { rg =>
+            reads += 1
+            parquet.read_row_group_slice(bytes, file.meta, rg, file.indices)?
+        }?
+        assert scan.is_none() && reads == 0
+    }
+}
+
+test "ordered Parquet limits still check late values and predicates" {
+    provide { std.sys.MemFs } {
+        let writer = parquet.Writer.new([parquet.Field { name: "id", column_type: .Uint64 }])?
+        let bytes: Vec<u8> = []
+        writer.write_row_group([parquet.Column { values: .Uint64([1, 2]) }], mut bytes)?
+        writer.write_row_group([parquet.Column { values: .Uint64([std.u64.MAX]) }], mut bytes)?
+        writer.finish(mut bytes)?
+        std.sys.Fs.write("/late.parquet", bytes)?
+        std.sys.Fs.write("/scores.parquet", topk_file()?)?
+        let db = Database.memory()
+        assert (try db.query("SELECT id FROM '/late.parquet' ORDER BY id LIMIT 1")) is .Err(.Invalid)
+        let predicate = "id < 2054 OR CAST(label AS INTEGER) > 0"
+        assert (try db.query("SELECT id FROM '/scores.parquet' WHERE $predicate ORDER BY id LIMIT 1")) is .Err(.Invalid)
+    }
+}
+
+test "ordered limit charges text for payload and repeated keys and credits evictions" {
+    let input = Batch { rows: 3, columns: [Column { name: "s", ty: .Text, values: [.Text("ddd"), .Text("cc"), .Text("aaa")] }] }
+    let order = [Sort { id: 0 }, Sort { id: 0 }]
+    let plan = SortPlan { nodes: [], params: [], order, columns: [.Some(0), .Some(0)] }
+    let bytes = std.mem.size_of<RankedRow>() + 3 * std.mem.size_of<Value>() + 9
+    let top = TopRows { saved: empty_like(input), keep: 1, remaining: bytes }
+    keep_top_rows(mut top, plan, input, .None)?
+    assert top.remaining == 0 && top.saved.rows == 1
+    assert top.saved.columns[0].values[0] is .Text(s) && s == "aaa"
+    let small = TopRows { saved: empty_like(input), keep: 1, remaining: bytes - 1 }
+    assert (try keep_top_rows(mut small, plan, input, .None)) is .Err(.Limit)
+}

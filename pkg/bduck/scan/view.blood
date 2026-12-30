@@ -1,0 +1,83 @@
+namespace bduck
+
+// A view retains neither a descriptor nor filesystem authority. Reopen it
+// through the querying caller's Fs and reject a changed file. As with direct
+// Parquet scans, the producer must keep the file stable during reads.
+priv struct ParquetView {
+    priv path: str,
+    priv stamp: std.sys.Stat,
+}
+
+priv fn require_table_target(db: Database, name: str) fails { Error } {
+    if db.parquet_views.contains(name) {
+        fail .Bind("'$name' is a temporary Parquet view. Use DROP VIEW to remove it")
+    }
+}
+
+priv fn check_view_conflicts(db: Database, tables: Map<str, Table>) fails { Error } {
+    for name in db.parquet_views.keys_view() {
+        if tables.contains(name) { fail .Bind("New table '$name' conflicts with a temporary view") }
+    }
+}
+
+priv fn open_view_file(path: str) -> (std.os.Fd, std.sys.Stat) needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { e => fail Error.Io("$e") }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .SharedNonBlocking) catch { e => fail Error.Io("Cannot lock '$path': $e") }
+    let stamp = std.sys.Fs.stat_fd(fd) catch { e => fail Error.Io("$e") }
+    if !(stamp.kind is .File) || stamp.file_id().is_none() {
+        fail .Io("Parquet view requires a regular file with stable identity: '$path'")
+    }
+    (move fd, stamp)
+}
+
+priv fn check_view_file(fd: std.os.Fd, path: str, expected: std.sys.Stat) needs { std.sys.Fs } fails { Error } {
+    let actual = std.sys.Fs.stat_fd(fd) catch { e => fail Error.Io("$e") }
+    if actual != expected { fail .Io("Parquet file '$path' changed. Drop and recreate the view") }
+}
+
+priv fn open_parquet(path: str, expected: Option<std.sys.Stat>) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    if expected.is_none() { return std.sys.Fs.open(path, .ReadNonBlock) catch { e => fail Error.Io("$e") } }
+    let (fd, stamp) = open_view_file(path)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    if expected != .Some(stamp) { fail .Io("Parquet file '$path' changed. Drop and recreate the view") }
+    move fd
+}
+
+priv fn create_parquet_view(mut db: Database, mut p: Parser, params: [Value]) -> Batch needs { std.sys.Fs } fails { Error } {
+    if db.in_transaction() { fail .Invalid("Cannot create a temporary view inside a transaction") }
+    expect(mut p, "view")?
+    let name = std.text.ascii_lower_str(identifier(mut p)?)
+    check_table_name(name)?
+    expect(mut p, "as")?
+    expect(mut p, "select")?
+    expect(mut p, "*")?
+    expect(mut p, "from")?
+    let source = parse_source(mut p, .Cross)?
+    end_statement(p)?
+    if !source.function || (source.name != "read_parquet" && source.name != "parquet_scan") ||
+        !source.alias.is_empty() || source.args.len() != 1 || !(p.nodes[source.args[0]].kind is .Literal | .Param) {
+        fail .Unsupported("Expected SELECT * FROM read_parquet(path) with a literal or bound path")
+    }
+    if db.tables.contains(name) || db.parquet_views.contains(name) { fail .Bind("Table or view '$name' already exists") }
+    let input = scan_path(p.nodes, source, params)?
+    let path = std.sys.Fs.resolve(input) catch { e => fail Error.Io("$e") }
+    let (fd, stamp) = open_view_file(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let (file, _) = local_parquet(fd, path, Scan { all: true }, source)?
+    let _ = check_table(file.schema)?
+    check_view_file(fd, path, stamp)?
+    db.parquet_views.insert(move name, ParquetView { path: move path, stamp })
+    Batch {}
+}
+
+priv fn drop_parquet_view(mut db: Database, mut p: Parser) -> Batch fails { Error } {
+    if db.in_transaction() { fail .Invalid("Cannot drop a temporary view inside a transaction") }
+    let optional = eat(mut p, "if")
+    if optional { expect(mut p, "exists")? }
+    let name = std.text.ascii_lower_str(identifier(mut p)?)
+    end_statement(p)?
+    if db.tables.contains(name) { fail .Bind("'$name' is a table. Use DROP TABLE to remove it") }
+    if db.parquet_views.remove(name).is_none() && !optional { fail .Bind("Unknown view '$name'") }
+    Batch {}
+}

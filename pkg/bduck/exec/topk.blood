@@ -1,0 +1,130 @@
+namespace bduck
+
+priv struct TopRows {
+    priv keep: u64,
+    priv saved: Batch,
+    priv heap: Vec<RankedRow> = [],
+    priv seen: u64 = 0,
+    priv remaining: u64 = MAX_MATERIALIZED_BYTES,
+}
+
+// Borrow the incoming keys to avoid copying strings or allocating a key
+// vector for each discarded row. All peers already in the heap came first.
+priv fn beats_root(plan: SortPlan, input: Batch, row: u64, root: RankedRow) -> bool fails { Error } {
+    for i in 0..plan.order.len() {
+        let slot = plan.columns[i] ?? fail .Bind("Expected a column sort key")
+        let values: [Value] = input.columns[slot].values
+        let c = compare_order(plan.order[i..i + 1], values[row..row + 1], root.keys[i..i + 1])?
+        if c != .Equal { return c == .Less }
+    }
+    false
+}
+
+// Charge both the source row and the copies made by rank_row, including
+// repeated ORDER BY terms. Check the budget before cloning any strings.
+priv fn top_row_bytes(plan: SortPlan, input: Batch, row: u64) -> u64 fails { Error } {
+    let left = check_batch_size(1, input.columns.len() + plan.columns.len())?
+    for col in input.columns {
+        if col.values[row] is .Text(s) {
+            if s.len() > left { fail .Limit("ORDER BY strings exceed the materialization limit") }
+            left -= s.len()
+        }
+    }
+    for column in plan.columns {
+        if column is .Some(slot) && input.columns[slot].values[row] is .Text(s) {
+            if s.len() > left { fail .Limit("ORDER BY strings exceed the materialization limit") }
+            left -= s.len()
+        }
+    }
+    MAX_MATERIALIZED_BYTES - left + std.mem.size_of<RankedRow>()
+}
+
+priv fn keep_top_rows(mut top: TopRows, plan: SortPlan, input: Batch, filter: Option<u64>) fails { Error } {
+    let start = top.seen
+    top.seen = start.checked_add(input.rows) catch { std.Overflow => fail .Limit("too many Parquet rows") }
+    for row in 0..input.rows {
+        if filter is .Some(id) && !truth(eval(plan.nodes, id, input, row, plan.params)?)? { continue }
+        let full = top.heap.len() == top.keep
+        let slot = top.saved.rows
+        if full {
+            if !beats_root(plan, input, row, top.heap[0])? { continue }
+            slot = top.heap[0].slot
+            top.remaining += top_row_bytes(plan, top.saved, slot)?
+        }
+        let bytes = top_row_bytes(plan, input, row)?
+        if bytes > top.remaining { fail .Limit("ORDER BY exceeds the materialization limit") }
+        top.remaining -= bytes
+        let entry = rank_row(plan, input, row)?
+        entry.row = start + row
+        entry.slot = slot
+        for i in 0..input.columns.len() {
+            let value = input.columns[i].values[row].clone()
+            if full { top.saved.columns[i].values[slot] = move value }
+            else { top.saved.columns[i].values.push(move value) }
+        }
+        if full {
+            top.heap[0] = move entry
+            sift_rank(mut top.heap, plan.order, 0)?
+        } else {
+            top.heap.push(move entry)
+            top.saved.rows += 1
+            if top.saved.rows == top.keep { heapify_rank(mut top.heap, plan.order)? }
+        }
+    }
+}
+
+// The normal SELECT pipeline will project, order and slice this input.
+// Restore source order in place so stable ties survive slot reuse.
+priv fn TopRows.finish(move top: TopRows) -> Batch {
+    top.heap.sort_by { a, b => a.row.cmp(b.row) }
+    for i in 0..top.heap.len() {
+        let at = i
+        while top.heap[at].slot != i {
+            let next = top.heap[at].slot
+            for col in mut top.saved.columns { col.values.swap(at, next) }
+            top.heap[at].slot = at
+            at = next
+        }
+        top.heap[at].slot = at
+    }
+    top.saved
+}
+
+priv fn topk_parquet(
+    nodes: [Expr], q: Query, params: [Value], file: ParquetPlan, options: Options,
+    read_group: (u64) -> Vec<parquet.Column> fails E,
+) -> Option<Batch> fails { Error, E } {
+    let .Some(limit) = q.limit else { return .None }
+    if limit == 0 || q.order.is_empty() || q.sources.len() != 1 || q.receiver.is_some() || !q.subqueries.is_empty() ||
+        q.distinct || q.compound.is_some() || q.qualify.is_some() || needs_grouping(nodes, q) || query_has_window(nodes, q) {
+        return .None
+    }
+    let keep = limit.checked_add(q.offset) catch { std.Overflow => return .None }
+    if options.sort_rows != 0 && keep > options.sort_rows { return .None }
+    for item in q.items {
+        if !(nodes[item.id].kind is .Column | .Star) { return .None }
+    }
+    for term in q.order {
+        let key: view Expr = nodes[term.id]
+        if key.kind != .Column && !(key.kind == .Literal && key.value is .Int) { return .None }
+    }
+    let bound = nodes.to_vec()
+    let query = q.clone()
+    if q.filter is .Some(id) {
+        if has_window(nodes, id) || aggregate_call(nodes, id) { return .None }
+        bind_expr(mut bound, id, file.schema)?
+        let _ = infer(bound, id, file.schema, params)?
+    }
+    query.items = expand_stars(mut bound, q.items, file.schema)?
+    resolve_order(mut bound, mut query)
+    for item in query.items { bind_expr(mut bound, item.id, file.schema)? }
+    let projected = project(bound, query.items, file.schema, params)?
+    let plan = SortPlan { nodes: bound, params, order: query.order }
+    for term in query.order {
+        let .Some(slot) = sort_column(bound, term.id, projected, params)? else { return .None }
+        plan.columns.push(.Some(resolve_column(file.schema, bound[query.items[slot].id])?))
+    }
+    let top = TopRows { keep, saved: empty_like(file.schema) }
+    visit_parquet(file, read_group) { input => keep_top_rows(mut top, plan, input, q.filter)? }?
+    .Some(top.finish())
+}

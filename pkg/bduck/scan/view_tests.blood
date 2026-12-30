@@ -1,0 +1,156 @@
+namespace bduck
+
+priv fn view_fixture() -> Vec<u8> fails { parquet.Writer.Error } {
+    let writer = parquet.Writer.new([parquet.Field { name: "k", column_type: .Int64 }])?
+    let bytes: Vec<u8> = []
+    writer.write_row_group([parquet.Column { values: .Int64([1, 2]) }], mut bytes)?
+    writer.write_row_group([parquet.Column { values: .Int64([3, 4]) }], mut bytes)?
+    writer.finish(mut bytes)?
+    bytes
+}
+
+test "temporary Parquet views bind parameters and preserve aliases, CTE precedence and ordering" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        std.sys.Fs.write("/it's.parquet", view_fixture()?)?
+        let _ = db.query_params("CREATE TEMP VIEW Hits AS SELECT * FROM read_parquet(?)", [.Text("/it's.parquet")])?
+        let result = db.query_params("SELECT t.x FROM HITS t(x) WHERE t.x > ? ORDER BY t.x DESC LIMIT 1", [.Int(2)])?
+        assert result.columns[0].values[0] is .Int(4)
+        let join = db.query("SELECT a.k FROM hits a JOIN hits b ON a.k=b.k ORDER BY 1")?
+        assert join.rows == 4
+        let cte = "WITH hits AS (SELECT 8 AS k) SELECT k FROM hits"
+        assert db.query(cte)?.columns[0].values[0] is .Int(8)
+        assert db.query_batches(cte, []) { batch =>
+            assert Batch.from_arrow(batch)?.columns[0].values[0] is .Int(8)
+            true
+        }? == 1
+        let _ = db.query("CREATE TABLE saved AS SELECT k FROM hits; COPY hits TO '/copy.parquet'; DROP VIEW Hits")?
+        assert db.query("FROM saved")?.rows == 4
+        assert db.query("FROM '/copy.parquet'")?.rows == 4
+        assert (try db.query("FROM hits")) is .Err(.Bind)
+        let _ = db.query("DROP VIEW IF EXISTS hits")?
+    }
+}
+
+priv layer FooterOnly(start: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if at < start && (at != 0 || len != 4) { fail std.sys.io(.Invalid, "unexpected data page read") }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+
+    ..
+}
+
+test "temporary Parquet views inspect the footer and read only requested groups" {
+    provide { std.sys.MemFs } {
+        let data = view_fixture()?
+        let meta = parquet.read_metadata_slice(data)?
+        let .Some(chunk) = meta.row_groups[1].columns[0].meta_data else { assert false }
+        data[chunk.data_page_offset.to_u64()] = 0
+        std.sys.Fs.write("/broken.parquet", data)?
+        let db = Database.memory()
+        let trailer = data.len() - 8
+        let footer = trailer - std.bytes.load_u32_le(data, trailer).to_u64()
+        provide { FooterOnly(footer) } {
+            let _ = db.query("CREATE TEMPORARY VIEW hits AS SELECT * FROM read_parquet('/broken.parquet')")?
+            assert db.query("SELECT count(*) FROM hits")?.columns[0].values[0] is .Int(4)
+        }
+        assert db.query("SELECT sum(k) FROM hits WHERE k < 3")?.columns[0].values[0] is .Int(3)
+        assert db.query_batches("FROM hits", [], { _ => false })? == 2
+        assert db.query_batches("SELECT v.k FROM hits v WHERE v.k < ?", [.Int(3)], { _ => true })? == 2
+        assert (try db.query_batches("FROM hits", [], { _ => true })) is .Err(.Invalid)
+        assert (try db.query("FROM hits")) is .Err(.Invalid)
+    }
+}
+
+test "a temporary Parquet view cannot be mutated or accidentally replace a table" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        std.sys.Fs.write("/v", view_fixture()?)?
+        let create = "CREATE TEMP VIEW hits AS SELECT * FROM read_parquet('/v')"
+        let _ = db.query(create)?
+        for sql in [
+            create.clone(), "CREATE TABLE Hits(k int)", "CREATE OR REPLACE TABLE hits AS SELECT 1 AS k",
+            "DROP TABLE IF EXISTS hits", "INSERT INTO hits VALUES (1)", "UPDATE hits SET k=1",
+            "DELETE FROM hits", "TRUNCATE hits",
+        ] {
+            assert (try db.query(sql)) is .Err(.Bind)
+        }
+        let values = db.query("FROM hits")?
+        assert (try db.register("hits", values.to_arrow()?)) is .Err(.Bind)
+        assert (try db.register_ipc("hits", encode_arrow(values)?)) is .Err(.Bind)
+        db.begin()?
+        assert (try db.query("DROP VIEW hits")) is .Err(.Invalid)
+        assert (try db.query("CREATE TEMP VIEW x AS SELECT * FROM read_parquet('/v')")) is .Err(.Invalid)
+        assert db.query("FROM hits")?.rows == 4
+        db.rollback()?
+        db.begin(.ReadOnly)?
+        assert db.query("FROM hits")?.rows == 4
+        assert (try db.query("DROP VIEW hits")) is .Err(.Unsupported)
+        db.commit()?
+        let _ = db.query("DROP VIEW hits; CREATE TABLE hits(k int)")?
+        assert (try db.query(create)) is .Err(.Bind)
+        assert (try db.query("DROP VIEW hits")) is .Err(.Bind)
+    }
+}
+
+test "invalid temporary Parquet views leave no registration and a view never keeps caller access" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let define = "CREATE TEMP VIEW hits AS SELECT * FROM"
+        std.sys.Fs.write("/bad", [1, 2, 3])?
+        std.sys.Fs.write("/v", view_fixture()?)?
+        assert (try db.query("$define read_parquet('/missing')")) is .Err(.Io)
+        assert (try db.query("$define read_parquet('/bad')")) is .Err(.Invalid)
+        assert (try db.query("$define read_csv('/v')")) is .Err(.Unsupported)
+        assert (try db.query("$define read_parquet('/v') WHERE k > 1")) is .Err(.Syntax)
+        assert db.query("SHOW TABLES")?.rows == 0
+        let create = "$define read_parquet('/v')"
+        let _ = db.query(create)?
+        provide { std.sys.Fs.Empty } {
+            assert (try db.query("FROM hits")) is .Err(.Io)
+            assert (try db.query_batches("FROM hits", [], { _ => true })) is .Err(.Io)
+        }
+        std.sys.Fs.remove("/v")?
+        assert (try db.query("FROM hits")) is .Err(.Io)
+        std.sys.Fs.write("/v", view_fixture()?)?
+        assert (try db.query("SELECT count(*) FROM hits")) is .Err(.Io)
+        assert (try db.query_batches("FROM hits", [], { _ => true })) is .Err(.Io)
+        let result = db.query("DROP VIEW hits; $create; FROM hits")?
+        assert result.rows == 4
+        std.sys.Fs.write("/v", [0, 1])?
+        assert (try db.query("FROM hits")) is .Err(.Io)
+    }
+}
+
+test "refresh preserves temporary views and refuses colliding commits or checkpoints atomically" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/v", view_fixture()?)?
+        let writer = Database.open("/db")?
+        let reader = Database.open("/db")?
+        let _ = reader.query("CREATE TEMP VIEW hits AS SELECT * FROM read_parquet('/v')")?
+        let _ = writer.query("CREATE TABLE t AS SELECT 7 AS k")?
+        reader.refresh()?
+        let names = reader.query("SHOW TABLES")?
+        assert names.rows == 2
+        assert names.columns[0].values[0] is .Text(s) && s == "hits"
+        writer.checkpoint()?
+        reader.refresh()?
+        assert reader.query("FROM hits")?.rows == 4
+        let _ = reader.query("EXPORT DATABASE '/export.duckdb' (FORMAT DUCKDB)")?
+        let exported = Database.open("/export.duckdb")?
+        assert exported.query("SHOW TABLES")?.rows == 1
+        assert (try exported.query("FROM hits")) is .Err(.Bind)
+        assert (try exported.query("CREATE TEMP VIEW hits AS SELECT * FROM read_parquet('/v')")) is .Err(.Unsupported)
+        let _ = writer.query("CREATE TABLE hits AS SELECT 9 AS k; DROP TABLE t")?
+        assert (try reader.refresh()) is .Err(.Bind)
+        assert reader.query("FROM t")?.rows == 1
+        writer.checkpoint()?
+        assert (try reader.refresh()) is .Err(.Bind)
+        assert reader.query("FROM hits")?.rows == 4
+        let _ = reader.query("DROP VIEW hits")?
+        reader.refresh()?
+        assert reader.query("FROM hits")?.columns[0].values[0] is .Int(9)
+        assert (try reader.query("FROM t")) is .Err(.Bind)
+    }
+}

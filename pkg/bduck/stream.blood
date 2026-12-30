@@ -5,8 +5,9 @@ namespace bduck
 /// Empty results deliver one zero-row batch carrying the schema. Failures can
 /// follow earlier batches and stop delivery immediately.
 ///
-/// Unordered projections and filters over a single sequence or Parquet scan
-/// stream directly. Parquet retains the footer and one projected row group.
+/// Unordered projections and filters over a single sequence, Parquet scan or
+/// temporary Parquet view stream directly. Parquet retains the footer and
+/// one projected row group.
 /// Other plans materialize their result before splitting it into batches.
 pub fn Database.query_batches(
     db: Database, sql: str, params: [Value], consume: (arrow.RecordBatch) -> bool fails E,
@@ -16,10 +17,21 @@ pub fn Database.query_batches(
     end_statement(p)?
     let q: view Query = p.queries[id]
     if stream_projection(p.nodes, q) {
-        match q.sources[0].name {
-            "range" | "generate_series" => return stream_sequence(mut p.nodes, q, params, consume)?,
-            "read_parquet" | "parquet_scan" => return stream_parquet(mut p.nodes, q, params, consume)?,
-            _ => (),
+        let source: view Source = q.sources[0]
+        if source.function {
+            match source.name {
+                "range" | "generate_series" => return stream_sequence(mut p.nodes, q, params, consume)?,
+                "read_parquet" | "parquet_scan" => {
+                    let path = scan_path(p.nodes, source, params)?
+                    return stream_parquet(mut p.nodes, q, params, path, .None, consume)?
+                },
+                _ => (),
+            }
+        } else if source.query.is_none() && source.values.is_empty() {
+            let name = std.text.ascii_lower_str(source.name)
+            if db.parquet_views.get_view(name) is .Some(v) {
+                return stream_parquet(mut p.nodes, q, params, v.path, .Some(v.stamp), consume)?
+            }
         }
     }
     let result = run_query(db, mut p, id, params)?
@@ -33,7 +45,7 @@ pub fn Database.query_batches(
 }
 
 priv fn stream_projection(nodes: [Expr], q: Query) -> bool {
-    if q.sources.len() != 1 || !q.sources[0].function || q.distinct || q.compound.is_some() || q.qualify.is_some() ||
+    if q.sources.len() != 1 || q.distinct || q.compound.is_some() || q.qualify.is_some() ||
         !q.order.is_empty() || !q.ctes.is_empty() || !q.subqueries.is_empty() || needs_grouping(nodes, q) {
         return false
     }
@@ -116,14 +128,15 @@ priv fn stream_sequence(
 }
 
 priv fn stream_parquet(
-    mut nodes: Vec<Expr>, q: Query, params: [Value], consume: (arrow.RecordBatch) -> bool fails E,
+    mut nodes: Vec<Expr>, q: Query, params: [Value], path: str, expected: Option<std.sys.Stat>,
+    consume: (arrow.RecordBatch) -> bool fails E,
 ) -> u64 needs { std.sys.Fs } fails { Error, E } {
     let source: view Source = q.sources[0]
-    let path = scan_path(nodes, source, params)?
-    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { e => fail Error.Io("$e") }
+    let fd = open_parquet(path, expected)?
     defer std.sys.Fs.close_quiet(move fd)
     let scan = scan_plan(nodes, q, source, params)?
     let (file, size) = local_parquet(fd, path, scan, source)?
+    if expected is .Some(stamp) { check_view_file(fd, path, stamp)? }
     let plan = bind_projection(mut nodes, q, file.schema, params)?
     for rg in 0..file.meta.row_groups.len() {
         if plan.sent == plan.limit { break }
@@ -137,6 +150,7 @@ priv fn stream_parquet(
             if at == rows { continue }
         }
         let cols = read_local_group(file, fd, size, rg)?
+        if expected is .Some(stamp) { check_view_file(fd, path, stamp)? }
         while at < rows {
             let n = std.num.min(rows - at, VECTOR_ROWS)
             if plan.filter.is_none() { n = std.num.min(n, plan.limit - plan.sent) }

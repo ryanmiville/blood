@@ -300,12 +300,23 @@ priv fn visit_parquet(
     }
 }
 
-priv fn scan_parquet_file(path: str, nodes: [Expr], q: Query, source: Source, params: [Value], options: Options)
-    -> Scanned needs { std.sys.Fs } fails { Error } {
-    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { e => fail Error.Io("$e") }
+priv fn scan_parquet_file(
+    path: str, nodes: [Expr], q: Query, source: Source, params: [Value], options: Options, expected: Option<std.sys.Stat> = .None,
+) -> Scanned needs { std.sys.Fs } fails { Error } {
+    let fd = open_parquet(path, expected)?
     defer std.sys.Fs.close_quiet(move fd)
     let scan = scan_plan(nodes, q, source, params)?
     let (file, size) = local_parquet(fd, path, scan, source)?
+    let result = execute_parquet_scan(fd, size, move file, nodes, q, params, options)?
+    if expected is .Some(stamp) { check_view_file(fd, path, stamp)? }
+    result
+}
+
+priv fn execute_parquet_scan(
+    fd: std.os.Fd, size: u64, move file: ParquetPlan, nodes: [Expr], q: Query, params: [Value], options: Options,
+) -> Scanned needs { std.sys.Fs } fails { Error } {
+    let bounded = topk_parquet(nodes, q, params, file, options) { rg => read_local_group(file, fd, size, rg)? }?
+    if move bounded is .Some(result) { return .Input(move result) }
     if allow_vectors(q, options) {
         let projected = vector_parquet(nodes, q, params, file) { rg => read_local_group(file, fd, size, rg)? }?
         if move projected is .Some(result) { return .Projected(move result) }

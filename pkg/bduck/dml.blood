@@ -3,13 +3,18 @@ namespace bduck
 priv fn mutate(mut db: Database, mut p: Parser, params: [Value]) -> Batch
     needs { std.sys.Fs } fails { Error } {
     require_writable(db)?
-    if eat(mut p, "create") { return create_table(mut db, mut p, params)? }
+    if eat(mut p, "create") {
+        if eat(mut p, "temp") || eat(mut p, "temporary") { return create_parquet_view(mut db, mut p, params)? }
+        return create_table(mut db, mut p, params)?
+    }
     if eat(mut p, "drop") {
+        if eat(mut p, "view") { return drop_parquet_view(mut db, mut p)? }
         expect(mut p, "table")?
         let optional = eat(mut p, "if")
         if optional { expect(mut p, "exists")? }
         let name = std.text.ascii_lower_str(identifier(mut p)?)
         end_statement(p)?
+        require_table_target(db, name)?
         if db.tables.contains(name) {
             put_table(mut db, name, .None)?
         } else if !optional {
@@ -26,6 +31,7 @@ priv fn mutate(mut db: Database, mut p: Parser, params: [Value]) -> Batch
         _ => fail .Unsupported("Unsupported statement '$command'"),
     }
     let name = std.text.ascii_lower_str(identifier(mut p)?)
+    require_table_target(db, name)?
     let table = get_table(db, name)?
     let alias = if command != "truncate" && eat(mut p, "as") { identifier(mut p)? } else { name.clone() }
     qualify(mut table, alias, [])?
@@ -75,6 +81,7 @@ priv fn create_table(mut db: Database, mut p: Parser, params: [Value]) -> Batch
         .Some(parse_query(mut p)?)
     } else { .None }
     end_statement(p)?
+    require_table_target(db, name)?
     if db.tables.contains(name) {
         if optional { return Batch {} }
         if !replace { fail .Bind("Table '$name' already exists") }
