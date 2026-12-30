@@ -79,6 +79,12 @@ priv fn binary_type(op: str, left: Type, right: Type) -> Type fails { Error } {
         "+" | "-" | "*" | "/" | "//" | "%" => {
             let ty = common_type(numeric_type(op, left)?, numeric_type(op, right)?)
             if op == "/" || (op == "//" && ty is .Decimal) { return .Real }
+            if op == "%" {
+                if ty is .Null { return .Int }
+                if ty is .Decimal && (left is .Null || right is .Null) { return .Null }
+                // A signed HUGEINT and a scaled DECIMAL cannot share a 38-digit mantissa.
+                if ty is .Decimal(scale) && scale > 0 && (left is .HugeInt || right is .HugeInt) { return .Real }
+            }
             if op == "*" && left is .Decimal(a) && right is .Decimal(b) {
                 let scale = a.to_u64() + b.to_u64()
                 if scale > decimal.Decimal.MAX_SCALE.to_u64() { fail .Unsupported("DECIMAL product scale above 28") }
@@ -236,6 +242,11 @@ priv fn arithmetic(op: str, a: Value, b: Value) -> Value fails { Error } {
     }
     if a is .Decimal || b is .Decimal {
         if binary_type(op, type_of(a), type_of(b))? is .Decimal(scale) {
+            if op == "%" && (a is .HugeInt || b is .HugeInt) {
+                // The remainder fits the scale-zero decimal even when the HUGEINT operand does not.
+                let value = huge_integer_operation(op, cast_huge_integer(a)?, cast_huge_integer(b)?)?
+                return cast(value, .Decimal(0))?
+            }
             return .Decimal(decimal_operation(op, decimal_operand(a)?, decimal_operand(b)?, scale)?)
         }
     }

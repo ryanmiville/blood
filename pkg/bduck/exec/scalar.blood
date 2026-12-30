@@ -8,6 +8,7 @@ priv enum Scalar {
     Concat,
     Gcd,
     Lcm,
+    Mod,
     Factorial,
     RegexpReplace,
     Text(Type),
@@ -29,6 +30,7 @@ priv fn scalar_signature(name: str, count: u64) -> Scalar fails { Error } {
         "concat_ws" if count >= 2 => .Concat
         "gcd" | "greatest_common_divisor" if two => .Gcd
         "lcm" | "least_common_multiple" if two => .Lcm
+        "mod" if two => .Mod
         "factorial" if one => .Factorial
         "regexp_replace" if three || count == 4 => .RegexpReplace
         "length" | "len" | "char_length" | "character_length" | "strlen" | "octet_length" |
@@ -83,6 +85,7 @@ priv fn scalar_type(name: str, args: [Type], places: i64 = 0) -> Type fails { Er
             if !(args[0] is .Int | .Null) { fail .Bind("factorial requires an integer") }
             .HugeInt
         }
+        .Mod => binary_type("%", args[0], args[1])?
         .Gcd | .Lcm => {
             for arg in args {
                 if !(arg is .Int | .HugeInt | .Null) { fail .Bind("$name requires two integers") }
@@ -124,6 +127,13 @@ priv fn scalar_call_type(nodes: [Expr], expr: Expr, args: [Type], input: Batch, 
     }
     if expr.name == "factorial" && args.len() == 1 && args[0] is .Text && nodes[expr.args[0]].kind == .Literal {
         return scalar_type(expr.name, [.Int])?
+    }
+    if expr.name == "mod" && args.len() == 2 {
+        for i in 0..2 {
+            if args[i] is .Text && nodes[expr.args[i]].kind == .Literal {
+                return mod_literal_type(args[1 - i])?
+            }
+        }
     }
     // Only a single text literal can take its integer type from the other argument.
     if args.len() == 2 && (args[0] == .Text || args[1] == .Text) &&
@@ -181,6 +191,19 @@ priv fn scalar(name: str, args: [Value]) -> Value fails { Error } {
         .Extremum => extremum(name, args)?
         .Concat => concatenate(name, args)
         .RegexpReplace => regexp_replace(args)?
+        .Mod => {
+            if args[0] is .Null || args[1] is .Null { return .Null }
+            if args[0] is .Text {
+                let left = cast(args[0], mod_literal_type(type_of(args[1]))?)?
+                return binary_value("%", left, args[1])?
+            }
+            if args[1] is .Text {
+                let right = cast(args[1], mod_literal_type(type_of(args[0]))?)?
+                return binary_value("%", args[0], right)?
+            }
+            let _ = binary_type("%", type_of(args[0]), type_of(args[1]))?
+            binary_value("%", args[0], args[1])?
+        }
         .Factorial | .Gcd | .Lcm | .Text(_) | .Numeric(_) | .Calendar(_) => {
             for arg in args { if arg is .Null { return .Null } }
             if signature is .Factorial { return factorial(args[0])? }
@@ -190,6 +213,11 @@ priv fn scalar(name: str, args: [Value]) -> Value fails { Error } {
             numeric_scalar(name, args)?
         }
     }
+}
+
+priv fn mod_literal_type(other: Type) -> Type fails { Error } {
+    if other is .Decimal { return .Real }
+    binary_type("%", other, other)?
 }
 
 priv fn factorial(value: Value) -> Value fails { Error } {
