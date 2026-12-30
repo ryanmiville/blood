@@ -113,6 +113,8 @@ An aggregate can order its own inputs, as in `string_agg(name, ', ' ORDER BY sco
 
 `DISTINCT ON (key, ...)` keeps the first row per key under the query's `ORDER BY`, then applies `OFFSET` and `LIMIT`. Without ordering, the first row encountered wins. Keys can reference output aliases, positions or expressions outside the select list. Ordered selection sorts the full input and can spill with `sort_rows` and `scratch`. Correlated `DISTINCT ON` with an inner data source is unsupported.
 
+Use `ANY` (or `SOME`) and `ALL` with a comparison operator and a single-column subquery, as in `price > ALL (SELECT cost FROM parts)`. An empty result gives false for `ANY` and true for `ALL`, including when the left operand is NULL. For other results, a true comparison settles `ANY` and a false comparison settles `ALL`. Otherwise an unknown comparison makes the result NULL. Correlated comparisons support outer columns in the projection and filter. Explicit grouping, ordering, limits, set operations and window functions are unsupported in a correlated comparison subquery.
+
 `SELECT * FROM repeat(42, 3)` returns three rows. Use string literals for text values. A missing identifier is an error. Derived tables, CTEs and `CREATE TABLE AS` disambiguate repeated column names with numeric suffixes. A top-level query can return duplicate labels.
 
 Later select items and `WHERE` can reference earlier select aliases. Input columns take precedence over aliases. For example, `SELECT price * qty AS cost, cost * 2 AS doubled FROM sales WHERE doubled > 100` can reuse both names. The engine limits alias expansion to 65,536 expression nodes.

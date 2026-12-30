@@ -1,0 +1,95 @@
+namespace bduck
+
+test "ANY and ALL combine decisive, unknown and empty results" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            WITH s(x) AS (VALUES (NULL), (2), (2))
+            SELECT 2 == SOME(FROM s), 2 != ALL(FROM s), 3 = ANY(FROM s), 3 <> ALL(FROM s),
+                   2 < ANY(FROM s), 2 >= ALL(FROM s), 3 > ANY(FROM s), 2 < ALL(FROM s),
+                   NULL = ANY(FROM s), NULL < ALL(FROM s),
+                   NULL >= ANY(SELECT x FROM s WHERE false), NULL = ALL(SELECT x FROM s WHERE false)
+            """)?
+        for col in b.columns { assert col.ty == .Bool }
+        assert b.columns[0].values[0] is .Bool(true)
+        assert b.columns[1].values[0] is .Bool(false)
+        for i in 2..6 { assert b.columns[i].values[0] is .Null }
+        assert b.columns[6].values[0] is .Bool(true)
+        assert b.columns[7].values[0] is .Bool(false)
+        for i in 8..10 { assert b.columns[i].values[0] is .Null }
+        assert b.columns[10].values[0] is .Bool(false)
+        assert b.columns[11].values[0] is .Bool(true)
+    }
+}
+
+test "quantified comparisons preserve parameter, integer and decimal types" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query_params("""
+            SELECT ? = ANY(VALUES (1), (2)), '5' <= SOME(SELECT 5::UTINYINT),
+                   (-1)::BIGINT < ALL(SELECT '18446744073709551615'::UBIGINT),
+                   2.101 > ALL(SELECT 2.10), 2.099 = ANY(SELECT 2.10)
+            """, [.Int(2)])?
+        for i in 0..4 { assert b.columns[i].values[0] is .Bool(true) }
+        assert b.columns[4].values[0] is .Bool(false)
+    }
+}
+
+test "correlated quantified comparisons combine equality keys and mixed-scope expressions" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            WITH s(k,v) AS (VALUES (1,NULL), (1,2), (1,4), (2,1))
+            SELECT a.x = ANY(SELECT v FROM s WHERE k=a.k AND (v IS NULL OR v=a.x)),
+                   a.x > ALL(SELECT (v+a.x-1)/2 FROM s WHERE k=a.k AND v IS NOT NULL),
+                   a.x <> ALL(SELECT v FROM s WHERE k=a.k)
+            FROM (VALUES (1,2), (1,5), (3,NULL)) a(k,x)
+            """)?
+        assert b.columns[0].values[0] is .Bool(true)
+        assert b.columns[0].values[1] is .Null
+        assert b.columns[0].values[2] is .Bool(false)
+        assert b.columns[1].values[0] is .Bool(false)
+        assert b.columns[1].values[1] is .Bool(true)
+        assert b.columns[1].values[2] is .Bool(true)
+        assert b.columns[2].values[0] is .Bool(false)
+        assert b.columns[2].values[1] is .Null
+        assert b.columns[2].values[2] is .Bool(true)
+        let r = db.query("SELECT i = ANY(SELECT x+i FROM range(1) t(x)) FROM range(3) a(i)")?
+        assert r.rows == 3
+        for cell in r.columns[0].values { assert cell is .Bool(true) }
+        let empty = db.query("SELECT 'bad' = ANY(SELECT x FROM range(3) t(x) WHERE x<a.i) FROM range(1) a(i)")?
+        assert empty.columns[0].values[0] is .Bool(false)
+    }
+}
+
+test "global scalar reductions and quantified filters bind aggregates to the owning scope" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            WITH s(i) AS (VALUES (1), (2), (3)), t(x) AS (VALUES (4), (7))
+            SELECT (SELECT sum(i)+sum(i)+sum(a.x) FROM s),
+                   (SELECT sum(i)+sum(a.x) FROM s) > ANY(SELECT x FROM t WHERE x>min(a.x)),
+                   min(x) > ANY(SELECT x FROM t WHERE x>min(a.x))
+            FROM t a
+            """)?
+        assert b.rows == 1
+        assert b.columns[0].values[0].format() == "23"
+        assert b.columns[1].values[0] is .Bool(true)
+        assert b.columns[2].values[0] is .Bool(false)
+    }
+}
+
+test "quantified comparisons reject malformed and unsupported subqueries at binding" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        assert (try db.query("SELECT 2 = ANY(1,2)")) is .Err(.Unsupported)
+        assert (try db.query("SELECT 2 = SOME(SELECT 1, 2)")) is .Err(.Bind)
+        assert (try db.query("SELECT 2 < ALL(SELECT '2' WHERE false)")) is .Err(.Bind)
+        assert (try db.query("SELECT 2 < ALL(SELECT DATE '2020-01-01' WHERE false)")) is .Err(.Bind)
+        assert (try db.query("SELECT 2 <> ANY(SELECT a.bad) FROM range(0) a(i)")) is .Err(.Bind)
+        assert (try db.query("SELECT 2 > ALL(SELECT a.i LIMIT 1) FROM range(2) a(i)")) is .Err(.Unsupported)
+        let plan = db.query("EXPLAIN SELECT 1 = SOME(SELECT 2), 2 <> ALL(SELECT 3)")?
+        let .Text(text) = plan.columns[1].values[0] else { fail Error.Invalid("Expected a plan") }
+        assert text.contains("1 = ANY (QUERY #0)") && text.contains("2 <> ALL (QUERY #1)")
+    }
+}

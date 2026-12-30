@@ -1,0 +1,44 @@
+namespace bduck
+
+priv fn capture_column(mut nodes: Vec<Expr>, id: u64, input: Batch, scope: OuterCapture) -> u64 fails { Error } {
+    if find_column(input, nodes[id].qualifier, nodes[id].name)? is .Some(slot) { return slot }
+    let slot = input.columns.len() + nodes[scope.node].args.len() - scope.start
+    let outer = nodes[id].clone()
+    let index = nodes.len()
+    nodes.push(move outer)
+    nodes[scope.node].args.push(index)
+    slot
+}
+
+priv fn captures_outer_columns(mut nodes: Vec<Expr>, q: Query, receiver: Subquery, input: Batch, terms: [u64])
+    -> bool fails { Error } {
+    if q.items.len() != 1 || has_window(nodes, q.items[0].id) { return false }
+    let scope = OuterCapture { node: receiver.node, start: nodes[receiver.node].args.len() }
+    let value = q.items[0].id
+    bind_expr(mut nodes, value, input, .Some(scope))?
+    for id in terms {
+        if has_window(nodes, id) || aggregate_call(nodes, id) { fail .Bind("Unexpected window or aggregate in subquery filter") }
+        bind_expr(mut nodes, id, input, .Some(scope))?
+    }
+    nodes[receiver.node].args.len() > scope.start
+}
+
+priv fn comparison_schema(probe: Probe, nodes: [Expr], expr: Expr, input: Batch, params: [Value])
+    -> (Batch, Type) fails { Error } {
+    let .Some(plan) = probe.projection else { return (Batch {}, probe.table.columns[0].ty) }
+    let schema = empty_like(probe.table)
+    for i in 1 + probe.conditions.len()..expr.args.len() {
+        let (ty, precision) = infer_info(nodes, expr.args[i], input, params)?
+        schema.columns.push(Column { name: "", ty, precision })
+    }
+    if plan.filter is .Some(id) { let _ = infer(nodes, id, schema, params)? }
+    let ty = infer(nodes, plan.value, schema, params)?
+    (move schema, ty)
+}
+
+priv fn projected_candidate(plan: CorrelatedProjection, nodes: [Expr], table: Batch, row: u64,
+    mut context: Batch, params: [Value]) -> Option<Value> fails { Error } {
+    for i in 0..table.columns.len() { context.columns[i].values[0] = table.columns[i].values[row].clone() }
+    if plan.filter is .Some(id) && !truth(eval(nodes, id, context, 0, params)?)? { return .None }
+    .Some(eval(nodes, plan.value, context, 0, params)?)
+}

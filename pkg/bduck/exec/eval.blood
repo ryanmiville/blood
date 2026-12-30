@@ -331,18 +331,18 @@ priv fn call_info(nodes: [Expr], expr: Expr, input: Batch, params: [Value]) -> (
         }
         args.push(ty)
     }
-    if expr.probe is .Some(probe) { return (probe.view().ty, .None) }
-    if expr.name == "in" {
-        if expr.members is .Some(members) {
-            let ty = members.view().column.ty
-            if ((integral_type(args[0]) || args[0] is .Float | .Real) && ty == .Text) ||
-                (args[0] == .Text && (integral_type(ty) || ty is .Float | .Real) && !(nodes[expr.args[0]].kind is .Literal | .Param)) {
-                fail .Bind("Comparing VARCHAR and numeric values in an IN subquery requires an explicit cast")
-            }
+    if expr.probe is .Some(probe) {
+        if comparison_subquery(probe.view().kind) {
+            let (_, ty) = comparison_schema(probe.view(), nodes, expr, input, params)?
+            check_member_types(nodes[expr.args[0]], args[0], ty)?
         }
+        return (probe.view().ty, .None)
+    }
+    if expr.members is .Some(members) {
+        check_member_types(nodes[expr.args[0]], args[0], members.view().column.ty)?
         return (.Bool, .None)
     }
-    if expr.name == "between" { return (.Bool, .None) }
+    if expr.name == "in" || expr.name == "between" { return (.Bool, .None) }
     if (expr.name == "typeof" || expr.name == "pg_typeof") && args.len() == 1 { return (.Text, .None) }
     if expr.name == "like_escape" || expr.name == "ilike_escape" {
         if !(args[2] is .Null | .Text) { fail .Bind("LIKE ESCAPE requires a text escape character") }
@@ -567,17 +567,19 @@ priv fn binary_value(op: str, a: Value, b: Value) -> Value fails { Error } {
 
 /// The parser bounds tree height. In a bound column the argument is a physical
 /// slot, so repeated binding must stop before traversing its argument list.
-priv fn bind_expr(mut nodes: Vec<Expr>, id: u64, input: Batch) fails { Error } {
+priv fn bind_expr(mut nodes: Vec<Expr>, id: u64, input: Batch, capture: Option<OuterCapture> = .None) fails { Error } {
     if nodes[id].kind == .Column {
         if nodes[id].args.is_empty() {
-            let slot = resolve_column(input, nodes[id])?
+            let slot = if capture is .Some(scope) {
+                capture_column(mut nodes, id, input, scope)?
+            } else { resolve_column(input, nodes[id])? }
             nodes[id].args.push(slot)
         }
         return
     }
     for i in 0..nodes[id].args.len() {
         let child = nodes[id].args[i]
-        bind_expr(mut nodes, child, input)?
+        bind_expr(mut nodes, child, input, capture)?
     }
     // Keep the cast node for its output name, type and precision. Only
     // reuse successful, non-null conversions of literal operands. A failed
@@ -679,17 +681,27 @@ priv fn comparison_width(nodes: [Expr], expr: Expr, input: Batch, params: [Value
     types.ty
 }
 
+priv fn check_member_types(left: Expr, ty: Type, right: Type) fails { Error } {
+    if ty == .Null || right == .Null || ty == right { return }
+    if ty == .Text && left.kind is .Literal | .Param { return }
+    if ty is .Temporal(a) && right is .Temporal(b) && clock_unit(a) == clock_unit(b) { return }
+    if right is .Text | .Temporal || ty is .Text | .Temporal {
+        fail .Bind("Comparing these subquery types requires an explicit cast")
+    }
+}
+
+priv fn comparison_input(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value], ty: Type)
+    -> (Value, Type) fails { Error } {
+    let value = eval(nodes, id, input, row, params)?
+    let input_type = infer(nodes, id, input, params)?
+    if integral_type(ty) && (value is .Text || adopts_width(nodes, id, ty)) {
+        return (cast(value, ty)?, ty)
+    }
+    (move value, input_type)
+}
+
 priv fn membership(nodes: [Expr], expr: Expr, input: Batch, row: u64, params: [Value]) -> Value fails { Error } {
     let value = eval(nodes, expr.args[0], input, row, params)?
-    if expr.members is .Some(members) {
-        let ty = members.view().column.ty
-        let input_type = infer(nodes, expr.args[0], input, params)?
-        if integral_type(ty) && (value is .Text || adopts_width(nodes, expr.args[0], ty)) {
-            value = cast(value, ty)?
-            input_type = ty
-        }
-        return matches_member(members.view(), value, input_type)?
-    }
     if value is .Null { return .Null }
     let unknown = false
     let target: Option<Type> = .None
@@ -729,8 +741,14 @@ priv fn membership_item(nodes: [Expr], expr: Expr, index: u64, input: Batch, row
 
 priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value]) -> Value fails { Error } {
     let expr: view Expr = nodes[id]
-    if expr.probe is .Some(probe) { return probe_value(probe.view(), nodes, expr.args, input, row, params)? }
+    if expr.probe is .Some(probe) { return probe_value(probe.view(), nodes, expr, input, row, params)? }
     check_scalar_call(expr)?
+    if expr.members is .Some(members) {
+        let col = members.view()
+        if col.column.values.is_empty() { return .Bool(col.kind == .All) }
+        let (value, ty) = comparison_input(nodes, expr.args[0], input, row, params, col.column.ty)?
+        return matches_member(col, expr.name, value, ty)?
+    }
     if expr.compiled_regex is .Some(compiled) {
         let text = eval(nodes, expr.args[0], input, row, params)?
         let replacement: Value = if compiled.view().options.kind == .Replace {

@@ -291,13 +291,23 @@ priv fn starts_subquery(p: Parser) -> bool {
 
 // The parser records the exact nodes to replace, so no SQL function name,
 // including a quoted one, can impersonate a subquery.
-priv fn parse_subquery(mut p: Parser, kind: Quantifier, move args: Vec<u64>) -> u64 fails { Error } {
+priv fn parse_subquery(mut p: Parser, kind: Quantifier, move args: Vec<u64>, op: str = "") -> u64 fails { Error } {
     if p.subqueries.is_empty() { fail .Unsupported("Subqueries require a SELECT or VALUES context") }
     let level = p.subqueries.len() - 1
     let query = parse_query(mut p)?
     expect(mut p, ")")?
-    let name: str = if kind == .Scalar { "scalar_subquery" } else if kind == .Exists { "exists" } else { "in" }
-    let node = append_expr(mut p, Expr { kind: .Call, name: move name, qualifier: "QUERY #$query", args: move args })?
+    let name: str = match kind {
+        .Scalar => "scalar_subquery",
+        .Exists => "exists",
+        .In => "in",
+        .Any | .All => op.clone(),
+    }
+    let qualifier = match kind {
+        .Any => "ANY (QUERY #$query)",
+        .All => "ALL (QUERY #$query)",
+        .Scalar | .Exists | .In => "QUERY #$query",
+    }
+    let node = append_expr(mut p, Expr { kind: .Call, name: move name, qualifier: move qualifier, args: move args })?
     p.subqueries[level].push(Subquery { node, query, kind })
     node
 }
@@ -463,13 +473,23 @@ priv fn parse_predicate(mut p: Parser, lhs: u64, op: str) -> u64 fails { Error }
         expect(mut p, ")")?
         return append_expr(mut p, Expr { kind: .Call, name: "in", args: move args })?
     }
+    let name = match op { "!=" => "<>", "==" => "=", _ => op.clone() }
+    if precedence(op) == COMPARISON_LEVEL {
+        let quantifier = peek(p)
+        if (quantifier == "any" || quantifier == "some" || quantifier == "all") &&
+            p.at + 1 < p.tokens.len() && p.tokens[p.at + 1].kind == .Symbol && p.tokens[p.at + 1].text == "(" {
+            p.at += 2
+            if !starts_subquery(p) { fail .Unsupported("Quantified comparisons require a subquery") }
+            let kind: Quantifier = if quantifier == "all" { .All } else { .Any }
+            return parse_subquery(mut p, kind, [lhs], name)?
+        }
+    }
     let rhs = parse_precedence(mut p, precedence(op) + 1)?
     if (op == "like" || op == "ilike") && eat(mut p, "escape") {
         let escape = parse_precedence(mut p, PREDICATE_LEVEL + 1)?
         let name = if op == "like" { "like_escape" } else { "ilike_escape" }
         return append_expr(mut p, Expr { kind: .Call, name: move name, args: [lhs, rhs, escape] })?
     }
-    let name = match op { "!=" => "<>", "==" => "=", _ => op.clone() }
     append_expr(mut p, Expr { kind: .Binary, name: move name, args: [lhs, rhs] })?
 }
 

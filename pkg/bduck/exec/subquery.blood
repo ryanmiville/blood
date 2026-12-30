@@ -1,7 +1,9 @@
 namespace bduck
 
 @derive(Copy, Eq)
-priv enum Quantifier { Scalar, Exists, In }
+priv enum Quantifier { Scalar, Exists, In, Any, All }
+
+priv fn comparison_subquery(kind: Quantifier) -> bool { kind is .In | .Any | .All }
 
 @derive(Copy)
 priv struct Subquery {
@@ -11,13 +13,20 @@ priv struct Subquery {
 }
 
 priv struct Membership {
+    priv kind: Quantifier,
     priv column: Column,
     priv keys: Set<str> = Set.new(),
     priv has_null: bool = false,
 }
 
-priv fn membership_index(move column: Column) -> Membership {
-    let result = Membership { column: move column }
+// IN and = ANY test for an equal row. For <> ALL an equal row proves false.
+priv fn equality_index(kind: Quantifier, op: str) -> bool {
+    kind == .In || (kind == .Any && op == "=") || (kind == .All && op == "<>")
+}
+
+priv fn membership_index(move column: Column, kind: Quantifier = .In, op: str = "in") -> Membership {
+    let result = Membership { kind, column: move column }
+    if !equality_index(kind, op) { return move result }
     for value in result.column.values {
         if value is .Null { result.has_null = true }
         else { let _ = result.keys.insert(key(value)) }
@@ -25,21 +34,37 @@ priv fn membership_index(move column: Column) -> Membership {
     result
 }
 
-priv fn matches_member(members: Membership, value: Value, ty: Type) -> Value fails { Error } {
-    // Even NULL IN (an empty set) is FALSE. A NULL in a nonempty RHS
-    // makes a miss unknown, but cannot override an actual match.
-    if members.column.values.is_empty() { return .Bool(false) }
+// ANY stops at the first true comparison, ALL at the first false one.
+// Unknown comparisons matter only when there is no decisive row.
+@derive(Copy)
+priv struct ComparisonSet {
+    priv kind: Quantifier,
+    priv unknown: bool = false,
+}
+
+priv fn decisive(mut state: ComparisonSet, op: str, left: Value, right: Value, target: Type) -> bool fails { Error } {
+    let result = typed_compare(if state.kind == .In { "=" } else { op }, left, right, target)?
+    if result is .Null { state.unknown = true; return false }
+    truth(result)? != (state.kind == .All)
+}
+
+priv fn comparison_result(state: ComparisonSet) -> Value {
+    if state.unknown { .Null } else { .Bool(state.kind == .All) }
+}
+
+priv fn matches_member(members: Membership, op: str, value: Value, ty: Type) -> Value fails { Error } {
+    let state = ComparisonSet { kind: members.kind }
     if value is .Null { return .Null }
-    if same_key_type(value, members.column.ty) {
-        if members.keys.contains(key(value)) { return .Bool(true) }
+    if equality_index(members.kind, op) && same_key_type(value, members.column.ty) {
+        if members.keys.contains(key(value)) { return .Bool(members.kind != .All) }
+        state.unknown = members.has_null
     } else {
-        // Compare through SQL coercion when the two operands differ in type.
         let target = comparison_type(ty, members.column.ty)
         for candidate in members.column.values {
-            if !(candidate is .Null) && compare_as(value, candidate, target)? is .Equal { return .Bool(true) }
+            if decisive(mut state, op, value, candidate, target)? { return .Bool(members.kind != .All) }
         }
     }
-    if members.has_null { .Null } else { .Bool(false) }
+    comparison_result(state)
 }
 
 // An empty scalar subquery is a typed NULL. Keep a cast around the
@@ -117,13 +142,28 @@ priv fn lower_subqueries(db: Database, mut p: Parser, mut q: Query, params: [Val
             p.nodes[subquery.node] = Expr { kind: .Literal, value: .Bool(result.rows != 0) }
             continue
         }
-        if result.columns.len() != 1 { fail .Bind("Scalar and IN subqueries require exactly one column") }
+        if subquery.kind == .Scalar && !p.nodes[subquery.node].args.is_empty() {
+            // A mixed-scope global reduction projected just its local calls.
+            // Substitute those typed constants into the original expression,
+            // leaving the outer aggregate calls for the enclosing group plan.
+            let ids = std.mem.take(mut p.nodes[subquery.node].args)
+            if result.columns.len() + 1 != ids.len() { fail .Invalid("Unexpected aggregate subquery shape") }
+            for i in 0..result.columns.len() {
+                let scalar = scalar_result(mut p, result.columns[i])?
+                p.nodes[ids[i + 1]] = move scalar
+            }
+            let expression = p.nodes[ids[0]].clone()
+            p.nodes[subquery.node] = move expression
+            continue
+        }
+        if result.columns.len() != 1 { fail .Bind("Scalar and comparison subqueries require exactly one column") }
         if subquery.kind == .Scalar {
             let scalar = scalar_result(mut p, result.columns[0])?
             p.nodes[subquery.node] = move scalar
         } else {
             let column = result.columns.pop() ?? fail .Invalid("Missing subquery column")
-            p.nodes[subquery.node].members = .Some(Box.new(membership_index(move column)))
+            let indexed = membership_index(move column, subquery.kind, p.nodes[subquery.node].name)
+            p.nodes[subquery.node].members = .Some(Box.new(move indexed))
         }
     }
 }
