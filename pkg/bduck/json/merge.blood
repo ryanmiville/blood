@@ -1,0 +1,133 @@
+namespace bduck
+
+// Duplicate patch keys can copy a single target subtree many times.
+// Account for each occurrence before cloning it into the merged object.
+priv fn charge_patch(mut remaining: u64, bytes: u64) fails { Error } {
+    remaining = remaining.checked_sub(bytes) ?? fail Error.Limit("JSON exceeds the materialization limit")
+}
+
+priv fn patch_size(value: std.json.Value) -> u64 {
+    let scratch: Vec<u8> = []
+    let size: u64 = 0
+    std.Json.to_json(value, mut scratch, mut size)
+    size
+}
+
+priv fn copy_patch_value(value: std.json.Value, mut remaining: u64) -> std.json.Value fails { Error } {
+    charge_patch(mut remaining, patch_size(value))?
+    value.clone()
+}
+
+priv fn merge_json_member(target: std.json.Value, patch: std.json.Value, mut remaining: u64)
+    -> std.json.Value fails { Error } {
+    let .Object { keys: edits, values: changes } = patch else { return copy_patch_value(patch, mut remaining)? }
+    charge_patch(mut remaining, 2)?
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    let replaced: Set<str> = Set.new()
+    for i in 0..edits.len() { let _ = replaced.insert(edits.get(i).clone()) }
+    let original: Map<str, u64> = Map.new()
+    if target is .Object { keys: names, values: fields } {
+        for i in 0..names.len() {
+            let key: view str = names.get(i)
+            if replaced.contains(key) {
+                if original.get_view(key).is_none() { original.insert(key.to_owned(), i) }
+                continue
+            }
+            charge_patch(mut remaining, std.json.str_encoded_len(key) + if keys.len() == 0 { 1 } else { 2 })?
+            keys.push(key.to_owned())
+            values.push(copy_patch_value(fields.get(i), mut remaining)?)
+        }
+    }
+    // DuckDB preserves untouched members first. Each edit sees the first
+    // original occurrence of its key, even when the patch repeats it.
+    for i in 0..edits.len() {
+        let change: view std.json.Value = changes.get(i)
+        if change is .Null { continue }
+        let key: view str = edits.get(i)
+        charge_patch(mut remaining, std.json.str_encoded_len(key) + if keys.len() == 0 { 1 } else { 2 })?
+        keys.push(key.to_owned())
+        if target is .Object { values: fields, .. } && original.get_view(key) is .Some(slot) {
+            values.push(merge_json_member(fields.get(slot), change, mut remaining)?)
+        } else {
+            values.push(merge_json_member(.Null, change, mut remaining)?)
+        }
+    }
+    .Object { keys: move keys, values: move values }
+}
+
+priv fn json_merge_patch(args: [Value]) -> Value fails { Error } {
+    let current: std.json.Value = .Null
+    for arg in args {
+        if arg is .Null { current = .Null; continue }
+        let .Text(text) = arg else { fail .Bind("Expected JSON text") }
+        let patch = parse_json(text)?
+        // Only pairs of top-level objects merge. Other pairs replace
+        // the document, retaining null members of the replacement.
+        if current is .Object && patch is .Object {
+            let remaining = MAX_MATERIALIZED_BYTES
+            current = merge_json_member(current, patch, mut remaining)?
+        } else { current = move patch }
+    }
+    if args[args.len() - 1] is .Null { return .Null }
+    let rendered = render_patch_numbers(move current)
+    if patch_size(rendered) > MAX_MATERIALIZED_BYTES { fail .Limit("JSON exceeds the materialization limit") }
+    json_text(rendered)
+}
+
+// Merge output renders finite JSON reals in plain notation for decimal
+// exponents -6 through 20. Preserve integers beyond the machine widths.
+priv fn patch_number(move text: str) -> str {
+    if text == "-0" { return "0" }
+    if !json_floating_number(text) { return move text }
+    let x = std.num.parse_f64(text) ?? return move text
+    if !x.is_finite() { return move text }
+    let shortest = ""
+    std.text.push_f64_shortest(mut shortest, x)
+    let at = shortest.find("e") ?? return move shortest
+    let exponent = std.num.parse_i64(shortest[at + 1..shortest.len()]) ?? return move shortest
+    if exponent < -6 || exponent > 20 { return move shortest }
+    let first: u64 = if shortest.starts_with("-") { 1 } else { 0 }
+    let out = ""
+    if first == 1 { out.push_byte('-') }
+    if exponent < 0 {
+        out.push("0.")
+        for _ in 1..exponent.unsigned_abs() { out.push_byte('0') }
+    }
+    // Shortest scientific notation has one leading digit followed by
+    // an optional decimal point and the remaining significant digits.
+    out.push(shortest[first..first + 1])
+    if at > first + 1 { out.push(shortest[first + 2..at]) }
+    if exponent >= 0 {
+        let digits = out.len() - first
+        for _ in digits..exponent.to_u64() + 1 { out.push_byte('0') }
+        out.push(".0")
+    }
+    move out
+}
+
+priv fn render_patch_numbers(move value: std.json.Value) -> std.json.Value {
+    match move value {
+        .Null => .Null,
+        .Bool { value: b } => .Bool { value: b },
+        .Str { value: s } => .Str { value: move s },
+        .Number { value: n } => .Number { value: std.json.Number { text: patch_number(move n.text) } },
+        .List { items } => {
+            render_patch_children(mut items)
+            .List { items: move items }
+        },
+        .Object { keys, values } => {
+            render_patch_children(mut values)
+            .Object { keys: move keys, values: move values }
+        },
+    }
+}
+
+priv fn render_patch_children(mut values: buf<std.json.Value>) {
+    let n = values.len()
+    let children = values.slice_mut(0, n)
+    for child in mut children {
+        let old = std.mem.replace(mut child, std.json.Value.Null)
+        child = render_patch_numbers(move old)
+    }
+}

@@ -116,6 +116,21 @@ an arrow expression before comparing it to another value. Paths accept
 JSON Pointer, object names, quoted JSONPath keys, array indices, wildcards
 and lists of paths. Recursive descent and filters are unsupported.
 
+Use `json_merge_patch(doc, patch, ...)` to apply two or more JSON or VARCHAR
+arguments from left to right. For example, the following update replaces
+the tags array and removes the `draft` member.
+
+```sql
+UPDATE events SET doc = json_merge_patch(doc, '{"tags":["paid"],"draft":null}')
+WHERE id = 1;
+```
+
+When both documents are objects, nested objects merge recursively. Untouched
+members keep their order, followed by the patched members in patch order.
+Otherwise the next document replaces the current one. SQL NULL clears the
+current document. A later argument can supply a new one. A final JSON
+`'null'` returns a JSON document, while a final SQL NULL returns SQL NULL.
+
 Use `read_json(path)` or `read_json_auto(path)` for local files.
 A single array supplies one record per element. `read_ndjson(path)` expects
 one document per line. The reader infers a shared schema, fills missing

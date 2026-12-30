@@ -2,7 +2,7 @@ namespace bduck
 
 @derive(Copy, Eq)
 priv enum JsonCall {
-    Parse, Valid, Extract, String, Scalar, Exists, Kind, Keys, Length, Encode, Object, Array,
+    Parse, Valid, Extract, String, Scalar, Exists, Kind, Keys, Length, Encode, Object, Array, MergePatch,
 }
 
 priv fn json_call(name: str) -> Option<JsonCall> {
@@ -19,6 +19,7 @@ priv fn json_call(name: str) -> Option<JsonCall> {
         "to_json" | "json_quote" | "array_to_json" | "row_to_json" => .Some(.Encode),
         "json_object" => .Some(.Object),
         "json_array" => .Some(.Array),
+        "json_merge_patch" => .Some(.MergePatch),
         _ => .None,
     }
 }
@@ -29,7 +30,7 @@ priv fn json_result_type(call: JsonCall) -> Type fails { Error } {
         .Kind | .String | .Scalar => .Text,
         .Keys => .List(ListType.new(.Text)?),
         .Length => .UBigInt,
-        .Parse | .Extract | .Object | .Array | .Encode => .Json,
+        .Parse | .Extract | .Object | .Array | .Encode | .MergePatch => .Json,
     }
 }
 
@@ -47,8 +48,15 @@ priv fn json_info(
         .Keys | .Kind | .Length => n == 1 || n == 2,
         .Object => n % 2 == 0,
         .Array => true,
+        .MergePatch => n >= 2,
     }
     if !valid { fail .Bind("Invalid number of arguments to ${expr.name}") }
+    if call == .MergePatch {
+        for ty in args {
+            if !(ty is .Json | .Null) && !text_type(ty) { fail .Bind("json_merge_patch expects JSON or VARCHAR") }
+        }
+        return (.Json, .None)
+    }
     if call == .Object {
         for i in 0..n / 2 {
             if !(args[i * 2] is .Text | .NoCaseText) { fail .Bind("json_object keys must be VARCHAR") }
@@ -109,7 +117,7 @@ priv fn project_json(call: JsonCall, value: std.json.Value) -> Value fails { Err
         .String if value is .Null => .Null,
         .Scalar if value is .Null | .Object | .List => .Null,
         .Scalar | .Parse | .Extract | .String => json_text(value),
-        .Array | .Object | .Valid | .Encode => fail .Invalid("Unexpected JSON path function"),
+        .Array | .Object | .Valid | .Encode | .MergePatch => fail .Invalid("Unexpected JSON path function"),
     }
 }
 
@@ -171,6 +179,7 @@ priv fn json_paths(call: JsonCall, root: std.json.Value, path: Value, dynamic: b
 priv fn json_scalar(
     call: JsonCall, args: [Value], nodes: [Expr], expr: Expr, input: Batch, params: [Value],
 ) -> Value fails { Error } {
+    if call == .MergePatch { return json_merge_patch(args)? }
     if call is .Object | .Array | .Encode {
         let keys = std.buf.new<str>()
         let array = std.buf.new<std.json.Value>()

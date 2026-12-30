@@ -1,5 +1,63 @@
 namespace bduck
 
+test "bound JSON patches update a document and preserve it on invalid input" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE events(id INT, doc JSON);
+            INSERT INTO events VALUES (1,'{"tags":[1],"n":0}'),(2,'{}')
+            """)?
+        let update = "UPDATE events SET doc=json_merge_patch(doc, ?) WHERE id=?"
+        let _ = db.query_params(update, [.Text("{\"tags\":null,\"n\":1}"), .Int(1)])?
+        assert (try db.query_params(update, [.Text("bad"), .Int(1)])) is .Err(.Invalid)
+        let rows = db.query("SELECT doc FROM events ORDER BY id")?
+        assert rows.columns[0].ty == .Json
+        assert rows.columns[0].values[0] is .Text("{\"n\":1}")
+        assert rows.columns[0].values[1] is .Text("{}")
+    }
+}
+
+test "duplicate JSON patch keys charge each copy of an original subtree" {
+    let target = parse_json("{\"k\":{\"a\":1}}")?
+    let patch = parse_json("{\"k\":{},\"k\":{}}")?
+    let expected = "{\"k\":{\"a\":1},\"k\":{\"a\":1}}"
+    let remaining = expected.len() - 1
+    assert (try merge_json_member(target, patch, mut remaining)) is .Err(.Limit)
+    remaining = expected.len()
+    let result = merge_json_member(target, patch, mut remaining)?
+    assert remaining == 0 && result.encode() == expected
+}
+
+test "JSON merge patches apply left to right with stable object order and nested deletion" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let rows = db.query("""
+            SELECT json_merge_patch('{"id":1,"prefs":{"old":1,"keep":true},"items":[1]}',
+                                    '{"prefs":{"old":null,"x":2},"items":[3,4]}',
+                                    '{"id":null,"extra":{"skip":null}}'),
+                   json_merge_patch('{"a":1,"a":2,"keep":3}', '{"a":4,"a":5}'),
+                   json_merge_patch('[]','{"a":null}'),
+                   json_merge_patch('{"x":1}','{"x":{"y":null}}'),
+                   json_merge_patch(NULL, '{"k":1}', NULL, '[false]'),
+                   json_merge_patch('{}','null'), json_merge_patch('{}', NULL)
+            """)?
+        let expected = [
+            "{\"prefs\":{\"keep\":true,\"x\":2},\"items\":[3,4],\"extra\":{}}",
+            "{\"keep\":3,\"a\":4,\"a\":5}", "{\"a\":null}", "{\"x\":{}}", "[false]", "null",
+        ]
+        for i in 0..expected.len() {
+            assert rows.columns[i].ty == .Json
+            assert rows.columns[i].values[0] is .Text(s) && s == expected[i]
+        }
+        assert rows.columns[6].ty == .Json && rows.columns[6].values[0] is .Null
+        let nums = db.query("SELECT json_merge_patch('{}','[1e3,-0,1.20,-1e-6,1e-7,1.23e20,1e21,123456789012345678901]')")?
+        assert nums.columns[0].values[0] is .Text("[1000.0,0,1.2,-0.000001,1e-7,123000000000000000000.0,1e21,123456789012345678901]")
+        assert (try db.query("SELECT json_merge_patch('{}')")) is .Err(.Bind)
+        assert (try db.query("SELECT json_merge_patch('{}',1)")) is .Err(.Bind)
+        assert (try db.query("SELECT json_merge_patch('bad',NULL)")) is .Err(.Invalid)
+    }
+}
+
 test "JSON paths distinguish missing keys, JSON null, strings and SQL NULL" {
     provide { std.sys.Fs.Empty } {
         let db = Database.memory()
