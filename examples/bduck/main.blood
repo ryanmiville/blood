@@ -47,6 +47,40 @@ test "the typed Blood interface reads committed rows and binds quotes as data" {
     }
 }
 
+test "a retried order can update its amount without inserting a second row" {
+    provide { sql.duckdb.Memory } {
+        sql.exec_script("CREATE TABLE orders(id INTEGER PRIMARY KEY, amount INTEGER DEFAULT 0)")?
+        let id = 101i64
+        assert sql"INSERT INTO orders(id) VALUES ($id)".exec()? == 1
+        let amount = 42i64
+        let saved = sql"INSERT INTO orders VALUES ($id, $amount) ON CONFLICT(id) DO UPDATE SET amount=excluded.amount RETURNING amount".scalar<i32>()?
+        assert saved == 42
+        assert sql"INSERT OR IGNORE INTO orders(id) VALUES ($id)".exec()? == 0
+        assert sql"SELECT count(*) FROM orders".scalar<i64>()? == 1
+    }
+}
+
+test "recover an edited DuckDB snapshot without changing the original checkpoint" {
+    provide { std.sys.MemFs } {
+        seed("/sales.bduck", "West")?
+        let db = bduck.Database.open("/sales.bduck")?
+        let checkpoint = db.encode_duckdb()?
+        let amended = db.query("SELECT 20::BIGINT AS amount")?
+        let added = db.query("SELECT 'West' AS area, 5::BIGINT AS amount")?
+        let wal = bduck.encode_duckdb_wal(checkpoint, [
+            .Update { table: "sales", row_ids: [0], values: move amended },
+            .Delete { table: "sales", row_ids: [2] },
+            .Insert { table: "sales", values: move added },
+        ])?
+        let recovered = bduck.Database.from_duckdb_snapshot(checkpoint, wal)?
+        let totals = recovered.query("SELECT area, sum(amount) FROM sales GROUP BY area")?
+        assert totals.rows == 1 && totals.columns[0].values[0] is .Text("West")
+        assert totals.columns[1].values[0].format() == "50"
+        let original = bduck.read_duckdb(checkpoint, "sales")?
+        assert original.rows == 3 && original.columns[1].values[0] is .Int(17)
+    }
+}
+
 test "read a narrow amount by its rowid after deleting an earlier sale" {
     provide { std.sys.MemFs } {
         let path = "/sales.bduck"
