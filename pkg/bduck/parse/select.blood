@@ -49,6 +49,17 @@ priv fn parse_rows(mut p: Parser) -> Vec<Vec<u64>> fails { Error } {
     rows
 }
 
+// Named table arguments use the same option expression as name = value.
+// Keep the arrow and assignment spellings out of scalar comparisons.
+priv fn source_argument(mut p: Parser) -> u64 fails { Error } {
+    if peek(p, 1) != "=>" && peek(p, 1) != ":=" { return parse_expr(mut p)? }
+    let name = identifier(mut p)?
+    p.at += 1
+    let key = append_expr(mut p, Expr { kind: .Column, name: move name })?
+    let value = parse_expr(mut p)?
+    append_expr(mut p, Expr { kind: .Binary, name: "=", args: [key, value] })?
+}
+
 priv fn parse_source(mut p: Parser, join: Join) -> Source fails { Error } {
     let source = Source { join }
     if eat(mut p, "(") {
@@ -74,7 +85,8 @@ priv fn parse_source(mut p: Parser, join: Join) -> Source fails { Error } {
             source.name = std.text.ascii_lower_str(source.name)
             source.function = true
             if !eat(mut p, ")") {
-                source.args = parse_expr_list(mut p)?
+                source.args.push(source_argument(mut p)?)
+                while eat(mut p, ",") { source.args.push(source_argument(mut p)?) }
                 expect(mut p, ")")?
             }
         }

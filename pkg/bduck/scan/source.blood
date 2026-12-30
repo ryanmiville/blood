@@ -193,17 +193,22 @@ priv fn checkpoint_bytes(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fail
     data
 }
 
-priv fn scan_flag(nodes: [Expr], source: Source, params: [Value], expected: str) -> bool fails { Error } {
-    if source.args.len() == 1 { return false }
+priv fn scan_option(nodes: [Expr], source: Source, params: [Value], expected: str) -> Option<Value> fails { Error } {
+    if source.args.len() == 1 { return .None }
     let option: view Expr = nodes[source.args[1]]
     if option.kind == .Binary && option.name == "=" {
         let name: view Expr = nodes[option.args[0]]
         if name.kind == .Column && std.text.eq_ignore_ascii_case(name.name, expected) && name.qualifier.is_empty() {
-            let value = eval(nodes, option.args[1], Batch { rows: 1 }, 0, params)?
-            if value is .Bool(enabled) { return enabled }
+            return .Some(eval(nodes, option.args[1], Batch { rows: 1 }, 0, params)?)
         }
     }
-    fail .Unsupported("Expected $expected = true or false")
+    fail .Unsupported("Expected the named option '$expected' for ${source.name}")
+}
+
+priv fn scan_flag(nodes: [Expr], source: Source, params: [Value], expected: str) -> bool fails { Error } {
+    let .Some(value) = scan_option(nodes, source, params, expected)? else { return false }
+    let .Bool(enabled) = value else { fail .Unsupported("Expected $expected = true or false") }
+    enabled
 }
 
 priv fn projected_names(names: [str]) -> std.BTreeSet<str> {
@@ -284,11 +289,11 @@ priv fn scan_table(
 }
 
 priv fn scan_path(nodes: [Expr], source: Source, params: [Value]) -> str fails { Error } {
-    let flag = source.name == "read_csv" || source.name == "read_csv_auto" ||
-        source.name == "read_parquet" || source.name == "parquet_scan"
+    let option = source.name == "read_csv" || source.name == "read_csv_auto" ||
+        source.name == "read_parquet" || source.name == "parquet_scan" || source.name == "delta_scan"
     let table = source.name == "read_duckdb"
     if table && source.args.len() != 2 { fail .Bind("Expected read_duckdb(path, table_name)") }
-    if !table && source.args.len() != 1 && !(flag && source.args.len() == 2) {
+    if !table && source.args.len() != 1 && !(option && source.args.len() == 2) {
         fail .Bind("Expected one file path for ${source.name}")
     }
     let arg = eval(nodes, source.args[0], Batch { rows: 1 }, 0, params)?
@@ -314,7 +319,10 @@ priv fn scan_file(mut nodes: Vec<Expr>, q: Query, source: Source, params: [Value
     let table = source.name == "read_duckdb"
     let metadata = source.name == "duckdb_file_columns"
     let path = scan_path(nodes, source, params)?
-    if source.name == "delta_scan" { return .Input(read_delta(path)?) }
+    if source.name == "delta_scan" {
+        let version = scan_option(nodes, source, params, "version")?
+        return .Input(read_delta(path, delta_version(version)?)?)
+    }
     if source.name == "iceberg_scan" { return .Input(read_iceberg(path)?) }
     if source.name == "read_parquet" || source.name == "parquet_scan" {
         let strings = scan_flag(nodes, source, params, "binary_as_string")?

@@ -1,11 +1,13 @@
 # Delta Lake snapshots
 
-`delta_scan(path)` reads a local table directory. It lists the JSON commits in
-`_delta_log` once, checks that versions start at zero and have no gaps, and
-replays them in version order. Only files still active after replay are opened.
+`delta_scan(path)` reads a local table directory. It lists `_delta_log` once
+to select the latest commit. Use `version => n` to pin a specific commit.
+Both forms replay consecutive JSON files from version zero through the selected
+version, then open only the data files active at that version.
 
 ```sql
-SELECT city, count(*) FROM delta_scan('data/visits') GROUP BY city
+SELECT city, count(*) FROM delta_scan('data/visits') GROUP BY city;
+SELECT city FROM delta_scan('data/visits', version => 2) ORDER BY city;
 ```
 
 The reader supports partitioned and unpartitioned tables with reader protocol 1
@@ -22,11 +24,17 @@ and empty strings represent SQL NULL. Dates use `YYYY-MM-DD`, booleans use
 At least one column must be a data column. Data columns must match the
 declared names, order and types in Parquet.
 
-The reader rejects checkpoints, staged commits, changes to the table metadata
-or protocol, column mapping, deletion vectors and unknown
-actions. Whole-file removals are part of ordinary replay. Data paths must be
-relative to the table directory after a single URI decoding pass. Missing files, size
-mismatches and invalid records fail the query.
+The version must be a nonnegative integer within the BIGINT range. A bound SQL
+parameter works too. A pinned scan opens the exact numbered JSON files directly.
+Later commits, gaps and checkpoint markers have no effect. Missing history or
+vacuumed data files fail the query. There is no fallback to a different version.
+
+Latest-version discovery rejects checkpoints and staged commits. Neither form
+reads checkpoints. Metadata or protocol changes, column mapping, deletion
+vectors and unknown actions in the selected history fail the query. Whole-file
+removals are part of ordinary replay. Data paths must be relative to the table
+directory after a single URI decoding pass. Size mismatches and invalid records
+fail the query.
 
 Use an immutable local directory during the scan. The reader checks path
 components and uses a bounded, no-follow read for the final file.

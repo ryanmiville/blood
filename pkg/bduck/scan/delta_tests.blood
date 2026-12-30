@@ -375,3 +375,63 @@ test "Delta charges repeated partition text before expanding the column" {
         assert (try read_delta("/t")) is .Err(.Limit)
     }
 }
+
+test "Delta pins the requested commit and ignores later files and unsupported actions" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/t/_delta_log")?
+        let data = parquet.encode([parquet.Field { name: "id", column_type: .Int64 }], [
+            parquet.Column { values: .Int64([42]) },
+        ])?
+        std.sys.Fs.write("/t/a.parquet", data)?
+        std.sys.Fs.write("/t/b.parquet", data)?
+        let first = delta_header(DELTA_TEST_SCHEMA, ["city"])
+        first.push(delta_add("a.parquet", data.len(), r#"{"city":"Paris"}"#))
+        let second = delta_add("b.parquet", data.len(), r#"{"city":"Tokyo"}"#)
+        let third = r#"{"remove":{"path":"a.parquet","dataChange":true}}"#
+        std.sys.write_text("/t/_delta_log/00000000000000000000.json", first)?
+        std.sys.write_text("/t/_delta_log/00000000000000000001.json", second)?
+        std.sys.write_text("/t/_delta_log/00000000000000000002.json", third)?
+        let db = Database.memory()
+        let latest = db.query("FROM delta_scan('/t')")?
+        assert latest.rows == 1 && latest.columns[1].values[0] is .Text(s) && s == "Tokyo"
+        let query = "SELECT city FROM delta_scan(?, VERSION => ?) ORDER BY city"
+        let both = db.query_params(query, [.Text("/t"), .Int(1)])?
+        assert both.rows == 2 && both.columns[0].values[0] is .Text(s) && s == "Paris"
+        assert both.columns[0].values[1] is .Text(s) && s == "Tokyo"
+        std.sys.write_text("/t/_delta_log/00000000000000000003.json", r#"{"metaData":{}}"#)?
+        assert (try db.query("FROM delta_scan('/t', version => 3)")) is .Err(.Unsupported)
+        std.sys.write_text("/t/_delta_log/00000000000000000005.json", "invalid")?
+        std.sys.write_text("/t/_delta_log/_last_checkpoint", "{}")?
+        std.sys.Fs.remove("/t/b.parquet")?
+        for op in ["=>", ":=", "="] {
+            let pinned = db.query("FROM delta_scan('/t', version $op 0)")?
+            assert pinned.rows == 1 && pinned.columns[1].values[0] is .Text(s) && s == "Paris"
+        }
+        assert (try db.query("FROM delta_scan('/t', version => 1)")) is .Err(.Io)
+        assert (try db.query("FROM delta_scan('/t')")) is .Err(.Unsupported)
+    }
+}
+
+test "Delta rejects missing history and refuses to coerce invalid version arguments" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/t/_delta_log")?
+        std.sys.write_text("/t/_delta_log/00000000000000000000.json", delta_header())?
+        std.sys.write_text("/t/_delta_log/00000000000000000002.json", r#"{"commitInfo":{}}"#)?
+        let db = Database.memory()
+        for value in ["1", "2", "9223372036854775807"] {
+            assert (try db.query("FROM delta_scan('/t', version => $value)")) is .Err(.Invalid)
+        }
+        for value in ["-1", "0.1", "0.0", "NULL", "true", "'0'", "9223372036854775808"] {
+            assert (try db.query("FROM delta_scan('/t', version => $value)")) is .Err(.Bind)
+        }
+        for bad in ["0", "timestamp => 0", "t.version = 0"] {
+            assert (try db.query("FROM delta_scan('/t', $bad)")) is .Err(.Unsupported)
+        }
+        assert (try db.query("FROM delta_scan('/t', version => 0, version => 0)")) is .Err(.Bind)
+        assert (try db.query("SELECT 1 => 1")) is .Err(.Syntax)
+        assert (try db.query("SELECT 1 := 1")) is .Err(.Syntax)
+        assert (try db.query("FROM delta_scan('/t', version => )")) is .Err(.Syntax)
+        let empty = db.query("FROM delta_scan('/t', version => 0)")?
+        assert empty.rows == 0 && empty.columns.len() == 2
+    }
+}

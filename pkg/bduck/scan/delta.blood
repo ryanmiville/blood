@@ -338,9 +338,18 @@ priv fn delta_commit(bytes: [u8], mut snapshot: DeltaSnapshot) fails { Error } {
     }
 }
 
-priv fn delta_versions(log: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+priv fn delta_version(option: Option<Value>) -> Option<u64> fails { Error } {
+    let .Some(value) = option else { return .None }
+    if !integral_type(type_of(value)) { fail .Bind("Expected an integer Delta version") }
+    let version = value.to_u64() ?? fail .Bind("Expected a nonnegative Delta version")
+    if version > std.i64.MAX.to_u64() { fail .Bind("Delta version exceeds BIGINT") }
+    .Some(version)
+}
+
+priv fn delta_latest(log: str) -> u64 needs { std.sys.Fs } fails { Error } {
     let entries = std.sys.Fs.list(log) catch { e => fail .Io("$e") }
-    let versions: Vec<str> = []
+    let latest: u64 = 0
+    let count: u64 = 0
     for entry in entries {
         let name = entry.name
         if name == "_last_checkpoint" || name.contains(".checkpoint.") || name == "_sidecars" {
@@ -352,28 +361,33 @@ priv fn delta_versions(log: str) -> Vec<str> needs { std.sys.Fs } fails { Error 
         for i in 0..20 {
             if !std.text.is_ascii_digit(name.byte(i)) { fail .Invalid("Invalid Delta log version '$name'") }
         }
-        versions.push(name.clone())
+        let version = std.num.parse_u64(name[0..20]) ?? fail .Invalid("Invalid Delta log version")
+        latest = std.num.max(latest, version)
+        count += 1
     }
-    if versions.is_empty() { fail .Invalid("Missing Delta transaction log") }
-    versions.sort()
-    for i in 0..versions.len() {
-        let version = std.num.parse_u64(versions[i][0..20]) ?? fail .Invalid("Invalid Delta log version")
-        if version != i { fail .Invalid("Missing Delta log version $i") }
-    }
-    versions
+    if count == 0 { fail .Invalid("Missing Delta transaction log") }
+    if latest != count - 1 { fail .Invalid("Gap in Delta log through version $latest") }
+    latest
 }
 
-/// Replay a contiguous log from version zero, then open only the live data files.
-priv fn read_delta(path: str) -> Batch needs { std.sys.Fs } fails { Error } {
+/// Pin the last commit before replay. An explicit version needs only the
+/// canonical JSON prefix, even if later commits introduce unsupported features.
+priv fn read_delta(path: str, version: Option<u64> = .None) -> Batch needs { std.sys.Fs } fails { Error } {
     let log = local_path(path, "_delta_log")?
     let stat = std.sys.Fs.stat(log) catch { e => fail .Io("$e") }
     if stat.kind != .Dir { fail .Invalid("Delta log must be a directory") }
     let snapshot = DeltaSnapshot {}
-    let versions = delta_versions(log)?
+    let last = version ?? delta_latest(log)?
     let budget = MAX_CATALOG_BYTES
-    for version in versions {
-        let file = std.path.join(log, version)
-        let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, budget) catch { e => fail .Io("$e") }
+    for i in 0..=last {
+        let name = ""
+        name.push_u64_pad_start(i, 20, std.text.Char(48))
+        name.push(".json")
+        let file = std.path.join(log, name)
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, budget) catch {
+            std.sys.IoError { kind: .NotFound, .. } => fail .Invalid("Missing Delta log version $i"),
+            e => fail .Io("$e"),
+        }
         budget -= bytes.len()
         delta_commit(bytes, mut snapshot)?
     }
