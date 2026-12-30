@@ -256,18 +256,7 @@ priv fn compact_wal(changes: WalChanges, mut batch: Batch) {
             batch.columns[column].values[row] = .Null
         }
     }
-    let removed = changes.removed.view_of()
-    if removed.is_empty() { return }
-    let next: u64 = 0
-    for row in 0..batch.rows {
-        if row < removed.len() && removed[row] { continue }
-        if next != row {
-            for col in mut batch.columns { col.values.swap(next, row) }
-        }
-        next += 1
-    }
-    for col in mut batch.columns { col.values.truncate(next) }
-    batch.rows = next
+    compact_deleted_rows(changes.removed, mut batch)
 }
 
 // Build a native ID map before compacting rows for a queryable snapshot.
@@ -304,8 +293,9 @@ priv fn load_wal_table(
 ) fails { Error } {
     // Every ordinary table has at least one column, including empty tables.
     if !table.batch.columns.is_empty() { return }
-    let (batch, _) = scan_checkpoint_with_limit(mut file, bytes, relation, Scan { all: true }, mut remaining)?
+    let (batch, layout) = scan_checkpoint_with_limit(mut file, bytes, relation, Scan { all: true }, mut remaining)?
     table.batch = move batch
+    table.changes.removed = move layout.removed
     table.changes.committed = table.batch.rows
 }
 

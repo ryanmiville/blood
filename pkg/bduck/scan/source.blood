@@ -112,12 +112,13 @@ priv fn needs_rowid(nodes: [Expr], id: u64) -> bool {
 
 // Call after physical aliases are bound. A selection must provide its
 // original physical positions so gaps and pending IDs remain visible.
-priv fn append_rowid(mut input: Batch, ids: RowIds, positions: [u64] = []) fails { Error } {
+priv fn append_rowid(mut input: Batch, ids: RowIds, positions: [u64] = [], reserved: u64 = 0) fails { Error } {
     for col in input.columns {
         if std.text.eq_ignore_ascii_case(col.name, "rowid") { return }
     }
     let used = validate_batch(input)?
-    if input.rows > (MAX_MATERIALIZED_BYTES - used) / std.mem.size_of<Value>() {
+    if reserved > MAX_MATERIALIZED_BYTES - used ||
+        input.rows > (MAX_MATERIALIZED_BYTES - used - reserved) / std.mem.size_of<Value>() {
         fail .Limit("Row identifiers exceed the materialization limit")
     }
     let qualifier = if input.columns.is_empty() { "" } else { input.columns[0].qualifier.clone() }
@@ -275,11 +276,7 @@ priv fn scan_table(
         scan.all = true
         scan.names.clear()
     }
-    let input = get_table(db, name, scan)?
-    if scan.rowid {
-        if !source.columns.is_empty() { qualify(mut input, qualifier, source.columns)? }
-        append_rowid(mut input, table.ids)?
-    }
+    let input = get_table(db, name, scan, source.columns)?
     .Input(move input)
 }
 

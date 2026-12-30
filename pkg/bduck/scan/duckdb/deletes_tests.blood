@@ -1,0 +1,133 @@
+namespace bduck
+
+// DuckDB v2.0.1 CLI. Checkpoint followed by WAL, gzipped together.
+// ATTACH 'compact.duckdb' AS db (BLOCK_SIZE 65536, ROW_GROUP_SIZE 16384);
+// USE db;
+// CREATE TABLE t AS SELECT i::INTEGER AS id FROM range(17000) x(i);
+// CHECKPOINT;
+// DELETE FROM t WHERE id=2 OR (id>=2048 AND id<=4095) OR
+//   (id>=4096 AND id<6144 AND id!=4100) OR
+//   (id>=6144 AND id<14336 AND id%2=0) OR id IN (16666,16999);
+// CHECKPOINT;
+// PRAGMA disable_checkpoint_on_shutdown;
+// BEGIN;
+// DELETE FROM t WHERE rowid=3;
+// UPDATE t SET id=NULL WHERE rowid=4100;
+// INSERT INTO t VALUES (-1);
+// COMMIT;
+priv fn deletion_sample() -> Vec<u8> fails { std.Malformed, std.compress.gzip.Error } {
+    let data = ""
+    data.push("H4sIAAAAAAAAA+3Yz4tVVRwA8HPv+3XfDMaECmoRQlhGYDMiOAaFkLOI2moREoy+92am0DLMhRAZuG7ZJsNFmyLoLyjI3djOTbZo")
+    data.push("0aZG0iBatdHbuffd9+bNlDKWo2mfzwyc877ne86598yce9+9l6de/jF5+7svDxx84aWlWliTU7t3Te6aunn7dGfv9NTUnu6+yVuP")
+    data.push("c+jy7nMz569fmN2879rh7OoaZwcAAABu18at2a4frr/7alJ9XlWm6TCzimT9YuauHB0AAABwJ3y/d8f4m3s+OT14zq+e8muDp33P")
+    data.push("/wAAAHD/u/TiF59u+va35+dHYuWTflaVE1W5pSq3V+XOqpysyul+uT+EWqzWYrgWU2oxvRa71uIwtThkbdNgkv39/CK2zqcIAAAA")
+    data.push("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAGhw5ffWxr76Zfy2vdEJ6")
+    data.push("NKSdkMTKQghvhVjWj80uHA/99qNFS/EbG4+FshozeqHMyfNu7HukyCs61mK9jCcn83wxJCcvhmrgTjfWNuT5XAjzoRq5CH1wpi/p")
+    data.push("hqUkz3vhytmkn7NQVIu0e71g8ABZ3vdxz8WN14u7MBQbszlf1LohRsJcWAxlQmy52K/Fjdjv+EZI5vubd3mA94sB0hUDVKlbRma7")
+    data.push("Uu/1M+ZvOl8cbzjjUn//l8NsGs7YH+TmEz48nLC8UvWby6vKX05pOEG3uEh99HS3yOuVF6xu2N9qtRtjY+1W1hxvxaLZarSyVrOZ")
+    data.push("tYqfWDTaWdE8Pt4ey7KxVhaLdtHWbmdZs9FqjwxdzDpc/hhZDGcmisa0CpaHWS5lsuKSmFUXzCSeV3FKZbBYgJVpp1ak3Zt/K/7j")
+    data.push("Bvt+8DlZ1Z6OxAblH6v6APeX/9b3/FZ5U/M1H9ZXdQ9vtP4+HitFLR35HpD1i3SYOFEFipR6qA3jW6rawf+5+nBFtluRUmO4Ijut")
+    data.push("SKk5XJHJu7Mig/v9Ok/z793OxQy4pcG+X/1cv3y/L27s25K5NAAPiJH3+Q/IC+90OVQvzmvwoZHna3sVPhJqLve5N38eWBf/5H1+")
+    data.push("44b3+QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADcGZ1wpBvSXpg4dDnZfS6Z")
+    data.push("OZ9cTy4ks5v3XUsOZ1eT2lxI83xjlXz0pxMfXvp8+olO2DoXe6b1Y7MLx5OTefRklfLxzOWvFw98drYTHunGlKQbkk54KM97RRl6")
+    data.push("IatViXlppvr0y9nJKzue/f2pTng0Hk6RWPZNO2Esz6sB0jKU3ej3LEY8U7QVg9YnRgddw+E+XqXsnEkPdl/5+UQnbFs+3A3Lh1vP")
+    data.push("hxpVl6Ub773zzK/Pvd4JnTz/E2xtIOc/MQIA")
+    std.compress.gzip.decompress(std.enc.base64_decode_vec(data, .Standard)?, 143679)?
+}
+
+test "DuckDB persisted deletes span pages, row groups and all four mask encodings" {
+    let sample = deletion_sample()?
+    let bytes = sample[0..143360]
+    let result = read_duckdb(bytes, "t")?
+    assert result.rows == 8806
+    let next: u64 = 0
+    for i in 0..17000 {
+        if i == 2 || (i >= 2048 && i < 6144 && i != 4100) ||
+            (i >= 6144 && i < 14336 && i % 2 == 0) || i == 16666 || i == 16999 { continue }
+        assert result.columns[0].values[next] is .Int(n) && n == i.to_i64()
+        next += 1
+    }
+    assert next == result.rows
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/checkpoint", bytes.to_vec())?
+        let db = Database.open_duckdb("/checkpoint")?
+        assert db.query("SELECT count(*) FROM t")?.columns[0].values[0] is .Int(8806)
+        assert db.query("SELECT sum(rowid) FROM t")?.columns[0].values[0].format() == "85747821"
+        assert db.query("SELECT rowid FROM t WHERE rowid <> id")?.rows == 0
+    }
+}
+
+test "DuckDB WAL recovery and export preserve persisted holes through edits and a tail append" {
+    let sample = deletion_sample()?
+    let bytes = sample[0..143360]
+    let update = Batch { rows: 1, columns: [Column { name: "id", ty: .Integer, values: [.Null] }] }
+    let insert = Batch { rows: 1, columns: [Column { name: "id", ty: .Integer, values: [.Int(-1)] }] }
+    let encoded = encode_duckdb_wal(bytes, [
+        .Delete { table: "t", row_ids: [3] },
+        .Update { table: "t", row_ids: [4100], values: move update },
+        .Insert { table: "t", values: move insert },
+    ])?
+    for wal in [sample[143360..sample.len()], encoded.view_of()] {
+        let result = read_duckdb_snapshot(bytes, wal, "t")?
+        assert result.rows == 8806 && result.columns[0].values[8805] is .Int(-1)
+        let db = Database.from_duckdb_snapshot(bytes, wal)?
+        provide { std.sys.MemFs } {
+            let sums = db.query("SELECT count(*), sum(id), sum(rowid) FROM t")?
+            assert sums.columns[0].values[0] is .Int(8806)
+            assert sums.columns[1].values[0].format() == "85743717"
+            assert sums.columns[2].values[0].format() == "85764818"
+            let rows = db.query("SELECT rowid FROM t WHERE id IS NULL OR id < 0 ORDER BY rowid")?
+            assert rows.rows == 2
+            assert rows.columns[0].values[0] is .Int(4100)
+            assert rows.columns[0].values[1] is .Int(17000)
+        }
+    }
+}
+
+test "DuckDB WAL never targets a row deleted before the checkpoint" {
+    let sample = deletion_sample()?
+    let bytes = sample[0..143360]
+    let update = Batch { rows: 1, columns: [Column { name: "id", ty: .Integer, values: [.Int(1)] }] }
+    assert (try encode_duckdb_wal(bytes, [.Delete { table: "t", row_ids: [16999] }])) is .Err(.Invalid)
+    assert (try encode_duckdb_wal(bytes, [
+        .Update { table: "t", row_ids: [4096], values: move update },
+    ])) is .Err(.Invalid)
+    // Reseal the upstream DELETE and UPDATE with dead physical IDs.
+    let edits: Vec<(u64, u64, u64, u64)> = [(88, 127, 113, 2), (143, 212, 198, 4096)]
+    for (start, end, at, id) in edits {
+        let wal = sample[143360..sample.len()].to_vec()
+        wal.put_u64_le(at, id)
+        let checksum = duckdb_payload_checksum(wal[start..end])
+        wal.put_u64_le(start - 8, checksum)
+        assert (try read_duckdb_snapshot(bytes, wal, "t")) is .Err(.Invalid("Invalid WAL row ID"))
+    }
+}
+
+test "DuckDB persisted deletes validate metadata chains, masks and the expansion limit" {
+    let sample = deletion_sample()?
+    let bytes = sample[0..143360]
+    let edits: Vec<(u64, u8)> = [
+        (0x13c91, 0xe9),  // next row ID disagrees with physical count
+        (0x14cba, 6),     // declared continuation is not the linked page
+        (0x13ff0, 8),     // additional vector would cover unused padding
+        (0x14000, 3),     // unknown chunk type
+        (0x14001, 1),     // vector start disagrees with index
+        (0x14009, 3),     // unknown mask encoding
+        (0x1400a, 0),     // no deleted indices
+        (0x1400f, 8),     // index outside vector
+        (0x14010, 0),     // repeated vector
+        (0x14800, 0x68),  // first slot beyond the final partial vector
+        (0x14802, 1),     // nonzero trailing data
+    ]
+    for (at, value) in edits {
+        let bad = bytes.to_vec()
+        bad[at] = value
+        seal_duckdb_block(mut bad, 77824, 65536)
+        assert (try read_duckdb(bad, "t")) is .Err
+    }
+    let file = checkpoint(bytes)?
+    let tables = main_tables(mut file, bytes)?
+    let table: view StoredTable = tables.values_view()[0]
+    let remaining = table.rows * std.mem.size_of<bool>() - 1
+    assert (try scan_checkpoint_with_limit(mut file, bytes, table, Scan {}, mut remaining)) is .Err(.Limit)
+}

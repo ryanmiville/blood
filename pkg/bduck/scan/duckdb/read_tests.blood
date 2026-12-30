@@ -15,7 +15,9 @@ test "opening a DuckDB path exposes a stable read-only snapshot of main" {
         let result = db.query("SELECT price FROM readings WHERE id < 0")?
         assert result.rows == 1 && result.columns[0].values[0].format() == "-2.000"
         assert db.query("SELECT count(*) FROM seq")?.columns[0].values[0] is .Int(4100)
-        assert (try db.query("SELECT count(*) FROM removed")) is .Err(.Unsupported)
+        assert db.query("SELECT count(*) FROM removed")?.columns[0].values[0] is .Int(9)
+        let ids = db.query("SELECT rowid FROM removed AS r(n) WHERE n >= 2 ORDER BY rowid")?
+        assert ids.rows == 7 && ids.columns[0].values[0] is .Int(3)
         for sql in ["CREATE TABLE t(i INT)", "UPDATE seq SET i=1", "DROP TABLE seq", "CHECKPOINT", "BEGIN"] {
             assert (try db.query(sql)) is .Err(.Unsupported)
         }
@@ -123,9 +125,10 @@ test "DuckDB scan crosses metadata pages and reads three bit-packed row groups" 
     }
 }
 
-test "DuckDB scan refuses deleted rows, truncated files and corrupt data or header blocks" {
+test "DuckDB scan omits deleted rows and refuses truncated files and corrupt data or header blocks" {
     let bytes = native_checkpoint()?
-    assert (try read_duckdb(bytes, "removed")) is .Err(.Unsupported(_))
+    let rows = read_duckdb(bytes, "removed")?
+    assert rows.rows == 9 && rows.columns[0].values[2] is .Int(3)
     assert (try duckdb_file_columns("DUCK")) is .Err(.Invalid(_))
     assert (try duckdb_file_columns(bytes[0..bytes.len() - 1])) is .Err(.Invalid(_))
     bytes[12288 + 3 * 65536 + 8] ^= 1

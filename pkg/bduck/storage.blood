@@ -264,19 +264,28 @@ priv fn lookup_table(db: Database, name: str) -> view Table from { db } fails { 
     table
 }
 
-priv fn get_table(db: Database, name: str, scan: Scan = Scan { all: true }) -> Batch fails { Error } {
+priv fn get_table(db: Database, name: str, scan: Scan = Scan { all: true }, aliases: [str] = []) -> Batch fails { Error } {
     let table = lookup_table(db, name)?
-    match table.data {
+    let removed: Vec<bool> = []
+    let input = match table.data {
         .Duckdb(relation) => {
             let file = checkpoint(db.snapshot)?
-            scan_checkpoint(mut file, db.snapshot, relation, scan)?
+            let (batch, deletions) = scan_checkpoint(mut file, db.snapshot, relation, scan)?
+            removed = move deletions
+            move batch
         },
         .Stored { at, len, layout } => {
-            if !scan.all && scan.names.is_empty() { return Batch { rows: layout.num_rows() } }
-            load_stored(db.snapshot[at..at + len], layout, scan.names)?
+            if !scan.all && scan.names.is_empty() { Batch { rows: layout.num_rows() } }
+            else { load_stored(db.snapshot[at..at + len], layout, scan.names)? }
         },
         .Loaded(batch) => scan_loaded(batch, scan),
     }
+    if scan.rowid {
+        if !aliases.is_empty() { qualify(mut input, scan.qualifier, aliases)? }
+        append_rowid(mut input, table.ids, [], removed.len() * std.mem.size_of<bool>())?
+    }
+    compact_deleted_rows(removed, mut input)
+    move input
 }
 
 // Both resident tables and shared CTEs retain their original columns.

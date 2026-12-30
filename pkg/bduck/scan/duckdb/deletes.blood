@@ -1,0 +1,76 @@
+namespace bduck
+
+// DuckDB 2.0.1 common/types/validity_mask.cpp. A set bit in the deletion
+// mask means deleted. Sparse lists can describe either side of the mask.
+priv fn deletion_mask(mut r: Metadata, mut bits: [bool; 2048]) fails { Error } {
+    let encoding = Metadata.fixed(mut r, 1)?
+    if encoding == 0 {
+        let at = Metadata.take(mut r, 256)?
+        for i in 0..2048 { bits[i] = packed_field(r.data, 1, at * 8 + i)? != 0 }
+        return
+    }
+    if encoding != 1 && encoding != 2 { fail .Unsupported("DuckDB deletion mask encoding $encoding") }
+    let count = Metadata.fixed(mut r, 4)?
+    // The writer uses a list only when its count and indices take less
+    // space than the bitmap. The smaller list is always chosen.
+    if count == 0 || count * 2 + 4 >= 256 { fail .Invalid("Invalid DuckDB deletion index count") }
+    if encoding == 2 { bits = [true; 2048] }
+    let next: u64 = 0
+    for _ in 0..count {
+        let index = Metadata.fixed(mut r, 2)?
+        if index < next || index >= 2048 { fail .Invalid("Invalid DuckDB deletion index") }
+        bits[index] = encoding == 1
+        next = index + 1
+    }
+}
+
+// DuckDB 2.0.1 storage/table/{row_version_manager,chunk_info}.cpp.
+// Vector indices and starts are relative to the row group. A partial
+// final vector must leave all future append positions alive.
+priv fn checkpoint_deletes(data: [u8], pages: u64, start: u64, rows: u64, mut removed: Vec<bool>) fails { Error } {
+    let r = Metadata { data }
+    let count = Metadata.fixed(mut r, 8)?
+    let vectors = (rows + 2047) / 2048
+    if count == 0 || count > vectors { fail .Invalid("Invalid DuckDB deletion vector count") }
+    let next: u64 = 0
+    for _ in 0..count {
+        let index = Metadata.fixed(mut r, 8)?
+        if index < next || index >= vectors { fail .Invalid("Invalid DuckDB deletion vector index") }
+        next = index + 1
+        let kind = Metadata.fixed(mut r, 1)?
+        if kind > 1 { fail .Unsupported("DuckDB deletion vector type $kind") }
+        let offset = index * 2048
+        if Metadata.fixed(mut r, 8)? != offset { fail .Invalid("Invalid DuckDB deletion vector start") }
+        let bits: [bool; 2048] = [false; 2048]
+        if kind == 0 { bits = [true; 2048] }
+        else { deletion_mask(mut r, mut bits)? }
+        let deleted: u64 = 0
+        for i in 0..2048 {
+            if !bits[i] { continue }
+            if offset + i >= rows { fail .Invalid("DuckDB deletion past row group end") }
+            removed[start + offset + i] = true
+            deleted += 1
+        }
+        if kind == 1 && (deleted == 0 || deleted == 2048) { fail .Invalid("Invalid partial DuckDB deletion mask") }
+    }
+    if data.len() - r.at >= data.len() / pages { fail .Invalid("Unused DuckDB deletion page") }
+    for byte in data[r.at..data.len()] {
+        if byte != 0 { fail .Invalid("Trailing DuckDB deletion metadata") }
+    }
+}
+
+// Keep original slots until row IDs have been bound and all WAL changes
+// applied. Count-only scans have no columns but still need the live count.
+priv fn compact_deleted_rows(removed: [bool], mut batch: Batch) {
+    if removed.is_empty() { return }
+    let next: u64 = 0
+    for row in 0..batch.rows {
+        if row < removed.len() && removed[row] { continue }
+        if next != row {
+            for col in mut batch.columns { col.values.swap(next, row) }
+        }
+        next += 1
+    }
+    for col in mut batch.columns { col.values.truncate(next) }
+    batch.rows = next
+}

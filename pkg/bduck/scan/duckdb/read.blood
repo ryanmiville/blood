@@ -36,6 +36,7 @@ priv struct StoredTable {
     priv indexed: bool,
     priv pointer: MetadataPointer,
     priv rows: u64,
+    priv next_row_id: u64,
 }
 
 // DuckDB v2.0.1 src/common/checksum.cpp. Checkpoint blocks are multiples
@@ -115,13 +116,17 @@ priv fn Checkpoint.block(mut db: Checkpoint, bytes: [u8], id: u64) -> u64 fails 
 
 // Each physical block holds 64 metadata pages. A page starts with a link
 // to another page, and even a single serialized field can span that link.
-priv fn Checkpoint.metadata(mut db: Checkpoint, bytes: [u8], pointer: MetadataPointer) -> Vec<u8> fails { Error } {
+priv fn Checkpoint.metadata(mut db: Checkpoint, bytes: [u8], pointer: MetadataPointer,
+    expected: [MetadataPointer] = []) -> Vec<u8> fails { Error } {
     let size = ((db.size - 8) / 64 / 8) * 8
     let pages: Set<u64> = Set.new()
     let data: Vec<u8> = []
     let id = pointer.id
     let offset = std.num.max(pointer.offset, 8)
     while id != std.u64.MAX {
+        if !expected.is_empty() && (pages.len() >= expected.len() || expected[pages.len()].id != id) {
+            fail .Invalid("Unexpected DuckDB metadata page")
+        }
         let index = id >> 56
         if index >= 64 || offset > size || !pages.insert(id) { fail .Invalid("Invalid DuckDB metadata chain") }
         let at = db.block(bytes, id & 0x00ffffffffffffff)? + index * size
@@ -131,6 +136,7 @@ priv fn Checkpoint.metadata(mut db: Checkpoint, bytes: [u8], pointer: MetadataPo
         id = std.bytes.load_u64_le(bytes, at)
         offset = 8
     }
+    if !expected.is_empty() && pages.len() != expected.len() { fail .Invalid("Short DuckDB metadata chain") }
     data
 }
 
@@ -367,9 +373,10 @@ priv fn Metadata.table(mut r: Metadata, move schema: str, expected: Option<str>)
         indexes = r.number()?
         for _ in 0..indexes { r.index_storage()? }
     } else if r.version >= 69 { fail .Invalid("Missing DuckDB index list") }
-    if r.version >= 69 { let _ = r.property(105)? }
+    let next_row_id = if r.version >= 69 { r.property(105)? } else { rows }
     r.end()?
-    StoredTable { schema: move schema, name: move name, columns: move columns, constrained, indexed: indexes > 0, pointer, rows }
+    StoredTable { schema: move schema, name: move name, columns: move columns, constrained,
+        indexed: indexes > 0, pointer, rows, next_row_id }
 }
 
 priv fn Checkpoint.tables(mut db: Checkpoint, bytes: [u8]) -> Vec<StoredTable> fails { Error } {
@@ -992,13 +999,26 @@ priv fn Checkpoint.column(mut db: Checkpoint, bytes: [u8], pointer: MetadataPoin
     r.end()?
 }
 
-priv fn Metadata.group(mut r: Metadata, start: u64, remaining: u64, columns: u64) -> (u64, Vec<MetadataPointer>) fails { Error } {
+priv fn Metadata.group(mut r: Metadata, start: u64, remaining: u64, columns: u64)
+    -> (u64, Vec<MetadataPointer>, Vec<MetadataPointer>) fails { Error } {
     if r.property(100)? != start { fail .Unsupported("Non-contiguous DuckDB row groups") }
     let count = r.property(101)?
     if count == 0 || count > remaining || r.property(102)? != columns { fail .Invalid("Invalid DuckDB row group") }
     let pointers: Vec<MetadataPointer> = []
     for _ in 0..columns { pointers.push(r.pointer()?) }
-    if r.property(103)? != 0 { fail .Unsupported("DuckDB row deletions") }
+    let pages = r.property(103)?
+    if pages > 0 && r.version != 69 { fail .Unsupported("DuckDB storage ${r.version} row deletions") }
+    // At most 274 bytes per vector plus the vector count. Even a 16 KiB
+    // block provides 240 bytes of usable space per metadata page.
+    if pages > (8 + ((count + 2047) / 2048) * 274 + 239) / 240 {
+        fail .Invalid("Too many DuckDB deletion pages")
+    }
+    let deletes: Vec<MetadataPointer> = []
+    for _ in 0..pages {
+        let page = r.pointer()?
+        if page.offset != 0 { fail .Invalid("Invalid DuckDB deletion page offset") }
+        deletes.push(page)
+    }
     if r.version >= 67 { let _ = r.property(104)? }
     if r.optional(105)? {
         for _ in 0..r.number()? { let _ = r.number()? }
@@ -1008,7 +1028,7 @@ priv fn Metadata.group(mut r: Metadata, start: u64, remaining: u64, columns: u64
         for _ in 0..r.number()? { let _ = r.number()? }
     }
     r.end()?
-    (count, move pointers)
+    (count, move pointers, move deletes)
 }
 
 // Temporal payloads and segment statistics use the signed integer codecs.
@@ -1020,15 +1040,24 @@ priv fn physical_kind(kind: u64) -> u64 {
     }
 }
 
-priv fn scan_checkpoint(mut db: Checkpoint, bytes: [u8], table: StoredTable, scan: Scan) -> Batch fails { Error } {
+priv struct CheckpointLayout {
+    priv starts: Vec<u64> = [],
+    priv removed: Vec<bool> = [],
+}
+
+priv fn scan_checkpoint(mut db: Checkpoint, bytes: [u8], table: StoredTable, scan: Scan)
+    -> (Batch, Vec<bool>) fails { Error } {
     let remaining = MAX_MATERIALIZED_BYTES
-    let (batch, _) = scan_checkpoint_with_limit(mut db, bytes, table, scan, mut remaining)?
-    move batch
+    let (batch, layout) = scan_checkpoint_with_limit(mut db, bytes, table, scan, mut remaining)?
+    (move batch, move layout.removed)
 }
 
 priv fn scan_checkpoint_with_limit(
     mut db: Checkpoint, bytes: [u8], table: StoredTable, scan: Scan, mut remaining: u64, retain_groups: bool = false,
-) -> (Batch, Vec<u64>) fails { Error } {
+) -> (Batch, CheckpointLayout) fails { Error } {
+    // A vacuum can leave gaps between whole row groups. In that case a
+    // physical slot index no longer identifies the original row.
+    if table.next_row_id != table.rows { fail .Unsupported("Non-contiguous DuckDB row IDs") }
     let selected = projected_names(scan.names)
     let indices: Vec<u64> = []
     let batch = Batch {}
@@ -1069,10 +1098,18 @@ priv fn scan_checkpoint_with_limit(
     let r = Metadata { data, version: db.version }
     r.table_stats(table.columns)?
     let groups = r.fixed(8)?
-    let starts: Vec<u64> = []
+    let layout = CheckpointLayout {}
     for _ in 0..groups {
-        let (rows, pointers) = r.group(batch.rows, table.rows - batch.rows, table.columns.len())?
-        if retain_groups { starts.push(batch.rows) }
+        let (rows, pointers, deletes) = r.group(batch.rows, table.rows - batch.rows, table.columns.len())?
+        if retain_groups { layout.starts.push(batch.rows) }
+        if !deletes.is_empty() {
+            if layout.removed.is_empty() {
+                charge_catalog(mut remaining, table.rows * std.mem.size_of<bool>())?
+                layout.removed = Vec.filled(table.rows, false)
+            }
+            let masks = db.metadata(bytes, deletes[0], deletes)?
+            checkpoint_deletes(masks, deletes.len(), batch.rows, rows, mut layout.removed)?
+        }
         for i in 0..indices.len() {
             let slot = indices[i]
             db.column(bytes, pointers[slot], physical_kind(table.columns[slot].kind), rows, mut remaining, mut batch.columns[i].values)?
@@ -1084,7 +1121,7 @@ priv fn scan_checkpoint_with_limit(
         let ty = batch.columns[i].ty
         finish_duckdb_values(table.columns[indices[i]], ty, mut batch.columns[i].values, 0)?
     }
-    (move batch, move starts)
+    (move batch, move layout)
 }
 
 // A NULL slot may hold arbitrary bits. Validate logical types immediately
@@ -1116,8 +1153,8 @@ priv fn finish_duckdb_values(column: StoredColumn, ty: Type, mut values: Vec<Val
 /// and plain (including overflow), dictionary, FSST or ZSTD VARCHAR.
 /// File size, cumulative metadata and cumulative ZSTD input are each
 /// limited to 256 MiB, expanded data to 512 MiB.
-/// Does not replay WAL, apply deletes, or bind views. Catalog limits match
-/// duckdb_file_columns.
+/// Applies storage 69 deletion vectors in contiguous row groups. Does not
+/// replay WAL or bind views. Catalog limits match duckdb_file_columns.
 pub fn read_duckdb(bytes: [u8], table: str) -> Batch fails { Error } {
     scan_duckdb(bytes, table, Scan { all: true })?
 }
@@ -1139,7 +1176,9 @@ priv fn scan_duckdb(bytes: [u8], table: str, scan: Scan) -> Batch fails { Error 
     let db = checkpoint(bytes)?
     let tables = main_tables(mut db, bytes)?
     let .Some(item) = tables.get_view(std.text.ascii_lower_str(table)) else { fail .Bind("No DuckDB table 'main.$table'") }
-    scan_checkpoint(mut db, bytes, item, scan)?
+    let (batch, removed) = scan_checkpoint(mut db, bytes, item, scan)?
+    compact_deleted_rows(removed, mut batch)
+    move batch
 }
 
 /// Load a read-only snapshot of the main schema from a closed, checkpointed
