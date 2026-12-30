@@ -42,7 +42,7 @@ The program prints `West  2 orders  42 total`. The [tests](main.blood) show how 
 The example pins all dependencies to the revision below. For direct columnar queries, add the engine to an existing Blood project.
 
 ```sh
-rev=8cfce79288cd3f1a979d6f18d3d8afba4bf42d01
+rev=276302a188c12ff7681d3d9146804933a8d4bd6a
 blood pkg add "github:ryanmiville/blood@$rev" --path pkg/bduck --name bduck --caps Fs,Scheduler
 ```
 
