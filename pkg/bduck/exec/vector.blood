@@ -916,7 +916,8 @@ pub fn query_parallel(sql: str, params: [Value], threads: u64) -> Batch needs { 
 /// DECIMAL reductions through 38 digits via the shared file reducer.
 /// Reductions split contiguous ranges of vectors or Parquet row groups
 /// across at most `threads` workers. Groups merge in scan order.
-/// Sequence and Parquet projections run serially to preserve LIMIT.
+/// Ordered Parquet limits can keep local candidates in each partition.
+/// Other projections run serially to preserve input order.
 /// NULL keys form one group. Aggregates skip NULL arguments. Unsupported
 /// plans and external grouping return Unsupported.
 pub fn Database.query_parallel(db: Database, sql: str, params: [Value], threads: u64)
@@ -989,6 +990,9 @@ priv fn parallel_parquet(db: Database, nodes: [Expr], q: Query, params: [Value],
         if plan_parquet_vectors(nodes, q, params, file)? is .Some((plan, columns)) {
             let input = VectorSource.Parquet { file, fd, size, columns, groups }
             finish_partition(scan_partitions(move plan, input, groups.len(), threads)?)?
+        } else if plan_parquet_top(nodes, q, params, file, db.options)? is .Some(prepared) {
+            let winners = parallel_parquet_top(prepared, params, file, fd, size, groups, threads)?
+            project(prepared.bound, prepared.query.items, winners, params)?
         } else {
             if file.indices.is_empty() { fail Error.Unsupported("Expected a projected column for parallel Parquet aggregation") }
             for index in file.indices {

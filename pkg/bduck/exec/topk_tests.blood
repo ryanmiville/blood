@@ -28,6 +28,29 @@ priv fn topk_file() -> Vec<u8> fails { parquet.Writer.Error } {
     bytes
 }
 
+test "parallel ordered Parquet limits preserve ties, nulls and offsets across partitions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bduck-ordered")?
+        defer dir.close_quiet()
+        let path = "${dir.path()}/scores.parquet"
+        std.sys.Fs.write(path, topk_file()?)?
+        let db = Database.memory()
+        let _ = db.query_params("CREATE TEMP VIEW scores AS SELECT * FROM read_parquet(?)", [.Text(path.clone())])?
+        let _ = db.query("CREATE TABLE materialized_scores AS SELECT * FROM scores")?
+        for sql in [
+            "SELECT label FROM scores WHERE id > 10 ORDER BY score DESC NULLS LAST LIMIT 7 OFFSET 1",
+            "SELECT * FROM scores WHERE label <> '' ORDER BY score NULLS FIRST, id DESC LIMIT 8",
+            "SELECT id AS n FROM scores ORDER BY score LIMIT 6 OFFSET 2046",
+            "SELECT label, id FROM scores WHERE id < 0 ORDER BY id LIMIT 3",
+            "SELECT id, label FROM scores ORDER BY 2, 1 LIMIT 2 OFFSET 1",
+        ] {
+            let expected = db.query(sql.replace("scores", "materialized_scores"))?
+            check_vector_batch(db.query(sql)?, expected)?
+            for workers in [1u64, 2, 8] { check_vector_batch(db.query_parallel(sql, [], workers)?, expected)? }
+        }
+    }
+}
+
 test "ordered Parquet filters retain matching text and stable positions without changing richer predicates" {
     provide { std.sys.MemFs } {
         let fields = [

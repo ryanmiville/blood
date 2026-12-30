@@ -149,6 +149,20 @@ priv fn topk_parquet(
     read_group: (u64, [parquet.Projection], Option<[u64]>, Option<TopTextFilter>, mut parquet.ProjectionBudget)
         -> Vec<parquet.Column> fails E,
 ) -> Option<Batch> fails { Error, E } {
+    let .Some(top) = plan_parquet_top(nodes, q, params, file, options)? else { return .None }
+    let groups = matching_parquet_groups(file)?
+    .Some(read_parquet_top(top, params, file, all, groups, MAX_MATERIALIZED_BYTES, read_group)?)
+}
+
+priv struct ParquetTop {
+    priv bound: Vec<Expr>,
+    priv query: Query,
+    priv keep: u64,
+    priv columns: Vec<Option<u64>>,
+}
+
+priv fn plan_parquet_top(nodes: [Expr], q: Query, params: [Value], file: ParquetPlan, options: Options)
+    -> Option<ParquetTop> fails { Error } {
     let .Some(limit) = q.limit else { return .None }
     if modified_stars(nodes, q) { return .None }
     if limit == 0 || q.order.is_empty() || q.sources.len() != 1 || q.receiver.is_some() || !q.subqueries.is_empty() ||
@@ -182,12 +196,28 @@ priv fn topk_parquet(
     }
     let projected = project(bound, query.items, file.schema, params)?
     expand_order_all(mut bound, mut query.order, projected.columns.len())
-    let plan = SortPlan { nodes: bound, params, order: query.order }
+    let columns: Vec<Option<u64>> = []
     for term in query.order {
         let .Some(slot) = sort_column(bound, term.id, projected, params)? else { return .None }
-        plan.columns.push(.Some(resolve_column(file.schema, bound[query.items[slot].id])?))
+        columns.push(.Some(resolve_column(file.schema, bound[query.items[slot].id])?))
     }
-    let top = TopRows { keep, saved: empty_like(file.schema) }
+    .Some(ParquetTop { bound: move bound, query: move query, keep, columns: move columns })
+}
+
+priv fn top_sort_plan(top: ParquetTop, params: [Value]) -> SortPlan from { top, params } {
+    SortPlan { nodes: top.bound, params, order: top.query.order, columns: top.columns.clone() }
+}
+
+priv fn read_parquet_top(
+    prepared: ParquetTop, params: [Value], file: ParquetPlan, all: [parquet.Projection], groups: [u64], remaining: u64,
+    read_group: (u64, [parquet.Projection], Option<[u64]>, Option<TopTextFilter>, mut parquet.ProjectionBudget)
+        -> Vec<parquet.Column> fails E,
+) -> Batch fails { Error, E } {
+    let plan = top_sort_plan(prepared, params)
+    let bound: [Expr] = prepared.bound
+    let q: view Query = prepared.query
+    let keep = prepared.keep
+    let top = TopRows { keep, saved: empty_like(file.schema), remaining }
     let eager = Vec.filled(file.schema.columns.len(), false)
     if q.filter is .Some(id) {
         let refs = []
@@ -220,9 +250,7 @@ priv fn topk_parquet(
         keys.push(all[matcher.slot])
         slots.push(matcher.slot)
     }
-    for rg in 0..file.meta.row_groups.len() {
-        let matched = parquet.row_group_can_match(file.meta, rg, file.preds) catch { e => fail Error.Invalid("Parquet: $e") }
-        if !matched { continue }
+    for rg in groups {
         let rows = file.meta.row_groups[rg].num_rows.to_u64()
         // Never traverse a heap larger than the group to find its winners.
         let sparse = scalar && !payload.is_empty() && keep < rows
@@ -259,5 +287,40 @@ priv fn topk_parquet(
         }
         save_top_payload(mut top, winners, outputs, mut values)?
     }
-    .Some(finish_top_rows(move top))
+    finish_top_rows(move top)
+}
+
+priv fn local_parquet_top(
+    prepared: ParquetTop, params: [Value], file: ParquetPlan, fd: std.os.Fd, size: u64, groups: [u64], remaining: u64,
+) -> Batch needs { std.sys.Fs } fails { Error } {
+    let columns = parquet_columns(file)
+    read_parquet_top(prepared, params, file, columns, groups, remaining) { rg, requested, selected, filter, budget =>
+        read_local_rows(file, fd, size, rg, requested, selected, mut budget, filter)?
+    }?
+}
+
+// Each worker keeps OFFSET + LIMIT candidates, restored to input order.
+// Feeding those batches to the same heap in partition order preserves ties
+// even for rows evicted and reinserted into different physical slots.
+priv fn parallel_parquet_top(
+    prepared: ParquetTop, params: [Value], file: ParquetPlan, fd: std.os.Fd, size: u64, groups: [u64], threads: u64,
+) -> Batch needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let workers = partition_count(threads, groups.len())
+    if workers > 1 {
+        let budget = MAX_MATERIALIZED_BYTES / 2 / workers
+        let parts = std.tasks.run_workers<std.Result<Batch, Error>>(workers) { worker =>
+            let (start, n) = partition_range(groups.len(), workers, worker)
+            try local_parquet_top(prepared, params, file, fd, size, groups[start..start + n], budget)
+        }
+        if !parts.view_of().any({ result => result is .Err(.Limit) }) {
+            let plan = top_sort_plan(prepared, params)
+            let top = TopRows { keep: prepared.keep, saved: empty_like(file.schema) }
+            for part in move parts {
+                let batch = part?
+                keep_top_rows(mut top, plan, batch, .None)?
+            }
+            return finish_top_rows(move top)
+        }
+    }
+    local_parquet_top(prepared, params, file, fd, size, groups, MAX_MATERIALIZED_BYTES)?
 }
