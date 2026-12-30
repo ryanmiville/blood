@@ -31,6 +31,9 @@ priv enum Table.Data {
 
 priv struct Backing {
     priv path: str,
+    // Last verified commit boundary. This advances on a local append even
+    // when the immutable image still backs older table spans.
+    priv end: u64,
     priv checksum: [u8; 32],
     priv identity: Option<std.sys.FileId>,
 }
@@ -83,7 +86,7 @@ pub fn Database.open(path: str) -> Database needs { std.sys.Fs } fails { Error }
     }
     let stat = std.sys.Fs.stat(path) catch { e => fail .Io("Created '$path' but cannot verify it: $e") }
     if stat.nlink != 1 { fail .Io("Created '$path' but expected a single file link") }
-    db.file = .Some(Backing { path: path.clone(), checksum, identity: stat.file_id() })
+    db.file = .Some(Backing { path: path.clone(), end: bytes.len(), checksum, identity: stat.file_id() })
     db
 }
 
@@ -102,7 +105,7 @@ priv fn same_prefix(fd: std.os.Fd, stat: std.sys.Stat, db: Database)
     if n < DIGEST_SIZE || stat.len < n || file.identity.is_none() || stat.file_id() != file.identity { return false }
     // A commit on this handle can change the backing file while stored
     // columns still reference the older bytes.
-    if !std.bytes.eq(db.snapshot[n - DIGEST_SIZE..n], file.checksum) { return false }
+    if file.end != n || !std.bytes.eq(db.snapshot[n - DIGEST_SIZE..n], file.checksum) { return false }
     let buffer = std.bytes.Bytes.with_capacity(std.num.min(n, std.sys.COPY_CHUNK))
     let at: u64 = 0
     while at < n {
@@ -228,6 +231,8 @@ pub fn Database.begin(mut db: Database, access: AccessMode = .ReadWrite) fails {
     db.transaction = if access == .ReadOnly { .ReadOnly } else { .Reading }
 }
 
+/// Native transactions merge intervening commits to other tables. A write
+/// to any of the same table names or a replaced file requires a fresh snapshot.
 /// Failures before publication leave the transaction active. If the commit
 /// was published but its final sync failed, the transaction ends and further
 /// writes require reopening. Check the committed state before retrying.

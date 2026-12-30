@@ -1,0 +1,283 @@
+namespace bduck
+
+test "explicit writers merge disjoint tables and keep their snapshot until commit" {
+    provide { std.sys.MemFs } {
+        let local = Database.open("/store")?
+        let _ = local.query("""
+            CREATE TABLE a AS SELECT range AS v FROM range(3);
+            CREATE TABLE b AS SELECT range AS v FROM range(3);
+            CREATE TABLE gone AS SELECT 0 AS v;
+            CREATE TABLE old AS SELECT 0 AS v
+        """)?
+        // Local commits have advanced the verified head beyond the image
+        // used by the original handle.
+        assert local.snapshot.is_empty()
+        let other = Database.open("/store")?
+        let observer = Database.open("/store")?
+        local.options.sort_rows = 7
+        let _ = local.query("BEGIN; DELETE FROM a WHERE v = 1; INSERT INTO a VALUES (4); DROP TABLE old")?
+        let _ = other.query("BEGIN; DELETE FROM b WHERE v = 0; DROP TABLE gone; CREATE TABLE added AS SELECT 8 AS x; COMMIT")?
+        assert local.query("FROM b")?.rows == 3
+        assert local.tables.contains("gone") && !local.tables.contains("added")
+        assert lookup_table(local, "a")?.ids.local.is_some()
+        assert other.query("FROM a")?.rows == 3
+        assert other.tables.contains("old")
+        local.commit()?
+        assert !local.in_transaction() && local.options.sort_rows == 7
+        assert lookup_table(local, "a")?.ids.local.is_none()
+        assert !local.tables.contains("old") && !local.tables.contains("gone")
+        assert local.tables.contains("added")
+        assert row_id(lookup_table(local, "a")?.ids, 1) == 2
+        assert row_id(lookup_table(local, "a")?.ids, 2) == 3
+        assert row_id(lookup_table(local, "b")?.ids, 0) == 1
+        assert local.query("FROM b")?.rows == 2
+        assert observer.tables.contains("gone") && observer.tables.contains("old")
+        observer.refresh()?
+        assert observer.tables.len() == 3
+        assert observer.query("SELECT v FROM a ORDER BY v")?.columns[0].values[2] is .Int(4)
+        // A follow-up append and checkpoint must retain both sets of changes.
+        let _ = local.query("INSERT INTO added VALUES (9); CHECKPOINT")?
+        let reopened = Database.open("/store")?
+        assert reopened.query("FROM added")?.rows == 2
+        assert row_id(lookup_table(reopened, "a")?.ids, 2) == 3
+        assert row_id(lookup_table(reopened, "b")?.ids, 0) == 1
+        assert reopened.tables.len() == 3
+    }
+}
+
+test "every intervening table generation conflicts including drops and identical recreation" {
+    for command in [
+        "DROP TABLE t",
+        "DROP TABLE t; CREATE TABLE t AS SELECT 1 AS id",
+        "CREATE OR REPLACE TABLE T AS SELECT 1 AS id",
+        "UPDATE t SET id = 2; UPDATE t SET id = 1",
+    ] {
+        provide { std.sys.MemFs } {
+            let writer = Database.open("/store")?
+            let _ = writer.query("CREATE TABLE t AS SELECT 1 AS id")?
+            let stale = Database.open("/store")?
+            let _ = stale.query("BEGIN; UPDATE t SET id = 3; CREATE TABLE private_data AS SELECT 4 AS id")?
+            let _ = writer.query(command)?
+            let _ = writer.query("CREATE TABLE extra AS SELECT 5 AS id")?
+            let before = std.sys.Fs.read("/store")?
+            assert (try stale.commit()) is .Err(.Io)
+            assert std.sys.Fs.read("/store")? == before
+            assert stale.in_transaction() && stale.tables.contains("private_data")
+            assert !stale.tables.contains("extra")
+            assert stale.query("FROM t")?.columns[0].values[0] is .Int(3)
+            stale.rollback()?
+            assert !stale.tables.contains("private_data")
+            assert stale.query("FROM t")?.columns[0].values[0] is .Int(1)
+            stale.refresh()?
+            assert stale.tables.contains("extra")
+            assert !stale.tables.contains("private_data")
+        }
+    }
+}
+
+test "a concurrent create followed by a drop still invalidates a pending creation" {
+    provide { std.sys.MemFs } {
+        let writer = Database.open("/store")?
+        let pending = Database.open("/store")?
+        let _ = pending.query("BEGIN; CREATE TABLE t(id BIGINT)")?
+        let _ = writer.query("CREATE TABLE t(other BOOLEAN); DROP TABLE t")?
+        assert (try pending.commit()) is .Err(.Io)
+        assert pending.tables.contains("t")
+        pending.rollback()?
+        assert Database.open("/store")?.tables.is_empty()
+    }
+}
+
+test "a pending drop cannot remove a newer table version or merge past a checkpoint" {
+    provide { std.sys.MemFs } {
+        let writer = Database.open("/store")?
+        put_table(mut writer, "t", .Some(sample_table(1)))?
+        let pending = Database.open("/store")?
+        let _ = pending.query("BEGIN; DROP TABLE t")?
+        put_table(mut writer, "t", .Some(sample_table(2)))?
+        assert (try pending.commit()) is .Err(.Io)
+        pending.rollback()?
+        pending.refresh()?
+        let _ = pending.query("BEGIN; CREATE TABLE different(id BIGINT)")?
+        writer.checkpoint()?
+        assert (try pending.commit()) is .Err(.Io)
+        assert pending.in_transaction() && pending.tables.contains("different")
+        pending.rollback()?
+        assert !Database.open("/store")?.tables.contains("different")
+    }
+}
+
+test "a torn merge can retry against additional disjoint commits without exposing private rows" {
+    provide { std.sys.MemFs } {
+        let writer = Database.open("/store")?
+        let _ = writer.query("CREATE TABLE t AS SELECT 0 AS v")?
+        let pending = Database.open("/store")?
+        let original = pending.snapshot.clone()
+        let _ = pending.query("BEGIN; INSERT INTO t VALUES (1); CREATE TABLE added(id INTEGER)")?
+        put_table(mut writer, "a", .Some(sample_table(1)))?
+        provide { TornCatalogWrite } {
+            assert (try pending.commit()) is .Err(.Io)
+        }
+        assert pending.in_transaction() && pending.snapshot == original
+        assert !pending.tables.contains("a")
+        assert lookup_table(pending, "t")?.ids.local.is_some()
+        let recovered = Database.open("/store")?
+        assert !recovered.tables.contains("added") && recovered.query("FROM t")?.rows == 1
+        assert recovered.tables.contains("a")
+        put_table(mut writer, "b", .Some(sample_table(2)))?
+        pending.commit()?
+        assert lookup_table(pending, "t")?.ids.local.is_none()
+        let reopened = Database.open("/store")?
+        assert reopened.query("FROM t")?.rows == 2
+        assert reopened.tables.len() == 4 && pending.tables.len() == 4
+    }
+}
+
+test "failed publication preserves the rollback image and uncertain publication keeps the merged snapshot" {
+    for fault in [SyncFailure.Ordered, SyncFailure.ShortMarker, SyncFailure.Stable, SyncFailure.AfterMarker] {
+        provide { std.sys.MemFs } {
+            let writer = Database.open("/store")?
+            let pending = Database.open("/store")?
+            pending.begin()?
+            put_table(mut pending, "mine", .Some(sample_table(1)))?
+            put_table(mut writer, "theirs", .Some(sample_table(2)))?
+            provide { CatalogFault(fault) } {
+                assert (try pending.commit()) is .Err(.Io)
+            }
+            let saved = Database.open("/store")?
+            assert saved.tables.contains("theirs")
+            if fault is .Ordered | .ShortMarker {
+                assert pending.in_transaction() && !pending.tables.contains("theirs")
+                assert !saved.tables.contains("mine")
+                pending.rollback()?
+                assert pending.tables.is_empty()
+            } else {
+                assert !pending.in_transaction() && pending.uncertain
+                assert saved.tables.contains("mine")
+                assert get_table(pending, "theirs")?.columns[0].values[0] is .Int(2)
+                assert (try pending.begin()) is .Err(.Io)
+            }
+        }
+    }
+}
+
+test "an explicit writer rejects a different valid history on the same file identity" {
+    provide { std.sys.MemFs } {
+        let original = Database.open("/store")?
+        put_table(mut original, "base", .Some(sample_table(1)))?
+        let pending = Database.open("/store")?
+        let _ = pending.query("BEGIN; CREATE TABLE new_table(id BIGINT)")?
+        let unrelated = Database.open("/other")?
+        put_table(mut unrelated, "base", .Some(sample_table(2)))?
+        assert std.sys.Fs.stat("/other")?.len == pending.snapshot.len()
+        put_table(mut unrelated, "newer", .Some(sample_table(3)))?
+        let image = std.sys.Fs.read("/other")?
+        {
+            let fd = std.sys.Fs.open("/store", .ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert std.sys.Fs.write_at(fd, 0, image)? == image.len()
+        }
+        assert (try pending.commit()) is .Err(.Io)
+        assert pending.in_transaction() && std.sys.Fs.read("/store")? == image
+        pending.rollback()?
+        assert get_table(pending, "base")?.columns[0].values[0] is .Int(1)
+        pending.refresh()?
+        assert get_table(pending, "base")?.columns[0].values[0] is .Int(2)
+    }
+}
+
+test "a disjoint writer validates suffix checksums and visible Arrow data before publication" {
+    provide { std.sys.MemFs } {
+        let writer = Database.open("/store")?
+        let pending = Database.open("/store")?
+        let start = pending.snapshot.len()
+        let _ = pending.query("BEGIN; CREATE TABLE mine(id BIGINT)")?
+        put_table(mut writer, "other", .Some(sample_table(2)))?
+        let bytes = std.sys.Fs.read("/store")?
+        let (at, _) = recover(bytes)?.entries.get("other")?
+        bytes[at] ^= 1
+        for repair_marker in [false, true] {
+            if repair_marker {
+                let end = bytes.len() - DIGEST_SIZE
+                let checksum = std.crypto.sha256(bytes[start..end])
+                bytes.truncate(end)
+                bytes.push_bytes(checksum)
+                let _ = recover(bytes)?
+            }
+            {
+                let fd = std.sys.Fs.open("/store", .ReadWriteNoFollow)?
+                defer std.sys.Fs.close_quiet(move fd)
+                assert std.sys.Fs.write_at(fd, 0, bytes)? == bytes.len()
+            }
+            assert (try pending.commit()).is_err()
+            assert pending.in_transaction() && pending.tables.contains("mine")
+            assert !pending.tables.contains("other") && pending.snapshot.len() == start
+            assert std.sys.Fs.read("/store")? == bytes
+        }
+        pending.rollback()?
+        assert pending.tables.is_empty()
+    }
+}
+
+test "a disjoint commit preserves temporary views and rejects a concurrent name collision" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/v", view_fixture()?)?
+        let pending = Database.open("/store")?
+        let writer = Database.open("/store")?
+        let _ = pending.query("CREATE TEMP VIEW hits AS SELECT * FROM read_parquet('/v'); BEGIN; CREATE TABLE mine(v INT)")?
+        put_table(mut writer, "a", .Some(sample_table(1)))?
+        pending.commit()?
+        assert pending.query("FROM hits")?.rows == 4
+        writer.refresh()?
+        let _ = pending.query("BEGIN; DROP TABLE mine")?
+        put_table(mut writer, "hits", .Some(sample_table(2)))?
+        assert (try pending.commit()) is .Err(.Bind)
+        assert pending.in_transaction() && pending.query("FROM hits")?.rows == 4
+        pending.rollback()?
+        assert pending.tables.contains("mine")
+        assert Database.open("/store")?.tables.contains("mine")
+    }
+}
+
+priv layer PrematureCatalogEnd(limit: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if at >= limit { return 0 }
+        std.sys.Fs.read_at(fd, at, std.num.min(len, limit - at), mut into)?
+    }
+
+    ..
+}
+
+test "an early EOF cannot hide a committed suffix from a writer" {
+    provide { std.sys.MemFs } {
+        let pending = Database.open("/store")?
+        let writer = Database.open("/store")?
+        let _ = pending.query("BEGIN; CREATE TABLE mine(v INT)")?
+        put_table(mut writer, "other", .Some(sample_table(2)))?
+        let image = std.sys.Fs.read("/store")?
+        let limit = pending.snapshot.len()
+        provide { PrematureCatalogEnd(limit) } {
+            assert (try pending.commit()) is .Err(.Io)
+        }
+        assert pending.in_transaction() && std.sys.Fs.read("/store")? == image
+        pending.commit()?
+        assert pending.tables.len() == 2
+    }
+}
+
+test "overlapping native transactions preserve both table updates on a host filesystem" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bduck-merge")?
+        defer dir.close_quiet()
+        let path = dir.join("store.bduck")?
+        let first = Database.open(path)?
+        let second = Database.open(path)?
+        let _ = first.query("BEGIN; CREATE TABLE a AS SELECT 1 AS i")?
+        let _ = second.query("BEGIN; CREATE TABLE b AS SELECT 2 AS i")?
+        first.commit()?
+        second.commit()?
+        assert second.tables.len() == 2
+        let reopened = Database.open(path)?
+        assert reopened.query("SELECT a.i + b.i FROM a, b")?.columns[0].values[0] is .Int(3)
+    }
+}
