@@ -30,7 +30,10 @@ priv fn window_rows(spec: Window, nodes: [Expr], input: Batch, params: [Value]) 
         if spec.frame is .Some(frame) && frame.unit == .Range {
             if spec.order.len() != 1 { fail .Bind("RANGE offsets require one ORDER BY expression") }
             let key = infer(nodes, spec.order[0].id, input, params)?
-            if ty == .Interval {
+            if ty == .Interval || key is .Temporal {
+                if ty == .Null { fail .Bind("RANGE offsets cannot be untyped NULL") }
+                // DATE accepts whole days as well as intervals. The two
+                // bounds can therefore produce different endpoint types.
                 let _ = date_operation_type("+", key, ty)?
                 let _ = date_operation_type("-", key, ty)?
             } else {
@@ -153,17 +156,28 @@ priv fn range_point(
         .Preceding(id) | .Following(id) => id,
     }
     let offset = eval(nodes, id, input, rows[position].source, params)?
-    let zero: Value = if offset is .Interval { .Interval(Interval {}) } else { .Int(0) }
-    if offset is .Null || compare(offset, zero)? == .Less { fail .Invalid("Expected a nonnegative RANGE offset") }
     let current: view Value = rows[position].keys[0]
-    if current is .Null { return edge }
-    let op = if (bound is .Preceding) != spec.order[0].desc { "-" } else { "+" }
-    // RANGE endpoints use the same width and literal coercions as + or -.
     let key = spec.order[0].id
     let left = infer(nodes, key, input, params)?
+    let calendar = left is .Temporal(unit) && !clock_unit(unit)
+    if calendar {
+        if current is .Null || offset is .Null { return edge }
+    } else {
+        let zero: Value = if offset is .Interval { .Interval(Interval {}) } else { .Int(0) }
+        if offset is .Null || compare(offset, zero)? == .Less { fail .Invalid("Expected a nonnegative RANGE offset") }
+        if current is .Null { return edge }
+    }
+    let op = if (bound is .Preceding) != spec.order[0].desc { "-" } else { "+" }
+    // RANGE endpoints use the same width and literal coercions as + or -.
     let right = infer(nodes, id, input, params)?
     let ty = expression_binary_type(op, nodes, key, id, left, right)?
     let endpoint = typed_arithmetic(op, current, offset, ty)?
+    // A calendar month need not span the 30 days used to compare intervals.
+    // Check the actual endpoint after month clamping and clock arithmetic.
+    if calendar {
+        let invalid: Ordering = if op == "-" { .Greater } else { .Less }
+        if compare(endpoint, current)? == invalid { fail .Invalid("Expected a nonnegative RANGE offset") }
+    }
     let target: Vec<Value> = [move endpoint]
     let lo: u64 = 0
     let hi = rows.len()

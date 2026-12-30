@@ -201,7 +201,9 @@ The writer stores VARCHAR and BLOB values of 4,096 bytes or more in linked overf
 
 ## Execution limits
 
-The engine handles CTEs, joins, scalar and correlated subqueries, grouped reductions, aggregate `FILTER`, window functions and set operations. Windows support `ROWS`, `GROUPS` and `RANGE` frames with `EXCLUDE CURRENT ROW`, `EXCLUDE GROUP`, `EXCLUDE TIES` and `EXCLUDE NO OTHERS`. Finite `RANGE` offsets require one numeric ordering key. `QUALIFY` filters window results before `DISTINCT`, sorting and limiting. It supports select aliases and grouped queries. Correlated `QUALIFY` and `QUALIFY` with `GROUP BY ALL` are rejected.
+The engine handles CTEs, joins, scalar and correlated subqueries, grouped reductions, aggregate `FILTER`, window functions and set operations. Windows support `ROWS`, `GROUPS` and `RANGE` frames with `EXCLUDE CURRENT ROW`, `EXCLUDE GROUP`, `EXCLUDE TIES` and `EXCLUDE NO OTHERS`. `QUALIFY` filters window results before `DISTINCT`, sorting and limiting. It supports select aliases and grouped queries. Correlated `QUALIFY` and `QUALIFY` with `GROUP BY ALL` are rejected.
+
+Finite `RANGE` offsets require one ordering key. Numeric keys use numeric distances. Dates and timestamps accept calendar intervals, as in `sum(amount) OVER (ORDER BY paid_at RANGE INTERVAL 1 MONTH PRECEDING)`. Dates also accept integer day offsets. A month shift clamps to the last valid day of the destination month. With descending order, `PRECEDING` moves toward later dates. A NULL date or timestamp, or a typed NULL interval, uses the corresponding edge of the current peer group.
 
 `WITH RECURSIVE` evaluates the anchor once and makes only the previous iteration's rows visible to the recursive term. The anchor fixes the column types. `UNION ALL` keeps duplicates. `UNION` discards previously seen rows, so a graph traversal can stop on cycles. For example, `WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM t WHERE n<5) SELECT * FROM t ORDER BY n` returns 1 through 5.
 
