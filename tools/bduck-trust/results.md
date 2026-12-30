@@ -114,6 +114,17 @@ Each row below is a separate `blood profile --against` comparison with eight alt
 | Updated Blood and prior Blood | 147.54 ms | 167.23 ms | 117.1 MiB | 248.0 MiB |
 | Updated Blood and DuckDB 2.0.1 | 208.12 ms | 26.43 ms | 117.1 MiB | 39.1 MiB |
 
+### Dictionary storage on 30 December 2026 UTC
+
+On the same eight TPC-H tables at scale factor 0.1, [dictionary storage](https://github.com/ryanmiville/blood/commit/da650d435) reduced the native file from 105,661,289 to 81,222,208 bytes (23.1%). Both versions imported the same CSV files in one transaction. A single timed import took 1.00 s with the earlier build and 1.02 s with dictionaries. The new reader also opened the earlier file. The earlier reader rejected the new dictionary columns.
+
+All 22 query outputs matched byte for byte between the two builds. Each row below compares two fresh CLI processes across eight paired runs after warmup with `blood profile --against`. The first query isolates most of the cost of opening and validating the database. These timings compare Blood builds only.
+
+| Statement | Earlier median | Dictionary median | Earlier RSS | Dictionary RSS |
+| --- | ---: | ---: | ---: | ---: |
+| `SELECT 1` | 52.26 ms | 47.26 ms | 104.7 MiB | 81.4 MiB |
+| TPC-H query 1 | 146.13 ms | 139.28 ms | 117.2 MiB | 94.0 MiB |
+
 ## Streaming Parquet scans on 30 December 2026 UTC
 
 The [streaming revision](https://github.com/ryanmiville/blood/commit/32a11785a5123c23a3e95f258e3086ed6977a7e9) built a 3,468,386-byte CLI. The DuckDB 2.0.1 executable was 59,709,960 bytes. The two executables have different feature coverage. Both used one execution thread for the queries below on a Mac with 24 GiB of physical RAM. File generation ran separately in DuckDB.
