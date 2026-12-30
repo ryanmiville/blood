@@ -591,3 +591,37 @@ test "report late shipments from joined Parquet views without importing the sour
         assert overdue.rows == 2
     }
 }
+
+test "typed JSON updates preserve the difference between a null document and SQL NULL" {
+    if !std.os.macos() && !std.os.linux() { return }
+    provide { std.sys.MemFs } {
+        let path = "/events.duckdb"
+        let db = bduck.Database.memory()
+        let _ = db.query("CREATE TABLE events(id INTEGER, payload JSON); INSERT INTO events VALUES (1,'{}'),(2,'[]')")?
+        let checkpoint = db.encode_duckdb()?
+        std.sys.Fs.write(path, checkpoint)?
+        let stage = sql.duckdb.Json { value: std.json.Value.parse("{\"stage\":1}")? }
+        let missing = sql.duckdb.Json { value: .Null }
+        sql.duckdb.with_transaction(path) { tx =>
+            provide { sql.duckdb.InTransaction(tx) } {
+                assert sql"UPDATE events SET payload=$stage WHERE id=1".exec()? == 1
+                assert sql"INSERT INTO events VALUES (3,$missing),(4,NULL)".exec()? == 2
+            }
+        }?
+        sql.duckdb.with_transaction(path) { tx =>
+            provide { sql.duckdb.InTransaction(tx) } {
+                assert sql"SELECT payload FROM events WHERE id=1".scalar<sql.duckdb.Json>()?.value == stage.value
+                let doc = sql"SELECT payload FROM events WHERE id=3".scalar<Option<sql.duckdb.Json>>()?
+                assert doc is .Some(json) && json.value is .Null
+                assert sql"SELECT payload FROM events WHERE id=4".scalar<Option<sql.duckdb.Json>>()?.is_none()
+                assert sql"DELETE FROM events WHERE id=2".exec()? == 1
+            }
+        }?
+        let saved = bduck.Database.open_duckdb_snapshot(path)?
+        let rows = saved.query("SELECT payload FROM events ORDER BY id")?
+        assert rows.rows == 3 && rows.columns[0].ty is .Json
+        assert rows.columns[0].values[1] is .Text("null")
+        assert rows.columns[0].values[2] is .Null
+        assert std.bytes.eq(checkpoint, std.sys.Fs.read(path)?)
+    }
+}
