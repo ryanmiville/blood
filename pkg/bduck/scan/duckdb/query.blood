@@ -15,23 +15,6 @@ priv fn checkpoint_input(table: StoredTable, scan: Scan, source: Source) -> (Bat
     (move input, move indices)
 }
 
-priv fn checkpoint_vectors(nodes: [Expr], q: Query, params: [Value], input: Batch, reduction: BoundReduction)
-    -> Option<IntPlan> {
-    if !supports_vector_scan(nodes, q) || vector_lanes(input.columns.len()) == 0 ||
-        reduction.plan.keys.len() > 1 { return .None }
-    let candidate = plan_vectors(nodes, q, input, params) ?? .None
-    let .Some(plan) = move candidate else { return .None }
-    if !plan.grouped || (input.columns.is_empty() && !counts_only(plan)) { return .None }
-    // A NULL comparison still evaluates a later AND operand. Compacting
-    // NULLs early is safe only if the following comparisons cannot fail.
-    for i in 1..plan.predicates.len() {
-        let predicate: view IntPredicate = plan.predicates[i]
-        if !predicate.left.ops.is_empty() ||
-            (predicate.comparison is .Some((right, _)) && !right.ops.is_empty()) { return .None }
-    }
-    .Some(move plan)
-}
-
 // Each row group arrives validated and compacted by the checkpoint reader.
 // Build a validity vector only when a NULL is encountered. The input lanes
 // are writable because predicate compaction moves surviving rows in place.
@@ -115,7 +98,7 @@ priv fn execute_checkpoint(
         let candidate = prepare_reduction(nodes, q, params, input, options.group_rows == 0)?
         if move candidate is .Some(reduction) {
             let groups = group_scan(reduction.bound, reduction.plan, input, params)?
-            if checkpoint_vectors(nodes, q, params, input, reduction) is .Some(plan) {
+            if plan_integer_reduction(nodes, q, params, input, reduction) is .Some(plan) {
                 let (directory, range) = checkpoint_directory(mut db, bytes, table)?
                 let vectors = CheckpointVectors {
                     bytes, table, input, indices, directory, width: group_state_bytes(groups, reduction.plan.keys.len()),

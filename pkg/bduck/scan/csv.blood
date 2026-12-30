@@ -112,9 +112,10 @@ priv fn CsvLayout.observe(mut layout: CsvLayout, data: [u8], fields: [csv.FieldS
         if signed_integer(inferred) || inferred == .HugeInt {
             if !bytes.is_empty() && bytes[0] == '-' { negative[i] = true }
         }
+        if current == inferred { continue }
         if (current == .UHugeInt && integral_type(inferred)) || (inferred == .UHugeInt && integral_type(current)) {
             layout.schema.columns[i].ty = if negative[i] { .Text } else { .UHugeInt }
-        } else if current != .Null && current != inferred && (current == .Bool || inferred == .Bool) {
+        } else if current != .Null && (current == .Bool || inferred == .Bool) {
             layout.schema.columns[i].ty = .Text
         } else {
             layout.schema.columns[i].ty = common_type(current, inferred)
@@ -215,21 +216,107 @@ priv fn open_csv(path: str, nodes: [Expr], q: Query, source: Source, params: [Va
     let records = CsvRecords {}
     if !records.next(fd, stamp.len)? { fail .Invalid("empty CSV") }
     let layout = csv_layout(records.reader.buffer(), records.fields, text, scan.names, scan.all)?
-    if !text && !layout.indices.is_empty() {
-        let rows: u64 = 0
-        let negative = Vec.filled(layout.indices.len(), false)
-        while records.next(fd, stamp.len)? {
-            if !layout.accept(records.fields, rows)? { continue }
-            layout.observe(records.reader.buffer(), records.fields, mut negative)
-            rows += 1
-        }
-        check_csv_file(fd, stamp)?
-        records = CsvRecords {}
-        if !records.next(fd, stamp.len)? { fail .Io("CSV header disappeared during scan") }
-    }
     let name = if source.alias.is_empty() { source.name.clone() } else { source.alias.clone() }
     qualify(mut layout.schema, name, source.columns)?
     (move fd, CsvScan { layout: move layout, records: move records, stamp })
+}
+
+// Plan against BIGINT lanes without publishing their provisional types.
+// All binding and execution errors remain the ordinary scan's responsibility
+// until the entire input confirms that every projected field is integral.
+priv fn csv_integer_plan(nodes: [Expr], q: Query, params: [Value], schema: Batch, options: Options)
+    -> Option<IntPartition> {
+    if schema.columns.is_empty() || !(schema.columns[0].ty is .Null) { return .None }
+    let input = empty_like(schema)
+    for col in mut input.columns { col.ty = .Int }
+    let .Some(reduction) = prepare_reduction(nodes, q, params, input, options.group_rows == 0) ?? .None else { return .None }
+    let .Some(plan) = plan_integer_reduction(nodes, q, params, input, reduction) else { return .None }
+    let scan = group_scan(reduction.bound, reduction.plan, input, params) ?? return .None
+    let groups = initial_groups(mut plan)
+    groups.state_bytes = group_state_bytes(scan, reduction.plan.keys.len())
+    groups.remaining = scan.remaining
+    .Some(IntPartition { plan: move plan, groups: move groups })
+}
+
+// Parsing an integer proves its type and produces the vector lane in the
+// same step. Preserve the signedness history for a later HUGEINT promotion.
+priv fn csv_integer_row(mut layout: CsvLayout, data: [u8], fields: [csv.FieldSpan], mut negative: Vec<bool>,
+    mut batch: IntBatch, lane: u64) -> bool {
+    for i in 0..layout.indices.len() {
+        if !fields.is_empty() {
+            let field = fields[layout.indices[i]]
+            let bytes = field.slice(data)
+            if !bytes.is_empty() {
+                let value = std.num.parse_i64_bytes(bytes) ?? return false
+                if bytes[0] == '-' { negative[i] = true }
+                if layout.schema.columns[i].ty is .Null { layout.schema.columns[i].ty = .Int }
+                batch.input[i][lane] = value
+                if !batch.masks[i].is_empty() { batch.masks[i][lane] = true }
+                continue
+            }
+            if field.quoting != .Plain { return false }
+        }
+        batch.input[i][lane] = 0
+        if batch.masks[i].is_empty() { batch.masks[i] = Vec.filled(batch.input[i].len(), true) }
+        batch.masks[i][lane] = false
+    }
+    true
+}
+
+priv fn reduce_csv_integers(fd: std.os.Fd, mut file: CsvScan, move state: IntPartition,
+    mut negative: Vec<bool>, mut rows: u64) -> Option<Batch> needs { std.sys.Fs } fails { Error } {
+    let width = file.layout.indices.len()
+    let lanes = std.num.min(vector_lanes(width), csv_capacity(file))
+    let batch = IntBatch { input: vector_inputs(width, lanes), masks: Vec.filled(width, []) }
+    let n: u64 = 0
+    while file.records.next(fd, file.stamp.len)? {
+        if !file.layout.accept(file.records.fields, rows)? { continue }
+        rows += 1
+        let bytes = file.records.reader.buffer()
+        if !csv_integer_row(mut file.layout, bytes, file.records.fields, mut negative, mut batch, n) {
+            file.layout.observe(bytes, file.records.fields, mut negative)
+            return .None
+        }
+        n += 1
+        if n == lanes {
+            // A later DOUBLE or text value can invalidate an overflow
+            // from this tentative plan. Resume inference at the next row.
+            if (try run_vector(mut state.plan, mut state.groups, mut batch, n)).is_err() { return .None }
+            n = 0
+        }
+    }
+    check_csv_file(fd, file.stamp)?
+    for col in file.layout.schema.columns { if col.ty is .Null { return .None } }
+    if n > 0 { run_vector(mut state.plan, mut state.groups, mut batch, n)? }
+    .Some(finish_partition(move state)?)
+}
+
+priv fn infer_csv(fd: std.os.Fd, mut file: CsvScan, move candidate: Option<IntPartition> = .None)
+    -> Option<Batch> needs { std.sys.Fs } fails { Error } {
+    if file.layout.indices.is_empty() || file.layout.schema.columns[0].ty is .Text { return .None }
+    let rows: u64 = 0
+    let negative = Vec.filled(file.layout.indices.len(), false)
+    if move candidate is .Some(state) {
+        let result = reduce_csv_integers(fd, mut file, move state, mut negative, mut rows)?
+        if result.is_some() { return move result }
+    }
+    while file.records.next(fd, file.stamp.len)? {
+        if !file.layout.accept(file.records.fields, rows)? { continue }
+        file.layout.observe(file.records.reader.buffer(), file.records.fields, mut negative)
+        rows += 1
+    }
+    check_csv_file(fd, file.stamp)?
+    file.records = CsvRecords {}
+    if !file.records.next(fd, file.stamp.len)? { fail .Io("CSV header disappeared during scan") }
+    .None
+}
+
+// Every complete record needs at least width - 1 delimiters and a
+// newline, except the final one. Avoid reserving full vectors for tiny files.
+priv fn csv_capacity(scan: CsvScan) -> u64 {
+    let cells = csv.Options.rfc4180().max_field_bytes / std.mem.size_of<Value>()
+    let width = std.num.max(1, scan.layout.indices.len())
+    std.num.min(VECTOR_ROWS, std.num.min(scan.stamp.len / scan.layout.width + 1, std.num.max(1, cells / width)))
 }
 
 // Flush wide inputs as well as full vectors. A single record can be larger
@@ -240,11 +327,7 @@ priv fn visit_csv_vectors(fd: std.os.Fd, move scan: CsvScan, limit: u64, consume
     let remaining = MAX_MATERIALIZED_BYTES
     let rows: u64 = 0
     let target = csv.Options.rfc4180().max_field_bytes
-    let cells = target / std.mem.size_of<Value>()
-    // Every complete record needs at least width - 1 delimiters and a
-    // newline, except the final one. Avoid reserving full vectors for tiny files.
-    let capacity = std.num.min(VECTOR_ROWS, std.num.min(scan.stamp.len / scan.layout.width + 1,
-        cells / std.num.max(1, scan.layout.indices.len())))
+    let capacity = csv_capacity(scan)
     while rows < limit && scan.records.next(fd, scan.stamp.len)? {
         if !scan.layout.accept(scan.records.fields, rows)? { continue }
         if batch.rows == 0 {
@@ -279,7 +362,10 @@ priv fn scan_csv_file(path: str, mut nodes: Vec<Expr>, q: Query, source: Source,
     -> Scanned needs { std.sys.Fs } fails { Error } {
     let (fd, file) = open_csv(path, nodes, q, source, params)?
     defer std.sys.Fs.close_quiet(move fd)
-    if q.sources.len() == 1 && allow_vectors(q, options) && needs_grouping(nodes, q) {
+    let grouped = q.sources.len() == 1 && allow_vectors(q, options) && needs_grouping(nodes, q)
+    let integers: Option<IntPartition> = if grouped { csv_integer_plan(nodes, q, params, file.layout.schema, options) } else { .None }
+    if infer_csv(fd, mut file, move integers)? is .Some(result) { return .Projected(move result) }
+    if grouped {
         let candidate = prepare_reduction(nodes, q, params, file.layout.schema, options.group_rows == 0)?
         if move candidate is .Some(reduction) {
             let groups = group_scan(reduction.bound, reduction.plan, file.layout.schema, params)?

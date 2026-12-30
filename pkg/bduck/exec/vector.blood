@@ -535,7 +535,7 @@ priv fn index_vector(mut groups: IntGroups, keys: IntVector, mut ids: Vec<u64>) 
         groups.counts[id] += 1
         ids[i] = id
     }
-    // Checkpoint scans replace a streaming GroupedScan. Keep its original
+    // File vectors replace a streaming GroupedScan. Keep its original
     // state and encoded key budget before allocating aggregate arrays.
     if groups.state_bytes != 0 {
         let width = groups.state_bytes
@@ -956,6 +956,23 @@ priv fn supports_vector_scan(nodes: [Expr], q: Query) -> bool {
         }
     }
     true
+}
+
+priv fn plan_integer_reduction(nodes: [Expr], q: Query, params: [Value], input: Batch, reduction: BoundReduction)
+    -> Option<IntPlan> {
+    if !supports_vector_scan(nodes, q) || vector_lanes(input.columns.len()) == 0 ||
+        reduction.plan.keys.len() > 1 { return .None }
+    let candidate = plan_vectors(nodes, q, input, params) ?? .None
+    let .Some(plan) = move candidate else { return .None }
+    if !plan.grouped || (input.columns.is_empty() && !counts_only(plan)) { return .None }
+    // A NULL comparison still evaluates a later AND operand. Compacting
+    // NULLs early is safe only if the following comparisons cannot fail.
+    for i in 1..plan.predicates.len() {
+        let predicate: view IntPredicate = plan.predicates[i]
+        if !predicate.left.ops.is_empty() ||
+            (predicate.comparison is .Some((right, _)) && !right.ops.is_empty()) { return .None }
+    }
+    .Some(move plan)
 }
 
 priv fn vector_lanes(columns: u64) -> u64 {
