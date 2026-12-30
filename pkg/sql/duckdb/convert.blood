@@ -134,8 +134,36 @@ priv fn into_output(kind: sql.BatchKind, move batch: bduck.Batch) -> sql.BatchOu
     }
 }
 
-priv fn execute(mut db: bduck.Database, kind: sql.BatchKind, s: str, params: [sql.Val]) -> sql.BatchOut needs { std.sys.Fs } fails { sql.Error } {
+// Bound both entry count and retained SQL text per connection. Large
+// or infrequent generated statements can always use the session runner.
+priv const STATEMENT_CAP: u64 = 64
+priv const MAX_CACHED_SQL_BYTES: u64 = 16384
+
+priv struct ParsedQuery {
+    priv sql: str,
+    priv prepared: bduck.Prepared,
+}
+
+// Keep syntax only. Bind table names, session settings and values against
+// the current connection even when the same handle is used in a transaction.
+priv fn parsed_query(mut conn: Connection, stmt_id: u64, s: str) -> Option<bduck.Prepared> {
+    if stmt_id == 0 || s.len() > MAX_CACHED_SQL_BYTES { return .None }
+    let entries = std.mem.take(mut conn.statements) ?? (cache.Lru.new<u64, ParsedQuery>(STATEMENT_CAP) ?? return .None)
+    defer conn.statements = .Some(move entries)
+    if entries.get(stmt_id) is .Some(hit) && hit.sql == s { return .Some(move hit.prepared) }
+    // The session runner also accepts catalog commands and sparse slots.
+    let prepared = bduck.prepare(s) ?? return .None
+    let _ = entries.put(stmt_id, ParsedQuery { sql: s.clone(), prepared: prepared.clone() })
+    .Some(move prepared)
+}
+
+priv fn execute(mut conn: Connection, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64)
+    -> sql.BatchOut needs { std.sys.Fs } fails { sql.Error } {
     let args = bind_params(params)?
-    let batch = db.query_params(s, args) catch { e => fail map_error(e) }
+    if kind is .Query && parsed_query(mut conn, stmt_id, s) is .Some(prepared) {
+        let batch = prepared.query(conn.db, args) catch { e => fail map_error(e) }
+        return into_output(kind, move batch)?
+    }
+    let batch = conn.db.query_params(s, args) catch { e => fail map_error(e) }
     into_output(kind, move batch)?
 }

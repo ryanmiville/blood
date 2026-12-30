@@ -1,0 +1,55 @@
+namespace sql.duckdb
+
+test "query statement identifiers require matching SQL text and zero bypasses retention" {
+    provide { std.sys.Fs.Empty } {
+        let c = Connection { db: bduck.Database.memory() }
+        let first = "SELECT ?::BIGINT + 1 AS n"
+        let second = "SELECT ?::BIGINT + 10 AS n"
+        let plain = execute(mut c, .Query, first, [sql.int(7)], 0)?
+        assert c.statements.is_none()
+        assert execute(mut c, .Query, first, [sql.int(7)], 41)? == plain
+        assert execute(mut c, .Query, first, [sql.int(8)], 41)? != plain
+        assert c.statements is .Some(items) && items.stats().hits == 1 && items.len() == 1
+        let other = execute(mut c, .Query, second, [sql.int(7)], 41)?
+        assert other != plain
+        assert other == execute(mut c, .Query, second, [sql.int(7)], 0)?
+        assert execute(mut c, .Query, first, [sql.int(7)], 41)? == plain
+        assert (try execute(mut c, .Query, first, [], 41)) is .Err(.Usage)
+        assert execute(mut c, .Query, first, [sql.int(7)], 41)? == plain
+        assert (try execute(mut c, .Query, "SELECT 0; SELECT 2", [], 41)) is .Err(.Syntax)
+        assert execute(mut c, .Query, first, [sql.int(7)], 41)? == plain
+    }
+}
+
+test "connection statements evict by recency and skip oversized SQL" {
+    let c = Connection { db: bduck.Database.memory() }
+    let text = "SELECT 1"
+    let padding = " ".repeat(MAX_CACHED_SQL_BYTES)
+    assert parsed_query(mut c, 1, "SELECT 1$padding").is_none()
+    assert c.statements.is_none()
+    for i in 1..(STATEMENT_CAP + 1) { assert parsed_query(mut c, i, text).is_some() }
+    assert parsed_query(mut c, 1, text).is_some()
+    assert parsed_query(mut c, STATEMENT_CAP + 1, text).is_some()
+    let .Some(entries) = move c.statements else { fail sql.Error.Internal }
+    assert entries.len() == STATEMENT_CAP
+    assert entries.peek_view(1).is_some() && entries.peek_view(2).is_none()
+}
+
+test "prepared reads honor schema, ordering and parameter changes in the current transaction" {
+    provide { Memory } {
+        sql.exec_script("CREATE TABLE t(i INTEGER); INSERT INTO t VALUES(1), (2)")?
+        let stmt = sql.frag("SELECT i FROM t WHERE i >= ? ORDER BY i LIMIT 1").prepare()?
+        assert stmt.scalar<i64>([sql.int(1)])? == 1
+        sql.exec_script("SET default_order='DESC'")?
+        assert stmt.scalar<i64>([sql.int(1)])? == 2
+        let tx = sql.Db.begin(.Immediate)?
+        let _ = sql.Db.run(.In(tx), .Exec, "INSERT INTO t VALUES(3)", [], 0)?
+        let op = sql.BatchOp { kind: .Query, sql: stmt.sql(), stmt_id: stmt.id(), params: [sql.int(1)] }
+        let batch = sql.Db.run_batch(.In(tx), [op.clone(), op.clone()])?
+        assert batch[0] == batch[1] && batch[0] == sql.Db.run(.In(tx), .Query, "SELECT 3 AS i", [], 0)?
+        sql.Db.rollback(tx)?
+        assert stmt.scalar<i64>([sql.int(1)])? == 2
+        sql.exec_script("DROP TABLE t; CREATE TABLE t(i VARCHAR); INSERT INTO t VALUES ('west')")?
+        assert stmt.scalar<str>([sql.text("south")])? == "west"
+    }
+}
