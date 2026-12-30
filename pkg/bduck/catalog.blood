@@ -1,0 +1,184 @@
+namespace bduck
+
+@derive(Copy, Eq)
+priv enum CatalogScope { Any, Main, Temp }
+
+priv enum CatalogQuery {
+    Tables(CatalogScope),
+    Columns { scope: CatalogScope, name: str, pragma: bool },
+}
+
+priv fn is_catalog_query(command: str) -> bool {
+    command == "show" || command == "describe" || command == "desc" || command == "pragma"
+}
+
+priv fn catalog_scope(name: str) -> CatalogScope fails { Error } {
+    match std.text.ascii_lower_str(name) {
+        "main" => .Main,
+        "temp" => .Temp,
+        _ => fail .Bind("Unknown schema '$name'"),
+    }
+}
+
+priv fn catalog_name(mut p: Parser) -> (CatalogScope, str) fails { Error } {
+    let first = identifier(mut p)?
+    if !eat(mut p, ".") { return (.Any, std.text.ascii_lower_str(first)) }
+    (catalog_scope(first)?, std.text.ascii_lower_str(identifier(mut p)?))
+}
+
+// A PRAGMA string may contain a qualified name, including quoted parts.
+// Keep bare strings intact so spaces and punctuation can be part of a name.
+priv fn pragma_name(text: str) -> (CatalogScope, str) fails { Error } {
+    if !text.contains(".") && !text.contains("\"") { return (.Any, std.text.ascii_lower_str(text)) }
+    let p = Parser { tokens: tokenize(text)? }
+    let name = catalog_name(mut p)?
+    if p.at != p.tokens.len() { fail .Syntax("Expected a single table name") }
+    name
+}
+
+priv fn parse_catalog(mut p: Parser) -> CatalogQuery fails { Error } {
+    let command = peek(p)
+    p.at += 1
+    if command == "show" || (command == "pragma" && eat(mut p, "show_tables")) {
+        if command == "show" { expect(mut p, "tables")? }
+        let scope: CatalogScope = if command == "show" && eat(mut p, "from") {
+            catalog_scope(identifier(mut p)?)?
+        } else { .Any }
+        end_statement(p)?
+        return .Tables(scope)
+    }
+    let pragma = command == "pragma"
+    if pragma {
+        if !eat(mut p, "table_info") { fail .Unsupported("Unknown PRAGMA '${peek(p)}'") }
+        expect(mut p, "(")?
+    }
+    let (scope, name) = if peek(p) == "<string>" {
+        let text = p.tokens[p.at].text.clone()
+        p.at += 1
+        if pragma { pragma_name(text)? } else { (CatalogScope.Any, std.text.ascii_lower_str(text)) }
+    } else { catalog_name(mut p)? }
+    if pragma { expect(mut p, ")")? }
+    end_statement(p)?
+    .Columns { scope, name: move name, pragma }
+}
+
+priv fn show_tables(db: Database, scope: CatalogScope) -> Batch fails { Error } {
+    let names: Vec<str> = []
+    if scope != .Temp {
+        for name in db.tables.keys_view() {
+            let table = lookup_table(db, name)?
+            if table.data is .Duckdb(relation) { names.push(relation.name.clone()) }
+            else { names.push(name.clone()) }
+        }
+    }
+    if scope != .Main {
+        for name in db.parquet_views.keys_view() { names.push(name.clone()) }
+    }
+    names.sort()
+    let col = Column { name: "name", ty: .Text }
+    for name in names { col.values.push(.Text(name.clone())) }
+    Batch { columns: [move col], rows: names.len() }
+}
+
+@derive(Copy)
+priv struct ColumnFlags {
+    priv not_null: bool = false,
+    priv primary: bool = false,
+    priv unique: bool = false,
+}
+
+priv struct CatalogColumn {
+    priv name: str,
+    priv sql_type: str,
+    priv flags: ColumnFlags = ColumnFlags {},
+    priv default_sql: Value = .Null,
+}
+
+// Native metadata stores a converted value, not the original expression.
+// Distinguish an explicit DEFAULT NULL from the absence of a default.
+priv fn catalog_default(col: Column, literal: Option<str>) -> Value {
+    let .Some(text) = literal else { return .Text("NULL") }
+    if col.ty == .Text { return .Text(quoted_text(text)) }
+    if col.ty is .Temporal {
+        let ty = sql_type_name(col.ty, col.precision)
+        return .Text("CAST(${quoted_text(text)} AS $ty)")
+    }
+    .Text(text.clone())
+}
+
+priv fn catalog_columns(columns: [Column], constraints: [Constraint]) -> Vec<CatalogColumn> {
+    let fields: Vec<CatalogColumn> = []
+    for col in columns {
+        fields.push(CatalogColumn { name: col.name.clone(), sql_type: sql_type_name(col.ty, col.precision) })
+    }
+    for rule in constraints {
+        if rule.kind is .Default(literal) {
+            let slot = rule.slots[0]
+            fields[slot].default_sql = catalog_default(columns[slot], literal)
+            continue
+        }
+        for slot in rule.slots { set_column_flags(mut fields[slot].flags, rule.kind) }
+    }
+    fields
+}
+
+// Native rows and DuckDB data pages are unnecessary for schema queries.
+// A temporary view still checks the file identity around its footer read.
+priv fn relation_columns(db: Database, scope: CatalogScope, name: str) -> Vec<CatalogColumn>
+    needs { std.sys.Fs } fails { Error } {
+    if scope != .Main && db.parquet_views.get_view(name) is .Some(v) {
+        let fd = open_parquet(v.path, .Some(v.stamp))?
+        defer std.sys.Fs.close_quiet(move fd)
+        let (file, _) = local_parquet(fd, v.path, Scan { all: true }, Source {}, v.binary_as_string)?
+        check_view_file(fd, v.path, v.stamp)?
+        return catalog_columns(file.schema.columns, [])
+    }
+    if scope == .Temp { fail .Bind("Unknown temporary view '$name'") }
+    let table = lookup_table(db, name)?
+    match table.data {
+        .Loaded(batch) => catalog_columns(batch.columns, table.constraints),
+        .Stored { layout, .. } => catalog_columns(arrow_columns(layout.schema(), 0)?.columns, table.constraints),
+        .Duckdb(relation) => {
+            let fields: Vec<CatalogColumn> = []
+            for col in relation.columns {
+                fields.push(CatalogColumn { name: col.name.clone(), sql_type: col.sql_type.clone(), flags: col.flags })
+            }
+            move fields
+        },
+    }
+}
+
+priv fn catalog_result(db: Database, query: CatalogQuery) -> Batch needs { std.sys.Fs } fails { Error } {
+    if query is .Tables(scope) { return show_tables(db, scope)? }
+    let .Columns { scope, name, pragma } = query else { fail .Invalid("Expected catalog columns") }
+    let fields = relation_columns(db, scope, name)?
+    let result = Batch { rows: fields.len(), columns: if pragma { [
+        Column { name: "cid", ty: .Integer }, Column { name: "name", ty: .Text },
+        Column { name: "type", ty: .Text }, Column { name: "notnull", ty: .Bool },
+        Column { name: "dflt_value", ty: .Text }, Column { name: "pk", ty: .Bool },
+    ] } else { [
+        Column { name: "column_name", ty: .Text }, Column { name: "column_type", ty: .Text },
+        Column { name: "null", ty: .Text }, Column { name: "key", ty: .Text },
+        Column { name: "default", ty: .Text }, Column { name: "extra", ty: .Text },
+    ] } }
+    for i in 0..fields.len() {
+        let field: view CatalogColumn = fields[i]
+        let flags = field.flags
+        if pragma {
+            result.columns[0].values.push(.Int(i.to_i64()))
+            result.columns[1].values.push(.Text(field.name.clone()))
+            result.columns[2].values.push(.Text(field.sql_type.clone()))
+            result.columns[3].values.push(.Bool(flags.not_null))
+            result.columns[5].values.push(.Bool(flags.primary))
+        } else {
+            result.columns[0].values.push(.Text(field.name.clone()))
+            result.columns[1].values.push(.Text(field.sql_type.clone()))
+            result.columns[2].values.push(.Text(if flags.not_null { "NO" } else { "YES" }))
+            let key: Value = if flags.primary { .Text("PRI") } else if flags.unique { .Text("UNI") } else { .Null }
+            result.columns[3].values.push(move key)
+            result.columns[5].values.push(.Null)
+        }
+        result.columns[4].values.push(field.default_sql.clone())
+    }
+    result
+}

@@ -66,6 +66,8 @@ pub fn parameter_types(sql: str) -> Vec<Option<Type>> fails { Error } {
                 types[slot] = .None
             } else { types[slot] = .Some(ty) }
         }
+    } else if is_catalog_query(peek(p)) {
+        let _ = parse_catalog(mut p)?
     } else if !is_mutation(peek(p)) {
         if peek(p) == "" || peek(p) == ";" { fail .Syntax("Expected one statement") }
         fail .Unsupported("Cannot prepare '${peek(p)}'")
@@ -145,17 +147,7 @@ priv fn statement(mut db: Database, mut p: Parser, params: [Value], mode: Mode) 
         "copy" => copy_to(db, mut p, params)?,
         "export" => export_database(db, mut p)?,
         cmd if is_mutation(cmd) => mutate(mut db, mut p, params)?,
-        "show" => {
-            p.at += 1
-            expect(mut p, "tables")?
-            end_statement(p)?
-            let names = db.tables.keys_view().to_vec()
-            for name in db.parquet_views.keys_view() { names.push(name.clone()) }
-            names.sort()
-            let col = Column { name: "name", ty: .Text }
-            for name in names { col.values.push(.Text(name.clone())) }
-            Batch { columns: [move col], rows: names.len() }
-        },
+        cmd if is_catalog_query(cmd) => catalog_result(db, parse_catalog(mut p)?)?,
         "" => fail .Syntax("Expected a statement"),
         _ => fail .Unsupported("Statement '$command'"),
     }

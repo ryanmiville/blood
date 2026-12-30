@@ -24,6 +24,7 @@ priv struct StoredColumn {
     priv sql_type: str,
     priv precision: Option<u8> = .None,
     priv scale: u8 = 0,
+    priv flags: ColumnFlags = ColumnFlags {},
 }
 
 priv struct StoredTable {
@@ -252,18 +253,40 @@ pub fn Metadata.column_type(mut r: Metadata, move name: str) -> StoredColumn fai
     }
 }
 
-priv fn Metadata.constraints(mut r: Metadata) -> bool fails { Error } {
+priv fn Metadata.constraints(mut r: Metadata, mut columns: Vec<StoredColumn>) -> bool fails { Error } {
     let count = r.number()?
+    let slots: Map<str, u64> = Map.new()
     for _ in 0..count {
         r.present()?
         let kind = r.property(100)?
         match kind {
-            1 => { let _ = r.property(200)? },
+            1 => {
+                let slot = r.property(200)?
+                if slot >= columns.len() { fail .Invalid("Invalid DuckDB NOT NULL column") }
+                set_column_flags(mut columns[slot].flags, .NotNull)
+            },
             3 => {
-                if r.optional(200)? { let _ = r.number()? }
-                let _ = r.property(201)?
+                let primary: u64 = if r.optional(200)? { r.number()? } else { 0 }
+                if primary > 1 { fail .Invalid("Invalid DuckDB key type") }
+                let index = r.property(201)?
                 if r.optional(202)? {
-                    for _ in 0..r.number()? { let _ = r.text()? }
+                    if slots.is_empty() {
+                        for i in 0..columns.len() {
+                            let name = std.text.ascii_lower_str(columns[i].name)
+                            if slots.contains(name) { fail .Invalid("Duplicate DuckDB column '$name'") }
+                            slots.insert(move name, i)
+                        }
+                    }
+                    let width = r.number()?
+                    if width == 0 || width > columns.len() { fail .Invalid("Invalid DuckDB key width") }
+                    for _ in 0..width {
+                        let name = std.text.ascii_lower_str(r.text()?)
+                        let slot = slots.get_view(name) ?? fail .Invalid("Unknown DuckDB key column '$name'")
+                        set_column_flags(mut columns[slot].flags, if primary == 1 { .PrimaryKey } else { .Unique })
+                    }
+                } else {
+                    if index >= columns.len() { fail .Invalid("Invalid DuckDB key column") }
+                    set_column_flags(mut columns[index].flags, if primary == 1 { .PrimaryKey } else { .Unique })
                 }
             },
             _ => fail .Unsupported("DuckDB constraint type $kind"),
@@ -330,7 +353,7 @@ priv fn Metadata.table(mut r: Metadata, move schema: str, expected: Option<str>)
         columns.push(move definition)
     }
     r.end()?
-    let constrained = r.optional(202)? && r.constraints()?
+    let constrained = r.optional(202)? && r.constraints(mut columns)?
     r.end()?
     r.field(101)?
     let pointer = r.pointer()?

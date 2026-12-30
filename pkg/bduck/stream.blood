@@ -13,6 +13,7 @@ pub fn Database.query_batches(
     db: Database, sql: str, params: [Value], consume: (arrow.RecordBatch) -> bool fails E,
 ) -> u64 needs { std.sys.Fs } fails { Error, E } {
     let p = bound_parser(sql, params)?
+    if is_catalog_query(peek(p)) { return send_batches(catalog_result(db, parse_catalog(mut p)?)?, consume)? }
     let id = parse_query(mut p)?
     end_statement(p)?
     let q: view Query = p.queries[id]
@@ -36,6 +37,10 @@ pub fn Database.query_batches(
         }
     }
     let result = run_query(db, mut p, id, params)?
+    send_batches(result, consume)?
+}
+
+priv fn send_batches(result: Batch, consume: (arrow.RecordBatch) -> bool fails E) -> u64 fails { Error, E } {
     let sent: u64 = 0
     loop {
         let n = std.num.min(VECTOR_ROWS, result.rows - sent)

@@ -53,6 +53,12 @@ test "temporary Parquet views inspect the footer and read only requested groups"
         let footer = trailer - std.bytes.load_u32_le(data, trailer).to_u64()
         provide { FooterOnly(footer) } {
             let _ = db.query("CREATE TEMPORARY VIEW hits AS SELECT * FROM read_parquet('/broken.parquet')")?
+            assert db.query("SHOW TABLES FROM main")?.rows == 0
+            assert db.query("SHOW TABLES FROM temp")?.rows == 1
+            assert (try db.query("DESCRIBE main.hits")) is .Err(.Bind)
+            let desc = db.query("DESCRIBE temp.hits")?
+            assert desc.columns[1].values[0] is .Text(t) && t == "BIGINT"
+            assert db.query("PRAGMA table_info('hits')")?.columns[3].values[0] is .Bool(false)
             assert db.query("SELECT count(*) FROM hits")?.columns[0].values[0] is .Int(4)
         }
         assert db.query("SELECT sum(k) FROM hits WHERE k < 3")?.columns[0].values[0] is .HugeInt(n) && n == uint.I128.from_i64(3)

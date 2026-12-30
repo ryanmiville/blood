@@ -28,6 +28,8 @@ provide { std.sys.Fs.Empty } {
 
 `query` executes a script and returns its last result. `query_params` accepts a single statement with bound values. Use trusted SQL and bind data separately. `Batch` stores named, typed columns, a row count and the count of changed rows. Empty results retain their schema. For row mapping and transactions through `sql.Db`, use [sql.duckdb](../sql/duckdb/README.md).
 
+`SHOW TABLES` lists tables and temporary views in name order. Use `SHOW TABLES FROM main` for tables alone. `DESCRIBE main.orders`, `DESC orders` and `PRAGMA table_info('orders')` inspect types, nullability, keys and defaults in column order. Native defaults show the converted value, so an expression like `18 + 1` appears as `19`. These statements read catalog metadata or a temporary view's Parquet footer.
+
 ## Files and Arrow
 
 ```sql
