@@ -219,7 +219,7 @@ provide { std.sys.SystemFs, std.tasks.PoolTasks } {
 }
 ```
 
-Use integer columns for both `region` and `units` in this example. Supported queries can combine comparisons with `AND`, use one integer grouping key and compute `COUNT`, `SUM`, `AVG`, `MIN` and `MAX`. Projections run serially. Unsupported plans, NULLs in decoded inputs and requests to spill grouping return `Unsupported`. Use `query_params` for the full serial SQL subset.
+Use integer columns for both `region` and `units` in this example. Supported queries can combine comparisons, `IS NULL` and `IS NOT NULL` with `AND`, use one integer grouping key and compute `COUNT`, `SUM`, `AVG`, `MIN` and `MAX`. NULL keys form one group. Each aggregate skips its own NULL arguments, while `COUNT(*)` counts every matching row. Projections run serially. Unsupported plans and requests to spill grouping return `Unsupported`. Use `query_params` for the full serial SQL subset.
 
 Set `db.options.scratch` to an existing private directory before setting the following nonzero row limits. Zero keeps the corresponding operator in memory.
 

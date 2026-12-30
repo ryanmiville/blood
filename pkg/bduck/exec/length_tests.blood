@@ -21,7 +21,7 @@ priv fn text_groups(nullable: bool) -> Vec<u8> fails { parquet.Writer.Error } {
     bytes
 }
 
-test "Parquet length vectors use byte counts and restart after a later null" {
+test "Parquet length vectors use byte counts and skip nulls without restarting" {
     for nullable in [false, true] {
         let bytes = text_groups(nullable)?
         let file = plan_parquet(bytes, ["id", "note"], [])?
@@ -34,13 +34,12 @@ test "Parquet length vectors use byte counts and restart after a later null" {
             parquet.read_projected_with(bytes.len(), file.meta, rg, columns) { at, n => bytes[at..at + n].to_vec() }?
         }?
         assert reads == 2
-        if nullable { assert result.is_none() }
-        else { assert result is .Some(out) && out.columns[0].values[0] is .HugeInt(n) && n == uint.I128.from_i64(13) }
+        let expected: i64 = if nullable { 9 } else { 13 }
+        assert result is .Some(out) && out.columns[0].values[0] is .HugeInt(n) && n == uint.I128.from_i64(expected)
         let reduced = reduce_parquet(p.nodes, p.queries[id], [], file, Options {}) { rg, columns =>
             assert columns[0] == .Value(0) && columns[1] == .Utf8ByteLength(1)
             parquet.read_projected_with(bytes.len(), file.meta, rg, columns) { at, n => bytes[at..at + n].to_vec() }?
         }?
-        let expected: i64 = if nullable { 9 } else { 13 }
         assert reduced is .Some(batch) && batch.columns[0].values[0] is .HugeInt(n) && n == uint.I128.from_i64(expected)
         let failed = try vector_parquet(p.nodes, p.queries[id], [], file) { rg, columns =>
             if rg == 1 { fail Error.Io("second group") }

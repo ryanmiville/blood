@@ -41,6 +41,9 @@ test "parallel Parquet reductions merge disjoint pruned partitions in scan order
             "SELECT k, sum(x), avg(x), count(*), min(x), max(x) FROM HITS WHERE k > 0 GROUP BY k",
             "SELECT k, sum(strlen(s)) FROM hits GROUP BY k ORDER BY count(*) DESC, k LIMIT 2 OFFSET 1",
             "SELECT count(*) FROM hits",
+            "SELECT count(x), sum(x), avg(x), min(x), max(x) FROM hits",
+            "SELECT k FROM hits WHERE x >= 0",
+            "SELECT x, count(*) FROM hits GROUP BY x",
             "SELECT count(*), sum(x), min(x), max(x) FROM hits WHERE k > 5",
             "SELECT k, count(*) FROM hits WHERE k % 4 = 1 GROUP BY k",
             "SELECT sum(x + 1) FROM hits WHERE k > 0 AND x < 10",
@@ -56,9 +59,6 @@ test "parallel Parquet reductions merge disjoint pruned partitions in scan order
             }
         }
         assert (try db.query_parallel("SELECT sum(x + 1) FROM hits WHERE k > 0", [], 3)) is .Err(.Invalid)
-        assert (try db.query_parallel("SELECT count(x) FROM hits", [], 3)) is .Err(.Unsupported)
-        assert (try db.query_parallel("SELECT k FROM hits WHERE x >= 0", [], 3)) is .Err(.Unsupported)
-        assert (try db.query_parallel("SELECT x, count(*) FROM hits GROUP BY x", [], 3)) is .Err(.Unsupported)
         db.options = Options { sort_rows: 1, scratch: dir.path().clone() }
         let ordered = "SELECT k FROM hits GROUP BY k ORDER BY count(*) DESC, k"
         check_vector_batch(db.query_parallel(ordered, [], 3)?, db.query(ordered)?)?
@@ -97,5 +97,89 @@ test "parallel Parquet rejects unsupported plans and only decodes matching row g
         ] {
             assert (try db.query_parallel(sql, [], 3)) is .Err(.Unsupported)
         }
+    }
+}
+
+test "nullable vector reductions keep independent counts and a dense NULL group across partitions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bduck-null-groups")?
+        defer dir.close_quiet()
+        let path = "${dir.path()}/test.parquet"
+        let writer = parquet.Writer.new([
+            parquet.Field { name: "k", column_type: .Int64, nullable: true },
+            parquet.Field { name: "x", column_type: .Int64, nullable: true },
+            parquet.Field { name: "y", column_type: .Int64, nullable: true },
+        ])?
+        let bytes: Vec<u8> = []
+        writer.write_row_group([
+            parquet.Column { values: .Int64([0, 0, std.i64.MAX]), valid: .Some([true, false, true]) },
+            parquet.Column { values: .Int64([0, 0, 4]), valid: .Some([false, false, true]) },
+            parquet.Column { values: .Int64([5, 1, 0]), valid: .Some([true, true, false]) },
+        ], mut bytes)?
+        writer.write_row_group([
+            parquet.Column { values: .Int64([std.i64.MIN, 0, 0]), valid: .Some([true, false, true]) },
+            parquet.Column { values: .Int64([-3, 0, 8]), valid: .Some([true, false, true]) },
+            parquet.Column { values: .Int64([2, 0, 5]), valid: .Some([true, false, true]) },
+        ], mut bytes)?
+        writer.write_row_group([
+            parquet.Column { values: .Int64([0, 1, std.i64.MAX]), valid: .Some([false, true, true]) },
+            parquet.Column { values: .Int64([0, 6, 0]), valid: .Some([false, true, true]) },
+            parquet.Column { values: .Int64([0, 10, 2]), valid: .Some([true, true, true]) },
+        ], mut bytes)?
+        writer.finish(mut bytes)?
+        std.sys.Fs.write(path, bytes)?
+        let db = Database.memory()
+        let _ = db.query_params("CREATE TEMP VIEW hits AS SELECT * FROM read_parquet(?)", [.Text(path.clone())])?
+        // Independent scalar input, including real keys at both ends of BIGINT.
+        let _ = db.query("""
+            CREATE TABLE ref(k BIGINT, x BIGINT, y BIGINT);
+            INSERT INTO ref VALUES (0,NULL,5),(NULL,NULL,1),(9223372036854775807,4,NULL),
+                (-9223372036854775808,-3,2),(NULL,NULL,NULL),(0,8,5),
+                (NULL,NULL,0),(1,6,10),(9223372036854775807,0,2)
+            """)?
+        for (items, tail) in [
+            ("k,count(*),count(x),sum(x),avg(x),min(x),max(x),sum(y)", "GROUP BY k"),
+            ("count(k),count(x),count(y),sum(x+y),sum(x),avg(x-1),min(-x),max(x*2)", ""),
+            ("k % 3 AS bucket,count(*),count(x-y),sum(x*y)", "GROUP BY bucket ORDER BY bucket"),
+            ("count(*),sum(x),avg(x),max(x),min(x)", "WHERE y = 1"),
+            ("k,count(*),sum(x),count(y)", "WHERE x IS NULL GROUP BY k"),
+            ("count(*),sum(x),sum(y)", "WHERE x+y IS NOT NULL AND k IS NOT NULL"),
+            ("k, x, y, y-x, x%2", "WHERE 1 <= y AND y >= x ORDER BY k"),
+            ("k, x, y, -x, x+y", "ORDER BY x NULLS FIRST, y"),
+            ("sum(x%0), count(x)", "WHERE y = 1"),
+            ("sum(k+y), count(k+y), sum(k+y+1)", "WHERE x = 4"),
+        ] {
+            let sql = "SELECT $items FROM hits $tail"
+            let expected = db.query("SELECT $items FROM ref $tail")?
+            check_vector_batch(db.query(sql)?, expected)?
+            for workers in [1u64, 2u64, 3u64] {
+                check_vector_batch(db.query_parallel(sql, [], workers)?, expected)?
+            }
+        }
+        let overflow = "SELECT sum(k+1+y) FROM hits WHERE x = 4"
+        assert (try db.query_parallel(overflow, [], 3)) is .Err(.Invalid("Integer overflow in '+'"))
+    }
+}
+
+test "nullable masks compact with surviving rows and reset at vector boundaries" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let n = VECTOR_ROWS + 3
+        let present = Vec.filled(n, false)
+        for i in [0u64, VECTOR_ROWS - 1, VECTOR_ROWS, VECTOR_ROWS + 2] { present[i] = true }
+        let bytes = parquet.encode([
+            parquet.Field { name: "x", column_type: .Int64, nullable: true },
+            parquet.Field { name: "y", column_type: .Int64 },
+        ], [
+            parquet.Column { values: .Int64(Vec.filled(n, 3)), valid: .Some(move present) },
+            parquet.Column { values: .Int64(Vec.from_fn(n) { i => i.to_i64() }) },
+        ])?
+        std.sys.Fs.write("/values.parquet", bytes)?
+        let db = Database.memory()
+        let sql = "SELECT count(*), count(x), sum(y+x), avg(x) FROM '/values.parquet' WHERE y > 1 AND x <> 0"
+        let result = db.query_parallel(sql, [], 4)?
+        assert result.columns[0].values[0] is .Int(3)
+        assert result.columns[1].values[0] is .Int(3)
+        assert result.columns[2].values[0] is .HugeInt(x) && x == uint.I128.from_u64(3*VECTOR_ROWS + 10)
+        assert result.columns[3].values[0] is .Real(x) && x == 3.0
     }
 }

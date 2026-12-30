@@ -41,12 +41,13 @@ test "Parquet vectors widen signed INT32 and keep independent sums for each inpu
         let result = vector_parquet(p.nodes, p.queries[id], [], scan) { rg, _ =>
             parquet.read_row_group_slice(file, scan.meta, rg, scan.indices)?
         }?
-        assert result.is_none() == nullable
+        let .Some(actual) = move result else { fail Error.Invalid("missing integer vector plan") }
         provide { std.sys.MemFs } {
             std.sys.Fs.write("/data.parquet", file)?
             let db = Database.memory()
             let _ = db.query("CREATE TABLE inputs AS SELECT * FROM '/data.parquet'")?
             let expected = db.query("SELECT sum(x), sum(y + 4), sum(x - 1), avg(y), sum(x + y) FROM inputs WHERE x <> 0")?
+            check_vector_batch(actual, expected)?
             check_vector_batch(db.query(sql)?, expected)?
         }
     }
