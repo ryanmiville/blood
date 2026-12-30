@@ -1,0 +1,134 @@
+namespace bduck
+
+test "CHECK binds physical columns after defaults, preserves unknown truth and rejects false" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE offers(
+                CONSTRAINT bounds CHECK (low <= high),
+                id INT PRIMARY KEY, low DECIMAL(7,2) DEFAULT 1.234 CHECK(low >= 0),
+                high DECIMAL(7,2), status VARCHAR CONSTRAINT valid CHECK (lower(status) IN ('on','off')),
+                n INT CHECK (n BETWEEN 1 AND 10 OR n IS NULL)
+            );
+            INSERT INTO offers VALUES (1,NULL,3,'ON',NULL),(2,2,NULL,NULL,1);
+            INSERT INTO offers (id,high,n) VALUES (3,1.23,10)
+            """)?
+        assert (try db.query_params("INSERT INTO offers(id,high) VALUES (4,?)", [.Text("1.22")])) is .Err(.CheckViolation)
+        for sql in [
+            "UPDATE offers SET status='broken' WHERE id=1",
+            "UPDATE offers SET low=3, high=2 RETURNING *",
+            "INSERT INTO offers VALUES (4,1,2,'on',2),(5,1,2,'off',0) RETURNING id",
+            "INSERT INTO offers(id,low) SELECT 4,-1",
+            "INSERT INTO offers(id,n) VALUES (2,0) ON CONFLICT (id) DO UPDATE SET n=excluded.n",
+        ] {
+            assert (try db.query(sql)) is .Err(.CheckViolation)
+        }
+        let rows = db.query("INSERT INTO offers(id) VALUES (4); SELECT rowid,* FROM offers ORDER BY id")?
+        assert rows.rows == 4 && rows.columns[0].values[3] is .Int(3)
+        assert rows.columns[2].values[0] is .Null
+        assert rows.columns[2].values[2].format() == "1.23"
+        assert rows.columns[4].values[0] is .Text("ON")
+        assert rows.columns[5].values[1] is .Int(1)
+    }
+}
+
+test "CHECK accepts constant expressions and protects column-independent rules across recovery" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/store")?
+        let _ = db.query("""
+            CREATE TABLE blocked(i INT, CHECK (false));
+            CREATE TABLE allowed(i INT CHECK (NULL), CHECK (1 = 1));
+            INSERT INTO allowed VALUES (1);
+            CHECKPOINT
+            """)?
+        let reopened = Database.open("/store")?
+        assert (try reopened.query("INSERT INTO blocked VALUES (1)")) is .Err(.CheckViolation)
+        assert reopened.query("INSERT INTO allowed VALUES (2)")?.changed == 1
+        assert (try reopened.encode_duckdb()) is .Err(.Unsupported)
+        assert (try reopened.register("allowed", reopened.query("FROM allowed")?.to_arrow()?)) is .Err(.Unsupported)
+    }
+}
+
+test "CHECK renames only identifier references and rejects drops that split a predicate" {
+    provide { std.sys.MemFs } {
+        let writer = Database.open("/store")?
+        let _ = writer.query("""
+            CREATE TABLE t(
+                obsolete INT CHECK(obsolete > 0), "length" VARCHAR,
+                a INT, b INT CHECK(a <= b AND b < a + 10),
+                CHECK (length("length") > 0 AND "length" <> 'length' AND "length" <> 'it''s ; --')
+            );
+            INSERT INTO t VALUES (1, 'abc', 3, 5)
+            """)?
+        let observer = Database.open("/store")?
+        let _ = writer.query("""
+            BEGIN;
+            ALTER TABLE t RENAME COLUMN "length" TO "tag""name";
+            ALTER TABLE t RENAME COLUMN b TO upper_bound;
+            ALTER TABLE t DROP COLUMN obsolete;
+            ALTER TABLE t RENAME TO limits
+            """)?
+        assert (try writer.query("ALTER TABLE limits DROP a")) is .Err(.Bind)
+        assert (try writer.query("UPDATE limits SET upper_bound=a+10")) is .Err(.CheckViolation)
+        assert observer.query("FROM t")?.rows == 1
+        writer.commit()?
+        observer.refresh()?
+        assert lookup_table(observer, "limits")?.used == lookup_table(writer, "limits")?.used
+        assert (try observer.query("INSERT INTO limits VALUES ('length',3,5)")) is .Err(.CheckViolation)
+        assert (try observer.query("INSERT INTO limits VALUES ('it''s ; --',3,5)")) is .Err(.CheckViolation)
+        let _ = observer.query("BEGIN; ALTER TABLE limits DROP \"tag\"\"name\"; ROLLBACK; CHECKPOINT")?
+        let fresh = Database.open("/store")?
+        assert (try fresh.query("INSERT INTO limits VALUES ('',0,0)")) is .Err(.CheckViolation)
+        assert (try fresh.query("INSERT INTO limits VALUES ('abc',2,1)")) is .Err(.CheckViolation)
+        assert fresh.query("INSERT INTO limits VALUES ('abc',2,2)")?.changed == 1
+        assert fresh.query("DESCRIBE limits")?.columns[0].values[0] is .Text("tag\"name")
+    }
+}
+
+test "CHECK rejects unsupported expressions even on empty tables or unreachable branches" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE t AS SELECT 1 AS x")?
+        for expression in [
+            "rowid > 0", "missing = 1", "x > another.x", "*", "DEFAULT", "sum(x) > 0",
+            "row_number() OVER () > 0", "true OR random() > 0", "(SELECT 1)", "x > 0; DROP TABLE t",
+            "length()", "current_date", "x IN (SELECT x FROM t)", "nextval('s') > 0",
+        ] {
+            assert (try db.query("CREATE OR REPLACE TABLE t(x INT CHECK ($expression))")).is_err()
+        }
+        assert (try db.query_params("CREATE OR REPLACE TABLE t(x INT CHECK (x > ?))", [.Int(1)])) is .Err(.Bind)
+        let huge = "x".repeat(MAX_CHECK_BYTES)
+        assert (try db.query("CREATE OR REPLACE TABLE t(x VARCHAR CHECK (x <> '$huge'))")) is .Err(.Limit)
+        assert (try db.query("ALTER TABLE t ADD y INT CHECK(y>0)")) is .Err(.Unsupported)
+        assert db.query("FROM t")?.columns[0].values[0] is .Int(1)
+    }
+}
+
+test "native recovery rejects mismatched CHECK slots, malformed expressions and violating rows" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE t(a INT, b INT); INSERT INTO t VALUES (1,2)")?
+        for rule in [
+            Constraint { kind: .Check("a > 0"), slots: [1] },
+            Constraint { kind: .Check("a > 0"), slots: [] },
+            Constraint { kind: .Check("a > b"), slots: [0,1] },
+            Constraint { kind: .Check("a > 0 ; DELETE FROM t"), slots: [0] },
+            Constraint { kind: .Check("unknown > 0"), slots: [0] },
+            Constraint { kind: .Check("random ( ) > 0"), slots: [] },
+            Constraint { kind: .Check(""), slots: [0] },
+        ] {
+            let table = lookup_table(db, "t")?.to_owned()
+            table.constraints = [rule.clone()]
+            db.tables.insert("t", move table)
+            let (image, _) = encode_record(db, .Checkpoint, std.crypto.sha256(CATALOG_MAGIC))?
+            assert (try decode_catalog("/bad", move image)) is .Err(.Invalid)
+        }
+        let schema = arrow.Schema.new([arrow.Field.new("a", .Int64, true)])
+        let invalid: Vec<Vec<u8>> = [[1,4,1,0], [1,1,5,'a',' ','>',' ','0',1,0], [1,5,1,0]]
+        for bytes in invalid {
+            schema.metadata = [arrow.MetadataEntry { key: TABLE_CONSTRAINTS, value: std.enc.base64_str(bytes, .Standard) }]
+            let budget = MAX_MATERIALIZED_BYTES
+            assert (try read_constraints(schema, mut budget)) is .Err(.Invalid)
+        }
+    }
+}

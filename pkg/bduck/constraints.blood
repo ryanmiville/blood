@@ -5,7 +5,7 @@ namespace bduck
 // Append new kinds. Earlier readers of tagged tables must reject an
 // unknown kind instead of treating the column as unconstrained.
 @derive(Eq, bind.Pack)
-priv enum Constraint.Kind { NotNull, PrimaryKey, Unique, Default(Option<str>) }
+priv enum Constraint.Kind { NotNull, PrimaryKey, Unique, Default(Option<str>), Check(str) }
 
 priv struct Constraint {
     priv kind: Constraint.Kind,
@@ -24,6 +24,10 @@ priv fn check_constraints(batch: Batch, constraints: [Constraint]) fails { Error
     let primary = false
     let defaults: Set<u64> = Set.new()
     for rule in constraints {
+        if rule.kind is .Check(sql) {
+            validate_check(batch, sql, rule.slots)?
+            continue
+        }
         if rule.kind is .Default(literal) {
             if rule.slots.len() != 1 || rule.slots[0] >= batch.columns.len() {
                 fail .Invalid("Invalid DEFAULT column")
@@ -86,16 +90,20 @@ priv fn parse_table_columns(mut p: Parser, mut table: Batch) -> Vec<Constraint> 
     // A table key may precede the columns it names.
     let pending: Vec<(Constraint.Kind, Vec<str>)> = []
     loop {
-        if peek(p) == "primary" || peek(p) == "unique" || peek(p) == "constraint" {
+        if peek(p) == "primary" || peek(p) == "unique" || peek(p) == "constraint" || peek(p) == "check" {
             parse_constraint_label(mut p)?
             let kind = parse_constraint_kind(mut p)?
             if kind == .NotNull { fail .Syntax("NOT NULL requires a column") }
-            expect(mut p, "(")?
-            pending.push((kind, parse_names(mut p)?))
+            if kind is .Check {
+                pending.push((move kind, []))
+            } else {
+                expect(mut p, "(")?
+                pending.push((move kind, parse_names(mut p)?))
+            }
             if !eat(mut p, ",") { break }
             continue
         }
-        if peek(p) == "foreign" || peek(p) == "check" { fail .Unsupported("Unsupported table constraint '${peek(p)}'") }
+        if peek(p) == "foreign" { fail .Unsupported("Unsupported table constraint '${peek(p)}'") }
         let ColumnDefinition { column, kinds } = parse_column_definition(mut p)?
         for kind in move kinds { pending.push((move kind, [column.name.clone()])) }
         table.columns.push(move column)
@@ -106,7 +114,11 @@ priv fn parse_table_columns(mut p: Parser, mut table: Batch) -> Vec<Constraint> 
     let constraints: Vec<Constraint> = []
     for (kind, names) in move pending {
         let slots: Vec<u64> = []
-        for name in names { slots.push(column_index(table, "", name)?) }
+        if kind is .Check(sql) {
+            slots = bind_check(table, sql)?.slots
+        } else {
+            for name in names { slots.push(column_index(table, "", name)?) }
+        }
         constraints.push(Constraint { kind, slots: move slots })
     }
     constraints
@@ -156,6 +168,14 @@ priv fn parse_constraint_label(mut p: Parser) fails { Error } {
 }
 
 priv fn parse_constraint_kind(mut p: Parser) -> Constraint.Kind fails { Error } {
+    if eat(mut p, "check") {
+        expect(mut p, "(")?
+        let start = p.at
+        let _ = parse_expr(mut p)?
+        let text = check_sql(p.tokens[start..p.at])?
+        expect(mut p, ")")?
+        return .Check(move text)
+    }
     if eat(mut p, "primary") {
         expect(mut p, "key")?
         return .PrimaryKey
@@ -166,7 +186,7 @@ priv fn parse_constraint_kind(mut p: Parser) -> Constraint.Kind fails { Error } 
         return .NotNull
     }
     match peek(p) {
-        "check" | "foreign" | "references" => fail .Unsupported("Unsupported constraint '${peek(p)}'"),
+        "foreign" | "references" => fail .Unsupported("Unsupported constraint '${peek(p)}'"),
         _ => fail .Syntax("Expected a constraint at token ${p.at + 1}"),
     }
 }
@@ -191,6 +211,10 @@ priv fn constraint_bytes(constraints: [Constraint]) -> u64 {
     let used = constraints.len() * std.mem.size_of<Constraint>()
     for rule in constraints {
         size += 1 + bind.varint_len(rule.slots.len())
+        if rule.kind is .Check(sql) {
+            size += bind.varint_len(sql.len()) + sql.len()
+            used += sql.len()
+        }
         if rule.kind is .Default(literal) {
             size += 1
             if literal is .Some(text) {
@@ -210,16 +234,18 @@ priv fn unpack_constraints(value: str, width: u64, mut budget: u64) -> Vec<Const
     let reader = bind.reader_with_limit(bytes, MAX_CATALOG_BYTES) catch {
         bind.TooLarge => fail .Limit("Oversized constraint metadata"),
     }
-    // At least one kind, a nonzero count and one column per constraint.
+    // Each entry needs a kind, a slot count and at least one slot or
+    // expression length. Constant CHECK expressions have no column slots.
     let count = bind.unsigned(bytes, mut reader, bytes.len() / 3)?
     if count == 0 { fail .Invalid("Empty constraint metadata") }
     charge_catalog(mut budget, count * std.mem.size_of<Constraint>())?
     let constraints: Vec<Constraint> = Vec.with_capacity(count)
     for _ in 0..count {
         let kind: Constraint.Kind = bind.Pack.unpack(bytes, mut reader)?
+        if kind is .Check(sql) { charge_catalog(mut budget, sql.len())? }
         if kind is .Default(.Some(text)) { charge_catalog(mut budget, text.len())? }
         let len = bind.unsigned(bytes, mut reader, width)?
-        if len == 0 || len > bytes.len() - reader.at { fail .Invalid("Invalid key width") }
+        if (len == 0 && !(kind is .Check)) || len > bytes.len() - reader.at { fail .Invalid("Invalid constraint width") }
         charge_catalog(mut budget, len * std.mem.size_of<u64>())?
         let slots: Vec<u64> = Vec.with_capacity(len)
         for _ in 0..len { slots.push(bind.unsigned(bytes, mut reader, width - 1)?) }

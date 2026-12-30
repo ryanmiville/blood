@@ -56,17 +56,19 @@ COPY (SELECT * FROM orders ORDER BY id) TO 'orders.arrow' (FORMAT ARROW);
 
 For a writable database use `Database.open("sales.bduck")`. A path ending in `.duckdb` opens an existing upstream file read-only. All other paths open or create a **BDUCK v2** database. Each handle sees a stable snapshot. `BEGIN`, `COMMIT` and `ROLLBACK` group changes within a writable handle. Earlier autocommits survive an error in a script.
 
-`CREATE TABLE` accepts `NOT NULL` on a column and `PRIMARY KEY` or `UNIQUE` on a column or list of columns. A table may have one primary key and every part must be non-null. A unique key permits repeated tuples if any part is null. Constraint labels are accepted and discarded. `CHECK` and foreign keys are unsupported.
+`CREATE TABLE` accepts `NOT NULL` on a column and `PRIMARY KEY` or `UNIQUE` on a column or list of columns. A table may have one primary key and every part must be non-null. A unique key permits repeated tuples if any part is null. Constraint labels are accepted and discarded. Foreign keys are unsupported.
 
 ```sql
 CREATE TABLE items(
     tenant INT, id BIGINT, label VARCHAR DEFAULT 'new' NOT NULL, sku VARCHAR,
-    PRIMARY KEY (tenant, id), UNIQUE (tenant, sku)
+    PRIMARY KEY (tenant, id), UNIQUE (tenant, sku), CHECK (id > 0)
 );
 INSERT INTO items (tenant, id) VALUES (1, 10);
 INSERT INTO items VALUES (1, 11, DEFAULT, 'a');
 UPDATE items SET label = DEFAULT WHERE id = 11;
 ```
+
+A column or table `CHECK` can compare unqualified columns of the same row. False raises `Error.CheckViolation`. NULL passes, so add `NOT NULL` separately when a value is required. The native journal stores each expression in up to 16 KiB of normalized SQL and verifies its column references and rows on recovery. Use comparisons, arithmetic, casts, `CASE`, `IN`, `BETWEEN` and selected scalar functions such as `abs`, `length`, `lower` and `coalesce`. Parameters, subqueries, aggregates, windows, string concatenation and volatile functions are unsupported. Renames update column references. Dropping a column removes checks that reference only that column and fails if a check also references another column. Adding a check requires a new table.
 
 `ALTER TABLE` supports one change per statement. Use `ADD COLUMN`, `DROP COLUMN`, `RENAME COLUMN … TO` or `RENAME TO` inside or outside a transaction. Added columns fill existing rows with the declared default or NULL. They can carry `NOT NULL` or `UNIQUE`. Use `ALTER COLUMN … SET DEFAULT` or `DROP DEFAULT` to change future substitutions, and `SET NOT NULL` or `DROP NOT NULL` to change nullability. Changes preserve row IDs and check all existing rows. Adding a primary key, removing its null restriction, and dropping the last column or a column at or before a key column are unsupported.
 
@@ -88,7 +90,8 @@ With `BY NAME`, supply every target key column. Only supplied columns are visibl
 
 Each write checks the entire proposed table before publication. A violation rejects the statement and leaves earlier changes in place. Duplicate keys raise `Error.UniqueViolation` and missing required values raise `Error.NotNullViolation`. Open and refresh validate stored rows in new or changed constrained tables. Each key check sorts a temporary row permutation. There is no persistent index. `CREATE TABLE AS` copies data without constraints.
 
-The journal tags constrained tables, including those with defaults. Readers that predate constraints reject journals containing any tagged entry. Readers that recognize keys but predate defaults reject tables with a default. After dropping all constrained tables, run `CHECKPOINT` to remove their history before using an older reader.
+The journal tags constrained tables, including those with defaults. Readers that predate constraints reject journals containing any tagged entry. Readers that recognize keys reject tables with a default or check they cannot decode. After dropping all constrained tables, run `CHECKPOINT` to remove their history before using an older reader.
+
 
 Native decimal columns store their signed coefficients in the smallest of 1, 2, 4 or 8 bytes that holds every non-null value. The `bduck.decimal` Arrow extension uses little-endian `FixedSizeBinary` slots and records the declared precision and scale as `decimal(p,s)` in the extension metadata. Wider coefficients use `Decimal128`. Readers without the extension reject tables with compact decimals. Arrow exports always use `Decimal128`.
 

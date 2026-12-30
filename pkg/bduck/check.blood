@@ -1,0 +1,100 @@
+namespace bduck
+
+// Persist a bounded expression, never an executable statement or a raw AST.
+// Keep numeric tokens (including decimal scale) and re-quote both kinds of
+// strings. Spaces prevent adjacent operators becoming comments on reparse.
+priv const MAX_CHECK_BYTES: u64 = 16 * 1024
+
+priv fn check_sql(tokens: [Token]) -> str fails { Error } {
+    let out = ""
+    for token in tokens {
+        if token.text.len() > MAX_CHECK_BYTES { fail .Limit("CHECK expression exceeds 16 KiB") }
+        if !out.is_empty() { out.push(" ") }
+        match token.kind {
+            .Quoted => {
+                out.push("\"")
+                out.push(token.text.replace("\"", "\"\""))
+                out.push("\"")
+            },
+            .String => out.push(quoted_text(token.text)),
+            .Word | .Symbol | .Number => out.push(token.text),
+            .Parameter => fail .Bind("CHECK constraints cannot use parameters"),
+        }
+        if out.len() > MAX_CHECK_BYTES { fail .Limit("CHECK expression exceeds 16 KiB") }
+    }
+    out
+}
+
+priv fn parse_check(mut p: Parser) -> u64 fails { Error } {
+    let id = parse_expr(mut p)?
+    if p.at != p.tokens.len() { fail .Invalid("Expected a single CHECK expression") }
+    id
+}
+
+// Only the parser can distinguish a column from a function, type name,
+// keyword or string with the same spelling.
+priv fn rename_check_column(sql: str, old: str, target: str) -> str fails { Error } {
+    let p = Parser { tokens: tokenize(sql)?, track_columns: true }
+    let _ = parse_check(mut p)?
+    for at in p.column_tokens {
+        if std.text.eq_ignore_ascii_case(p.tokens[at].text, old) {
+            p.tokens[at] = Token { kind: .Quoted, text: target.clone() }
+        }
+    }
+    check_sql(p.tokens)?
+}
+
+priv struct BoundCheck {
+    priv nodes: Vec<Expr>,
+    priv root: u64,
+    priv slots: Vec<u64>,
+}
+
+// The predicate may run on recovery. Admit only row-local scalar operations,
+// even in unreachable branches. Never expose a virtual rowid or another scope.
+priv fn bind_check(table: Batch, sql: str) -> BoundCheck fails { Error } {
+    if sql.len() > MAX_CHECK_BYTES { fail .Limit("CHECK expression exceeds 16 KiB") }
+    let p = Parser { tokens: tokenize(sql)? }
+    let root = parse_check(mut p)?
+    if check_sql(p.tokens)? != sql { fail .Invalid("Noncanonical CHECK expression") }
+    for node in p.nodes {
+        match node.kind {
+            .Column => {
+                if !node.qualifier.is_empty() { fail .Unsupported("CHECK requires unqualified columns") }
+            },
+            .Call => {
+                if node.window.is_some() || node.filtered || !node.argument_order.is_empty() || node.distinct {
+                    fail .Bind("CHECK requires a scalar expression")
+                }
+                match node.name {
+                    "between" | "in" | "coalesce" | "if" | "ifnull" | "nullif" | "abs" | "round" | "mod" |
+                    "length" | "len" | "lower" | "upper" | "trim" | "starts_with" | "ends_with" | "contains" => (),
+                    _ => fail .Unsupported("Unsupported function '${node.name}' in CHECK"),
+                }
+            },
+            .Binary => {
+                if node.name == "||" { fail .Unsupported("Concatenation in CHECK") }
+            },
+            .Literal | .Unary | .Cast | .Case => (),
+            .Param | .Default | .Star => fail .Bind("CHECK requires a row-local expression"),
+        }
+    }
+    bind_expr(mut p.nodes, root, table)?
+    let _ = infer(p.nodes, root, table, [])?
+    let columns: Set<u64> = Set.new()
+    for node in p.nodes {
+        if node.kind == .Column { let _ = columns.insert(resolve_column(table, node)?) }
+    }
+    BoundCheck { nodes: move p.nodes, root, slots: columns.items_view().to_vec() }
+}
+
+priv fn validate_check(table: Batch, sql: str, slots: [u64]) fails { Error } {
+    let check = bind_check(table, sql)?
+    if check.slots.view_of() != slots { fail .Invalid("CHECK expression and stored column references disagree") }
+    for row in 0..table.rows {
+        let value = eval(check.nodes, check.root, table, row, [])?
+        if !(value is .Null) && !truth(value)? {
+            fail .CheckViolation("CHECK constraint failed: ($sql)")
+        }
+    }
+}
