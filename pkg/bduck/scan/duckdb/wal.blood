@@ -69,38 +69,199 @@ priv fn read_wal_vector(mut r: Metadata, kind: u64, rows: u64, mut out: Vec<Valu
     Metadata.end(mut r)?
 }
 
-priv fn read_wal_chunk(mut r: Metadata, table: StoredTable, mut batch: Batch, mut remaining: u64) fails { Error } {
-    Metadata.field(mut r, 101)?
+priv fn wal_rows(mut r: Metadata, field: u16, columns: u64) -> u64 fails { Error } {
+    Metadata.field(mut r, field)?
     let rows = Metadata.property(mut r, 100)?
-    let count = table.columns.len()
-    if rows < 1 || rows > 2048 || count != Metadata.property(mut r, 101)? { fail .Invalid("Invalid WAL chunk dimensions") }
-    for col in table.columns {
-        let ty = Metadata.column_type(mut r, "")?
-        if ty.sql_type != col.sql_type { fail .Invalid("WAL column schema mismatch") }
-        Metadata.end(mut r)?
+    if rows < 1 || rows > 2048 || Metadata.property(mut r, 101)? != columns {
+        fail .Invalid("Invalid WAL chunk dimensions")
     }
+    rows
+}
+
+priv fn wal_type(mut r: Metadata, expected: str) fails { Error } {
+    let ty = Metadata.column_type(mut r, "")?
+    if ty.sql_type != expected { fail .Invalid("WAL column schema mismatch") }
+    Metadata.end(mut r)?
+}
+
+priv fn charge_wal(mut remaining: u64, size: u64) fails { Error } {
+    if size > remaining { fail .Limit("WAL expansion limit") }
+    remaining -= size
+}
+
+priv fn wal_insert(mut r: Metadata, table: StoredTable, mut batch: Batch, mut remaining: u64) fails { Error } {
+    let count = table.columns.len()
+    let rows = wal_rows(mut r, 101, count)?
+    for i in 0..count { wal_type(mut r, table.columns[i].sql_type)? }
     if Metadata.property(mut r, 102)? != count { fail .Invalid("WAL column count mismatch") }
-    let slots = rows * count * std.mem.size_of<Value>()
-    if slots > remaining { fail .Limit("WAL expansion limit") }
-    remaining -= slots
+    charge_wal(mut remaining, rows * count * std.mem.size_of<Value>())?
+    let start = batch.rows
     for i in 0..count {
         let kind = physical_kind(table.columns[i].kind)
+        let ty = batch.columns[i].ty
         read_wal_vector(mut r, kind, rows, mut batch.columns[i].values, mut remaining)?
+        finish_duckdb_values(table.columns[i], ty, mut batch.columns[i].values, start)?
     }
     Metadata.end(mut r)?
     batch.rows += rows
 }
 
-// WAL_FLUSH commits the preceding set of records. Appends stay private
-// until the full log validates. No partial transaction can escape on error.
-priv fn replay_inserts(
+priv struct WalUpdate {
+    priv slot: u64,
+    priv validity: bool,
+    priv value: Value,
+}
+
+priv struct WalChanges {
+    priv committed: u64,
+    priv removed: Vec<bool> = [],
+    priv invalid: Vec<bool> = [],
+    priv updates: Vec<WalUpdate> = [],
+}
+
+// DuckDB v2.0.1 src/transaction/wal_write_state.cpp. Flat columns have
+// one child, the validity mask. DuckDB serializes this
+// child as a BOOLEAN vector whose validity matters and whose data is false.
+priv fn wal_change(
+    mut r: Metadata, table: StoredTable, batch: Batch, update: bool, mut changes: WalChanges, mut remaining: u64,
+) fails { Error } {
+    let column: u64 = 0
+    let validity = false
+    if update {
+        let depth = Metadata.property(mut r, 101)?
+        if depth == 0 { fail .Invalid("Missing WAL update column") }
+        if depth > 2 { fail .Unsupported("DuckDB WAL update path") }
+        column = Metadata.number(mut r)?
+        if column >= table.columns.len() { fail .Invalid("Invalid WAL update column") }
+        validity = depth == 2
+        if validity && Metadata.number(mut r)? != 0 { fail .Invalid("Invalid WAL validity path") }
+    }
+    let count: u64 = if update { 2 } else { 1 }
+    let rows = wal_rows(mut r, if update { 102 } else { 101 }, count)?
+    if update {
+        if validity { wal_type(mut r, "BOOLEAN")? }
+        else { wal_type(mut r, table.columns[column].sql_type)? }
+    }
+    wal_type(mut r, "BIGINT")?
+    if Metadata.property(mut r, 102)? != count { fail .Invalid("WAL column count mismatch") }
+    let values: Vec<Value> = []
+    if update {
+        charge_wal(mut remaining, rows * (std.mem.size_of<WalUpdate>() + std.mem.size_of<Value>()))?
+        let kind: u64 = if validity { 10 } else { physical_kind(table.columns[column].kind) }
+        read_wal_vector(mut r, kind, rows, mut values, mut remaining)?
+        if !validity { finish_duckdb_values(table.columns[column], batch.columns[column].ty, mut values, 0)? }
+    } else if changes.removed.len() < changes.committed {
+        let extra = changes.committed - changes.removed.len()
+        charge_wal(mut remaining, extra * std.mem.size_of<bool>())?
+        for _ in 0..extra { changes.removed.push(false) }
+    }
+    // Physical row IDs are a flat, non-null BIGINT vector. Newly appended
+    // rows become addressable only after their transaction commits.
+    if Metadata.property(mut r, 100)? != 0 || Metadata.property(mut r, 102)? != rows * 8 {
+        fail .Invalid("Invalid WAL row ID vector")
+    }
+    let first: u64 = 0
+    let previous: u64 = 0
+    for i in 0..rows {
+        let row = Metadata.fixed(mut r, 8)?
+        if i == 0 { first = row }
+        if row >= changes.committed || (i > 0 && row <= previous) || row - first >= 2048 ||
+            (row < changes.removed.len() && changes.removed[row]) {
+            fail .Invalid("Invalid WAL row ID")
+        }
+        previous = row
+        if update {
+            let value = std.mem.replace(mut values[i], .Null)
+            if validity {
+                if !(value is .Null | .Bool(false)) { fail .Invalid("Invalid WAL validity value") }
+            } else if value is .Null { fail .Invalid("NULL WAL update requires a validity record") }
+            let slot = row * batch.columns.len() + column
+            changes.updates.push(WalUpdate { slot, validity, value: move value })
+        } else { changes.removed[row] = true }
+    }
+    Metadata.end(mut r)?
+    Metadata.end(mut r)?
+}
+
+// An UPDATE to a nullable column may have a data record, a validity
+// record, or both in either order. Repeated SQL assignments can leave a
+// data record even when the final validity is NULL.
+priv fn flush_wal(mut changes: WalChanges, mut batch: Batch, mut remaining: u64) fails { Error } {
+    let cells = changes.committed * batch.columns.len()
+    if !changes.updates.is_empty() && cells > changes.invalid.len() {
+        let extra = cells - changes.invalid.len()
+        charge_wal(mut remaining, extra * std.mem.size_of<bool>())?
+        for _ in 0..extra { changes.invalid.push(false) }
+    }
+    changes.updates.sort_by { a, b => a.slot.cmp(b.slot) }
+    let i: u64 = 0
+    while i < changes.updates.len() {
+        let slot = changes.updates[i].slot
+        let row = slot / batch.columns.len()
+        let column = slot % batch.columns.len()
+        let data: Value = .Null
+        let valid: Option<bool> = .None
+        while i < changes.updates.len() && changes.updates[i].slot == slot {
+            if changes.updates[i].validity {
+                if valid.is_some() { fail .Invalid("Duplicate WAL validity update") }
+                valid = .Some(!(changes.updates[i].value is .Null))
+            } else {
+                if !(data is .Null) { fail .Invalid("Duplicate WAL data update") }
+                data = std.mem.replace(mut changes.updates[i].value, .Null)
+            }
+            i += 1
+        }
+        // Preserve masked payloads. A later transaction restoring the
+        // same value may log only its validity change.
+        if valid.is_none() && (changes.invalid[slot] || batch.columns[column].values[row] is .Null) {
+            fail .Invalid("Missing WAL validity update")
+        }
+        if !(data is .Null) { batch.columns[column].values[row] = move data }
+        if valid is .Some(present) {
+            if present && batch.columns[column].values[row] is .Null { fail .Invalid("Missing WAL update value") }
+            changes.invalid[slot] = !present
+        }
+    }
+    changes.updates.clear()
+    changes.committed = batch.rows
+}
+
+priv fn compact_wal(changes: WalChanges, mut batch: Batch) {
+    for slot in 0..changes.invalid.len() {
+        if changes.invalid[slot] {
+            let column = slot % batch.columns.len()
+            let row = slot / batch.columns.len()
+            batch.columns[column].values[row] = .Null
+        }
+    }
+    let removed = changes.removed.view_of()
+    if removed.is_empty() { return }
+    let next: u64 = 0
+    for row in 0..batch.rows {
+        if row < removed.len() && removed[row] { continue }
+        if next != row {
+            for col in mut batch.columns { col.values.swap(next, row) }
+        }
+        next += 1
+    }
+    for col in mut batch.columns { col.values.truncate(next) }
+    batch.rows = next
+}
+
+@derive(Copy)
+priv enum WalState { Start, Selected, Changed, Committed }
+
+// All changes stay private until every frame and transaction validates.
+// Keep tombstones across commits so subsequent row IDs remain physical.
+priv fn replay_wal(
     bytes: [u8], wal: [u8], db: Checkpoint, table: StoredTable, mut batch: Batch, mut remaining: u64,
 ) fails { Error } {
     if db.version != 69 { fail .Unsupported("WAL import requires DuckDB storage version 69") }
     if batch.columns.len() != table.columns.len() { fail .Unsupported("WAL import requires every column") }
     let r = Metadata { data: wal }
     read_wal_header(mut r, bytes, db)?
-    let state: InsertState = .Start
+    let state: WalState = .Start
+    let changes = WalChanges { committed: batch.rows }
     let records: u64 = 0
     while r.at < wal.len() {
         records += 1
@@ -109,7 +270,7 @@ priv fn replay_inserts(
         let op = Metadata.property(mut entry, 100)?
         match op {
             25 => {
-                if !(state is .Start | .Committed) { fail .Invalid("Unexpected WAL USE_TABLE") }
+                if state is .Selected { fail .Invalid("Unexpected WAL USE_TABLE") }
                 Metadata.field(mut entry, 103)?
                 if Metadata.property(mut entry, 100)? != 2 || Metadata.text(mut entry)? != table.schema || Metadata.text(mut entry)? != table.name {
                     fail .Unsupported("DuckDB WAL writes to another table")
@@ -117,13 +278,15 @@ priv fn replay_inserts(
                 Metadata.end(mut entry)?
                 state = .Selected
             },
-            26 => {
-                if !(state is .Selected | .Inserted) { fail .Invalid("WAL INSERT without USE_TABLE") }
-                read_wal_chunk(mut entry, table, mut batch, mut remaining)?
-                state = .Inserted
+            26 | 27 | 28 => {
+                if !(state is .Selected | .Changed) { fail .Invalid("WAL mutation without USE_TABLE") }
+                if op == 26 { wal_insert(mut entry, table, mut batch, mut remaining)? }
+                else { wal_change(mut entry, table, batch, op == 28, mut changes, mut remaining)? }
+                state = .Changed
             },
             100 => {
-                if !(state is .Inserted) { fail .Invalid("WAL_FLUSH without inserts") }
+                if !(state is .Changed) { fail .Invalid("WAL_FLUSH without changes") }
+                flush_wal(mut changes, mut batch, mut remaining)?
                 state = .Committed
             },
             _ => fail .Unsupported("Unsupported DuckDB WAL record $op"),
@@ -132,10 +295,8 @@ priv fn replay_inserts(
         if entry.at != entry.data.len() { fail .Invalid("DuckDB WAL entry trailing data") }
     }
     if !(state is .Committed) { fail .Invalid("DuckDB WAL requires a final WAL_FLUSH") }
+    compact_wal(changes, mut batch)
 }
-
-@derive(Copy)
-priv enum InsertState { Start, Selected, Inserted, Committed }
 
 /// Imports a main-schema table from an immutable DuckDB storage 69 database
 /// and its matching unencrypted version 2 WAL. Supply a complete pair from
@@ -143,14 +304,19 @@ priv enum InsertState { Start, Selected, Inserted, Committed }
 /// are borrowed. The returned Batch owns its values. No file is opened.
 ///
 /// Accepts only transactions containing USE_TABLE for this table, one or
-/// more flat INSERT_TUPLE chunks of 1–2048 rows and a final WAL_FLUSH.
+/// more flat INSERT, DELETE or UPDATE chunks of 1–2048 rows and a final
+/// WAL_FLUSH. UPDATE supports a scalar column and its validity child.
+/// DELETE and UPDATE require increasing, live physical row IDs in each
+/// chunk, spanning at most 2048 positions. The result omits deleted rows
+/// and contains no implicit row ID column.
 /// Rejects other tables, unsupported records, incomplete tails and mismatched
 /// database IDs or checkpoint iterations. Validates the catalog, selected
 /// table blocks and all WAL frames. Other tables' row data is not read.
 ///
 /// The WAL is limited to 64 MiB and 65536 frames after its header. The
 /// checkpoint and cumulative metadata reads are each limited to 256 MiB.
-/// The combined batch has a 512 MiB limit on value slots and UTF-8 bytes.
+/// The 512 MiB expansion limit charges checkpoint and inserted slots,
+/// UTF-8 bytes, cumulative update staging, validity and deletion flags.
 /// Column types and catalog limits are the same as read_duckdb.
 pub fn read_duckdb_snapshot(database: [u8], wal: [u8], table: str) -> Batch fails { Error } {
     if wal.is_empty() { fail .Invalid("Expected a DuckDB WAL") }

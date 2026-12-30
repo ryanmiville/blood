@@ -921,30 +921,31 @@ priv fn scan_checkpoint(mut db: Checkpoint, bytes: [u8], table: StoredTable, sca
         batch.rows += rows
     }
     if batch.rows != table.rows { fail .Invalid("DuckDB table row count mismatch") }
-    if !wal.is_empty() {
-        replay_inserts(bytes, wal, db, table, mut batch, mut remaining)?
-    }
-    // Apply logical types after validity. A NULL slot can hold any bit pattern.
     for i in 0..batch.columns.len() {
-        let column: view StoredColumn = table.columns[indices[i]]
-        if batch.columns[i].ty is .Temporal(unit) {
-            for row in 0..batch.rows {
-                if batch.columns[i].values[row] is .Int(raw) {
-                    batch.columns[i].values[row] = .Temporal(Temporal.from_raw(unit, raw)?)
-                }
-            }
-        }
-        let .Some(precision) = column.precision else { continue }
-        let bound = decimal_limit(precision, column.scale)?
-        for row in 0..batch.rows {
-            if batch.columns[i].values[row] is .Int(raw) {
-                let value = decimal.Decimal.from_i64_scale(raw, column.scale) ?? fail .Invalid("Invalid DuckDB decimal scale")
-                check_decimal_magnitude(value, bound)?
-                batch.columns[i].values[row] = .Decimal(value)
-            }
+        let ty = batch.columns[i].ty
+        finish_duckdb_values(table.columns[indices[i]], ty, mut batch.columns[i].values, 0)?
+    }
+    if !wal.is_empty() { replay_wal(bytes, wal, db, table, mut batch, mut remaining)? }
+    batch
+}
+
+// A NULL slot may hold arbitrary bits. Validate logical types immediately
+// after validity, before any subsequent WAL update or delete can hide them.
+priv fn finish_duckdb_values(column: StoredColumn, ty: Type, mut values: Vec<Value>, start: u64) fails { Error } {
+    if ty is .Temporal(unit) {
+        for row in start..values.len() {
+            if values[row] is .Int(raw) { values[row] = .Temporal(Temporal.from_raw(unit, raw)?) }
         }
     }
-    batch
+    let .Some(precision) = column.precision else { return }
+    let bound = decimal_limit(precision, column.scale)?
+    for row in start..values.len() {
+        if values[row] is .Int(raw) {
+            let value = decimal.Decimal.from_i64_scale(raw, column.scale) ?? fail .Invalid("Invalid DuckDB decimal scale")
+            check_decimal_magnitude(value, bound)?
+            values[row] = .Decimal(value)
+        }
+    }
 }
 
 /// Reads a main-schema table from a closed DuckDB checkpoint (storage 64–69).
