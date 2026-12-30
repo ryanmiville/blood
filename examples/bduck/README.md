@@ -34,6 +34,7 @@ The program prints `West  2 orders  42 total`. The [tests](main.blood) show how 
 - Group two Parquet exports with different column sets, write the results to a DuckDB checkpoint and consume a filtered Arrow batch.
 - Run a prepared regional rollup before a `MERGE`, reject a foreign key violation and run the same query after reopening the database.
 - Use an ASOF join to price a sale, export nested fields to Parquet and read the original typed JSON from a DuckDB checkpoint.
+- Return ordered sales as a JSON array and regional totals as a JSON object. Read an empty report as `Option<sql.duckdb.Json>`.
 - Bind a JSON patch in a second transaction to remove a field and set a payment flag. Decode JSON `null` and SQL `NULL` separately with `Option<sql.duckdb.Json>`, then reopen the snapshot.
 - Store warehouse counts in a MAP and distinguish a missing key from a stored NULL after reopening.
 - Recover an in-memory DuckDB snapshot and run two `sql.duckdb.with_transaction` callbacks beside a closed checkpoint on macOS or Linux. The first callback creates an adjustments table. The second reads it to correct a sale from the first commit. The test reopens both commits and verifies the original checkpoint is unchanged.
@@ -44,7 +45,7 @@ The program prints `West  2 orders  42 total`. The [tests](main.blood) show how 
 The example pins all dependencies to the revision below. For direct columnar queries, add the engine to an existing Blood project.
 
 ```sh
-rev=c11b5ce88fb593d75f477fd3c53e4e783d3c7dc6
+rev=ee7fedfb5cf3076dd7b6d4a84a8e1ba32e5c2267
 blood pkg add "github:ryanmiville/blood@$rev" --path pkg/bduck --name bduck --caps Fs,Scheduler
 ```
 

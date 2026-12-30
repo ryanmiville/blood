@@ -628,3 +628,19 @@ test "typed JSON updates preserve the difference between a null document and SQL
         assert std.bytes.eq(checkpoint, std.sys.Fs.read(path)?)
     }
 }
+
+test "a typed regional sales report embeds ordered JSON documents without quoting them" {
+    provide { sql.duckdb.Memory } {
+        sql.exec_script("""
+            CREATE TABLE sales(id INTEGER, area VARCHAR, amount BIGINT);
+            INSERT INTO sales VALUES (3,'West',25),(2,'North',50),(1,'West',17)
+            """)?
+        let area = "West"
+        let orders = sql"SELECT json_group_array(json_object('id',id,'amount',amount)) FROM (SELECT * FROM sales WHERE area=$area ORDER BY id)".scalar<sql.duckdb.Json>()?
+        assert orders.value == std.json.Value.parse("[{\"id\":1,\"amount\":17},{\"id\":3,\"amount\":25}]")?
+        let totals = sql"SELECT json_group_object(area,total) FROM (SELECT area,sum(amount) AS total FROM sales GROUP BY area ORDER BY area)".scalar<sql.duckdb.Json>()?
+        assert totals.value == std.json.Value.parse("{\"North\":50,\"West\":42}")?
+        let none = sql"SELECT json_group_array(id) FROM sales WHERE amount<0".scalar<Option<sql.duckdb.Json>>()?
+        assert none.is_none()
+    }
+}
