@@ -86,6 +86,25 @@ priv fn integer_literal(nodes: [Expr], id: u64) -> Option<i64> {
     .None
 }
 
+// Only a known minimum needs a wider result. Look through a single
+// integer cast without executing it or evaluating expressions at bind time.
+priv fn negation_type(nodes: [Expr], id: u64, ty: Type, params: [Value]) -> Type fails { Error } {
+    if !signed_integer(ty) { return ty }
+    let operand: view Expr = nodes[id]
+    if operand.kind == .Cast && operand.qualifier == "scalar" { return ty }
+    let arg = if operand.kind == .Cast { operand.args[0] } else { id }
+    let number = integer_literal(nodes, arg)
+    if nodes[arg].kind == .Param && params[parameter_index(nodes[arg], params)?] is .Int(n) {
+        number = .Some(n)
+    }
+    let .Some(n) = number else { return ty }
+    if ty == .TinyInt && n == std.i8.MIN.to_i64() { return .SmallInt }
+    if ty == .SmallInt && n == std.i16.MIN.to_i64() { return .Integer }
+    if ty == .Integer && n == std.i32.MIN.to_i64() { return .Int }
+    if ty == .Int && n == std.i64.MIN { return .HugeInt }
+    ty
+}
+
 priv fn binary_result_type(op: str, left: Type, right: Type,
     left_literal: Option<i64>, right_literal: Option<i64>) -> Type fails { Error } {
     if left_literal is .Some(n) && right_literal.is_none() && integer_fits(n, right) {
@@ -193,7 +212,8 @@ priv fn infer(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> Type fai
         .Unary => {
             let ty = infer(nodes, expr.args[0], input, params)?
             match expr.name {
-                "+" | "-" => numeric_type(expr.name, ty)?,
+                "+" => numeric_type(expr.name, ty)?,
+                "-" => negation_type(nodes, expr.args[0], numeric_type(expr.name, ty)?, params)?,
                 "not" | "is null" | "is not null" | "is true" | "is not true" | "is false" | "is not false" => .Bool,
                 _ => fail .Unsupported("Unknown unary operator '${expr.name}'"),
             }
@@ -668,7 +688,12 @@ priv fn eval(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value]) ->
         .Param => params[parameter_index(expr, params)?].clone(),
         .Star => fail .Bind("Unexpected '*' in expression"),
         .Unary => {
-            let result = unary_value(expr.name, eval(nodes, expr.args[0], input, row, params)?)?
+            let value = eval(nodes, expr.args[0], input, row, params)?
+            if expr.name == "-" && value is .Int(n) && n == std.i64.MIN &&
+                negation_type(nodes, expr.args[0], .Int, params)? == .HugeInt {
+                return .HugeInt(uint.I128.from_u64(n.unsigned_abs()))
+            }
+            let result = unary_value(expr.name, value)?
             checked_result(nodes, id, input, params, move result)?
         },
         .Binary => {

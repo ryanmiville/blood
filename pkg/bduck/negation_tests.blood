@@ -1,0 +1,41 @@
+namespace bduck
+
+test "negating a signed minimum literal widens by one SQL integer width" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let limits: Vec<(Type, Type, i64)> = [
+            (.TinyInt, .SmallInt, -128), (.SmallInt, .Integer, -32768),
+            (.Integer, .Int, -2147483648), (.Int, .HugeInt, std.i64.MIN),
+        ]
+        for (ty, wider, n) in limits {
+            let name = integer_name(ty)
+            let batch = db.query("SELECT -(($n)::$name), -((${n + 1})::$name)")?
+            assert batch.columns[0].ty == wider
+            assert batch.columns[0].values[0].format() == "${n.unsigned_abs()}"
+            assert batch.columns[1].ty == ty
+            let bound = db.query_params("SELECT -(?::$name)", [.Int(n)])?
+            assert bound.columns[0].ty == wider
+            assert bound.columns[0].values[0].format() == "${n.unsigned_abs()}"
+            assert (try db.query("SELECT -x FROM (VALUES (($n)::$name)) t(x)")) is .Err(.Invalid)
+            assert (try db.query("SELECT -(SELECT ($n)::$name)")) is .Err(.Invalid)
+        }
+    }
+}
+
+test "signed minimum binding preserves lazy errors and exact BIGINT negation over ranges" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let batch = db.query("SELECT CASE WHEN false THEN -((-128)::tinyint) ELSE 1::tinyint END, if(false, -(128::tinyint), 0::tinyint), -try_cast(-129 AS tinyint)")?
+        assert batch.columns[0].ty == .SmallInt && batch.columns[0].values[0] is .Int(1)
+        assert batch.columns[1].ty == .TinyInt && batch.columns[1].values[0] is .Int(0)
+        assert batch.columns[2].ty == .TinyInt && batch.columns[2].values[0] is .Null
+        assert (try db.query("SELECT -128::tinyint")) is .Err(.Invalid)
+        assert (try db.query("SELECT -((-128)::tinyint) * 256")) is .Err(.Invalid)
+        let range = db.query("SELECT -(-9223372036854775808) FROM range(3)")?
+        assert range.columns[0].ty == .HugeInt
+        assert range.columns[0].values[2].format() == "9223372036854775808"
+        let bound = db.query_params("SELECT -? FROM range(3)", [.Int(std.i64.MIN)])?
+        assert bound.columns[0].ty == .HugeInt
+        assert bound.columns[0].values[2].format() == "9223372036854775808"
+    }
+}
