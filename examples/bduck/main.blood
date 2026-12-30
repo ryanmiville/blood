@@ -203,3 +203,37 @@ test "analytical functions are available in the embedded SQL engine" {
         assert sql"SELECT nextafter(1.0::DOUBLE, 2.0::DOUBLE)".scalar<f64>()? > 1.0
     }
 }
+
+@derive(sql.Row)
+priv struct Shipment {
+    priv route: sql.duckdb.List,
+    priv weights: sql.duckdb.List,
+}
+
+test "bind a fixed route and expand nullable parcel weights after reopening" {
+    provide { std.sys.MemFs } {
+        let path = "/shipments.bduck"
+        let pair = bduck.ListType.new(.Integer, .None, .Some(2))?
+        let route = sql.duckdb.List { value: bduck.ListValue.new(pair, [.Int(4), .Int(5)])? }
+        let items = bduck.ListType.new(.Integer)?
+        let weights = sql.duckdb.List { value: bduck.ListValue.new(items, [.Int(9), .Null, .Int(4)])? }
+        provide { sql.duckdb.Open(path) } {
+            sql.exec_script("CREATE TABLE shipments(route INTEGER[2], weights INTEGER[])")?
+            assert sql"INSERT INTO shipments VALUES ($route, $weights)".exec()? == 1
+            sql.exec_script("CHECKPOINT")?
+        }
+        provide { sql.duckdb.Open(path) } {
+            let saved = sql"SELECT weights, route FROM shipments".query_one<Shipment>()?
+            assert saved.route.value.ty().length() == .Some(2)
+            assert saved.weights.value.values()[1] is .Null
+            let sorted = sql"SELECT list(w ORDER BY w NULLS LAST) FROM (SELECT unnest(weights) AS w FROM shipments)".scalar<sql.duckdb.List>()?
+            assert sorted.value.values().len() == 3
+            assert sorted.value.values()[0] is .Int(4)
+            assert sorted.value.values()[1] is .Int(9)
+            assert sorted.value.values()[2] is .Null
+        }
+        let db = bduck.Database.open(path)?
+        let result = db.query_params("SELECT ?[2]", [.List(route.value.clone())])?
+        assert result.columns[0].values[0] is .Int(5)
+    }
+}
