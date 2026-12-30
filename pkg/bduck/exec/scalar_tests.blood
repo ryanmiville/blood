@@ -1,5 +1,65 @@
 namespace bduck
 
+test "GCD and LCM accept signed integers, zero and NULL under both names" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let result = db.query("""
+            SELECT gcd(a, b), greatest_common_divisor(b, a),
+                   lcm(a, b), least_common_multiple(b, a)
+            FROM (VALUES (-42, -35), (0, 0), (42, 0), (-288484263558, 29893644334),
+                         (42, NULL), (NULL, NULL)) t(a, b)
+            """)?
+        let expected: Vec<i64> = [7, 0, 42, 6835958, 210, 0, 0, 1261541684539134]
+        for i in 0..4 {
+            let column = result.columns[i]
+            assert column.ty == .Int
+            let start: u64 = if i < 2 { 0 } else { 4 }
+            for row in 0..4 {
+                assert column.values[row] is .Int(n) && n == expected[start + row]
+            }
+            assert column.values[4] is .Null
+            assert column.values[5] is .Null
+        }
+    }
+}
+
+test "GCD and LCM only overflow when the result exceeds BIGINT" {
+    let low = std.i64.MIN
+    let high = std.i64.MAX
+    assert scalar("gcd", [.Int(low), .Int(-1)])? is .Int(1)
+    assert scalar("gcd", [.Int(low), .Int(high)])? is .Int(1)
+    assert scalar("gcd", [.Int(low), .Int(4611686018427387904)])? is .Int(4611686018427387904)
+    assert scalar("lcm", [.Int(low), .Int(0)])? is .Int(0)
+    assert scalar("lcm", [.Int(high), .Int(high)])? is .Int(x) && x == high
+    assert (try scalar("gcd", [.Int(low), .Int(0)])) is .Err(.Invalid)
+    assert (try scalar("gcd", [.Int(low), .Int(low)])) is .Err(.Invalid)
+    assert (try scalar("lcm", [.Int(low), .Int(1)])) is .Err(.Invalid)
+    assert (try scalar("lcm", [.Int(high), .Int(2)])) is .Err(.Invalid)
+    assert (try scalar("lcm", [.Int(4200000000000000000), .Int(5700000000000000000)])) is .Err(.Invalid)
+}
+
+test "GCD and LCM bind integer arguments before scanning rows" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let result = db.query("SELECT gcd('42', 28), lcm(12, '3'), gcd(NULL, NULL)")?
+        assert result.columns[0].values[0] is .Int(14)
+        assert result.columns[1].values[0] is .Int(12)
+        assert result.columns[2].ty == .Int
+        assert result.columns[2].values[0] is .Null
+        for sql in [
+            "SELECT gcd(3)", "SELECT lcm(1, 2, 3)", "SELECT gcd(1.5, 2) WHERE false",
+            "SELECT least_common_multiple(NULL, 3e0)", "SELECT greatest_common_divisor(true, 1)",
+            "SELECT gcd('6', '4')", "SELECT lcm(1, '2'::varchar)",
+            "SELECT gcd(x, 6) FROM (VALUES ('3')) t(x) WHERE false",
+            "SELECT * FROM range(gcd(1.5, 2))",
+        ] {
+            assert (try db.query(sql)) is .Err(.Bind)
+        }
+        assert (try db.query("SELECT gcd(42, 'abcd')")) is .Err(.Invalid)
+        assert (try db.query("SELECT lcm(42, 'abcd')")) is .Err(.Invalid)
+    }
+}
+
 test "string offsets count Unicode code points and lengths may be negative" {
     let text = Value.Text("a🍎éz")
     assert scalar("length", [text.clone()])? is .Int(4)
