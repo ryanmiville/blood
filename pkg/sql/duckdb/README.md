@@ -57,7 +57,7 @@ provide { sql.duckdb.Open("accounts.bduck") } {
 }
 ```
 
-Duplicate keys return `sql.Error.UniqueViolation`. A missing required value or a failed `CHECK` returns `sql.Error.Constraint`. Use `sql.tx_write` to undo a sequence of writes together if one fails. A failed migration rolls back only that version. The SQL in a migration has the same limits as a direct statement. Foreign keys and savepoints remain unsupported.
+Duplicate keys return `sql.Error.UniqueViolation`. A missing required value, a failed `CHECK` or a foreign key violation returns `sql.Error.Constraint`. Use `sql.tx_write` to undo a sequence of writes together if one fails. A failed migration rolls back only that version. The SQL in a migration has the same limits as a direct statement. Foreign keys and savepoints remain unsupported.
 
 ## Exact decimals
 

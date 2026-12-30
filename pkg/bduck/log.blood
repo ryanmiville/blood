@@ -91,6 +91,14 @@ priv fn inspect_tables(bytes: [u8], journal: Journal, previous: Map<str, Table>)
             })
         }
     }
+    // References may point to later records or to an unchanged child whose
+    // parent was replaced. Resolve them only after the full catalog is known.
+    for i in 0..tables.len() {
+        check_outgoing(bytes, tables, tables.keys_view()[i], tables.values_view()[i]) catch {
+            Error.Bind | Error.Unsupported | Error.ForeignKeyViolation => fail .Invalid("Invalid stored foreign key"),
+            _ => ?,
+        }
+    }
     tables
 }
 
@@ -276,13 +284,14 @@ priv fn persist(mut db: Database, file: Backing, kind: RecordKind, inputs: Optio
         fail .Io("Database changed since opening '${file.path}'. Refresh or reopen before writing")
     }
     if !merging { return publish_catalog(db, file, kind, fd, size)? }
-    let journal = recover(current, .Some(move prefix), db.changed, inputs)?
+    let guarded = foreign_dependencies(db.tables, db.changed)
+    let journal = recover(current, .Some(move prefix), guarded, inputs)?
     if journal.end == file.end { return publish_catalog(db, file, kind, fd, size)? }
 
     // Keep the transaction and its rollback image intact until publication.
     // The merged tables and their backing bytes must always move together.
     let head = Backing { path: file.path.clone(), end: journal.end, checksum: journal.checksum, identity: file.identity }
-    let merged = merge_catalog(db, current.into_vec(), journal)?
+    let merged = merge_catalog(db, current.into_vec(), journal, guarded)?
     let next = publish_catalog(merged, head, kind, fd, size) catch {
         Uncertain { cause } => {
             install_merge(mut db, move merged)
@@ -294,7 +303,7 @@ priv fn persist(mut db: Database, file: Backing, kind: RecordKind, inputs: Optio
     next
 }
 
-priv fn merge_catalog(db: Database, move image: Vec<u8>, journal: Journal) -> Database fails { Error } {
+priv fn merge_catalog(db: Database, move image: Vec<u8>, journal: Journal, guarded: Set<str>) -> Database fails { Error } {
     image.truncate(journal.end)
     let merged = Database { snapshot: move image, changed: db.changed.clone() }
     merged.tables = inspect_tables(merged.snapshot, journal, merged.tables)?
@@ -308,6 +317,9 @@ priv fn merge_catalog(db: Database, move image: Vec<u8>, journal: Journal) -> Da
         } else {
             let _ = merged.tables.shift_remove(name)
         }
+    }
+    for name in foreign_dependencies(merged.tables, db.changed).items_view() {
+        if !guarded.contains(name) { fail .Io("Foreign key dependency '$name' changed since this snapshot") }
     }
     merged
 }

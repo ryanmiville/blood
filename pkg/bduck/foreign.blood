@@ -1,0 +1,119 @@
+namespace bduck
+
+// Empty target names mean the declared PRIMARY KEY. Explicit names must
+// identify one entire key in declaration order, never a rowid or a prefix.
+priv fn referenced_slots(parent: Batch, keys: [Constraint], names: [str]) -> Vec<u64> fails { Error } {
+    let slots: Vec<u64> = []
+    for name in names { slots.push(column_index(parent, "", name)?) }
+    for rule in keys {
+        if !(rule.kind is .PrimaryKey | .Unique) { continue }
+        if names.is_empty() && rule.kind == .PrimaryKey { return rule.slots.clone() }
+        if rule.slots.view_of() == slots.view_of() { return move slots }
+    }
+    fail .Bind("FOREIGN KEY must reference an entire PRIMARY KEY or UNIQUE constraint")
+}
+
+// The physical order is the same one used to enforce the parent's UNIQUE
+// constraint. Only row indices are allocated, even for wide string keys.
+priv fn check_foreign_rows(child: Batch, slots: [u64], parent: Batch, targets: [u64],
+    source: str, target: str) fails { Error } {
+    if slots.len() != targets.len() { fail .Bind("FOREIGN KEY column count does not match '$target'") }
+    for i in 0..slots.len() {
+        let a: view Column = child.columns[slots[i]]
+        let b: view Column = parent.columns[targets[i]]
+        if a.ty != b.ty || a.precision != b.precision {
+            fail .Bind("FOREIGN KEY type mismatch between '$source.${a.name}' and '$target.${b.name}'")
+        }
+        if a.ty is .Null | .List | .Struct | .Map { fail .Unsupported("FOREIGN KEY requires scalar columns") }
+    }
+    if child.rows == 0 { return }
+    let order = sort_group_run(targets, .None, parent, .Physical)?
+    for i in 0..child.rows {
+        // MATCH SIMPLE exempts a tuple if any referencing value is NULL.
+        let missing = for slot in slots {
+            if child.columns[slot].values[i] is .Null { break true }
+        } else { false }
+        if missing { continue }
+        let lo: u64 = 0
+        let hi = order.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let j = order[mid].to_u64()
+            let result = for k in 0..slots.len() {
+                let cmp = compare(child.columns[slots[k]].values[i], parent.columns[targets[k]].values[j])?
+                if cmp != .Equal { break cmp }
+            } else { Ordering.Equal }
+            if result == .Equal { break }
+            if result == .Less { hi = mid } else { lo = mid + 1 }
+        }
+        if lo == hi { fail .ForeignKeyViolation("FOREIGN KEY on '$source' has no matching key in '$target'") }
+    }
+}
+
+priv fn with_key_batch(bytes: [u8], table: Table, visit: (Batch) -> () fails E) fails { Error, E } {
+    match table.data {
+        .Loaded(batch) => visit(batch)?,
+        .Stored { at, len, layout } => visit(load_stored(bytes[at..at + len], layout, [])?)?,
+        .Duckdb => fail .Unsupported("FOREIGN KEY requires native tables"),
+    }
+}
+
+priv fn check_reference(bytes: [u8], source: str, child: Table, rule: Constraint, target: str,
+    parent: Table, columns: [str]) fails { Error } {
+    with_key_batch(bytes, parent) { referenced =>
+        let slots = referenced_slots(referenced, parent.constraints, columns)?
+        with_key_batch(bytes, child) { referencing =>
+            check_foreign_rows(referencing, rule.slots, referenced, slots, source, target)?
+        }?
+    }?
+}
+
+priv fn check_outgoing(bytes: [u8], tables: Map<str, Table>, name: str, child: Table) fails { Error } {
+    for rule in child.constraints {
+        let .ForeignKey(table, columns) = rule.kind else { continue }
+        if name == table { fail .Unsupported("Self-referencing foreign keys are not supported") }
+        let parent = tables.get_view(table) ?? fail .Bind("Referenced table '$table' does not exist")
+        check_reference(bytes, name, child, rule, table, parent, columns)?
+    }
+}
+
+priv fn require_unreferenced(tables: Map<str, Table>, name: str) fails { Error } {
+    for i in 0..tables.len() {
+        for rule in tables.values_view()[i].constraints {
+            if rule.kind is .ForeignKey(table, _) && table == name {
+                fail .Bind("Table '$name' is referenced by '${tables.keys_view()[i]}'")
+            }
+        }
+    }
+}
+
+// Validate both directions against the staged image, before changing
+// transaction state, row IDs, table generations or the durable journal.
+priv fn check_foreign_write(db: Database, name: str, replacement: Option<Table>, rename_to: Option<str>) fails { Error } {
+    if rename_to.is_some() || replacement.is_none() { require_unreferenced(db.tables, name)? }
+    let .Some(next) = replacement else { return }
+    check_outgoing(db.snapshot, db.tables, name, next)?
+    for i in 0..db.tables.len() {
+        let child: view Table = db.tables.values_view()[i]
+        for rule in child.constraints {
+            let .ForeignKey(table, columns) = rule.kind else { continue }
+            if table != name { continue }
+            check_reference(db.snapshot, db.tables.keys_view()[i], child, rule, name, next, columns)?
+        }
+    }
+}
+
+// Protect both ends of each constraint without promoting dependencies to
+// journal writes. A child may also have appeared since the writer's snapshot.
+priv fn foreign_dependencies(tables: Map<str, Table>, writes: Set<str>) -> Set<str> {
+    let guarded = writes.clone()
+    for i in 0..tables.len() {
+        let name = tables.keys_view()[i]
+        for rule in tables.values_view()[i].constraints {
+            let .ForeignKey(table, _) = rule.kind else { continue }
+            if writes.contains(name) { let _ = guarded.insert(table.clone()) }
+            if writes.contains(table) { let _ = guarded.insert(name.clone()) }
+        }
+    }
+    guarded
+}

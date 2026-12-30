@@ -189,7 +189,9 @@ Use `MapType.new` and `MapValue.new` to bind a typed map, including one with no 
 
 For a writable database use `Database.open("sales.bduck")`. A path ending in `.duckdb` opens an existing upstream file read-only. All other paths open or create a **BDUCK v2** database. Each handle sees a stable snapshot. `BEGIN`, `COMMIT` and `ROLLBACK` group changes within a writable handle. Earlier autocommits survive an error in a script.
 
-`CREATE TABLE` accepts `NOT NULL` on a column and `PRIMARY KEY` or `UNIQUE` on a column or list of columns. A table may have one primary key and every part must be non-null. A unique key permits repeated tuples if any part is null. Constraint labels are accepted and discarded. Foreign keys are unsupported.
+`CREATE TABLE` accepts `NOT NULL` on a column and `PRIMARY KEY` or `UNIQUE` on a column or list of columns. A table may have one primary key and every part must be non-null. A unique key permits repeated tuples if any part is null. Constraint labels are accepted and discarded. Use `item INT REFERENCES products(id)` or a table constraint such as `FOREIGN KEY(tenant, item) REFERENCES products(tenant, id)`. Omitting the referenced columns selects the primary key.
+
+A foreign key references an entire primary or unique key in declaration order. Types must match, including decimal precision and scale. Any NULL component exempts a row. Checks run on each statement and again during recovery. A missing parent or removal of a referenced key raises `Error.ForeignKeyViolation`. Drop dependent tables before dropping the parent. Self-references, nested keys, referential actions and adding foreign keys with `ALTER TABLE` are unsupported.
 
 ```sql
 CREATE TABLE items(

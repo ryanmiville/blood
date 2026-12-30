@@ -1,0 +1,193 @@
+namespace bduck
+
+test "foreign keys enforce both sides of the staged statement and survive a failed RETURNING" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE parent(id INTEGER PRIMARY KEY, note VARCHAR);
+            CREATE TABLE child(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES main.Parent);
+            INSERT INTO parent VALUES (1,'a'),(2,'b');
+            INSERT INTO child VALUES (1,1),(2,NULL),(3,1)
+        """)?
+        for sql in [
+            "INSERT INTO child VALUES (4,2),(5,9) RETURNING *",
+            "UPDATE child SET pid=11",
+            "INSERT INTO child VALUES (1,3) ON CONFLICT(id) DO UPDATE SET pid=excluded.pid",
+            "DELETE FROM parent WHERE id=1 RETURNING id",
+            "UPDATE parent SET id=4 WHERE id=1",
+            "TRUNCATE parent",
+        ] {
+            assert (try db.query(sql)) is .Err(.ForeignKeyViolation)
+            assert db.query("FROM child")?.rows == 3
+            assert db.query("FROM parent")?.rows == 2
+        }
+        let _ = db.query("UPDATE parent SET note='ok'; DELETE FROM parent WHERE id=2")?
+        let _ = db.query("BEGIN; UPDATE child SET pid=NULL; DELETE FROM parent")?
+        assert db.query("FROM parent")?.rows == 0
+        db.rollback()?
+        assert (try db.query("DELETE FROM parent")) is .Err(.ForeignKeyViolation)
+        let _ = db.query("TRUNCATE child; DELETE FROM parent")?
+        assert (try db.query("DROP TABLE parent")) is .Err(.Bind)
+        let _ = db.query("DROP TABLE child; DROP TABLE parent")?
+    }
+}
+
+test "foreign keys match complete typed composite keys and exempt any NULL component" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE p(id INT, code VARCHAR, cost DECIMAL(7,2), UNIQUE(code,id), UNIQUE(cost));
+            INSERT INTO p VALUES (7,'x',10.00), (8,'y',20.00), (NULL,'z',NULL);
+            CREATE TABLE c(CONSTRAINT fk FOREIGN KEY(k,n) REFERENCES p(code,id),
+                n INT, k VARCHAR, amount DECIMAL(7,2) REFERENCES p(cost));
+            INSERT INTO c VALUES (7,'x',10.00), (8,'y',NULL), (NULL,'absent',20.00), (33,NULL,NULL)
+        """)?
+        assert (try db.query("INSERT INTO c VALUES (8,'x',NULL)")) is .Err(.ForeignKeyViolation)
+        assert (try db.query("INSERT INTO c VALUES (7,'x',11.00)")) is .Err(.ForeignKeyViolation)
+        assert (try db.query("UPDATE p SET code='new' WHERE id=7")) is .Err(.ForeignKeyViolation)
+        let _ = db.query("DELETE FROM p WHERE id IS NULL")?
+        for sql in [
+            "CREATE TABLE bad(i INT REFERENCES missing)",
+            "CREATE TABLE bad(i INT REFERENCES p)",
+            "CREATE TABLE bad(i INT REFERENCES p(id))",
+            "CREATE TABLE bad(i INT REFERENCES p(unknown))",
+            "CREATE TABLE bad(i DECIMAL(8,2) REFERENCES p(cost))",
+            "CREATE TABLE bad(i INT, k VARCHAR, FOREIGN KEY(i,k) REFERENCES p(id,code))",
+            "CREATE TABLE bad(i BIGINT, k VARCHAR, FOREIGN KEY(k,i) REFERENCES p(code,id))",
+            "CREATE TABLE bad(i INT, k VARCHAR, FOREIGN KEY(k,i) REFERENCES p(code,code))",
+            "CREATE TABLE bad(i INT, FOREIGN KEY(i) REFERENCES p(code,id))",
+        ] {
+            assert (try db.query(sql)) is .Err(.Bind)
+            assert !db.tables.contains("bad")
+        }
+    }
+}
+
+test "foreign keys retain dependencies across DDL and reject unsupported actions" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE p(i INT PRIMARY KEY); CREATE TABLE c(v INT CONSTRAINT fk REFERENCES p(i))")?
+        for sql in [
+            "ALTER TABLE p RENAME TO other",
+            "ALTER TABLE p RENAME COLUMN i TO other",
+            "CREATE OR REPLACE TABLE p(i INT PRIMARY KEY)",
+            "ALTER TABLE c DROP v",
+            "DROP TABLE IF EXISTS p",
+        ] { assert (try db.query(sql)) is .Err(.Bind) }
+        for sql in [
+            "CREATE TABLE bad(x INT REFERENCES p(i) ON DELETE CASCADE)",
+            "CREATE TABLE bad(x INT REFERENCES p(i) ON UPDATE SET NULL)",
+            "CREATE TABLE bad(x INT REFERENCES p(i) DEFERRABLE)",
+            "CREATE TABLE bad(x INT PRIMARY KEY, y INT REFERENCES bad(x))",
+            "ALTER TABLE c ADD d INT REFERENCES p",
+        ] { assert (try db.query(sql)) is .Err(.Unsupported) }
+        let _ = db.query("ALTER TABLE c RENAME COLUMN v TO k; ALTER TABLE c RENAME TO renamed")?
+        assert (try db.query("INSERT INTO renamed VALUES (1)")) is .Err(.ForeignKeyViolation)
+        let _ = db.query("DROP TABLE renamed; DROP TABLE p")?
+    }
+}
+
+test "foreign keys persist with exact catalog accounting across commit, refresh and checkpoint" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/fk")?
+        let _ = db.query("""
+            CREATE TABLE p(i INT, s VARCHAR, PRIMARY KEY(s,i));
+            CREATE TABLE c(i INT, s VARCHAR, FOREIGN KEY(s,i) REFERENCES p(s,i));
+            INSERT INTO p VALUES (7,'λ')
+        """)?
+        let observer = Database.open("/fk")?
+        let rules = lookup_table(observer, "c")?.constraints
+        let schema = arrow.Schema.with_metadata([
+            arrow.Field.new("i", .Int32, true), arrow.Field.new("s", .Utf8, true),
+        ], [constraint_metadata(rules)])
+        let budget = constraint_bytes(rules) - 1
+        assert (try read_constraints(schema, mut budget)) is .Err(.Limit)
+        budget = constraint_bytes(rules)
+        assert read_constraints(schema, mut budget)?.len() == 1 && budget == 0
+        let _ = db.query("BEGIN; INSERT INTO c VALUES(7,'λ'); COMMIT")?
+        observer.refresh()?
+        assert (try observer.query("DELETE FROM p")) is .Err(.ForeignKeyViolation)
+        observer.checkpoint()?
+        let reopened = Database.open("/fk")?
+        assert reopened.query("FROM c")?.rows == 1
+        assert (try reopened.query("INSERT INTO c VALUES (7,'other')")) is .Err(.ForeignKeyViolation)
+        let _ = reopened.query("BEGIN; DELETE FROM c; DELETE FROM p; COMMIT")?
+        observer.refresh()?
+        assert observer.query("FROM c")?.rows == 0
+    }
+}
+
+test "foreign keys detect dangling references in a valid journal suffix without replacing its reader" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/invalid")?
+        let _ = db.query("""
+            CREATE TABLE p(i INT PRIMARY KEY);
+            CREATE TABLE c(v INT REFERENCES p(i));
+            INSERT INTO p VALUES (42);
+            INSERT INTO c VALUES (42)
+        """)?
+        let reader = Database.open("/invalid")?
+        let image = std.sys.Fs.read("/invalid")?
+        // Forge an otherwise correct transaction that removes only the parent.
+        let _ = db.tables.remove("p")
+        let _ = db.changed.insert("p")
+        let head = recover(image)?
+        let (record, _) = encode_record(db, .Commit, head.checksum)?
+        image.push_bytes(record)
+        let _ = recover(image)?
+        assert (try extend_catalog(mut reader, image.clone())) is .Err(.Invalid)
+        assert reader.snapshot.len() == head.end && reader.query("FROM p")?.rows == 1
+        assert (try decode_catalog("/invalid", move image)) is .Err(.Invalid)
+    }
+}
+
+test "foreign keys guard parent and child generations for both autocommits and explicit writers" {
+    provide { std.sys.MemFs } {
+        let local = Database.open("/fk")?
+        let _ = local.query("""
+            CREATE TABLE p(i INT PRIMARY KEY);
+            CREATE TABLE c(v INT REFERENCES p(i));
+            CREATE TABLE unrelated(x INT);
+            INSERT INTO p VALUES (1)
+        """)?
+        let other = Database.open("/fk")?
+        let _ = local.query("BEGIN; DELETE FROM p")?
+        let _ = other.query("INSERT INTO c VALUES (1)")?
+        assert (try local.commit()) is .Err(.Io)
+        assert local.in_transaction() && local.query("FROM p")?.rows == 0
+        local.rollback()?
+        assert local.query("FROM p")?.rows == 1
+        assert (try local.query("DELETE FROM p")) is .Err(.Io)
+        assert local.query("FROM p")?.rows == 1
+        local.refresh()?
+        assert (try local.query("DELETE FROM p")) is .Err(.ForeignKeyViolation)
+        let _ = other.query("DELETE FROM c")?
+        local.refresh()?
+        let _ = local.query("BEGIN; INSERT INTO c VALUES (1)")?
+        let _ = other.query("DELETE FROM p; INSERT INTO p VALUES (1)")?
+        assert (try local.commit()) is .Err(.Io)
+        local.rollback()?
+        assert (try local.query("INSERT INTO c VALUES (1)")) is .Err(.Io)
+        assert local.query("FROM c")?.rows == 0
+        local.refresh()?
+        let _ = local.query("BEGIN; INSERT INTO c VALUES (1)")?
+        let _ = other.query("INSERT INTO unrelated VALUES (2)")?
+        local.commit()?
+        assert local.query("FROM unrelated")?.rows == 1 && local.query("FROM c")?.rows == 1
+    }
+}
+
+test "foreign keys prevent an unseen new child from racing a parent deletion" {
+    provide { std.sys.MemFs } {
+        let local = Database.open("/race")?
+        let _ = local.query("CREATE TABLE p(i INT PRIMARY KEY); INSERT INTO p VALUES(1)")?
+        let other = Database.open("/race")?
+        let _ = local.query("BEGIN; DELETE FROM p")?
+        let _ = other.query("CREATE TABLE c(i INT REFERENCES p); INSERT INTO c VALUES(1)")?
+        assert (try local.commit()) is .Err(.Io)
+        local.rollback()?
+        assert (try local.query("TRUNCATE p")) is .Err(.Io)
+        local.refresh()?
+        assert local.query("FROM p")?.rows == 1 && local.query("FROM c")?.rows == 1
+    }
+}

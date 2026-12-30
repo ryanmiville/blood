@@ -27,6 +27,22 @@ test "native migrations track checksums across reopen and undo a failed version"
     }
 }
 
+test "foreign key errors reject both sides through the SQL adapter" {
+    provide { std.sys.MemFs } {
+        provide { Open("/relations.bduck") } {
+            sql.exec_script("""
+                CREATE TABLE products(id INT PRIMARY KEY);
+                CREATE TABLE orders(item INT REFERENCES products(id));
+                INSERT INTO products VALUES (1);
+                INSERT INTO orders VALUES (1);
+            """)?
+            assert (try sql"INSERT INTO orders VALUES (2)".exec()) is .Err(.Constraint)
+            assert (try sql"DELETE FROM products WHERE id=1".exec()) is .Err(.Constraint)
+            assert sql"SELECT count(*) FROM orders JOIN products ON item=id".scalar<i64>()? == 1
+        }
+    }
+}
+
 test "typed constraint errors survive transaction rollback and a disjoint native commit" {
     provide { std.sys.MemFs } {
         let path = "/constraints.bduck"
