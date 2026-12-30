@@ -173,3 +173,103 @@ test "early stop and limit avoid decoding a damaged later Parquet group" {
         assert (try db.query(sql)) is .Err(.Invalid)
     }
 }
+
+test "native projected batches bind aliases once and apply OFFSET and LIMIT across frames" {
+    provide { std.sys.MemFs } {
+        let writer = Database.open("/db")?
+        let _ = writer.query("""
+            CREATE TABLE t AS SELECT i, 'first' AS label, 1.25::DECIMAL(9,2) AS price FROM range(4096) t(i);
+            CHECKPOINT;
+            INSERT INTO t VALUES (4294967296,'last',-10.25);
+            INSERT INTO t VALUES (NULL,NULL,NULL),(4294967297,'next',4.50)
+            """)?
+        let db = Database.open("/db")?
+        assert lookup_table(db, "t")?.data is .Stored { layout: .Frames { .. }, .. }
+        for sql in [
+            "SELECT label, i, price FROM t LIMIT 3 OFFSET 4095",
+            "SELECT x, p, s FROM t a(x,s,p) WHERE x%2=0 OR x IS NULL LIMIT 3 OFFSET 2047",
+            "SELECT 7 AS constant FROM t OFFSET 4097",
+            "SELECT i FROM t WHERE false",
+            "SELECT * FROM t OFFSET 5000",
+            "SELECT * FROM t LIMIT 0",
+        ] {
+            let expected = writer.query(sql)?
+            let seen = 0u64
+            let calls = 0u64
+            let count = db.query_batches(sql, []) { page =>
+                calls += 1
+                let batch = Batch.from_arrow(page)?
+                check_vector_batch(batch, slice_batch(expected, seen, batch.rows))?
+                seen += batch.rows
+                true
+            }?
+            assert seen == expected.rows && count == seen
+            if count == 0 { assert calls == 1 }
+        }
+        assert (try db.query_batches("SELECT unknown FROM t LIMIT 0", [], { _ => true })) is .Err(.Bind)
+    }
+}
+
+test "flat and framed native scans stop before evaluating later projected values and filters" {
+    provide { std.sys.MemFs } {
+        let writer = Database.open("/db")?
+        let _ = writer.query("""
+            CREATE TABLE t AS SELECT i, '1' AS s FROM range(2048) t(i);
+            CHECKPOINT;
+            INSERT INTO t VALUES (2048,'bad')
+            """)?
+        for flat in [false,true] {
+            if flat { writer.checkpoint()? }
+            let db = Database.open("/db")?
+            let .Stored { layout, .. } = lookup_table(db, "t")?.data else { assert false }
+            assert (layout is .Flat) == flat
+            for sql in ["SELECT CAST(s AS INTEGER) FROM t", "SELECT i FROM t WHERE CAST(s AS INTEGER)=1"] {
+                assert db.query_batches(sql, [], { _ => false })? == VECTOR_ROWS
+                assert db.query_batches("$sql LIMIT 2048", [], { _ => true })? == VECTOR_ROWS
+                let stopped = db.query_batches(sql, [], { _ => fail SinkFailure {} }) catch {
+                    SinkFailure => 0u64,
+                    _ => ?,
+                }
+                assert stopped == 0
+                let calls = 0u64
+                assert (try db.query_batches(sql, [], { _ => calls += 1; true })) is .Err
+                assert calls == 1
+            }
+        }
+    }
+}
+
+test "native projection batches retain the pinned snapshot and respect table and view scope" {
+    provide { std.sys.MemFs } {
+        let writer = Database.open("/db")?
+        let _ = writer.query("""
+            CREATE TABLE t AS SELECT i FROM range(2050) t(i);
+            DELETE FROM t WHERE i=0;
+            CREATE VIEW v AS SELECT i+1 AS i FROM t WHERE i=1;
+            CHECKPOINT;
+            INSERT INTO t VALUES (5000)
+            """)?
+        let db = Database.open("/db")?
+        let seen = 0u64
+        let count = db.query_batches("SELECT i FROM t WHERE i>=?", [.Int(1)]) { batch =>
+            if seen == 0 { let _ = writer.query("INSERT INTO t VALUES (6000); CHECKPOINT")? }
+            seen += batch.num_rows()
+            true
+        }?
+        assert seen == 2050 && count == seen
+        let _ = db.query("ATTACH '/db' AS other (READ_ONLY)")?
+        for (sql, n) in [
+            ("SELECT rowid FROM t WHERE i=1", 1i64),
+            ("SELECT i FROM v", 2i64),
+            ("WITH t AS (SELECT 17 AS i) FROM t", 17i64),
+            ("SELECT i FROM other.t WHERE i>5000", 6000i64),
+            ("SELECT i FROM other.v", 2i64),
+        ] {
+            assert db.query_batches(sql, []) { page =>
+                let data = Batch.from_arrow(page)?
+                assert data.columns[0].values[0] is .Int(value) && value == n
+                true
+            }? == 1
+        }
+    }
+}

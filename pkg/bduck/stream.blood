@@ -44,6 +44,7 @@ priv fn run_query_batches(
             }
             return stream_parquet_files(files, mut p.nodes, q, params, consume)?
         }
+        if stream_stored(db, mut p.nodes, q, params, consume)? is .Some(count) { return count }
     }
     if stream_parquet_order(db, p.nodes, q, params, consume)? is .Some(count) { return count }
     let sent: u64 = 0
@@ -141,6 +142,48 @@ priv fn Projection.emit(
 priv fn Projection.finish(plan: Projection, consume: (arrow.RecordBatch) -> bool fails E) -> u64 fails { Error, E } {
     if plan.sent == 0 { let _ = consume(plan.schema.to_arrow()?)? }
     plan.sent
+}
+
+// Stored spans are relative to the owning catalog's immutable snapshot.
+// Bind the logical columns once, then reopen physical views in each frame.
+priv fn stream_stored(
+    db: Database, mut nodes: Vec<Expr>, q: Query, params: [Value], consume: (arrow.RecordBatch) -> bool fails E,
+) -> Option<u64> fails { Error, E } {
+    let source: view Source = q.sources[0]
+    if source.function || source.query.is_some() || !source.values.is_empty() || source.catalog is .Temp | .InformationSchema ||
+        q.receiver.is_some() || !q.outer_keys.is_empty() || q.reshape.is_some() || modified_stars(nodes, q) { return .None }
+    if q.filter is .Some(id) && (has_window(nodes, id) || aggregate_call(nodes, id)) { return .None }
+    let name = std.text.ascii_lower_str(source.name)
+    let catalog: view Database = catalog_database(db, source.catalog)?
+    if sql_view(catalog, source.catalog, name).is_some() { return .None }
+    let .Some(table) = catalog.tables.get_view(name) else { return .None }
+    let .Stored { at, len, layout: stored } = table.data else { return .None }
+    let scan = table_projection(nodes, q, source, name, params)?
+    if scan.rowid { return .None }
+    let (_, input, slots) = match stored {
+        .Flat(layout) => stored_projection(layout, scan, source)?,
+        .Frames { parts, .. } => stored_projection(parts[0].layout, scan, source)?,
+        .Nested => return .None,
+    }
+    let plan = bind_projection(mut nodes, q, input, params)?
+    let (start, count) = plan.input_range()
+    let end = std.num.min(stored_rows(stored), start.saturating_add(count))
+    if start >= end { return .Some(plan.finish(consume)?) }
+    let bytes = catalog.snapshot.view_of()[at..at + len]
+    visit_stored_ranges(bytes, stored, start, end) { data, frame, first, stop =>
+        let views = flat_views(data, frame, slots)?
+        let pos = first
+        while pos < stop {
+            let n = std.num.min(VECTOR_ROWS, stop - pos)
+            let page = empty_like(input)
+            read_flat(mut page, views, pos, n, .None)?
+            let more = plan.emit(nodes, move page, params) { batch => consume(batch)? }?
+            if !more { return false }
+            pos += n
+        }
+        true
+    }?
+    .Some(plan.finish(consume)?)
 }
 
 priv fn stream_csv(
@@ -244,7 +287,8 @@ priv fn stream_parquet(
     let (file, size, expanded) = parquet_scan_plan(fd, path, binary_as_string, mut nodes, q, source, params)?
     if expected is .Some(stamp) { check_view_file(fd, path, stamp)? }
     let plan = parquet_stream_projection(mut nodes, q, file.schema, params, move expanded)?
-    let rows = parquet_row_range(mut plan)
+    let (skip, left) = plan.input_range()
+    let rows = ParquetRange { skip, left }
     let _ = visit_parquet_vectors(file, fd, size, path, expected, mut rows) { move input =>
         plan.emit(nodes, move input, params) { batch => consume(batch)? }?
     }?
@@ -265,8 +309,8 @@ priv fn stream_parquet_files(
 ) -> u64 needs { std.sys.Fs } fails { Error, E } {
     let (layout, expanded) = parquet_files_layout(files, mut nodes, q, q.sources[0], params)?
     let plan = parquet_stream_projection(mut nodes, q, layout.schema, params, move expanded)?
-    let rows = parquet_row_range(mut plan)
-    visit_parquet_files(files, layout, rows) { move input =>
+    let (skip, left) = plan.input_range()
+    visit_parquet_files(files, layout, ParquetRange { skip, left }) { move input =>
         plan.emit(nodes, move input, params) { batch => consume(batch)? }?
     }?
     plan.finish(consume)?
@@ -274,7 +318,7 @@ priv fn stream_parquet_files(
 
 // Only an unfiltered projection can seek over entire groups. For filtered
 // projections emit applies the offset and limit to qualifying rows instead.
-priv fn parquet_row_range(mut plan: Projection) -> ParquetRange {
-    if plan.filter.is_some() && plan.limit != 0 { return ParquetRange {} }
-    ParquetRange { skip: std.mem.replace(mut plan.skip, 0), left: plan.limit }
+priv fn Projection.input_range(mut plan: Projection) -> (u64, u64) {
+    if plan.filter.is_some() && plan.limit != 0 { return (0, std.u64.MAX) }
+    (std.mem.replace(mut plan.skip, 0), plan.limit)
 }
