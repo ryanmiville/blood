@@ -1,0 +1,150 @@
+namespace bduck
+
+test "temporal range clamps each month and generate_series includes an exact descending bound" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let dates = db.query("FROM range(DATE '2024-01-31', DATE '2024-05-29', INTERVAL 1 MONTH)")?
+        assert dates.columns[0].ty == .Temporal(.Timestamp)
+        assert dates.columns[0].name == "range" && dates.rows == 4
+        let expected = ["2024-01-31", "2024-02-29", "2024-03-29", "2024-04-29"]
+        for i in 0..dates.rows { assert dates.columns[0].values[i].format() == "${expected[i]} 00:00:00" }
+        let back = db.query("""
+            SELECT t.d FROM generate_series(DATE '2024-03-31', DATE '2023-12-29', INTERVAL '-1 month') t(d)
+        """)?
+        assert back.rows == 4 && back.columns[0].name == "d"
+        assert back.columns[0].values[1].format() == "2024-02-29 00:00:00"
+        assert back.columns[0].values[3].format() == "2023-12-29 00:00:00"
+        let mixed = db.query("""
+            SELECT max(d),count(*) FROM range(DATE '2023-01-31', DATE '2023-05-01',
+                                               INTERVAL '1 month 2 days 3 hours 4 microseconds') t(d)
+        """)?
+        assert mixed.columns[0].values[0].format() == "2023-04-04 06:00:00.000008"
+        assert mixed.columns[1].values[0] is .Int(3)
+        assert db.query("FROM range(DATE '2024-01-01', DATE '2024-01-02', INTERVAL '-1 month')")?.rows == 0
+        assert db.query("FROM generate_series(DATE '2024-01-01', DATE '2024-01-01', INTERVAL '-1 day')")?.rows == 1
+    }
+}
+
+test "timestamp series normalize precisions and keep microsecond endpoints on either side of 1970" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let out = db.query_params("FROM generate_series(?,?,?)", [
+            .Temporal(Temporal.from_raw(.TimestampNs, -2_700)?),
+            .Temporal(Temporal.from_raw(.Timestamp, 3)?), .Interval(Interval { micros: 2 }),
+        ])?
+        assert out.columns[0].name == "generate_series"
+        assert out.columns[0].ty == .Temporal(.Timestamp) && out.rows == 4
+        for i in 0..out.rows { assert out.columns[0].values[i] is .Temporal(t) && t.raw() == 2 * i.to_i64() - 3 }
+        let down = db.query_params("FROM range(?,?,?)", [
+            .Temporal(Temporal.from_raw(.Timestamp, 3)?), .Temporal(Temporal.from_raw(.Timestamp, -3)?),
+            .Interval(Interval { micros: -2 }),
+        ])?
+        assert down.rows == 3 && down.columns[0].values[2] is .Temporal(t) && t.raw() == -1
+        let literal = db.query("FROM range(DATE '2024-01-01', '2024-01-03', '12 hours')")?
+        assert literal.rows == 4 && literal.columns[0].values[3].format() == "2024-01-02 12:00:00"
+    }
+}
+
+test "range argument binding distinguishes typed nulls, invalid bounds, zero and mixed signs" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        for args in ["NULL,DATE '2024-01-02',INTERVAL 0 DAY", "DATE '2024-01-01',NULL::DATE,INTERVAL 1 DAY",
+                     "NULL,NULL,INTERVAL 1 HOUR", "DATE '2024-01-01',DATE '2024-01-01',NULL::INTERVAL"] {
+            let empty = db.query("SELECT * FROM range($args)")?
+            assert empty.rows == 0 && empty.columns[0].ty == .Temporal(.Timestamp)
+            let result = db.query("SELECT generate_series($args)")?
+            assert result.columns[0].ty is .List(ty) && ty.element() == .Temporal(.Timestamp)
+            assert result.columns[0].values[0] is .Null
+        }
+        for args in ["DATE '2024-01-01',DATE '2024-01-03'", "DATE '2024-01-01',DATE '2024-01-03',1",
+                     "NULL::DATE,NULL::DATE,NULL::INTEGER", "TIME '10:00:00', TIME '12:00:00',INTERVAL 1 HOUR",
+                     "'2024-01-01','2024-01-03', INTERVAL 1 DAY",
+                     "DATE '2024-01-01',DATE '2024-01-03',INTERVAL 0 DAY",
+                     "DATE '2024-01-01',DATE '2024-01-03',INTERVAL '1 month -1 day'",
+                     "DATE 'infinity',DATE '2024-01-01',INTERVAL '-1 day'"] {
+            assert (try db.query("FROM generate_series($args)")) is .Err(.Bind)
+        }
+    }
+}
+
+test "scalar ranges support row-dependent arguments and enforce list capacity" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let result = db.query("SELECT range(i),generate_series(i,3,2), range(1,2,0) FROM range(3) t(i)")?
+        assert result.columns[0].values[2].format() == "[0, 1]"
+        assert result.columns[1].values[1].format() == "[1, 3]"
+        assert result.columns[2].values[0].format() == "[]"
+        let monthly = db.query("""
+            SELECT unnest(generate_series(DATE '2024-01-31', DATE '2024-04-30', INTERVAL 1 MONTH))
+        """)?
+        assert monthly.rows == 4 && monthly.columns[0].values[3].format() == "2024-04-29 00:00:00"
+        let empty = db.query("SELECT generate_series(DATE '2024-01-01', DATE '2024-01-03', INTERVAL 0 DAY)")?
+        assert empty.columns[0].values[0].format() == "[]"
+        let huge = "range(DATE '1970-01-01', DATE '2100-01-01', INTERVAL 1 MICROSECOND)"
+        assert (try db.query("SELECT $huge")) is .Err(.Limit)
+        assert (try db.query("FROM $huge")) is .Err(.Limit)
+        let small = db.query("FROM $huge LIMIT 2 OFFSET 3")?
+        assert small.rows == 2 && small.columns[0].values[1] is .Temporal(t) && t.raw() == 4
+    }
+}
+
+test "streamed timestamp series seek directly, honor cancellation and resume across month batches" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let huge = "FROM range(DATE '1970-01-01', DATE '2100-01-01', INTERVAL 1 MICROSECOND)"
+        let n = db.query_batches(huge, []) { record =>
+            let batch = Batch.from_arrow(record)?
+            assert batch.rows == VECTOR_ROWS && batch.columns[0].ty == .Temporal(.Timestamp)
+            assert batch.columns[0].values[VECTOR_ROWS - 1] is .Temporal(t) && t.raw() == VECTOR_ROWS.to_i64() - 1
+            false
+        }?
+        assert n == VECTOR_ROWS
+        let end = db.query_batches("$huge LIMIT 1 OFFSET 10000000000001", []) { record =>
+            let batch = Batch.from_arrow(record)?
+            assert batch.rows == 1 && batch.columns[0].values[0] is .Temporal(t) && t.raw() == 10_000_000_000_001
+            true
+        }?
+        assert end == 1
+        let dates = "FROM generate_series(DATE '2000-01-31', DATE '2400-01-01', INTERVAL 1 MONTH) t(d)"
+        let expected = db.query("SELECT d $dates WHERE month(d) <> 7 LIMIT 2111 OFFSET 100")?
+        let seen: u64 = 0
+        let count = db.query_batches("SELECT d $dates WHERE month(d) <> 7 LIMIT 2111 OFFSET 100", []) { record =>
+            let batch = Batch.from_arrow(record)?
+            for value in batch.columns[0].values {
+                assert compare(value, expected.columns[0].values[seen])? == .Equal
+                seen += 1
+            }
+            true
+        }?
+        assert seen == 2111 && count == seen
+        let calls: u64 = 0
+        let empty = db.query_batches("FROM range(NULL,DATE '2024-01-02',INTERVAL 1 DAY)", []) { record =>
+            calls += 1
+            let batch = Batch.from_arrow(record)?
+            assert batch.rows == 0 && batch.columns[0].ty == .Temporal(.Timestamp)
+            true
+        }?
+        assert empty == 0 && calls == 1
+    }
+}
+
+test "timestamp overflow ends a table scan and rejects a scalar series" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let hi = Temporal.from_raw(.Timestamp, std.i64.MAX - 1)?
+        let lo = Temporal.from_raw(.Timestamp, 1 - std.i64.MAX)?
+        for step in [Interval { months: 1 }, Interval { days: 1 }, Interval { micros: 1 }] {
+            let args = [Value.Temporal(hi), Value.Temporal(hi), Value.Interval(step)]
+            assert db.query_params("FROM generate_series(?,?,?)", args)?.rows == 1
+            assert (try db.query_params("SELECT generate_series(?,?,?)", args)) is .Err(.Invalid)
+        }
+        let args = [Value.Temporal(lo), Value.Temporal(hi), Value.Interval(Interval { micros: 1 })]
+        assert (try db.query_params("FROM range(?,?,?)", args)) is .Err(.Limit)
+        let n = db.query_batches("FROM generate_series(?,?,?) LIMIT 1 OFFSET 9223372036854775808", args) { record =>
+            let batch = Batch.from_arrow(record)?
+            assert batch.rows == 1 && batch.columns[0].values[0] is .Temporal(t) && t.raw() == 2
+            true
+        }?
+        assert n == 1
+    }
+}

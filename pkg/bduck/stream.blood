@@ -194,8 +194,18 @@ priv fn stream_sequence(
 ) -> u64 fails { Error, E } {
     let seq = sequence(nodes, q.sources[0], params)?
     let left = seq.count
-    seq.count = 0
-    let plan = bind_projection(mut nodes, q, sequence_batch(seq)?, params)?
+    let plan = bind_projection(mut nodes, q, Batch { columns: [seq.column.clone()] }, params)?
+    if seq.calendar is .Some(series) {
+        let cursor = series
+        while !cursor.done && plan.sent < plan.limit {
+            let column = seq.column.clone()
+            column.values = calendar_values(mut cursor, VECTOR_ROWS)?
+            if column.values.is_empty() { break }
+            let batch = Batch { rows: column.values.len(), columns: [move column] }
+            if !plan.emit(nodes, move batch, params, consume)? { break }
+        }
+        return plan.finish(consume)?
+    }
     // Without a filter OFFSET is a direct seek, even across the signed boundary.
     if plan.filter.is_none() {
         let skip = std.num.min(left, plan.skip)

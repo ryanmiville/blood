@@ -1,0 +1,233 @@
+namespace bduck
+
+priv struct Sequence {
+    priv start: i64 = 0,
+    priv step: i64 = 1,
+    // Exact for fixed steps. Calendar steps discover their end while
+    // running, so count is only an upper bound from LIMIT in that case.
+    priv count: u64 = 0,
+    priv column: Column,
+    priv calendar: Option<CalendarSeries> = .None,
+    // A repeated integer is an ordinary sequence with step zero. Other
+    // values, including typed NULLs, bypass the integer vector engine.
+    priv constant: Option<Value> = .None,
+}
+
+priv fn is_sequence(source: Source) -> bool {
+    source.function && (std.text.eq_ignore_ascii_case(source.name, "range") ||
+        std.text.eq_ignore_ascii_case(source.name, "generate_series") ||
+        std.text.eq_ignore_ascii_case(source.name, "repeat"))
+}
+
+priv fn repeat_sequence(nodes: [Expr], source: Source, params: [Value]) -> Sequence fails { Error } {
+    if source.args.len() != 2 { fail .Bind("Expected repeat(value, count)") }
+    let unit = Batch { rows: 1 }
+    let id = source.args[0]
+    let n = source.args[1]
+    let (ty, precision) = infer_info(nodes, id, unit, params)?
+    let count_type = infer(nodes, n, unit, params)?
+    if !signed_integer(count_type) && count_type != .Null &&
+        !(count_type == .Text && (nodes[n].kind is .Literal | .Param)) {
+        fail .Bind("Expected an integer count for repeat")
+    }
+    let value = eval(nodes, id, unit, 0, params)?
+    let .Int(count) = cast(eval(nodes, n, unit, 0, params)?, .Int)? else {
+        fail .Bind("Repeat count cannot be NULL")
+    }
+    if count < 0 { fail .Bind("Repeat count cannot be negative") }
+    let name = if source.columns.is_empty() { value.format() } else { source.columns[0].clone() }
+    if name.is_empty() { name = "C0" }
+    let qualifier = if source.alias.is_empty() { "repeat" } else { source.alias.clone() }
+    let column = Column { name: move name, qualifier: move qualifier, ty, precision }
+    let seq = Sequence { start: 0, step: 0, count: count.to_u64(), column: move column }
+    if value is .Int(x) { seq.start = x }
+    else { seq.constant = .Some(move value) }
+    move seq
+}
+
+priv fn sequence(nodes: [Expr], source: Source, params: [Value]) -> Sequence fails { Error } {
+    if std.text.eq_ignore_ascii_case(source.name, "repeat") { return repeat_sequence(nodes, source, params)? }
+    if source.columns.len() > 1 { fail .Bind("Expected one output column for ${source.name}") }
+    let unit = Batch { rows: 1 }
+    let ty = series_type(nodes, source.args, unit, params)?
+    let name = if source.columns.is_empty() { source.name.clone() } else { source.columns[0].clone() }
+    let qualifier = if source.alias.is_empty() { source.name.clone() } else { source.alias.clone() }
+    let seq = Sequence { column: Column { name: move name, qualifier: move qualifier, ty: move ty } }
+    let inclusive = std.text.eq_ignore_ascii_case(source.name, "generate_series")
+    let _ = init_series(mut seq, nodes, source.args, unit, 0, params, inclusive, false)?
+    move seq
+}
+
+priv fn series_type(nodes: [Expr], args: [u64], input: Batch, params: [Value]) -> Type fails { Error } {
+    if args.is_empty() || args.len() > 3 { fail .Bind("Expected one to three range arguments") }
+    let dates = false
+    let integers = false
+    let strings: u64 = 0
+    let interval_step = false
+    for i in 0..args.len() {
+        let id = args[i]
+        let ty = infer(nodes, id, input, params)?
+        if ty is .Null { continue }
+        if ty is .Text && nodes[id].kind is .Literal | .Param { strings += 1; continue }
+        if integer_cell(ty) { integers = true; continue }
+        if i < 2 && ty is .Temporal(unit) && !clock_unit(unit) { dates = true; continue }
+        if i == 2 && ty is .Interval { dates = true; interval_step = true; continue }
+        fail .Bind("Expected integer bounds or timestamp bounds and an INTERVAL")
+    }
+    if dates && (integers || args.len() != 3) { fail .Bind("Temporal ranges require two timestamps and an INTERVAL") }
+    if strings == 3 || interval_step && strings == 2 {
+        fail .Bind("Ambiguous range arguments. Cast one bound explicitly")
+    }
+    if dates { .Temporal(.Timestamp) } else { .Int }
+}
+
+// NULL arguments produce an empty table and a NULL scalar result.
+priv fn init_series(mut seq: Sequence, nodes: [Expr], args: [u64], input: Batch, row: u64, params: [Value],
+                    inclusive: bool, scalar: bool) -> bool fails { Error } {
+    let values: Vec<Value> = []
+    for id in args {
+        let value = eval(nodes, id, input, row, params)?
+        if value is .Null { return false }
+        values.push(move value)
+    }
+    if seq.column.ty is .Temporal {
+        let .Temporal(start) = cast(values[0], seq.column.ty)? else { fail .Invalid("Invalid start timestamp") }
+        let .Temporal(stop) = cast(values[1], seq.column.ty)? else { fail .Invalid("Invalid end timestamp") }
+        let .Interval(step) = cast(values[2], .Interval)? else { fail .Invalid("Invalid INTERVAL") }
+        temporal_series(mut seq, start, stop, step, inclusive, scalar)?
+    } else {
+        if values.len() > 1 { seq.start = scalar_integer(values[0])? }
+        let stop = scalar_integer(values[if values.len() == 1 { 0 } else { 1 }])?
+        if values.len() == 3 { seq.step = scalar_integer(values[2])? }
+        if seq.step == 0 {
+            if scalar { return true }
+            fail .Invalid("Range step cannot be zero")
+        }
+        seq.count = series_count(seq.start, stop, seq.step, inclusive)?
+        if seq.count > std.i64.MAX.to_u64() { fail .Limit("Range too large") }
+    }
+    true
+}
+
+priv fn series_count(start: i64, stop: i64, step: i64, inclusive: bool) -> u64 fails { Error } requires step != 0 {
+    if (step > 0 && start > stop) || (step < 0 && start < stop) { return 0 }
+    let lo = std.num.min(start, stop)
+    let hi = std.num.max(start, stop)
+    let distance = if lo < 0 && hi >= 0 { lo.unsigned_abs() + hi.to_u64() } else { (hi - lo).to_u64() }
+    let stride = step.unsigned_abs()
+    let count = distance / stride
+    if inclusive || distance % stride != 0 { count = count.checked_add(1) ?? fail .Limit("Range too large") }
+    count
+}
+
+@derive(Copy)
+priv struct CalendarSeries {
+    priv current: Temporal,
+    priv stop: i64,
+    priv step: Interval,
+    priv forward: bool,
+    priv inclusive: bool,
+    priv done: bool = false,
+}
+
+priv fn temporal_series(mut seq: Sequence, start: Temporal, stop: Temporal, step: Interval, inclusive: bool,
+                        scalar: bool) fails { Error } {
+    if start.is_infinite() || stop.is_infinite() {
+        if scalar { fail .Invalid("Infinite timestamp bounds are unsupported") }
+        fail .Bind("Infinite timestamp bounds are unsupported")
+    }
+    let forward = step.months > 0 || step.days > 0 || step.micros > 0
+    let backward = step.months < 0 || step.days < 0 || step.micros < 0
+    if forward && backward {
+        if scalar { fail .Invalid("Range interval components must have the same sign") }
+        fail .Bind("Range interval components must have the same sign")
+    }
+    if !forward && !backward {
+        if scalar { return }
+        fail .Bind("Range interval cannot be zero")
+    }
+    // Without months, whole days have an exact width in a TIMESTAMP.
+    // Retain the direct OFFSET seek and check size before allocating.
+    if step.months == 0 && (try step.days.to_i64().checked_mul(DAY_US)) is .Ok(days) &&
+        (try days.checked_add(step.micros)) is .Ok(stride) {
+        seq.start = start.raw()
+        seq.step = stride
+        seq.count = series_count(seq.start, stop.raw(), stride, inclusive)?
+        return
+    }
+    seq.calendar = .Some(CalendarSeries { current: start, stop: stop.raw(), step, forward, inclusive })
+    seq.count = std.u64.MAX
+}
+
+// Clamp months relative to the most recently emitted date. Multiplying a
+// step by an index would make January 31 -> February 29 -> March 31.
+priv fn calendar_values(mut series: CalendarSeries, limit: u64) -> Vec<Value> fails { Error } {
+    let values: Vec<Value> = []
+    while values.len() < limit && !series.done {
+        let now = series.current.raw()
+        if (series.forward && now > series.stop) || (!series.forward && now < series.stop) ||
+            (!series.inclusive && now == series.stop) { series.done = true; break }
+        let _ = check_batch_size(values.len() + 1, 1)?
+        values.push(.Temporal(series.current))
+        if now == series.stop { series.done = true; break }
+        // Finite bounds and a nonzero, same-sign step guarantee that a
+        // timestamp overflow occurs beyond the end of the requested span.
+        let next = shift_temporal(series.current, series.step, false) catch {
+            Error.Invalid => { series.done = true; break },
+            _ => ?,
+        }
+        let .Temporal(t) = next else { fail .Invalid("Expected a timestamp after INTERVAL addition") }
+        series.current = t
+    }
+    move values
+}
+
+priv fn sequence_values(seq: Sequence) -> Vec<Value> fails { Error } {
+    if seq.calendar is .Some(series) {
+        let cursor = series
+        return calendar_values(mut cursor, seq.count)?
+    }
+    let budget = check_batch_size(seq.count, 1)?
+    if seq.constant is .Some(value) {
+        if seq.count != 0 && payload_bytes(value) > budget / seq.count {
+            fail .Limit("Repeated values exceed the materialization limit")
+        }
+        return Vec.from_fn(seq.count) { _ => value.clone() }
+    }
+    let values: Vec<Value> = Vec.with_capacity(seq.count)
+    let n = seq.start
+    if seq.column.ty is .Temporal {
+        for i in 0..seq.count {
+            if i > 0 { n += seq.step }
+            values.push(.Temporal(Temporal.from_raw(.Timestamp, n)?))
+        }
+    } else {
+        for i in 0..seq.count {
+            if i > 0 { n += seq.step }
+            values.push(.Int(n))
+        }
+    }
+    move values
+}
+
+priv fn sequence_batch(seq: Sequence) -> Batch fails { Error } {
+    let column = seq.column.clone()
+    column.values = sequence_values(seq)?
+    Batch { rows: column.values.len(), columns: [move column] }
+}
+
+priv fn scalar_series(nodes: [Expr], expr: Expr, input: Batch, row: u64, params: [Value]) -> Value fails { Error } {
+    let ty = series_type(nodes, expr.args, input, params)?
+    let seq = Sequence { column: Column { name: "", ty: move ty } }
+    if !init_series(mut seq, nodes, expr.args, input, row, params, expr.name == "generate_series", true)? { return .Null }
+    let list = ListType.new(seq.column.ty)?
+    if seq.calendar.is_none() { let _ = list_budget(list, seq.count)? }
+    let values = sequence_values(seq)?
+    // The scalar overload checks the first increment beyond the last
+    // element. The table overload ends cleanly on timestamp overflow.
+    if !values.is_empty() && values[values.len() - 1] is .Temporal(last) {
+        let step = if seq.calendar is .Some(series) { series.step } else { Interval { micros: seq.step } }
+        let _ = shift_temporal(last, step, false)?
+    }
+    .List(ListValue.new(list, move values)?)
+}
