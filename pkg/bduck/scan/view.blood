@@ -6,6 +6,7 @@ namespace bduck
 priv struct ParquetView {
     priv path: str,
     priv stamp: std.sys.Stat,
+    priv binary_as_string: bool,
 }
 
 priv fn require_table_target(db: Database, name: str) fails { Error } {
@@ -56,18 +57,19 @@ priv fn create_parquet_view(mut db: Database, mut p: Parser, params: [Value]) ->
     let source = parse_source(mut p, .Cross)?
     end_statement(p)?
     if !source.function || (source.name != "read_parquet" && source.name != "parquet_scan") ||
-        !source.alias.is_empty() || source.args.len() != 1 || !(p.nodes[source.args[0]].kind is .Literal | .Param) {
+        !source.alias.is_empty() || source.args.is_empty() || source.args.len() > 2 || !(p.nodes[source.args[0]].kind is .Literal | .Param) {
         fail .Unsupported("Expected SELECT * FROM read_parquet(path) with a literal or bound path")
     }
     if db.tables.contains(name) || db.parquet_views.contains(name) { fail .Bind("Table or view '$name' already exists") }
     let input = scan_path(p.nodes, source, params)?
+    let binary_as_string = scan_flag(p.nodes, source, params, "binary_as_string")?
     let path = std.sys.Fs.resolve(input) catch { e => fail Error.Io("$e") }
     let (fd, stamp) = open_view_file(path)?
     defer std.sys.Fs.close_quiet(move fd)
-    let (file, _) = local_parquet(fd, path, Scan { all: true }, source)?
+    let (file, _) = local_parquet(fd, path, Scan { all: true }, source, binary_as_string)?
     let _ = check_table(file.schema)?
     check_view_file(fd, path, stamp)?
-    db.parquet_views.insert(move name, ParquetView { path: move path, stamp })
+    db.parquet_views.insert(move name, ParquetView { path: move path, stamp, binary_as_string })
     Batch {}
 }
 

@@ -230,7 +230,7 @@ priv fn load_parquet(data: [u8], move plan: ParquetPlan) -> Batch fails { Error 
 
 // Both streaming and materialized scans keep the same descriptor open for
 // footer inspection and all subsequent positioned column reads.
-priv fn local_parquet(fd: std.os.Fd, path: str, scan: Scan, source: Source)
+priv fn local_parquet(fd: std.os.Fd, path: str, scan: Scan, source: Source, binary_as_string: bool)
     -> (ParquetPlan, u64) needs { std.sys.Fs } fails { Error } {
     let stat = std.sys.Fs.stat_fd(fd) catch { e => fail Error.Io("$e") }
     if !(stat.kind is .File) { fail Error.Io("Expected a regular file at $path") }
@@ -239,6 +239,13 @@ priv fn local_parquet(fd: std.os.Fd, path: str, scan: Scan, source: Source)
     } catch {
         std.sys.IoError { kind, .. } => fail Error.Io("$path: $kind"),
         e => fail Error.Invalid("Parquet: $e"),
+    }
+    // Override only the local decoder's interpretation of unannotated
+    // binary fields. The original physical schema and annotations stay intact.
+    if binary_as_string {
+        for leaf in mut meta.leaves {
+            if meta.schema[leaf.col_index + 1].is_unannotated_binary { leaf.is_utf8 = true }
+        }
     }
     let file = if !scan.all && scan.names.is_empty() {
         ParquetPlan { meta: move meta, schema: Batch {}, indices: [], preds: [] }
@@ -319,11 +326,12 @@ priv fn visit_parquet(
 
 priv fn scan_parquet_file(
     path: str, nodes: [Expr], q: Query, source: Source, params: [Value], options: Options, expected: Option<std.sys.Stat> = .None,
+    binary_as_string: bool = false,
 ) -> Scanned needs { std.sys.Fs } fails { Error } {
     let fd = open_parquet(path, expected)?
     defer std.sys.Fs.close_quiet(move fd)
     let scan = scan_plan(nodes, q, source, params)?
-    let (file, size) = local_parquet(fd, path, scan, source)?
+    let (file, size) = local_parquet(fd, path, scan, source, binary_as_string)?
     let result = execute_parquet_scan(fd, size, move file, nodes, q, params, options)?
     if expected is .Some(stamp) { check_view_file(fd, path, stamp)? }
     result

@@ -36,6 +36,69 @@ test "correlated scalar aggregates share composite keys and preserve empty group
     }
 }
 
+test "correlated extrema compare local columns with the outer alias in scalar and IN expressions" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            WITH integers(i) AS (VALUES (1), (2), (3), (NULL))
+            SELECT i, (SELECT max(i) FROM integers WHERE i <> a.i) AS other,
+                   (SELECT min(i) FROM integers WHERE i <= a.i) AS lowest,
+                   i IN ((SELECT max(i) FROM integers WHERE i <> a.i),
+                         (SELECT min(i) FROM integers WHERE i <= a.i)) AS hit
+            FROM integers a ORDER BY i NULLS LAST
+            """)?
+        assert b.rows == 4
+        assert b.columns[1].values[0] is .Int(3)
+        assert b.columns[1].values[1] is .Int(3)
+        assert b.columns[1].values[2] is .Int(2)
+        for i in 0..3 { assert b.columns[2].values[i] is .Int(1) }
+        assert b.columns[3].values[0] is .Bool(true)
+        assert b.columns[3].values[1] is .Bool(false)
+        assert b.columns[3].values[2] is .Bool(false)
+        for col in b.columns { assert col.values[3] is .Null }
+    }
+}
+
+test "residual aggregates retain duplicates, local filters and empty groups within each equality key" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            WITH stock(sku,v,active) AS (VALUES (1,2,true),(1,2,true),(1,8,true),(1,4,false),
+                                                (2,6,true),(NULL,3,true),(NULL,NULL,true))
+            SELECT (SELECT DISTINCT coalesce(sum(v),0)+count(*) FROM stock i
+                    WHERE i.sku IS NOT DISTINCT FROM a.sku AND a.lim+1 > i.v AND active) AS total,
+                   (SELECT count(DISTINCT v) FROM stock i
+                    WHERE i.sku=a.sku AND i.v <= a.lim AND active) AS kinds
+            FROM (VALUES (1,4),(1,8),(1,NULL),(2,1),(NULL,3)) a(sku,lim)
+            ORDER BY a.sku NULLS LAST, a.lim NULLS LAST
+            """)?
+        let totals: Vec<i64> = [6,15,0,0,4]
+        let kinds: Vec<i64> = [1,2,0,0,0]
+        assert b.rows == totals.len()
+        for i in 0..b.rows {
+            assert b.columns[0].values[i] is .HugeInt(n) && n == uint.I128.from_i64(totals[i])
+            assert b.columns[1].values[i] is .Int(n) && n == kinds[i]
+        }
+    }
+}
+
+test "residual aggregate arguments bind to joined inputs and FILTER applies to matching rows" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            WITH parts(k) AS (VALUES (1), (2)), links(k,price) AS (VALUES (1,2),(1,3),(2,4))
+            SELECT t.n, (SELECT sum(price) FILTER (WHERE l.price > 2) FROM parts p, links l
+                         WHERE p.k=l.k AND t.n <= p.k AND t.n < l.price)
+            FROM range(4) t(n) ORDER BY t.n
+            """)?
+        assert b.rows == 4
+        assert b.columns[1].values[0] is .HugeInt(n) && n == uint.I128.from_i64(7)
+        assert b.columns[1].values[1] is .HugeInt(n) && n == uint.I128.from_i64(7)
+        assert b.columns[1].values[2] is .HugeInt(n) && n == uint.I128.from_i64(4)
+        assert b.columns[1].values[3] is .Null
+    }
+}
+
 test "correlated membership returns unknown for misses with a null candidate" {
     provide { std.sys.MemFs } {
         let db = Database.memory()
@@ -104,8 +167,8 @@ priv fn test_probe(nodes: [Expr], input: Batch, row: u64) -> Value fails { Error
 test "integer probes borrow residual columns and check every duplicate without allocating" {
     let text = "a long string that cannot be stored inline"
     let probe = Probe { kind: .Exists, conditions: [
-        Correlation { op: "<>", inner_first: true },
-        Correlation { op: "=", inner_first: false },
+        Correlation { op: "<>", inner_first: true, column: 0 },
+        Correlation { op: "=", inner_first: false, column: 1 },
     ] }
     let inner = Batch { rows: 2, columns: [
         Column { name: "v", ty: .Text, values: [.Text(text.clone()), .Text("other")] },

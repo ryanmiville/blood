@@ -36,7 +36,7 @@ priv fn read_source(db: Database, mut p: Parser, q: Query, source: Source, param
         if found is .Some(i) { scope[i].table.clone() }
         else {
             let scan = if db.parquet_views.get_view(name) is .Some(v) {
-                scan_parquet_file(v.path, p.nodes, q, source, params, db.options, .Some(v.stamp))?
+                scan_parquet_file(v.path, p.nodes, q, source, params, db.options, .Some(v.stamp), v.binary_as_string)?
             } else { scan_table(db, p.nodes, q, source, name, params)? }
             match move scan {
                 .Input(input) => move input,
@@ -161,6 +161,13 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
         bind_expr(mut p.nodes, id, input)?
         selected = select_rows(p.nodes, id, input, params)?
     }
+    let filtered = !optimize && q.filter.is_some()
+    // A residual comparison determines the aggregate's input at probe time.
+    if q.receiver is .Some(receiver) && p.nodes[receiver.node].probe is .Some(probe)
+        && probe.view().reduction.is_some() {
+        if filtered { return take_rows(input, selected) }
+        return move input
+    }
     q.items = expand_stars(mut p.nodes, q.items, input)?
     if q.qualify.is_some() {
         for term in q.order {
@@ -170,7 +177,6 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
     resolve_order(mut p.nodes, mut q)
     // Hash aggregation visits the selected source rows directly. Sorting
     // spilled runs and the other operators still require a dense input.
-    let filtered = !optimize && q.filter.is_some()
     let rows = if filtered { selected.len() } else { input.rows }
     let grouped = needs_grouping(p.nodes, q)
     if grouped && (db.options.group_rows == 0 || rows <= db.options.group_rows) {

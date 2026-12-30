@@ -1,5 +1,59 @@
 namespace bduck
 
+test "binary_as_string decodes unannotated Parquet with the same semantics in views and streams" {
+    let bytes = parquet.encode([
+        parquet.Field { name: "id", column_type: .Int64 },
+        parquet.Field { name: "note", column_type: .Binary, nullable: true },
+    ], [
+        parquet.Column { values: .Int64([1, 2, 3, 4]) },
+        parquet.Column { values: .Binary([[195u8, 169], [], [122u8], []]), valid: .Some([true, true, true, false]) },
+    ])?
+    let meta = parquet.read_metadata_slice(bytes)?
+    assert meta.schema[2].is_unannotated_binary
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        std.sys.Fs.write("/bin.parquet", bytes)?
+        assert (try db.query("FROM '/bin.parquet'")) is .Err(.Unsupported)
+        assert (try db.query("FROM read_parquet('/bin.parquet',binary_as_string=false)")) is .Err(.Unsupported)
+        assert (try db.query("FROM read_parquet('/bin.parquet',other=true)")) is .Err(.Unsupported)
+        assert db.query("SELECT id FROM '/bin.parquet'")?.rows == 4
+        let _ = db.query_params("CREATE TEMP VIEW logs AS SELECT * FROM read_parquet(?,binary_as_string=?)",
+            [.Text("/bin.parquet"), .Bool(true)])?
+        for source in ["logs", "parquet_scan('/bin.parquet',binary_as_string=true)"] {
+            let out = db.query("SELECT note FROM $source ORDER BY id")?
+            assert out.columns[0].ty == .Text
+            assert out.columns[0].values[0] is .Text(s) && s == "é"
+            assert out.columns[0].values[1] is .Text(s) && s.is_empty()
+            assert out.columns[0].values[3] is .Null
+            let totals = db.query("SELECT sum(strlen(note)), count(note) FROM $source")?
+            assert totals.columns[0].values[0].format() == "3"
+            assert totals.columns[1].values[0] is .Int(3)
+            assert db.query_batches("SELECT note FROM $source WHERE note='é'", []) { batch =>
+                assert Batch.from_arrow(batch)?.columns[0].values[0] is .Text(s) && s == "é"
+                true
+            }? == 1
+        }
+        assert (try db.query("FROM '/bin.parquet'")) is .Err(.Unsupported)
+    }
+}
+
+test "binary_as_string validates materialized strings and byte lengths without retyping BSON" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        for (path, ty) in [("/bin.parquet", parquet.ColumnType.Binary), ("/bson.parquet", parquet.ColumnType.Bson)] {
+            let data = parquet.encode([parquet.Field { name: "x", column_type: ty }],
+                [parquet.Column { values: .Binary([[255u8]]) }])?
+            std.sys.Fs.write(path, data)?
+            let source = "read_parquet('$path',binary_as_string=true)"
+            for item in ["x", "sum(strlen(x))"] {
+                let result = try db.query("SELECT $item FROM $source")
+                if ty == .Binary { assert result is .Err(.Invalid) }
+                else { assert result is .Err(.Unsupported) }
+            }
+        }
+    }
+}
+
 test "Parquet temporal columns preserve calendar dates, precision and nulls" {
     let fields = [
         parquet.Field { name: "day", column_type: .Date, nullable: true },

@@ -23,14 +23,15 @@ pub fn Database.query_batches(
                 "range" | "generate_series" => return stream_sequence(mut p.nodes, q, params, consume)?,
                 "read_parquet" | "parquet_scan" => {
                     let path = scan_path(p.nodes, source, params)?
-                    return stream_parquet(mut p.nodes, q, params, path, .None, consume)?
+                    let strings = scan_flag(p.nodes, source, params, "binary_as_string")?
+                    return stream_parquet(mut p.nodes, q, params, path, .None, strings, consume)?
                 },
                 _ => (),
             }
         } else if source.query.is_none() && source.values.is_empty() {
             let name = std.text.ascii_lower_str(source.name)
             if db.parquet_views.get_view(name) is .Some(v) {
-                return stream_parquet(mut p.nodes, q, params, v.path, .Some(v.stamp), consume)?
+                return stream_parquet(mut p.nodes, q, params, v.path, .Some(v.stamp), v.binary_as_string, consume)?
             }
         }
     }
@@ -129,14 +130,14 @@ priv fn stream_sequence(
 }
 
 priv fn stream_parquet(
-    mut nodes: Vec<Expr>, q: Query, params: [Value], path: str, expected: Option<std.sys.Stat>,
+    mut nodes: Vec<Expr>, q: Query, params: [Value], path: str, expected: Option<std.sys.Stat>, binary_as_string: bool,
     consume: (arrow.RecordBatch) -> bool fails E,
 ) -> u64 needs { std.sys.Fs } fails { Error, E } {
     let source: view Source = q.sources[0]
     let fd = open_parquet(path, expected)?
     defer std.sys.Fs.close_quiet(move fd)
     let scan = scan_plan(nodes, q, source, params)?
-    let (file, size) = local_parquet(fd, path, scan, source)?
+    let (file, size) = local_parquet(fd, path, scan, source, binary_as_string)?
     if expected is .Some(stamp) { check_view_file(fd, path, stamp)? }
     let plan = bind_projection(mut nodes, q, file.schema, params)?
     let columns = parquet_columns(file)

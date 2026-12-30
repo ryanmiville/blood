@@ -102,17 +102,17 @@ priv fn checkpoint_bytes(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fail
     data
 }
 
-priv fn csv_option(nodes: [Expr], source: Source, params: [Value]) -> bool fails { Error } {
+priv fn scan_flag(nodes: [Expr], source: Source, params: [Value], expected: str) -> bool fails { Error } {
     if source.args.len() == 1 { return false }
     let option: view Expr = nodes[source.args[1]]
     if option.kind == .Binary && option.name == "=" {
         let name: view Expr = nodes[option.args[0]]
-        if name.kind == .Column && name.name == "all_varchar" && name.qualifier.is_empty() {
+        if name.kind == .Column && name.name == expected && name.qualifier.is_empty() {
             let value = eval(nodes, option.args[1], Batch { rows: 1 }, 0, params)?
             if value is .Bool(enabled) { return enabled }
         }
     }
-    fail .Unsupported("Expected all_varchar = true or false")
+    fail .Unsupported("Expected $expected = true or false")
 }
 
 priv fn projected_names(names: [str]) -> std.BTreeSet<str> {
@@ -176,10 +176,11 @@ priv fn scan_table(
 }
 
 priv fn scan_path(nodes: [Expr], source: Source, params: [Value]) -> str fails { Error } {
-    let csv_scan = source.name == "read_csv" || source.name == "read_csv_auto"
+    let flag = source.name == "read_csv" || source.name == "read_csv_auto" ||
+        source.name == "read_parquet" || source.name == "parquet_scan"
     let table = source.name == "read_duckdb"
     if table && source.args.len() != 2 { fail .Bind("Expected read_duckdb(path, table_name)") }
-    if !table && source.args.len() != 1 && !(csv_scan && source.args.len() == 2) {
+    if !table && source.args.len() != 1 && !(flag && source.args.len() == 2) {
         fail .Bind("Expected one file path for ${source.name}")
     }
     let arg = eval(nodes, source.args[0], Batch { rows: 1 }, 0, params)?
@@ -194,7 +195,8 @@ priv fn scan_file(nodes: [Expr], q: Query, source: Source, params: [Value], opti
     if source.name == "delta_scan" { return .Input(read_delta(path)?) }
     if source.name == "iceberg_scan" { return .Input(read_iceberg(path)?) }
     if source.name == "read_parquet" || source.name == "parquet_scan" {
-        return scan_parquet_file(path, nodes, q, source, params, options)?
+        let strings = scan_flag(nodes, source, params, "binary_as_string")?
+        return scan_parquet_file(path, nodes, q, source, params, options, .None, strings)?
     }
     if table || metadata {
         let data = checkpoint_bytes(path)?
@@ -207,7 +209,7 @@ priv fn scan_file(nodes: [Expr], q: Query, source: Source, params: [Value], opti
     match source.name {
         "read_csv" | "read_csv_auto" => {
             let scan = scan_plan(nodes, q, source, params)?
-            .Input(read_csv(bytes, csv_option(nodes, source, params)?, scan.names)?)
+            .Input(read_csv(bytes, scan_flag(nodes, source, params, "all_varchar")?, scan.names)?)
         },
         "read_arrow" => .Input(read_arrow(bytes, scan_plan(nodes, q, source, params)?.names)?),
         _ => fail .Unsupported("Unknown scan function '${source.name}'"),

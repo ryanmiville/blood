@@ -40,7 +40,7 @@ COPY (SELECT * FROM orders ORDER BY id) TO 'orders.arrow' (FORMAT ARROW);
 ```
 
 * CSV input expects a header. Inference examines all records. Use `all_varchar = true` to preserve leading zeros before casting. Plain empty fields are NULL and quoted empty fields are empty strings.
-* [Parquet](../parquet/README.md) supports selected flat columns, projection and row-group filtering using statistics. The engine reads the footer and requests the column chunks it needs. A count from metadata can succeed without inspecting data pages.
+* [Parquet](../parquet/README.md) supports selected flat columns, projection and row-group filtering using statistics. The engine reads the footer and requests the column chunks it needs. A count from metadata can succeed without inspecting data pages. Use `read_parquet(?, binary_as_string=true)` for unannotated byte arrays that contain UTF-8 text. The decoder validates strings as it reads them. Explicit annotations such as BSON keep their original interpretation.
 * Use `db.query_params("CREATE TEMP VIEW sales AS SELECT * FROM read_parquet(?)", [.Text(path)])?` to name a local file for this session. Queries reopen it through the caller's filesystem. Keep the file stable during reads. If its identity or metadata changes, use `DROP VIEW sales` and create the view again. Create and drop views outside transactions. Checkpoints and exports of the database omit them.
 * `read_arrow` accepts Arrow IPC files and streams. Use `Database.register` for an Arrow record batch or `register_ipc` for bytes. Both replace the named table. `Batch.to_arrow` returns a record batch.
 * Arrow and native storage preserve `HUGEINT` in the `bduck.hugeint` extension, a 16-byte fixed-size binary field in little-endian two's complement. Readers without the extension see binary data. Parquet export follows DuckDB 2.0.1 and writes these integers as `DOUBLE`, which can lose precision. Use Arrow, a DuckDB checkpoint or an explicit cast to `VARCHAR` to preserve every digit.
@@ -90,7 +90,7 @@ The engine handles CTEs, joins, scalar and correlated subqueries, grouped reduct
 
 Later select items and `WHERE` can reference earlier select aliases. Input columns take precedence over aliases. For example, `SELECT price * qty AS cost, cost * 2 AS doubled FROM sales WHERE doubled > 100` can reuse both names. The engine limits alias expansion to 65,536 expression nodes.
 
-`EXPLAIN` shows the logical plan. Correlated aggregates require equality keys. Correlated queries with explicit grouping, ordering, limits, set operations or windows have restrictions. SQL coverage, type coercion and error behavior differ from upstream.
+`EXPLAIN` shows the logical plan. Correlated scalar aggregates can compare inner columns to outer expressions. Equality keys narrow the search. Without them, each outer row scans the filtered inner input. Correlated queries with explicit grouping, ordering, limits, set operations or windows have restrictions. SQL coverage, type coercion and error behavior differ from upstream.
 
 `BIGINT` and `INTEGER` both use signed 64-bit storage. `HUGEINT` and `INT128` use [uint.I128](../uint/README.md). Integer and boolean `sum`, `count_if`, `factorial(n)` and `n!` return `Value.HugeInt`. Factorials accept integers from 0 through 33. Integer `avg` accumulates a signed 128-bit total across batches and workers before converting to double. A sum of `HUGEINT` inputs can overflow. Window frames check the rows included in the frame, so an overflow on an excluded row can differ from DuckDB.
 
