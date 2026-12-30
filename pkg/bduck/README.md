@@ -119,6 +119,8 @@ Later select items and `WHERE` can reference earlier select aliases. Input colum
 
 `EXPLAIN` shows the logical plan. Correlated scalar aggregates can compare inner columns to outer expressions. Equality keys narrow the search. Without them, each outer row scans the filtered inner input. Correlated queries with explicit grouping, ordering, limits, set operations or windows have restrictions. SQL coverage, type coercion and error behavior differ from upstream.
 
+`typeof(expression)` reports the bound SQL type, including the width and scale of a fixed decimal. `pg_typeof` uses lowercase. These functions inspect the type without converting each argument value. `DATE(expression)` applies the same conversion as `CAST(expression AS DATE)`.
+
 Signed integers through 64 bits use a checked `Value.Int(i64)` cell. Read `column.ty` to distinguish their declared widths. Arrow, Parquet and DuckDB checkpoints preserve those widths. A previously stored 64-bit column remains `BIGINT` when reopened.
 
 | SQL type | Blood column type | Bits |

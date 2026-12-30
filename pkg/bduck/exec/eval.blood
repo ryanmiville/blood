@@ -343,6 +343,7 @@ priv fn call_info(nodes: [Expr], expr: Expr, input: Batch, params: [Value]) -> (
         return (.Bool, .None)
     }
     if expr.name == "between" { return (.Bool, .None) }
+    if (expr.name == "typeof" || expr.name == "pg_typeof") && args.len() == 1 { return (.Text, .None) }
     if expr.name == "like_escape" || expr.name == "ilike_escape" {
         if !(args[2] is .Null | .Text) { fail .Bind("LIKE ESCAPE requires a text escape character") }
         return (binary_type("like", args[0], args[1])?, .None)
@@ -611,7 +612,10 @@ priv fn typed_compare(op: str, left: Value, right: Value, ty: Type) -> Value fai
 }
 
 priv fn format_operand(value: Value, nodes: [Expr], id: u64, input: Batch, params: [Value]) -> str fails { Error } {
-    if value is .Real { return value.format(.None, infer(nodes, id, input, params)?) }
+    if value is .Real | .Decimal {
+        let (ty, precision) = infer_info(nodes, id, input, params)?
+        return value.format(precision, ty)
+    }
     value.format()
 }
 
@@ -743,6 +747,12 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
             let .Text(marker) = escape else { fail .Bind("LIKE ESCAPE requires a text escape character") }
             like_value(expr.name, value, pattern, marker)?
         },
+        "typeof" | "pg_typeof" => {
+            if expr.args.len() != 1 { fail .Bind("${expr.name} requires one expression") }
+            let (ty, precision) = infer_info(nodes, expr.args[0], input, params)?
+            let name = sql_type_name(ty, precision)
+            .Text(if expr.name == "pg_typeof" { std.text.ascii_lower_str(name) } else { move name })
+        },
         "in" => membership(nodes, expr, input, row, params)?,
         "between" => {
             let value = eval(nodes, expr.args[0], input, row, params)?
@@ -773,7 +783,7 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
             let args: Vec<Value> = []
             for arg in expr.args {
                 let value = eval(nodes, arg, input, row, params)?
-                if value is .Real && (expr.name == "concat" || expr.name == "concat_ws") {
+                if value is .Real | .Decimal && (expr.name == "concat" || expr.name == "concat_ws") {
                     args.push(.Text(format_operand(value, nodes, arg, input, params)?))
                 } else { args.push(move value) }
             }
