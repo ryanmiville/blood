@@ -24,6 +24,7 @@ The program prints `West  2 orders  42 total`. The [tests](main.blood) show how 
 - Find Parquet partitions by wildcard, export a filtered Arrow file and verify the CSV and JSON totals.
 - Combine CSV files with reordered headers, run a prepared parallel reduction over Arrow, and query newline-delimited JSON with a typed statement.
 - Count late shipments by region with two Parquet views, then find regions with a delay above a bound threshold.
+- Count distinct warehouses by region in parallel with a 512-row group limit and scratch space in MemFs. Break ties by region name.
 - Bind names containing apostrophes, handle duplicate orders with `ON CONFLICT` and `INSERT OR IGNORE`, and look up a surviving row by `rowid`. Row IDs can change when a table is reorganized.
 - Run a ledger migration and preserve a 38-digit decimal amount, large signed sums, unsigned IDs and timestamps to the nanosecond.
 - Store arbitrary bytes and signed calendar intervals, then read the exact values back and calculate a delivery date.
@@ -42,7 +43,7 @@ The program prints `West  2 orders  42 total`. The [tests](main.blood) show how 
 The example pins all dependencies to the revision below. For direct columnar queries, add the engine to an existing Blood project.
 
 ```sh
-rev=5f62d30406a8b7f3ad350e4fa4ee46cbdc79f5f3
+rev=be0e307366250fb28fbd85cd418d730e31ff0fb5
 blood pkg add "github:ryanmiville/blood@$rev" --path pkg/bduck --name bduck --caps Fs,Scheduler
 ```
 

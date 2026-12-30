@@ -531,6 +531,21 @@ The four ordered projections also matched DuckDB byte for byte on all 99,997,497
 | Q26 | 1.73 | 0.52 | 277.4 | 370.4 |
 | Q27 | 2.18 | 0.25 | 277.8 | 361.0 |
 
+### Parallel Parquet scans with disk-backed grouping
+
+The [parallel spill build](https://github.com/ryanmiville/blood/commit/be0e30736) matched DuckDB 2.0.1 byte for byte on Q33–35 over all 99,997,497 rows. Q33 ran once in 45.95 seconds at 355 MiB peak RSS in Blood. For Q34 and Q35, each row below is a fresh pair of processes with startup and output included. Scratch was empty after each run. The first Q34 timer reported elapsed time but could not read peak RSS.
+
+| Query | First engine | Blood seconds | DuckDB seconds | Blood MiB | DuckDB MiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Q34 | Blood | 77.57 | 3.53 | unavailable | 3,562 |
+| Q34 | DuckDB | 75.21 | 3.47 | 664 | 3,540 |
+| Q35 | Blood | 82.29 | 3.76 | 667 | 3,532 |
+| Q35 | DuckDB | 82.00 | 3.80 | 629 | 3,533 |
+
+Use the full-file tie-breakers above and replace `hits` directly with `read_parquet('typedfull.parquet')`. Set four threads in each engine, a 3 GB memory limit in DuckDB and `--group-rows 65536 --scratch DIR` with a fresh directory in Blood. The group limit controls rows per run. It does not cap total resident memory or scratch space.
+
+The same 5,873,746-byte release matched all 43 queries on the first million rows with four threads, 1,000 differential cases with seed 20261229 and all 88 shared-Parquet TPC-H queries at scales 0.001, 0.01, 0.1 and 1.
+
 ### TPC-DS follow-up
 
 The [December 30 follow-up](https://github.com/ryanmiville/blood/commit/52d15cf2b) used the same TPC-DS method described above. Each time column sums medians over queries with exact output. Other local builds were running during the comparison, so timing differences between releases are indicative.
