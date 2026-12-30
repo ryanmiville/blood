@@ -1,0 +1,117 @@
+namespace bduck
+
+// Euler's product gives log Gamma(2+z) = (1-EulerGamma)z
+// + sum_{n>=2} (zeta(n)-1)(-z)^n/n. These are (zeta(n)-1)/n for
+// n=2..30, from the sum over k=2..127 of k^-n and the Euler-Maclaurin
+// tail at 128 through B8. For |z| <= 1/2 the omitted terms total < 1e-20.
+priv const GAMMA_COEFFICIENTS: [f64; 29] = [
+    0.3224670334241132, 0.0673523010531981, 0.02058080842778455,
+    0.007385551028673986, 0.0028905103307415234, 0.001192753911703261,
+    0.0005096695247430425, 0.00022315475845357936, 9.945751278180853e-5,
+    4.492623673813314e-5, 2.0507212775670694e-5, 9.439488275268395e-6,
+    4.374866789907487e-6, 2.039215753801366e-6, 9.55141213040742e-7,
+    4.492469198764566e-7, 2.1207184805554667e-7, 1.00432248239681e-7,
+    4.769810169363981e-8, 2.2711094608943164e-8, 1.0838659214896955e-8,
+    5.183475041970047e-9, 2.4836745438024785e-9, 1.1921401405860912e-9,
+    5.731367241678862e-10, 2.7595228851242334e-10, 1.3304764374244491e-10,
+    6.422964563838101e-11, 3.104424774732227e-11,
+]
+
+priv fn log_gamma_two(z: f64) -> f64 {
+    let p = GAMMA_COEFFICIENTS[28]
+    for i in 0..28 { p = (-z).fma(p, GAMMA_COEFFICIENTS[27 - i]) }
+    z * z.fma(p, 0.42278433509846713939)
+}
+
+// Gamma(x+1) = x Gamma(x). Carry the multiplication residual through
+// the product, including the factors on the negative side of a pole.
+priv fn gamma_product(start: f64, step: f64, count: u64, initial: f64) -> (f64, f64) {
+    let hi = initial
+    let lo = 0.0f64
+    for i in 0..count {
+        let factor = start + step * i.to_f64()
+        let product = hi * factor
+        if !product.is_finite() { return (product, 0.0) }
+        lo = lo.fma(factor, hi.fma(factor, -product))
+        hi = product
+    }
+    // Renormalize the product with FastTwoSum. The residual from at
+    // most 185 multiplications is smaller in magnitude than hi.
+    let product = hi + lo
+    (product, lo - (product - hi))
+}
+
+// The real gamma function. Signed zeros give signed infinity, negative
+// integers and negative infinity give NaN, and positive overflow gives
+// infinity. Nonintegral inputs below the underflow range keep their sign.
+priv fn gamma(x: f64) -> f64 {
+    if x.is_nan() || x == std.f64.NEG_INFINITY { return std.f64.NAN }
+    if x == 0.0 { return std.f64.INFINITY.copysign(x) }
+    if x >= 172.0 { return std.f64.INFINITY }
+    let n = x.round_ties_even()
+    let z = x - n
+    if x < 0.0 && z == 0.0 { return std.f64.NAN }
+    // Below -184, even a binary64 neighbor of a pole has |Gamma| below
+    // half the least subnormal (184! times the spacing 2^-45 exceeds 2^1075).
+    if x < -184.0 { return if x.floor().to_i64() % 2 == 0 { 0.0 } else { -0.0 } }
+    let base = log_gamma_two(z)
+    if n >= 2.0 {
+        let (value, _) = gamma_product(2.0 + z, 1.0, n.to_u64() - 2, base.exp())
+        return value
+    }
+    let log_one = base - z.log1p()
+    if n == 1.0 { return log_one.exp() }
+    // Scale the denominator and final quotient by the same power of two
+    // so the product stays finite for subnormal results near -180.
+    let scale = if n == 0.0 { 1.0 } else { (-256.0f64).exp2() }
+    let (den, tail) = gamma_product(z, -1.0, (-n).to_u64() + 1, scale)
+    // Correct the quotient using the low bits of both Gamma(1+z) and
+    // the product. This also preserves accuracy close to z = 0.
+    let offset = log_one.expm1()
+    let q = (1.0 + offset) / den
+    if !q.is_finite() { return q }
+    let residual = (-q).fma(den, 1.0) + (-q).fma(tail, offset)
+    (q + residual / den) * scale
+}
+
+// Stirling's expansion through B16/(16*15*x^15). At x >= 10 the
+// first omitted term bounds the truncation error by 1.8e-18.
+priv fn log_gamma_large(x: f64) -> f64 {
+    let inv = 1.0 / x
+    let t = inv * inv
+    let p = -3617.0 / 122400.0
+    p = t.fma(p, 1.0 / 156.0)
+    p = t.fma(p, -691.0 / 360360.0)
+    p = t.fma(p, 1.0 / 1188.0)
+    p = t.fma(p, -1.0 / 1680.0)
+    p = t.fma(p, 1.0 / 1260.0)
+    p = t.fma(p, -1.0 / 360.0)
+    p = t.fma(p, 1.0 / 12.0)
+    (x - 0.5).fma(x.ln(), -x) + inv.fma(p, 0.91893853320467274178)
+}
+
+// Natural logarithm of the absolute value of Gamma. Returns positive
+// infinity at every pole and for either infinity, and NaN for NaN.
+priv fn lgamma(x: f64) -> f64 {
+    if x.is_nan() { return std.f64.NAN }
+    if x.is_infinite() || (x <= 0.0 && x == x.trunc()) { return std.f64.INFINITY }
+    if x >= 10.0 { return log_gamma_large(x) }
+    let n = x.round_ties_even()
+    let z = x - n
+    if x <= -10.0 {
+        // Euler reflection, reduced before multiplying by pi so that a
+        // near-pole argument retains its exact distance to the integer.
+        let sine = (std.f64.PI * z.abs()).sin()
+        return std.f64.PI.ln() - sine.ln() - (-x).ln() - log_gamma_large(-x)
+    }
+    if n == 0.0 { return log_gamma_two(z) - z.log1p() - x.abs().ln() }
+    if n == 1.0 { return log_gamma_two(z) - z.log1p() }
+    if n == 2.0 { return log_gamma_two(z) }
+    if n < 0.0 {
+        // Near |Gamma(x)| = 1, taking the logarithm of the rounded
+        // gamma value would discard the leading digits.
+        let (den, tail) = gamma_product(z, -1.0, (-n).to_u64() + 1, 1.0)
+        return log_gamma_two(z) - z.log1p() - den.abs().ln() - tail / den
+    }
+    gamma(x).abs().ln()
+}

@@ -1,0 +1,66 @@
+namespace bduck
+
+test "next_after steps across zero and subnormal boundaries" {
+    assert next_after_f32(0.0f32, -0.0).to_bits() == std.f32.SIGN
+    assert next_after_f32((-0.0f32), 0.0).to_bits() == 0
+    assert next_after_f64(0.0f64, -0.0).to_bits() == std.f64.SIGN
+    assert next_after_f64((-0.0f64), 0.0).to_bits() == 0
+    assert next_after_f32(0.0f32, 1.0).to_bits() == 1
+    assert next_after_f64((-0.0f64), 1.0).to_bits() == 1
+    assert next_after_f64(0.0f64, -1.0).to_bits() == std.f64.SIGN + 1
+    assert next_after_f32(0.0f32, -1.0).to_bits() == std.f32.SIGN + 1
+    assert next_after_f64((-std.f64.from_bits(1)), 1.0).to_bits() == std.f64.SIGN
+    assert next_after_f32((-std.f32.from_bits(1)), 1.0).to_bits() == std.f32.SIGN
+    assert next_after_f64(std.f64.MIN_POSITIVE, 0.0).to_bits() == std.f64.MIN_POSITIVE.to_bits() - 1
+    assert next_after_f32(std.f32.MIN_POSITIVE, 0.0).to_bits() == std.f32.MIN_POSITIVE.to_bits() - 1
+}
+
+test "next_after changes one unit of the correct width in either direction" {
+    for x in [1.0f32, -1.0f32, 99.0f32, -99.0f32, std.f32.MAX, std.f32.MIN] {
+        let up = next_after_f32(x, std.f32.INFINITY)
+        let down = next_after_f32(x, std.f32.NEG_INFINITY)
+        assert up > x && down < x && next_after_f32(x, x) == x
+        assert next_after_f32(up, x) == x
+        assert next_after_f32(down, x) == x
+    }
+    for x in [1.0f64, -1.0f64, 99.0f64, -99.0f64, std.f64.MAX, std.f64.MIN] {
+        let up = next_after_f64(x, std.f64.INFINITY)
+        let down = next_after_f64(x, std.f64.NEG_INFINITY)
+        assert up > x && down < x && next_after_f64(x, x) == x
+        assert next_after_f64(up, x) == x && next_after_f64(down, x) == x
+    }
+    assert next_after_f64(1.0f64, 2.0) == 1.0000000000000002
+    assert next_after_f32(1.0f32, 2.0) == 1.0000001f32
+    assert next_after_f64(std.f64.NAN, 1.0).is_nan() && next_after_f64(1.0f64, std.f64.NAN).is_nan()
+    assert next_after_f32(std.f32.NAN, 1.0).is_nan() && next_after_f32(1.0f32, std.f32.NAN).is_nan()
+}
+
+test "nextafter steps in the bound width and returns DOUBLE for exact inputs" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let batch = db.query("""
+            SELECT nextafter(99,1), nextafter(99::FLOAT,1), nextafter(99::FLOAT,100::DOUBLE),
+                   nextafter(nextafter(99::FLOAT,100::FLOAT),0::FLOAT), nextafter(99::FLOAT,'99'),
+                   nextafter(1.2,2), nextafter(NULL,1), nextafter(1::FLOAT,NULL)
+            """)?
+        let types: Vec<Type> = [.Real, .Float, .Real, .Float, .Float, .Real, .Real, .Float]
+        for i in 0..types.len() { assert batch.columns[i].ty == types[i] }
+        assert batch.columns[0].values[0] is .Real(x) && x == 98.99999999999999
+        assert batch.columns[1].values[0] is .Real(y) && y == 98.99999f32.to_f64()
+        assert batch.columns[2].values[0] is .Real(z) && z > 99.0
+        assert batch.columns[3].values[0] is .Real(a) && a == 99.0
+        assert batch.columns[4].values[0] is .Real(b) && b == 99.0
+        assert batch.columns[6].values[0] is .Null && batch.columns[7].values[0] is .Null
+        assert db.query("SELECT nextafter(0::FLOAT,1)")?.columns[0].values[0] is .Real(f) && f.to_f32().to_bits() == 1
+        for sql in ["nextafter(true,1)", "nextafter(1,'2'::VARCHAR)", "nextafter('1','2')", "nextafter(1)"] {
+            assert (try db.query("SELECT $sql WHERE false")) is .Err(.Bind)
+        }
+    }
+}
+
+test "nextafter SQL preserves zero signs and subnormal steps" {
+    assert evaluate_expression("nextafter(0::DOUBLE,'-0'::DOUBLE)")? is .Real(z) && z.to_bits() == std.f64.SIGN
+    assert evaluate_expression("nextafter(0,-1)")? is .Real(d) && d.to_bits() == std.f64.SIGN + 1
+    assert evaluate_expression("nextafter('inf'::DOUBLE, 0)")? is .Real(inf) && inf == std.f64.MAX
+    assert evaluate_expression("nextafter(1,'NaN'::DOUBLE)")? is .Real(n) && n.is_nan()
+}

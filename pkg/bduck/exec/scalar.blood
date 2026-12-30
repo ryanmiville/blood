@@ -32,6 +32,7 @@ priv fn scalar_signature(name: str, count: u64) -> Scalar fails { Error } {
         "lcm" | "least_common_multiple" if two => .Lcm
         "mod" if two => .Mod
         "factorial" if one => .Factorial
+        "gamma" | "lgamma" if one => .Numeric(.Real)
         "regexp_matches" if two || three => .Regex(.Matches)
         "regexp_full_match" if two || three => .Regex(.FullMatch)
         "regexp_extract" if two || three || count == 4 => .Regex(.Extract)
@@ -50,6 +51,7 @@ priv fn scalar_signature(name: str, count: u64) -> Scalar fails { Error } {
         "array_slice" | "list_slice" if count == 4 => fail .Unsupported("String slices with a step")
         "replace" | "split_part" if three => .Text(.Text)
         "pi" if count == 0 => .Numeric(.Real)
+        "nextafter" if two => .Numeric(.Real)
         "abs" | "ceil" | "ceiling" | "floor" | "trunc" if one => .Numeric(.Null)
         "round" if one || two => .Numeric(.Null)
         "round_even" | "roundbankers" if two => .Numeric(.Null)
@@ -174,6 +176,9 @@ priv fn scalar_type(name: str, args: [Type], places: i64 = 0) -> Type fails { Er
             if args.len() == 1 && args[0] is .Temporal(unit) && !clock_unit(unit)
                 && (name == "isfinite" || name == "isinf") { return .Bool }
             for arg in args { let _ = numeric_type(name, arg)? }
+            if name == "nextafter" && (args[0] == .Float || args[1] == .Float) {
+                return common_type(args[0], args[1])
+            }
             if ty != Type.Null { return ty }
             if args.len() == 2 && !(args[1] is .Null | .TinyInt | .SmallInt | .Integer | .Int | .UTinyInt | .USmallInt) {
                 fail .Bind("$name requires integer precision")
@@ -233,6 +238,18 @@ priv fn scalar_call_type(nodes: [Expr], expr: Expr, args: [Type], input: Batch, 
         let kind = nodes[expr.args[0]].kind
         if (args[0] is .Text && kind == .Literal) || (args[0] is .Int && kind == .Param) {
             return scalar_type(expr.name, [.Integer])?
+        }
+    }
+    if (expr.name == "gamma" || expr.name == "lgamma") && args.len() == 1 &&
+        args[0] == .Text && nodes[expr.args[0]].kind == .Literal {
+        return .Real
+    }
+    if expr.name == "nextafter" && args.len() == 2 {
+        if args[0] == .Text && nodes[expr.args[0]].kind == .Literal {
+            return scalar_type(expr.name, [.Null, args[1]])?
+        }
+        if args[1] == .Text && nodes[expr.args[1]].kind == .Literal {
+            return scalar_type(expr.name, [args[0], .Null])?
         }
     }
     // Only a single text literal can take its integer type from the other argument.
@@ -643,6 +660,8 @@ priv fn numeric_scalar(name: str, args: [Value]) -> Value fails { Error } {
         "trunc" => .Real(x.trunc()),
         "sign" => .Int(if x > 0.0 { 1 } else if x < 0.0 { -1 } else { 0 }),
         "signbit" => .Bool((x.to_bits() & std.f64.SIGN) != 0),
+        "gamma" => .Real(gamma(x)),
+        "lgamma" => .Real(lgamma(x)),
         "isfinite" => .Bool(x.is_finite()),
         "isinf" => .Bool(x.is_infinite()),
         "isnan" => .Bool(x.is_nan()),
@@ -666,6 +685,7 @@ priv fn numeric_scalar(name: str, args: [Value]) -> Value fails { Error } {
         },
         "atan" => .Real(x.atan()),
         "atan2" => .Real(x.atan2(scalar_real(args[1])?)),
+        "nextafter" => .Real(next_after_f64(x, scalar_real(args[1])?)),
         "degrees" => .Real(x * (180.0 / std.f64.PI)),
         "radians" => .Real(x * (std.f64.PI / 180.0)),
         _ => fail .Unsupported("unknown numeric function $name"),

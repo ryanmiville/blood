@@ -1,0 +1,97 @@
+namespace bduck
+
+test "gamma agrees with factorials and half integer closed forms" {
+    let factorial = 1.0f64
+    for i in 1..24 {
+        let x = i.to_f64()
+        assert gamma(x) == factorial
+        assert (lgamma(x) - factorial.ln()).abs() <= 1.5e-14
+        factorial *= x
+    }
+    let root_pi = std.f64.PI.sqrt()
+    assert (gamma(0.5f64) - root_pi).abs() < 5e-16
+    assert (gamma((-0.5f64)) + 2.0 * root_pi).abs() < 1e-15
+    assert (gamma((-3.5f64)) - 16.0 * root_pi / 105.0).abs() < 2e-16
+    assert (lgamma((-0.5f64)) - (2.0 * root_pi).ln()).abs() < 5e-16
+}
+
+test "gamma and lgamma handle signed zeros poles and nonfinite inputs" {
+    assert gamma(0.0f64) == std.f64.INFINITY
+    assert gamma((-0.0f64)) == std.f64.NEG_INFINITY
+    assert lgamma(0.0f64) == std.f64.INFINITY
+    assert lgamma((-0.0f64)) == std.f64.INFINITY
+    for x in [-1.0f64, -100.0f64, std.f64.MIN, std.f64.NEG_INFINITY] {
+        assert gamma(x).is_nan()
+        assert lgamma(x) == std.f64.INFINITY
+    }
+    assert gamma(std.f64.INFINITY) == std.f64.INFINITY
+    assert lgamma(std.f64.INFINITY) == std.f64.INFINITY
+    assert gamma(std.f64.NAN).is_nan() && lgamma(std.f64.NAN).is_nan()
+}
+
+test "gamma recurrence and log magnitude hold on both sides of each negative pole" {
+    for i in 1..172 {
+        let bits = i.to_f64().to_bits()
+        for x in [-std.f64.from_bits(bits - 1), -std.f64.from_bits(bits + 1)] {
+            let g = gamma(x)
+            assert (g * x / gamma((x + 1.0)) - 1.0).abs() <= 1e-15
+            assert (lgamma(x) - g.abs().ln()).abs() <= 3e-13
+        }
+    }
+}
+
+test "lgamma retains the slopes at one and two" {
+    let euler = 0.57721566490153286061f64
+    for h in [-std.f64.EPSILON, std.f64.EPSILON] {
+        assert ((lgamma((1.0 + h)) / h) + euler).abs() < 5e-16
+        let d = h * 2.0
+        assert ((lgamma((2.0 + d)) / d) - (1.0 - euler)).abs() < 5e-16
+    }
+}
+
+test "lgamma remains finite beyond the gamma overflow and underflow thresholds" {
+    assert gamma(171.6f64).is_finite() && gamma(171.625f64).is_infinite()
+    assert (lgamma(1000.0f64) - 5905.220423209181).abs() < 2e-12
+    assert lgamma(std.f64.MAX) == std.f64.INFINITY
+    assert gamma((-177.5f64)).to_bits() == 1
+    assert gamma((-178.5f64)).to_bits() == std.f64.SIGN
+    assert gamma((-185.5f64)).to_bits() == 0
+    assert gamma((-186.5f64)).to_bits() == std.f64.SIGN
+    assert (lgamma((-178.5f64)) + 749.3160351186).abs() < 3e-13
+    assert gamma(std.f64.from_bits(1)).is_infinite()
+    assert lgamma(std.f64.from_bits(1)).is_finite()
+}
+
+test "gamma and lgamma accept numeric inputs and return DOUBLE" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let batch = db.query("""
+            SELECT gamma(i), lgamma(i), gamma('4'), lgamma(2::FLOAT),
+                   gamma(2::TINYINT), lgamma(2::HUGEINT), gamma(2::UHUGEINT),
+                   gamma(NULL), lgamma(NULL)
+            FROM (VALUES (3.0::DECIMAL(38,3)), (NULL)) t(i)
+            """)?
+        for col in batch.columns { assert col.ty == .Real }
+        assert batch.columns[0].values[0] is .Real(g) && g == 2.0
+        assert batch.columns[1].values[0] is .Real(l) && (l - 2.0f64.ln()).abs() < 2e-16
+        assert batch.columns[0].values[1] is .Null && batch.columns[1].values[1] is .Null
+        assert batch.columns[2].values[0] is .Real(a) && a == 6.0
+        assert batch.columns[3].values[0] is .Real(b) && b == 0.0
+        assert batch.columns[4].values[0] is .Real(c) && c == 1.0
+        assert batch.columns[5].values[0] is .Real(d) && d == 0.0
+        assert batch.columns[6].values[0] is .Real(e) && e == 1.0
+        assert batch.columns[7].values[0] is .Null && batch.columns[8].values[0] is .Null
+        for sql in ["gamma(true)", "lgamma('2'::VARCHAR)", "gamma(1,2)", "lgamma()"] {
+            assert (try db.query("SELECT $sql WHERE false")) is .Err(.Bind)
+        }
+    }
+}
+
+test "gamma and lgamma SQL handle poles signed zero and negative fractions" {
+    assert evaluate_expression("gamma(-1)")? is .Real(n) && n.is_nan()
+    assert evaluate_expression("lgamma(-100)")? is .Real(p) && p == std.f64.INFINITY
+    assert evaluate_expression("gamma('-0'::DOUBLE)")? is .Real(z) && z == std.f64.NEG_INFINITY
+    assert evaluate_expression("gamma(-0.1)")? is .Real(g) && (g + 10.686287021193195).abs() < 3e-15
+    assert evaluate_expression("lgamma(-0.1)")? is .Real(l) && (l - 2.3689613327287895).abs() < 1e-15
+    assert evaluate_expression("lgamma('NaN'::DOUBLE)")? is .Real(q) && q.is_nan()
+}
