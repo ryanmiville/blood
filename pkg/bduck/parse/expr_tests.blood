@@ -113,6 +113,24 @@ test "SUBSTRING accepts FROM and optional FOR without consuming the outer clause
     assert comma.nodes[comma.nodes.len() - 1].args.len() == 3
 }
 
+test "POSITION parses SQL argument order separately from the quoted function" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let result = db.query_params("""
+            SELECT position('á' IN '比átea'), position('t'||'e' IN ?),
+                   "position"('abc','z'), position(NULL IN 'abc'), position('' IN 'x')
+            """, [.Text("cafétea")])?
+        assert result.columns[0].name == "\"position\"('比átea', 'á')"
+        assert result.columns[0].values[0] is .Int(2)
+        assert result.columns[1].values[0] is .Int(5)
+        assert result.columns[2].values[0] is .Int(0)
+        assert result.columns[3].values[0] is .Null
+        assert result.columns[4].values[0] is .Int(1)
+        assert (try db.query("SELECT position('abc','a')")) is .Err(.Syntax)
+        assert (try db.query("SELECT position('abc' IN)")) is .Err(.Syntax)
+    }
+}
+
 test "simple CASE retains one operand and each parameter binds by slot" {
     let p = parsed_expr(r"CASE $2 WHEN 1 THEN ? WHEN 2 THEN $2 ELSE ?1 END")?
     let root = p.nodes[p.nodes.len() - 1]
