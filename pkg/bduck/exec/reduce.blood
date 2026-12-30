@@ -19,7 +19,8 @@ priv fn group_storage(agg: Aggregate, nodes: [Expr], input: Batch) -> GroupStora
     }
     if agg.kind == .Count { return .Count }
     if agg.kind is .Sum | .Avg | .CountIf && (bounded_integer_sum(agg.source) || agg.source is .HugeInt | .Decimal) { return .Integer }
-    if agg.kind is .Min | .Max && (integral_type(agg.source) || agg.source is .Bool | .Decimal) { return .Extremum }
+    if agg.kind is .Min | .Max &&
+        (integral_type(agg.source) || agg.source is .Bool | .Decimal | .Temporal | .Text | .NoCaseText) { return .Extremum }
     .General
 }
 
@@ -231,9 +232,11 @@ priv fn consume_groups(
                 .Extremum => {
                     // MIN and MAX skip nulls, so the value alone records
                     // whether the group has seen a qualifying input.
-                    let state = Accumulator { value: reduction.extrema[group].clone() }
+                    let state = Accumulator { value: std.mem.replace(mut reduction.extrema[group], .Null) }
+                    scan.remaining += payload_bytes(state.value)
                     if !(state.value is .Null) { state.count = 1 }
                     accumulate(mut state, agg, nodes, input, row, params)?
+                    charge_group(mut scan.remaining, payload_bytes(state.value))?
                     reduction.extrema[group] = move state.value
                 },
                 .General => {

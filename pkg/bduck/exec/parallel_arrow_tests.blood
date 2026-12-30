@@ -142,6 +142,31 @@ test "Arrow and Parquet decimal reductions retry large partition prefixes and pr
     }
 }
 
+test "ordered merges charge the winning text and each distinct value once" {
+    let target = GroupReduction { output: 0, storage: .Extremum, extrema: [.Text("zz")] }
+    let part = GroupReduction { output: 0, storage: .Extremum, extrema: [.Text("abc")] }
+    let minimum = Aggregate { kind: .Min, source: .Text, ty: .Text }
+    let remaining: u64 = 1
+    merge_group_reduction(mut target, part, [0], minimum, mut remaining)?
+    assert remaining == 0
+    part.extrema[0] = .Text("a")
+    merge_group_reduction(mut target, part, [0], minimum, mut remaining)?
+    assert remaining == 2
+    part.extrema[0] = .Text("0000")
+    assert (try merge_group_reduction(mut target, part, [0], minimum, mut remaining)) is .Err(.Limit)
+
+    let counts = GroupReduction { output: 0, storage: .DistinctText(0), strings: [std.Set.new()] }
+    let input = GroupReduction { output: 0, storage: .DistinctText(0), strings: [std.Set.new()] }
+    let aggregate = Aggregate { kind: .Count, source: .Text, ty: .Int, distinct: true }
+    let word = "a string larger than the inline slot"
+    let _ = input.strings[0].insert_str_view(word)
+    remaining = distinct_string_bytes(word)
+    for _ in 0..2 { merge_group_reduction(mut counts, input, [0], aggregate, mut remaining)? }
+    assert remaining == 0 && counts.strings[0].len() == 1
+    let _ = input.strings[0].insert_str_view("new")
+    assert (try merge_group_reduction(mut counts, input, [0], aggregate, mut remaining)) is .Err(.Limit)
+}
+
 test "parallel Arrow and Parquet reductions retain string keys and decimal totals" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bduck-arrow-keys")?
@@ -159,6 +184,9 @@ test "parallel Arrow and Parquet reductions retain string keys and decimal total
             """)?
         for (select, suffix) in [
             ("city,bucket,sum(cost),avg(cost),min(cost),count(*)", "GROUP BY city,bucket"),
+            ("bucket,min(city),max(city),count(DISTINCT city)", "GROUP BY bucket ORDER BY bucket"),
+            ("min(city),max(city),min(DATE '2020-01-01'+bucket),max(DATE '2020-01-01'+bucket)", ""),
+            ("max(city),min(city)", "WHERE city IS NULL"),
             ("bucket,count(DISTINCT city),count(*)", "GROUP BY bucket HAVING count(DISTINCT city)>0"),
             ("city,count(DISTINCT bucket),sum(cost)", "GROUP BY city ORDER BY city"),
             ("city,sum(cost),count(cost)", "GROUP BY city HAVING sum(cost)>0 ORDER BY avg(cost) LIMIT 2"),
