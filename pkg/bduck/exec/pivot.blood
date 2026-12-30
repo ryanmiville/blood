@@ -1,0 +1,243 @@
+namespace bduck
+
+// The ordinary grouped planner compares aggregate expressions pairwise.
+// Bound both the final width and the work needed to build the expressions.
+priv const MAX_PIVOT_COLUMNS: u64 = 1_024
+
+priv struct PivotLabel {
+    priv name: str,
+    priv filter: u64,
+}
+
+priv fn bind_pivot_expr(mut nodes: Vec<Expr>, id: u64, input: Batch, mut used: Vec<bool>) fails { Error } {
+    if has_window(nodes, id) || has_projection_call(nodes, id, .Unnest) || column_selector(nodes, id).is_some() {
+        fail .Bind("PIVOT expressions cannot contain windows, UNNEST or COLUMNS")
+    }
+    bind_expr(mut nodes, id, input)?
+    let refs = []
+    collect_references(nodes, id, mut refs)
+    for ref in refs {
+        if !nodes[ref.node].qualifier.is_empty() { fail .Bind("PIVOT expressions cannot contain qualified columns") }
+        used[ref.slot] = true
+    }
+}
+
+priv fn pivot_call(nodes: [Expr], id: u64, mut call: Option<u64>) fails { Error } {
+    let expr: view Expr = nodes[id]
+    if expr.kind == .Column { fail .Bind("PIVOT USING references a column outside an aggregate") }
+    if expr.kind == .Call && is_aggregate(expr.name) {
+        if call.is_some() { fail .Bind("PIVOT USING requires one aggregate per expression") }
+        call = .Some(id)
+        return
+    }
+    for child in expr.args { pivot_call(nodes, child, mut call)? }
+}
+
+priv fn pivot_group(mut nodes: Vec<Expr>, mut q: Query, input: Batch, slot: u64) {
+    let id = nodes.len()
+    nodes.push(Expr { kind: .Column, name: input.columns[slot].name.clone(), args: [slot] })
+    q.groups.push(id)
+    q.items.push(Item { id })
+}
+
+priv fn pivot_constant(nodes: [Expr], id: u64, params: [Value]) -> Value fails { Error } {
+    let expr: view Expr = nodes[id]
+    // DuckDB treats an unquoted name in the IN list as a text literal.
+    if expr.kind == .Column && expr.qualifier.is_empty() { return .Text(expr.name.clone()) }
+    if references_column(nodes, id) || aggregate_call(nodes, id) || has_window(nodes, id) {
+        fail .Bind("PIVOT IN requires constant values")
+    }
+    let unit = Batch { rows: 1 }
+    let _ = infer(nodes, id, unit, params)?
+    eval(nodes, id, unit, 0, params)?
+}
+
+priv fn pivot_test(mut p: Parser, id: u64, move value: Value) -> u64 fails { Error } {
+    let literal = append_expr(mut p, Expr { kind: .Literal, value: move value })?
+    append_expr(mut p, Expr { kind: .Binary, name: "is not distinct from", args: [id, literal] })?
+}
+
+// Dynamic labels come from non-null VARCHAR values in lexical order.
+// Explicit tuples compare each field separately, including real SQL NULL.
+priv fn pivot_labels(mut p: Parser, axis: PivotAxis, keys: [u64], input: Batch, params: [Value], mut budget: ColumnBudget)
+    -> Vec<PivotLabel> fails { Error } {
+    let labels: Vec<PivotLabel> = []
+    let seen: Set<str> = Set.new()
+    if axis.entries.is_empty() {
+        let slot = p.nodes[keys[0]].args[0]
+        let nocase = input.columns[slot].ty == .NoCaseText
+        for value in input.columns[slot].values {
+            let .Text(s) = value else { continue }
+            if nocase {
+                if !seen.insert(std.text.lower(s)) { continue }
+            } else {
+                if seen.contains(s) { continue }
+                let _ = seen.insert(s.clone())
+            }
+            if labels.len() >= MAX_PIVOT_COLUMNS { fail .Limit("Too many dynamic PIVOT columns") }
+            charge_columns(mut budget, s.len())?
+            let filter = pivot_test(mut p, keys[0], .Text(s.clone()))?
+            labels.push(PivotLabel { name: s.clone(), filter })
+        }
+        labels.sort_by { a, b =>
+            if nocase { std.text.lower(a.name).cmp(std.text.lower(b.name)) } else { a.name.cmp(b.name) }
+        }
+        if !labels.is_empty() && labels[0].name.is_empty() { labels[0].name = "''" }
+        return move labels
+    }
+    if axis.entries.len() > MAX_PIVOT_COLUMNS { fail .Limit("Too many PIVOT IN entries") }
+    for item in axis.entries {
+        let ids: Vec<u64> = if p.nodes[item.id].kind == .Call && p.nodes[item.id].name == "row" {
+            p.nodes[item.id].args.clone()
+        } else { [item.id] }
+        if ids.len() != keys.len() { fail .Bind("PIVOT IN tuple width does not match FOR") }
+        let name = ""
+        let encoded = ""
+        let filters: Vec<u64> = []
+        for i in 0..keys.len() {
+            let value = pivot_constant(p.nodes, ids[i], params)?
+            let text = value.format()
+            charge_columns(mut budget, text.len())?
+            // The IN list distinguishes text from numbers and preserves
+            // decimal scale even where SQL numeric equality would not.
+            append_text_key(mut encoded, sql_type_name(type_of(value), .None))
+            append_text_key(mut encoded, text)
+            if i != 0 { name.push("_") }
+            if text.is_empty() { name.push("''") } else { name.push(text) }
+            let literal: Value = if value is .Null { .Null } else { .Text(move text) }
+            filters.push(pivot_test(mut p, keys[i], move literal)?)
+        }
+        if !seen.insert(move encoded) { fail .Bind("Duplicate PIVOT IN value '$name'") }
+        if !item.alias.is_empty() { name = item.alias.clone() }
+        labels.push(PivotLabel { name: move name, filter: conjunction(mut p.nodes, filters) })
+    }
+    labels
+}
+
+priv fn pivot_product(mut p: Parser, spec: Pivot, mut input: Batch, params: [Value], mut budget: ColumnBudget)
+    -> Vec<PivotLabel> fails { Error } {
+    // Compute each axis once against the original input. All comparisons
+    // use its string form, so IN ('02') and IN (2) can select different rows.
+    let items: Vec<Item> = []
+    for axis in spec.axes {
+        for key in axis.keys {
+            let id = append_expr(mut p, Expr { kind: .Cast, name: "varchar", args: [key] })?
+            items.push(Item { id, alias: "pivot" })
+        }
+    }
+    let extra = project(p.nodes, items, input, params)?
+    let slot = input.columns.len()
+    input.columns.append_move(move extra.columns)
+    let product: Vec<PivotLabel> = []
+    for i in 0..spec.axes.len() {
+        let axis: view PivotAxis = spec.axes[i]
+        let keys: Vec<u64> = []
+        for _ in axis.keys {
+            keys.push(p.nodes.len())
+            p.nodes.push(Expr { kind: .Column, args: [slot] })
+            slot += 1
+        }
+        let labels = pivot_labels(mut p, axis, keys, input, params, mut budget)?
+        if i == 0 { product = move labels }
+        else {
+            if product.len() * labels.len() > MAX_PIVOT_COLUMNS { fail .Limit("Too many PIVOT columns") }
+            let next: Vec<PivotLabel> = []
+            for left in product {
+                for right in labels {
+                    charge_columns(mut budget, left.name.len() + right.name.len() + 1)?
+                    let filter = append_expr(mut p, Expr { kind: .Binary, name: "and", args: [left.filter, right.filter] })?
+                    next.push(PivotLabel { name: "${left.name}_${right.name}", filter })
+                }
+            }
+            product = move next
+        }
+    }
+    product
+}
+
+priv fn filtered_pivot(mut p: Parser, item: Item, call: u64, filter: u64, mut budget: ColumnBudget) -> u64 fails { Error } {
+    let expr = p.nodes[call].clone()
+    let n = call_arity(expr)
+    if expr.filtered {
+        let predicate = append_expr(mut p, Expr { kind: .Binary, name: "and", args: [filter, expr.args[n]] })?
+        expr.args[n] = predicate
+    } else {
+        expr.args.truncate(n)
+        expr.args.push(filter)
+        for term in expr.argument_order { expr.args.push(term.id) }
+        expr.filtered = true
+    }
+    let id = append_expr(mut p, move expr)?
+    substitute_column(mut p.nodes, item.id, call, id, mut budget)?
+}
+
+priv fn pivot(mut p: Parser, spec: Pivot, move input: Batch, params: [Value], options: Options)
+    -> Batch needs { std.sys.Fs } fails { Error } {
+    let used = Vec.filled(input.columns.len(), false)
+    let calls: Vec<u64> = []
+    for axis in spec.axes {
+        for key in axis.keys {
+            if aggregate_call(p.nodes, key) || !references_column(p.nodes, key) {
+                fail .Bind("PIVOT ON requires a column or scalar expression over columns")
+            }
+            bind_pivot_expr(mut p.nodes, key, input, mut used)?
+            let _ = infer(p.nodes, key, input, params)?
+        }
+    }
+    for item in spec.measures {
+        bind_pivot_expr(mut p.nodes, item.id, input, mut used)?
+        let found: Option<u64> = .None
+        pivot_call(p.nodes, item.id, mut found)?
+        let id = found ?? fail .Bind("PIVOT USING requires one aggregate per expression")
+        let _ = plan_aggregate(p.nodes, id, input, params)?
+        if p.nodes[id].name == "count" && (call_arity(p.nodes[id]) == 0 || p.nodes[p.nodes[id].args[0]].kind == .Star) {
+            if call_arity(p.nodes[id]) == 1 {
+                let args = p.nodes[id].args[1..p.nodes[id].args.len()].to_vec()
+                p.nodes[id].args = move args
+            }
+            p.nodes[id].name = "count_star"
+        }
+        calls.push(id)
+    }
+    let q = Query {}
+    if spec.groups.is_empty() && !spec.axes.is_empty() {
+        for i in 0..used.len() {
+            if !used[i] { pivot_group(mut p.nodes, mut q, input, i) }
+        }
+    } else {
+        for name in spec.groups { pivot_group(mut p.nodes, mut q, input, column_index(input, "", name)?) }
+    }
+    if spec.axes.is_empty() {
+        for item in spec.measures { q.items.push(item.clone()) }
+    } else {
+        let budget = ColumnBudget {}
+        let product = pivot_product(mut p, spec, mut input, params, mut budget)?
+        if !product.is_empty() && spec.measures.len() > MAX_PIVOT_COLUMNS / product.len() {
+            fail .Limit("PIVOT exceeds $MAX_PIVOT_COLUMNS generated columns")
+        }
+        let suffixes: Vec<str> = []
+        let widths: Vec<u64> = []
+        for item in spec.measures {
+            let expression = expr_name(p.nodes, item.id)
+            widths.push(expression.len())
+            let name = if !item.alias.is_empty() { item.alias.clone() }
+                else if spec.measures.len() > 1 { move expression } else { "" }
+            suffixes.push(if name.is_empty() { "" } else { "_$name" })
+        }
+        for label in product {
+            // The aggregate schema also renders the full filtered call,
+            // even for a short alias on a large literal or expression.
+            let predicate = expr_name(p.nodes, label.filter).len()
+            for i in 0..calls.len() {
+                charge_columns(mut budget, predicate + widths[i] + label.name.len() + suffixes[i].len())?
+                let id = filtered_pivot(mut p, spec.measures[i], calls[i], label.filter, mut budget)?
+                q.items.push(Item { id, alias: "${label.name}${suffixes[i]}" })
+            }
+        }
+    }
+    if q.items.is_empty() { fail .Bind("PIVOT produced no columns") }
+    if options.group_rows > 0 && input.rows > options.group_rows {
+        return spill_groups(mut p.nodes, q, input, params, options)?
+    }
+    aggregate(mut p.nodes, q, input, params)?
+}

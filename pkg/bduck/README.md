@@ -28,7 +28,7 @@ provide { std.sys.Fs.Empty } {
 
 `query` executes a script and returns its last result. `query_params` accepts a single statement with bound values. Use trusted SQL and bind data separately. `Batch` stores named, typed columns, a row count and the count of changed rows. Empty results retain their schema. For row mapping and transactions through `sql.Db`, use [sql.duckdb](../sql/duckdb/README.md).
 
-Parse one query once with `let report = bduck.prepare("SELECT sum(price) FROM sales WHERE region = ?")?`. Run `report.query(db, [.Text("West")])?` to collect a batch or `report.query_batches(db, params, consume)?` to stream. Each call binds to its own database snapshot, schema and values. `report.parameter_types()` returns a hint per slot for unambiguous direct casts. Preparation accepts one `SELECT`, `WITH`, `VALUES` or `FROM` query with consecutive positional parameters. Use `query_params` for writes.
+Prepare a reusable query with `let report = bduck.prepare("SELECT sum(price) FROM sales WHERE region = ?")?`. Run `report.query(db, [.Text("West")])?` to collect a batch or `report.query_batches(db, params, consume)?` to stream. Each call binds to its own database snapshot, schema and values. `report.parameter_types()` returns a hint per slot for unambiguous direct casts. Preparation accepts one `SELECT`, `WITH`, `VALUES`, `FROM`, `PIVOT` or `UNPIVOT` query with consecutive positional parameters. Use `query_params` for writes.
 
 `SHOW TABLES` lists tables and temporary views in name order. Use `SHOW TABLES FROM main` for tables alone. `DESCRIBE main.orders`, `DESC orders` and `PRAGMA table_info('orders')` inspect types, nullability, keys and defaults in column order. Native defaults show the converted value, so an expression like `18 + 1` appears as `19`. These statements read catalog metadata or a temporary view's Parquet footer.
 
@@ -402,6 +402,10 @@ An aggregate can order its own inputs, as in `string_agg(name, ', ' ORDER BY sco
 Declare a named window before `QUALIFY`, as in `SELECT sum(x) OVER w FROM t WINDOW w AS (PARTITION BY g ORDER BY x)`. Within that `SELECT`, `OVER w` reuses the whole definition. A later declaration or an expression such as `OVER (w ROWS 2 PRECEDING)` can add missing clauses to a window with the default frame.
 
 Ranking and navigation functions except `dense_rank` also accept their own `ORDER BY`. For example, `rank(ORDER BY score DESC) OVER (ORDER BY played_at)` ranks each score against the games through that timestamp. Tied scores share a rank. `lead` and `lag` use the frame when given their own ordering and the whole partition otherwise. With a function-level ordering, only `first_value`, `last_value` and `nth_value` allow exclusions among these functions. Navigation functions accept `IGNORE NULLS` or `RESPECT NULLS` after the arguments and any ordering. The default is `RESPECT NULLS`.
+
+Use `PIVOT sales ON quarter USING sum(units) GROUP BY store` to turn quarter values into columns. Add `IN ('Q1', 'Q2')` after the pivot key to select and order the columns. Without an `IN` list, the engine determines the labels on each execution. Dynamic columns are limited to 1,024. Multiple axes form a product. Use the standard `FOR (a,b) IN (...)` form to specify tuples.
+
+`UNPIVOT sales ON jan, feb, mar INTO NAME month VALUE amount` converts columns to rows. A tuple produces one row with multiple values. By default, a tuple with any NULL is omitted. Use `INCLUDE NULLS` to keep it. Both operations materialize their input.
 
 `GROUPING SETS` computes multiple groupings over one filtered input. `ROLLUP(region, city)` produces `(region, city)`, `(region)` and the grand total `()`. `CUBE(region, city)` also groups by city alone. Parenthesized keys enter or leave a rollup or cube together. Comma-separated items form a Cartesian product. Repeated sets produce repeated rows.
 

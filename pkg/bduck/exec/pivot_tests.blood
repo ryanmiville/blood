@@ -1,0 +1,113 @@
+namespace bduck
+
+test "prepared PIVOT binds dynamic columns from the current attachment on every call" {
+    provide { std.sys.MemFs } {
+        let stores = Database.open("/stores.bduck")?
+        let _ = stores.query("""
+            CREATE TABLE sales(region VARCHAR, year_no INT, units INT);
+            INSERT INTO sales VALUES ('west', 2024, 8), ('west', 2025, 3)
+        """)?
+        let db = Database.memory()
+        db.attach_read_only("/stores.bduck", "shops")?
+        let statement = prepare("PIVOT (SELECT * FROM shops.sales WHERE year_no >= ?::INT) ON year_no USING sum(units)")?
+        let both = statement.query(db, [.Int(2024)])?
+        assert both.columns.len() == 3 && both.columns[1].name == "2024"
+        let recent = statement.query(db, [.Int(2025)])?
+        assert recent.columns.len() == 2 && recent.columns[1].name == "2025"
+        assert recent.columns[1].values[0].format() == "3"
+        db.detach("shops")?
+        assert (try statement.query(db, [.Int(2025)])).is_err()
+    }
+}
+
+test "PIVOT uses lexical dynamic labels and keeps null-only groups" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let t = "(VALUES ('x',2,20),('y',10,30),('z',NULL,40),('x',2,50),('x',10,60)) t(k,i,v)"
+        let rows = db.query("PIVOT $t ON i USING sum(v) ORDER BY ALL")?
+        assert rows.columns.len() == 3 && rows.rows == 3
+        assert rows.columns[0].name == "k" && rows.columns[1].name == "10" && rows.columns[2].name == "2"
+        assert rows.columns[1].values[0].format() == "60" && rows.columns[2].values[0].format() == "70"
+        assert rows.columns[1].values[1].format() == "30" && rows.columns[2].values[1] is .Null
+        assert rows.columns[1].values[2] is .Null && rows.columns[2].values[2] is .Null
+        let counts = db.query("PIVOT_WIDER $t ON i GROUP BY k ORDER BY k")?
+        assert counts.columns[2].values[0] is .Int(2) && counts.columns[1].values[2] is .Int(0)
+        let none = db.query("PIVOT (SELECT NULL::INTEGER AS i,1 AS k) ON i")?
+        assert none.columns.len() == 1 && none.columns[0].values[0] is .Int(1)
+        let empty = db.query("PIVOT (SELECT i,v FROM $t WHERE false) ON i IN (2 AS a) USING sum(v),count(*)")?
+        assert empty.rows == 1 && empty.columns.len() == 2
+        assert empty.columns[0].name == "a_sum(v)" && empty.columns[0].values[0] is .Null
+        assert empty.columns[1].name == "a_count_star()" && empty.columns[1].values[0] is .Int(0)
+        let names = db.query("PIVOT $t ON i IN (2,2.0,'2') USING count(*) GROUP BY k ORDER BY k")?
+        assert names.columns[2].name == "2.0" && names.columns[3].name == "2_1"
+        assert names.columns[2].values[0] is .Int(0) && names.columns[3].values[0] is .Int(2)
+        let collated = db.query("PIVOT (SELECT x COLLATE nocase AS k FROM (VALUES ('X'),('x')) t(x)) ON k")?
+        assert collated.columns.len() == 1 && collated.columns[0].values[0] is .Int(2)
+        compare_group_paths("PIVOT $t ON i USING sum(DISTINCT v),count(*) ORDER BY k", 2)?
+    }
+}
+
+test "PIVOT IN entries filter aggregates independently and compose as a derived table" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let t = "(VALUES ('a','x',1),('a','y',2),('b','x',3),('b',NULL,4)) t(k,p,v)"
+        let clause = "p IN (x AS first_x,'y',NULL AS missing,'none')"
+        let simple = "PIVOT $t ON $clause USING sum(v) s, count(*) n GROUP BY k"
+        let standard = "FROM $t PIVOT (sum(v) s, count(*) n FOR $clause GROUP BY k)"
+        let rows = db.query("$simple ORDER BY k")?
+        check_vector_batch(rows, db.query("$standard ORDER BY k")?)?
+        assert rows.rows == 2 && rows.columns.len() == 9
+        assert rows.columns[1].name == "first_x_s" && rows.columns[1].values[1].format() == "3"
+        assert rows.columns[4].name == "y_n" && rows.columns[4].values[1] is .Int(0)
+        assert rows.columns[5].name == "missing_s" && rows.columns[5].values[1].format() == "4"
+        assert rows.columns[7].values[0] is .Null && rows.columns[8].values[0] is .Int(0)
+        let cte = db.query("WITH p AS ($simple) SELECT k,first_x_s FROM p WHERE missing_n=1")?
+        assert cte.rows == 1 && cte.columns[0].values[0] is .Text("b")
+        let joined = db.query("SELECT q.k FROM (VALUES ('a')) a(k) JOIN ($simple) q ON a.k=q.k")?
+        assert joined.rows == 1 && joined.columns[0].values[0] is .Text("a")
+        let stacked = db.query("UNPIVOT (PIVOT $t ON p USING sum(v)) ON COLUMNS(* EXCLUDE(k))")?
+        assert stacked.rows == 3 && stacked.columns.len() == 3
+    }
+}
+
+test "PIVOT products and tuple labels differ and preserve ordered filtered measures" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let t = "(VALUES (1,'a',10),(2,'b',20),(1,'a',30)) t(i,k,v)"
+        let cross = db.query("PIVOT $t ON i,k USING sum(v)")?
+        assert cross.rows == 1 && cross.columns.len() == 4
+        assert cross.columns[0].name == "1_a" && cross.columns[0].values[0].format() == "40"
+        assert cross.columns[1].name == "1_b" && cross.columns[1].values[0] is .Null
+        let pairs = db.query("FROM $t PIVOT (sum(v) FOR (i,k) IN ((1,a) AS one,(2,b)))")?
+        assert pairs.rows == 1 && pairs.columns.len() == 2
+        assert pairs.columns[0].name == "one" && pairs.columns[1].name == "2_b"
+        assert pairs.columns[1].values[0].format() == "20"
+        let measures = db.query("PIVOT $t ON i USING first(v ORDER BY v DESC) hi, sum(v) FILTER (v<25) s GROUP BY k ORDER BY k")?
+        assert measures.columns[1].name == "1_hi" && measures.columns[1].values[0] is .Int(30)
+        assert measures.columns[2].name == "1_s" && measures.columns[2].values[0].format() == "10"
+        let expr = db.query("PIVOT $t ON k || i USING coalesce(sum(v), 0) AS total")?
+        assert expr.columns[0].name == "a1_total" && expr.columns[0].values[0].format() == "40"
+        let flag = db.query("PIVOT $t ON i = 2 USING sum(v) GROUP BY k ORDER BY k")?
+        assert flag.columns[1].name == "false" && flag.columns[2].name == "true"
+        assert flag.columns[1].values[0].format() == "40" && flag.columns[2].values[1].format() == "20"
+        let sums = db.query("PIVOT $t USING sum(v) AS s GROUP BY k ORDER BY k")?
+        assert sums.columns.len() == 2 && sums.columns[1].values[0].format() == "40"
+    }
+}
+
+test "PIVOT checks shapes and bounds dynamic expansion before reducing" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let t = "(VALUES (1,20)) t(i,v)"
+        for bad in [
+            "PIVOT $t", "PIVOT $t ON 1", "PIVOT $t ON i IN (1,1)",
+            "PIVOT $t ON i USING v", "PIVOT $t ON i USING sum(v)+max(v)",
+            "PIVOT $t ON i USING sum(v) GROUP BY missing", "PIVOT $t ON sum(i)",
+            "FROM $t PIVOT (sum(v) FOR i IN ((1,2)))", "PIVOT $t ON t.i",
+        ] {
+            assert (try db.query(bad)) is .Err
+        }
+        assert (try db.query("PIVOT range(1025) t(i) ON i")) is .Err(.Limit)
+        assert (try db.query("PIVOT range(33) t(i) ON i, i+1")) is .Err(.Limit)
+    }
+}

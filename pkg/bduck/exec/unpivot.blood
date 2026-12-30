@@ -1,0 +1,85 @@
+namespace bduck
+
+// Every output value position gets its own common type. A source column
+// used by a scalar expression disappears from the retained columns too.
+priv struct UnpivotGroup {
+    priv name: str,
+    priv ids: Vec<u64>,
+}
+
+priv fn unpivot(mut nodes: Vec<Expr>, spec: Unpivot, move input: Batch, params: [Value]) -> Batch fails { Error } {
+    let items = expand_stars(mut nodes, spec.items, input, params)?
+    let width = spec.values.len()
+    let types = Vec.filled(width, ResultTypes {})
+    let groups: Vec<UnpivotGroup> = []
+    let used = Vec.filled(input.columns.len(), false)
+    for item in items {
+        let ids: Vec<u64> = if nodes[item.id].kind == .Call && nodes[item.id].name == "row" {
+            nodes[item.id].args.clone()
+        } else { [item.id] }
+        if ids.len() != width { fail .Bind("UNPIVOT expected $width expressions in each group") }
+        let name = ""
+        for i in 0..width {
+            let id = ids[i]
+            // UNPIVOT accepts bare numeric years and quoted strings as
+            // column names. Literals inside scalar expressions stay values.
+            if nodes[id].kind == .Literal && nodes[id].value is .Int | .Text {
+                let label = nodes[id].value.format()
+                nodes[id] = Expr { kind: .Column, name: move label }
+            }
+            if aggregate_call(nodes, id) || has_window(nodes, id) || has_projection_call(nodes, id, .Unnest) {
+                fail .Bind("UNPIVOT requires scalar expressions")
+            }
+            bind_expr(mut nodes, id, input)?
+            let refs = []
+            collect_references(nodes, id, mut refs)
+            if refs.len() != 1 { fail .Bind("UNPIVOT requires exactly one column per expression") }
+            let slot = refs[0].slot
+            if slot >= input.columns.len() || input.columns[slot].hidden { fail .Bind("Unknown UNPIVOT column") }
+            used[slot] = true
+            if i != 0 { name.push("_") }
+            name.push(input.columns[slot].name)
+            let (ty, precision) = infer_info(nodes, id, input, params)?
+            include_result(mut types[i], nodes, id, ty, groups.is_empty(), precision)?
+        }
+        if !item.implicit { name = item.alias.clone() }
+        groups.push(UnpivotGroup { name: move name, ids: move ids })
+    }
+    let out = Batch {}
+    let kept: Vec<u64> = []
+    for i in 0..input.columns.len() {
+        let col: view Column = input.columns[i]
+        if used[i] || col.hidden || col.qualified_only { continue }
+        kept.push(i)
+        out.columns.push(Column { name: col.name.clone(), ty: col.ty.clone(), precision: col.precision })
+    }
+    out.columns.push(Column { name: spec.name.clone(), ty: .Text })
+    for i in 0..width {
+        out.columns.push(Column { name: spec.values[i].clone(), ty: types[i].ty.clone(), precision: types[i].precision })
+    }
+    deduplicate_names(mut out.columns)
+    let budget = MAX_MATERIALIZED_BYTES
+    for row in 0..input.rows {
+        for group in groups {
+            let values: Vec<Value> = []
+            for i in 0..width {
+                let raw = eval(nodes, group.ids[i], input, row, params)?
+                values.push(cast_result(raw, types[i].ty, types[i].precision)?)
+            }
+            if !spec.include_nulls && values.any({ v => v is .Null }) { continue }
+            charge_catalog(mut budget, out.columns.len() * std.mem.size_of<Value>() + group.name.len())?
+            for i in 0..kept.len() {
+                let value: view Value = input.columns[kept[i]].values[row]
+                charge_catalog(mut budget, payload_bytes(value))?
+                out.columns[i].values.push(value.to_owned())
+            }
+            out.columns[kept.len()].values.push(.Text(group.name.clone()))
+            for i in 0..width {
+                charge_catalog(mut budget, payload_bytes(values[i]))?
+                out.columns[kept.len() + 1 + i].values.push(std.mem.replace(mut values[i], .Null))
+            }
+            out.rows += 1
+        }
+    }
+    out
+}

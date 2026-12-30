@@ -316,6 +316,9 @@ priv fn execute_branch(db: Database, mut p: Parser, id: u64, params: [Value], mu
     depth: u64, mut keys: Vec<SetKey>, binding: Option<view Cte> = .None) -> Batch needs { std.sys.Fs } fails { Error } {
     if depth >= MAX_EXPR_DEPTH { fail .Limit("Query nesting depth exceeded") }
     let q = p.queries[id].clone()
+    // A reshape consumes the complete source. Its enclosing SELECT owns
+    // correlation, predicates, ordering and slicing over the new columns.
+    if q.reshape.is_some() { q.receiver = .None }
     let before = scope.len()
     for cte in q.ctes {
         let local: Vec<SetKey> = []
@@ -339,6 +342,17 @@ priv fn execute_branch(db: Database, mut p: Parser, id: u64, params: [Value], mu
         if !query_has_window(p.nodes, q) { fail .Bind("QUALIFY requires a window function") }
     }
     let result = execute_select(db, mut p, mut q, params, mut scope, depth, mut keys, mut hidden)?
+    if q.reshape is .Some(shape) {
+        return match shape {
+            .Pivot(spec) => pivot(mut p, spec, move result, params, db.options)?,
+            .Unpivot(spec) => {
+                let source: view Source = q.sources[0]
+                let name = if source.alias.is_empty() { source.name.clone() } else { source.alias.clone() }
+                qualify(mut result, name, [])?
+                unpivot(mut p.nodes, spec, move result, params)?
+            },
+        }
+    }
     if !keys.is_empty() && !q.wrapped { set_labels(mut keys, p.nodes, result, hidden) }
     if q.distinct {
         result = apply_distinct(p.nodes, mut q, move result, params, db.options, mut hidden)?

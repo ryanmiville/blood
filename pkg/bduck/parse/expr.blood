@@ -372,7 +372,7 @@ priv fn parameter_count(tokens: [Token], mode: ParameterSlots = .Sparse) -> u64 
 priv fn starts_subquery(p: Parser) -> bool {
     match peek(p) {
         "select" | "with" | "values" | "from" => true
-        _ => false
+        word => starts_reshape(word)
     }
 }
 
@@ -660,16 +660,22 @@ priv fn parse_collation(mut p: Parser) fails { Error } {
     }
 }
 
-priv fn parse_precedence(mut p: Parser, minimum: u64, arrow_rhs: bool = false) -> u64 fails { Error } {
+priv fn parse_precedence(mut p: Parser, minimum: u64, arrow_rhs: bool = false, pivot_axis: bool = false) -> u64 fails { Error } {
     enter_parse(mut p)?
     defer p.depth -= 1
     let parenthesized = peek(p) == "("
     let lhs = parse_atom(mut p)?
     let chain = arrow_rhs
+    let entries = pivot_axis
     loop {
         let op = peek(p)
         let level = precedence(op)
         if level < minimum { break }
+        // A direct pivot key, including a parenthesized expression, may
+        // introduce an IN list with aliases. In a + b IN (...) the IN
+        // instead belongs to the boolean expression that defines the key.
+        if entries && op == "in" { break }
+        if op != "::" && op != "." && op != "[" { entries = false }
         // DuckDB's single arrow takes a full expression on its right.
         // Consecutive arrows still chain left to right, so j->'a'->>0
         // extracts from j.a, while j->'a'=1 uses the comparison as a path.

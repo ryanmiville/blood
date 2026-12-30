@@ -16,8 +16,8 @@ priv fn starts_clause(p: Parser) -> bool {
         "select" | "from" | "where" | "group" | "having" | "order" | "limit" | "offset" |
         "union" | "intersect" | "except" | "join" | "inner" | "left" | "right" | "full" |
         "cross" | "semi" | "anti" | "outer" | "on" | "using" | "natural" | "asof" |
-        "qualify" | "window" | "as" | "by" | "returning" | "fetch" | "with" => true,
-        _ => false,
+        "qualify" | "window" | "as" | "by" | "returning" | "fetch" | "with" | "for" | "into" => true,
+        word => starts_reshape(word),
     }
 }
 
@@ -101,9 +101,17 @@ priv fn parse_source(mut p: Parser, join: Join) -> Source fails { Error } {
         expect(mut p, "ordinality")?
         source.ordinality = true
     }
-    source.alias = parse_alias(mut p)?
-    if !source.alias.is_empty() && eat(mut p, "(") {
-        source.columns = parse_names(mut p)?
+    loop {
+        source.alias = parse_alias(mut p)?
+        if !source.alias.is_empty() && eat(mut p, "(") {
+            source.columns = parse_names(mut p)?
+        }
+        if !starts_reshape(peek(p)) { break }
+        let op = peek(p)
+        p.at += 1
+        source.join = .Cross
+        source = parse_reshape(mut p, move source, op, true)?
+        source.join = join
     }
     if join != .Cross {
         if eat(mut p, "on") {
@@ -219,6 +227,16 @@ priv fn select_all(mut p: Parser, move source: Source) -> Query fails { Error } 
 
 priv fn parse_term(mut p: Parser) -> Query fails { Error } {
     let first = p.window_refs.len()
+    if starts_reshape(peek(p)) {
+        let op = peek(p)
+        p.at += 1
+        let input = parse_source(mut p, .Cross)?
+        let source = parse_reshape(mut p, move input, op, false)?
+        reject_window_refs(p, first)?
+        let q = select_all(mut p, move source)?
+        q.wrapped = false
+        return move q
+    }
     if eat(mut p, "(") {
         let id = parse_query(mut p)?
         expect(mut p, ")")?

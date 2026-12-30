@@ -1,0 +1,90 @@
+namespace bduck
+
+priv enum Reshape { Pivot(Pivot), Unpivot(Unpivot) }
+
+priv fn starts_reshape(word: str) -> bool {
+    word is "pivot" | "pivot_wider" | "unpivot" | "pivot_longer"
+}
+
+// Both spellings create a derived table. The star belongs to its input,
+// so a predicate or LIMIT on the output cannot affect dynamic column names.
+priv fn parse_reshape(mut p: Parser, move source: Source, op: str, standard: bool) -> Source fails { Error } {
+    let first = p.window_refs.len()
+    p.subqueries.push([])
+    let shape: Reshape = if op == "pivot" || op == "pivot_wider" {
+        .Pivot(parse_pivot(mut p, standard)?)
+    } else { .Unpivot(parse_unpivot(mut p, standard)?) }
+    reject_window_refs(p, first)?
+    let nested = p.subqueries.pop() ?? fail .Invalid("Missing PIVOT scope")
+    if !nested.is_empty() { fail .Unsupported("Subquery inside a PIVOT or UNPIVOT expression") }
+    let q = select_all(mut p, move source)?
+    q.wrapped = false
+    q.reshape = .Some(move shape)
+    Source { query: .Some(append_query(mut p, move q)) }
+}
+
+priv struct Pivot {
+    priv axes: Vec<PivotAxis> = [],
+    priv measures: Vec<Item> = [],
+    priv groups: Vec<str> = [],
+}
+
+priv struct PivotAxis {
+    priv keys: Vec<u64>,
+    priv entries: Vec<Item> = [],
+}
+
+priv fn parse_pivot_axis(mut p: Parser, standard: bool) -> PivotAxis fails { Error } {
+    // In the standard syntax FOR (a,b) IN ((1,2), ...) compares tuples.
+    // Simplified ON a,b instead generates a product of independent axes.
+    let keys: Vec<u64> = if standard && eat(mut p, "(") {
+        let ids = parse_expr_list(mut p)?
+        expect(mut p, ")")?
+        move ids
+    } else { [parse_precedence(mut p, 1, false, true)?] }
+    let axis = PivotAxis { keys: move keys }
+    if eat(mut p, "in") {
+        expect(mut p, "(")?
+        axis.entries = parse_items(mut p)?
+        expect(mut p, ")")?
+    } else if standard { fail .Syntax("Expected IN after PIVOT FOR expression") }
+    axis
+}
+
+priv fn parse_pivot(mut p: Parser, standard: bool) -> Pivot fails { Error } {
+    let spec = Pivot {}
+    if standard {
+        expect(mut p, "(")?
+        spec.measures = parse_items(mut p)?
+        expect(mut p, "for")?
+        loop {
+            spec.axes.push(parse_pivot_axis(mut p, true)?)
+            if peek(p) == ")" || peek(p) == "group" { break }
+        }
+    } else {
+        if eat(mut p, "on") {
+            loop {
+                spec.axes.push(parse_pivot_axis(mut p, false)?)
+                if !eat(mut p, ",") { break }
+            }
+        }
+        if eat(mut p, "using") { spec.measures = parse_items(mut p)? }
+    }
+    if eat(mut p, "group") {
+        expect(mut p, "by")?
+        loop {
+            if peek(p) == "all" { fail .Syntax("PIVOT GROUP BY expects column names") }
+            spec.groups.push(identifier(mut p)?)
+            if !eat(mut p, ",") { break }
+        }
+    }
+    if standard { expect(mut p, ")")? }
+    if spec.axes.is_empty() && spec.measures.is_empty() && spec.groups.is_empty() {
+        fail .Syntax("PIVOT requires ON, USING or GROUP BY")
+    }
+    if !spec.axes.is_empty() && spec.measures.is_empty() {
+        let id = append_expr(mut p, Expr { kind: .Call, name: "count_star" })?
+        spec.measures.push(Item { id })
+    }
+    spec
+}
