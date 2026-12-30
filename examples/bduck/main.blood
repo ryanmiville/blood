@@ -503,3 +503,32 @@ test "query new delivery events through a reusable typed statement" {
         }
     }
 }
+
+test "report late shipments from joined Parquet views without importing the source tables" {
+    provide { std.sys.MemFs } {
+        let db = bduck.Database.memory()
+        let _ = db.query("""
+            COPY (SELECT * FROM (VALUES (1,'West'),(2,'East')) AS r(id,region)) TO '/regions.parquet';
+            COPY (SELECT i%2+1 AS region_id, i AS shipment_id, i%7 AS days_late FROM range(8192) t(i))
+                TO '/dispatch.parquet' (ROW_GROUP_SIZE 2048);
+            CREATE TEMP VIEW regions AS SELECT * FROM read_parquet('/regions.parquet');
+            CREATE TEMP VIEW dispatch AS SELECT * FROM read_parquet('/dispatch.parquet')
+        """)?
+        let report = db.query("""
+            SELECT region, count(*) AS orders
+            FROM (SELECT r.region, d.days_late FROM regions r, dispatch d
+                  WHERE r.id=d.region_id AND d.days_late>0) deliveries
+            GROUP BY region ORDER BY region
+        """)?
+        assert report.rows == 2
+        assert report.columns[0].values[0] is .Text("East")
+        assert report.columns[1].values[0] is .Int(3511)
+        assert report.columns[1].values[1] is .Int(3510)
+        let overdue = db.query_params("""
+            SELECT r.region FROM regions r WHERE EXISTS
+                (SELECT * FROM dispatch d WHERE r.id=d.region_id AND d.days_late>?)
+            ORDER BY r.region
+        """, [.Int(5)])?
+        assert overdue.rows == 2
+    }
+}
