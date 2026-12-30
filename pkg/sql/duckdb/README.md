@@ -16,7 +16,7 @@ provide { sql.duckdb.Memory } {
 
 ## Editing a DuckDB checkpoint
 
-Use `with_transaction` under `std.sys.Fs` to stage a single transaction against a closed, unencrypted storage 69 checkpoint without a WAL or recovery sidecars. Inside `InTransaction`, typed queries, batches and existing helpers that need `sql.Db` see earlier edits.
+Use `with_transaction` under `std.sys.Fs` to stage a single transaction against a closed, unencrypted storage 69 checkpoint with or without a complete version 2 WAL. Checkpoint and recovery sidecars must be absent. Inside `InTransaction`, typed queries, batches and existing helpers that need `sql.Db` see earlier edits.
 
 ```blood
 let amount: i64 = 42
@@ -31,7 +31,17 @@ let updated = sql.duckdb.with_transaction("sales.duckdb") { tx =>
 
 Only unconstrained, unindexed main tables can change. Scripts, DDL, exports, nested transactions and manual transaction control are unavailable. Propagate errors with `?` to discard all staged edits. If the callback handles an error and returns normally, earlier successful edits can still commit.
 
-A successful callback with net changes publishes one new `sales.duckdb.wal` beside the unchanged checkpoint. Keep both files together and let DuckDB recover and checkpoint them before starting another transaction. A commit-time `sql.Error.Connection` can mean the WAL was linked before a sync failure. Check the pair before retrying. Use a trusted, stable local directory on macOS or Linux and follow the [native transaction requirements](../../bduck/README.md#editing-a-duckdb-checkpoint-in-blood).
+A successful callback with net changes publishes one new `sales.duckdb.wal` beside the unchanged checkpoint. Keep both files together. Call `with_transaction` again to read earlier commits and stage more changes. It validates the complete WAL before running the callback.
+
+```blood
+let count = sql.duckdb.with_transaction("sales.duckdb") { tx =>
+    provide { sql.duckdb.InTransaction(tx) } {
+        sql"SELECT count(*) FROM orders".scalar<i64>()?
+    }
+}?
+```
+
+A read-only callback leaves the files unchanged. A new write preserves the previous log as a prefix and atomically replaces it after checking the checkpoint and WAL under locks. A commit-time `sql.Error.Connection` can mean the WAL was published before a sync failure. Check the pair before retrying. Use a trusted, stable local directory on macOS or Linux and follow the [native transaction requirements](../../bduck/README.md#editing-a-duckdb-checkpoint-in-blood).
 
 ## Constraints and migrations
 

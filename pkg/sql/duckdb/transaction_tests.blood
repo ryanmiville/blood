@@ -56,7 +56,7 @@ test "typed file transactions publish one WAL with bound parameters and batch ed
         assert rows.columns[2].values[0] is .Text(text) && text == note
         assert rows.columns[0].values[1] is .Int(9)
         let again = try with_transaction(path) { _ => fail sql.Error.Internal }
-        assert again is .Err(.Usage)
+        assert again is .Err(.Internal)
         assert std.bytes.eq(log, std.sys.Fs.read("$path.wal")?)
     }
 }
@@ -133,5 +133,51 @@ test "unchanged transactions skip publication and stale checkpoints fail at comm
         assert std.bytes.eq(before, std.sys.Fs.read(path)?)
         assert (try with_transaction("/missing.duckdb") { _ => () }) is .Err(.Connection)
         assert !std.sys.Fs.exists("/missing.duckdb")?
+    }
+}
+
+test "typed transactions can continue an existing WAL and cancel later edits" {
+    if !std.os.macos() && !std.os.linux() { return }
+    provide { std.sys.MemFs } {
+        let path = "/orders.duckdb"
+        order_checkpoint(path)?
+        let before = std.sys.Fs.read(path)?
+        with_transaction(path) { tx =>
+            provide { InTransaction(tx) } {
+                assert sql"INSERT INTO orders VALUES(9, 5, 'new')".exec()? == 1
+            }
+        }?
+        let first = std.sys.Fs.read("$path.wal")?
+        let failed = try with_transaction(path) { tx =>
+            provide { InTransaction(tx) } {
+                assert order_count()? == 3
+                assert sql"DELETE FROM orders WHERE id=8".exec()? == 1
+                fail sql.Error.NotFound
+            }
+        }
+        assert failed is .Err(.NotFound)
+        assert std.bytes.eq(first, std.sys.Fs.read("$path.wal")?)
+        let note = "ready"
+        let row = with_transaction(path) { tx =>
+            provide { InTransaction(tx) } {
+                assert order_count()? == 3
+                sql"UPDATE orders SET note=$note WHERE id=9 RETURNING *".returning_one<Order>()?
+            }
+        }?
+        assert row.note is .Some(text) && text == note
+        let next = std.sys.Fs.read("$path.wal")?
+        assert next.len() > first.len() && std.bytes.eq(next[0..first.len()], first)
+        let stored = with_transaction(path) { tx =>
+            provide { InTransaction(tx) } {
+                sql"SELECT note FROM orders WHERE id=9".scalar<str>()?
+            }
+        }?
+        assert stored == note
+        assert std.bytes.eq(next, std.sys.Fs.read("$path.wal")?)
+        std.sys.Fs.write("$path.wal", next[0..next.len() - 1].to_vec())?
+        let rejected = try with_transaction(path) { _ => fail sql.Error.Internal }
+        assert rejected is .Err(.Decode)
+        assert std.bytes.eq(std.sys.Fs.read("$path.wal")?, next[0..next.len() - 1])
+        assert std.bytes.eq(before, std.sys.Fs.read(path)?)
     }
 }

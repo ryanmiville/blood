@@ -17,14 +17,22 @@ priv fn finish(move tx: Transaction) -> bduck.DuckdbTransaction fails { sql.Erro
     }
 }
 
-/// Publish one WAL beside a closed DuckDB checkpoint only on normal return.
+/// Open a closed DuckDB checkpoint and its current WAL, if present.
+/// Publish changes only when the callback returns normally.
 /// An error from the body discards the staged changes. If commit reports a
 /// connection error, inspect the pair before retrying as publication may
 /// have succeeded before the final directory sync failed.
 @inline
 pub fn with_transaction<T>(path: str, body: Transaction -> T from { body } fails E) -> T
     needs { std.sys.Fs } fails { sql.Error, E } {
-    let file = bduck.DuckdbTransaction.open(path) catch { e => fail map_error(e) }
+    // Both openers recheck the expected sidecars under the database lock.
+    // Never retry a failed WAL read against the checkpoint alone.
+    let logged = std.sys.Fs.exists("$path.wal") ?? fail sql.Error.Connection
+    let file = if logged {
+        bduck.DuckdbTransaction.open_snapshot(path) catch { e => fail map_error(e) }
+    } else {
+        bduck.DuckdbTransaction.open(path) catch { e => fail map_error(e) }
+    }
     let tx = Transaction { file: std.sync.Shared.new_mutex(move file) }
     let result = {
         errdefer { let _ = try finish(move tx) }
