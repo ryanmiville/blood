@@ -1,0 +1,28 @@
+namespace bduck
+
+test "decimal totals keep original and aligned representations of one literal" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT sum(1-x), sum(y+1), sum(1*x), sum(1.0), avg(1-x),
+                   sum(1.0+x), sum(1.0*y), sum(1.0-y)
+            FROM (VALUES (0.25, 0.0001), (NULL, 0.1000), (0.75, NULL)) t(x,y)
+            """)?
+        let expected = ["1.00", "2.1001", "1.00", "3.0", "0.5", "3.00", "0.10010", "1.8999"]
+        for i in 0..expected.len() { assert out.columns[i].values[0].format() == expected[i] }
+    }
+}
+
+test "decimal totals defer wide alignment to preserve cancellation nulls and overflow" {
+    let almost_one = decimal.Decimal128.from_i128_scale(decimal.Decimal128.MAX.coefficient(), 38)?
+    let input = Batch { rows: 1, columns: [
+        Column { name: "x", ty: .Decimal(38), precision: .Some(38), values: [.Decimal(almost_one)] }
+    ] }
+    let out = grouped_query("SELECT sum(1-x), sum(x-1)", input)?
+    let unit = decimal.Decimal128.from_i64_scale(1, 38)?
+    assert out.columns[0].values[0] is .Decimal(n) && n.exact_eq(unit)
+    assert out.columns[1].values[0] is .Decimal(n) && n.exact_eq(unit.neg())
+    assert (try grouped_query("SELECT sum(x+1)", input)) is .Err(.Invalid)
+    input.columns[0].values[0] = .Null
+    assert grouped_query("SELECT sum(x+1)", input)?.columns[0].values[0] is .Null
+}
