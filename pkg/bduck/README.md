@@ -72,7 +72,18 @@ FROM samples ORDER BY id;
 
 Positive indexes start at one. Negative indexes count from the end. An index of zero or a missing element returns NULL. Slice endpoints are inclusive. Use `prices[1:2]` for the first two elements and `prices[::-1]` to reverse the list. `array_length` includes NULL elements and `list_count` counts only non-NULL elements.
 
-Use `list(price ORDER BY id)` or `array_agg(price ORDER BY id)` to collect values in order, including NULLs. The aggregate returns NULL for an empty group. `UNNEST` expands a single level. In the select list, shorter inputs are padded with NULLs and an empty or NULL input alone emits no rows. In the `FROM` clause, pass a single independent list expression. Recursive and lateral expansion are unsupported.
+Use `list(price ORDER BY id)` or `array_agg(price ORDER BY id)` to collect values in order, including NULLs. The aggregate returns NULL for an empty group. `UNNEST` expands a single level. In the select list, shorter inputs are padded with NULLs and an empty or NULL input alone emits no rows.
+
+In `FROM`, `UNNEST` takes one list or array expression. It can reference earlier inputs in a cross, inner or left join. The `LATERAL` keyword is optional. `WITH ORDINALITY` numbers elements from one within each input list, before filtering. A left join keeps a row with NULL element and position when the list is empty or NULL, or when no element passes `ON`.
+
+```sql
+SELECT t.id, u.item, u.position
+FROM (VALUES (1, [4, 8]), (2, [])) t(id, items)
+LEFT JOIN UNNEST(t.items) WITH ORDINALITY AS u(item, position) ON u.item > 5
+ORDER BY t.id, u.position;
+```
+
+Recursive expansion and lateral `UNNEST` over deferred correlated tables are unsupported.
 
 For a typed Blood parameter, declare the element type once and pass owned values to `ListValue.new`. The constructor checks the element type, decimal precision and fixed length. Use `Value.Null` for a missing container.
 
@@ -282,7 +293,7 @@ For an uncorrelated subquery with multiple columns, use a row on the left of `IN
 
 Later select items and `WHERE` can reference earlier select aliases. Input columns take precedence over aliases. For example, `SELECT price * qty AS cost, cost * 2 AS doubled FROM sales WHERE doubled > 100` can reuse both names. The engine limits alias expansion to 65,536 expression nodes.
 
-`EXPLAIN` shows the logical plan. Correlated scalar aggregates can compare inner columns to outer expressions. Equality keys narrow the search. Without them, each outer row scans the filtered inner input. A derived table inside a correlated subquery can capture an outer column before joining. These joins respect `join_rows` and run in memory. Lateral references to preceding join inputs are unsupported. Correlated queries with explicit grouping, set operations or windows have restrictions. SQL coverage, type coercion and error behavior differ from upstream.
+`EXPLAIN` shows the logical plan. Correlated scalar aggregates can compare inner columns to outer expressions. Equality keys narrow the search. Without them, each outer row scans the filtered inner input. A derived table inside a correlated subquery can capture an outer column before joining. These joins respect `join_rows` and run in memory. Lateral references from derived tables to preceding join inputs are unsupported. Correlated queries with explicit grouping, set operations or windows have restrictions. SQL coverage, type coercion and error behavior differ from upstream.
 
 Correlated scalar, `EXISTS` and comparison subqueries apply `ORDER BY`, `OFFSET` and `LIMIT` separately for each outer row. For example, `SELECT id, (SELECT amount FROM sales WHERE customer_id = c.id ORDER BY sold_at DESC LIMIT 1) FROM customers c` returns each customer's latest sale amount, or NULL if there is no match. These sorts run in memory. If a probe needs to retain more rows than a nonzero `sort_rows` budget allows, the query returns a limit error.
 

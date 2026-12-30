@@ -26,30 +26,96 @@ priv fn unnest_values(move value: Value) -> Vec<Value> fails { Error } {
     }
 }
 
-priv fn unnest_table(nodes: [Expr], source: Source, params: [Value]) -> Batch fails { Error } {
+priv fn lateral_unnest(nodes: [Expr], source: Source) -> bool {
+    source.function && source.name == "unnest" && source.args.len() == 1 && references_column(nodes, source.args[0])
+}
+
+priv fn unnest_schema(nodes: [Expr], source: Source, input: Batch, params: [Value]) -> Batch fails { Error } {
     if source.args.len() != 1 { fail .Bind("UNNEST requires one LIST or ARRAY argument") }
     let arg = source.args[0]
-    if references_column(nodes, arg) { fail .Unsupported("Lateral UNNEST table input") }
-    let unit = Batch { rows: 1 }
     let alias = !source.alias.is_empty() && source.columns.is_empty()
         && !std.text.eq_ignore_ascii_case(source.alias, "unnest")
+        && !(source.ordinality && lateral_unnest(nodes, source))
     let name = if alias { source.alias.clone() } else { "unnest" }
-    let column = unnest_column(nodes, arg, unit, params, move name)?
-    if column.ty == .Null && infer(nodes, arg, unit, params)? == .Null {
+    let column = unnest_column(nodes, arg, input, params, move name)?
+    if column.ty == .Null && infer(nodes, arg, input, params)? == .Null {
         fail .Bind("UNNEST in FROM requires a typed LIST or ARRAY")
     }
-    column.values = unnest_values(eval(nodes, arg, unit, 0, params)?)?
-    let result = Batch { rows: column.values.len(), columns: [move column] }
-    // With a table alias alone DuckDB exposes that name in stars but
-    // keeps the original column spelling available to explicit references.
+    let result = Batch { columns: [move column] }
+    if source.ordinality { result.columns.push(Column { name: "ordinality", ty: .Int }) }
+    // A lateral source with ordinality exposes both default field names.
+    // Otherwise a table alias alone also names the value column in stars.
     if alias {
-        if validate_batch(result)? > MAX_MATERIALIZED_BYTES / 2 { fail .Limit("UNNEST aliases exceed the materialization limit") }
         let original = result.columns[0].clone()
         original.name = "unnest"
         original.hidden = true
         result.columns.push(move original)
     }
+    qualify(mut result, if source.alias.is_empty() { source.name } else { source.alias }, source.columns)?
     result
+}
+
+// The ordinality belongs to the source, before ON or WHERE removes rows.
+priv fn unnest_rows(mut table: Batch, source: Source, move value: Value) fails { Error } {
+    let values = unnest_values(move value)?
+    table.rows = values.len()
+    let alias = table.columns.len() - 1
+    let remaining = check_batch_size(table.rows, table.columns.len())?
+    for item in values {
+        let bytes = payload_bytes(item)
+        remaining = remaining.checked_sub(bytes) ?? fail .Limit("UNNEST exceeds the materialization limit")
+        if table.columns[alias].hidden {
+            remaining = remaining.checked_sub(bytes) ?? fail .Limit("UNNEST aliases exceed the materialization limit")
+        }
+    }
+    if table.columns[alias].hidden { table.columns[alias].values = values.clone() }
+    if source.ordinality { table.columns[1].values = Vec.from_fn(table.rows) { i => Value.Int(i.to_i64() + 1) } }
+    table.columns[0].values = move values
+}
+
+priv fn unnest_table(nodes: [Expr], source: Source, params: [Value]) -> Batch fails { Error } {
+    let unit = Batch { rows: 1 }
+    let table = unnest_schema(nodes, source, unit, params)?
+    unnest_rows(mut table, source, eval(nodes, source.args[0], unit, 0, params)?)?
+    table
+}
+
+// Each list belongs to exactly one input row. Evaluate ON against its
+// elements only, then emit an unmatched left row if none passed.
+priv fn join_unnest(mut nodes: Vec<Expr>, q: Query, index: u64, input: Batch, params: [Value]) -> Batch fails { Error } {
+    let source: view Source = q.sources[index]
+    if !(source.join is .Cross | .Inner | .Left) { fail .Bind("Lateral UNNEST requires a cross, inner or left join") }
+    let arg = source.args[0]
+    bind_expr(mut nodes, arg, input)?
+    let right = unnest_schema(nodes, source, input, params)?
+    // Do not repeat a list into every child row when only its elements
+    // are used. Keep columns needed by later lateral sources and clauses.
+    let scan = scan_projection(nodes, q, params, "", index + 1)?
+    let selected = if scan.all { Batch {} } else { scan_loaded(input, scan) }
+    let left: view Batch = if scan.all { input } else { selected }
+    let out = join_schema(left, right)
+    let condition = join_condition(nodes, source, left, right, out, params)?
+    let unconditional = source.join == .Cross || (source.on is .Some(id)
+        && nodes[id].kind == .Literal && nodes[id].value is .Bool(true))
+    let bytes: u64 = 0
+    for i in 0..input.rows {
+        unnest_rows(mut right, source, eval(nodes, arg, input, i, params)?)?
+        // A retained input list can make even one product quadratic in
+        // payload bytes. Reject it before copying the row into each match.
+        if unconditional && right.rows > 1 { check_cross(slice_batch(left, i, 1), right)? }
+        let before = out.rows
+        let key: Option<JoinValue> = if condition.keys.is_empty() || right.rows == 0 { .None }
+            else { join_key(condition.keys, left, .Left, i)? }
+        for j in 0..right.rows {
+            if !condition.keys.is_empty() && (key.is_none() || key != join_key(condition.keys, right, .Right, j)?) { continue }
+            let _ = append_match(nodes, condition.residual, params, left, right, i, j, mut out, mut bytes)?
+        }
+        if source.join == .Left && out.rows == before {
+            append_pair(mut out, mut bytes, left, right, .Some(i), .None)?
+        }
+    }
+    if !source.using.is_empty() { merge_using(mut out, condition.keys, left.columns.len(), source.join)? }
+    out
 }
 
 // Windows and QUALIFY see one row per input. UNNEST then expands the

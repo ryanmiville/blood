@@ -32,7 +32,7 @@ priv fn read_source(db: Database, mut p: Parser, q: Query, source: Source, param
         return .Input(sequence_batch(seq)?)
     } else if source.function {
         match name {
-            "unnest" => unnest_table(p.nodes, source, params)?,
+            "unnest" => return .Input(unnest_table(p.nodes, source, params)?),
             "read_csv" | "read_csv_auto" | "read_arrow" | "read_parquet" | "parquet_scan" |
             "duckdb_file_columns" | "read_duckdb" | "delta_scan" | "iceberg_scan" =>
                 match move scan_file(mut p.nodes, q, source, params, db.options)? {
@@ -195,12 +195,17 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
     let input = Batch { rows: 1 }
     let optimize = q.sources.len() > 1 && q.filter.is_some()
     for source in q.sources {
-        if source.join != .Cross { optimize = false }
+        if source.join != .Cross || lateral_unnest(p.nodes, source) { optimize = false }
     }
     let inputs: Vec<Batch> = []
     let sources = stage_derived(db, mut p, mut q, params, mut scope, depth)?
     let joined = sources.any { s => s.derived.is_some() }
     for i in 0..q.sources.len() {
+        if i != 0 && lateral_unnest(p.nodes, q.sources[i]) {
+            if joined { fail .Unsupported("Lateral UNNEST over a deferred correlated table") }
+            input = join_unnest(mut p.nodes, q, i, input, params)?
+            continue
+        }
         let scanned = if !sources.is_empty() && q.sources[i].query.is_some() {
             if joined { continue }
             Scanned.Input(std.mem.replace(mut sources[i].table, Batch {}))
