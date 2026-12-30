@@ -1,0 +1,147 @@
+namespace bduck
+
+// DuckDB v2.0.1 src/storage/compression/roaring/{metadata,compress,scan}.cpp.
+// BOOLEAN values and validity share the same bit stream. Each container
+// describes up to 2048 bits, with zero meaning false or NULL respectively.
+@derive(Copy)
+priv enum RoaringTarget { Boolean, Validity(u64) }
+
+priv fn roaring_align(mut r: Metadata, alignment: u64) fails { Error } {
+    let _ = Metadata.take(mut r, (alignment - r.at % alignment) % alignment)?
+}
+
+// At eight positions the representation switches from u16 offsets to
+// eight counts followed by low bytes, grouped into 256-row regions.
+priv fn roaring_positions(mut r: Metadata, mut offsets: [u64], runs: bool) fails { Error } {
+    if offsets.len() < 8 {
+        roaring_align(mut r, if runs { 4 } else { 2 })?
+        for i in 0..offsets.len() { offsets[i] = Metadata.fixed(mut r, 2)? }
+        return
+    }
+    let counts = Metadata.take(mut r, 8)?
+    let low = Metadata.take(mut r, offsets.len())?
+    let next: u64 = 0
+    for bucket in 0..8 {
+        let size = r.data[counts + bucket].to_u64()
+        if size > offsets.len() - next { fail .Invalid("Invalid DuckDB Roaring region count") }
+        for _ in 0..size {
+            offsets[next] = bucket * 256 + r.data[low + next].to_u64()
+            next += 1
+        }
+    }
+    // The exclusive end of a run may reach 2048. Its low byte is zero
+    // and the eight region counts omit this last boundary.
+    if next == offsets.len() { return }
+    if !runs || next + 1 != offsets.len() || r.data[low + next] != 0 {
+        fail .Invalid("Incomplete DuckDB Roaring positions")
+    }
+    offsets[next] = 2048
+}
+
+priv fn roaring_container(mut r: Metadata, flags: u64, count: u64, mut bits: [bool]) fails { Error } {
+    // The bitset tag is one past the 248 positions that fit in a
+    // 256-byte container after its eight region counts.
+    if flags == 0 && count == 249 {
+        roaring_align(mut r, 8)?
+        // A final partial bitset can reserve either complete validity
+        // words or the full 256-byte container in a multi-container segment.
+        let bytes = if r.data.len() - r.at == 256 { 256u64 } else { ((bits.len() + 63) / 64) * 8 }
+        let offset = Metadata.take(mut r, bytes)?
+        for i in 0..bits.len() {
+            bits[i] = r.data[offset + i / 8] & (1u8 << (i % 8).to_u8()) != 0
+        }
+        return
+    }
+    let positions: [u64; 248] = [0; 248]
+    if flags == 3 {
+        if count == 0 || count >= positions.len() / 2 { fail .Invalid("Invalid DuckDB Roaring run count") }
+        roaring_positions(mut r, mut positions[0..count * 2], true)?
+        let previous: u64 = 0
+        for i in 0..count {
+            let start = positions[i * 2]
+            let end = positions[i * 2 + 1]
+            if count < 4 {
+                // Small runs store length minus one. The writer finalizes
+                // a trailing run with the full length instead.
+                end += start + 1
+                if i + 1 == count && end == bits.len() + 1 { end -= 1 }
+            }
+            if start < previous || start >= end || end > bits.len() {
+                fail .Invalid("Invalid DuckDB Roaring run")
+            }
+            for row in previous..start { bits[row] = true }
+            previous = end
+        }
+        for row in previous..bits.len() { bits[row] = true }
+        return
+    }
+    if flags > 1 || count >= positions.len() || count > bits.len() { fail .Invalid("Invalid DuckDB Roaring array") }
+    roaring_positions(mut r, mut positions[0..count], false)?
+    if flags == 1 {
+        for i in 0..bits.len() { bits[i] = true }
+    }
+    for i in 0..count {
+        let row = positions[i]
+        if row >= bits.len() || (i > 0 && row <= positions[i - 1]) {
+            fail .Invalid("Invalid DuckDB Roaring array position")
+        }
+        bits[row] = flags == 0
+    }
+}
+
+priv fn roaring_values(data: [u8], rows: u64, version: u64, target: RoaringTarget, mut out: Vec<Value>) fails { Error } {
+    if rows == 0 || rows > MAX_MATERIALIZED_BYTES / std.mem.size_of<Value>() || data.len() < 8 {
+        fail .Invalid("Invalid DuckDB Roaring segment")
+    }
+    if target is .Validity(start) && (start > out.len() || rows > out.len() - start) {
+        fail .Invalid("Invalid DuckDB Roaring validity range")
+    }
+    let offset = std.bytes.load_u64_le(data, 0)
+    if offset % 8 != 0 || offset > data.len() - 8 { fail .Invalid("Invalid DuckDB Roaring metadata offset") }
+    let body = Metadata { data: data[8..8 + offset] }
+    let metadata = data[8 + offset..data.len()]
+    let containers = (rows + 2047) / 2048
+    // Two-bit types and seven-bit run counts are separately padded to
+    // groups of 32. The remaining cardinalities occupy one byte apiece.
+    let types_size = ((containers + 31) / 32) * 8
+    let runs: u64 = 0
+    for i in 0..containers {
+        if packed_field(metadata, 2, i)? >= 2 { runs += 1 }
+    }
+    let arrays_at = types_size + ((runs + 31) / 32) * 28
+    let end = arrays_at + containers - runs
+    // Before storage 69 the segment shares the rest of its block.
+    if end > metadata.len() || (version >= 69 && end != metadata.len()) {
+        fail .Invalid("Invalid DuckDB Roaring metadata size")
+    }
+    let run_at: u64 = 0
+    let array_at = arrays_at
+    for i in 0..containers {
+        let start = i * 2048
+        let size = std.num.min(2048, rows - start)
+        let flags = packed_field(metadata, 2, i)?
+        let count = if flags >= 2 {
+            let n = packed_field(metadata[types_size..arrays_at], 7, run_at)?
+            run_at += 1
+            n
+        } else {
+            let n = metadata[array_at].to_u64()
+            array_at += 1
+            n
+        }
+        let bits: [bool; 2048] = [false; 2048]
+        roaring_container(mut body, flags, count, mut bits[0..size])?
+        match target {
+            .Boolean => {
+                for row in 0..size { out.push(.Bool(bits[row])) }
+            },
+            .Validity(base) => {
+                for row in 0..size {
+                    if !bits[row] { out[base + start + row] = .Null }
+                }
+            },
+        }
+    }
+    roaring_align(mut body, 8)?
+    if body.at != offset { fail .Invalid("Unexpected DuckDB Roaring data after containers") }
+}

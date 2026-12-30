@@ -71,7 +71,7 @@ SELECT * FROM duckdb_file_columns('sales.duckdb');
 SELECT count(*) FROM read_duckdb('sales.duckdb', 'orders');
 ```
 
-The reader targets unencrypted DuckDB checkpoints with storage versions 64 through 69. Tests include files from DuckDB 1.4.4, 1.5.2 and 2.0.1. It supports ordinary main-schema tables with selected numeric, decimal, temporal and string encodings. Some upgraded files with mixed layouts may be rejected. File readers reject WAL sidecars, row deletions and unsupported catalog entries or compression. Keep the source file unchanged. Existing DuckDB databases are read-only. Exports use storage version 69.
+The reader targets unencrypted DuckDB checkpoints with storage versions 64 through 69. Tests include files from DuckDB 1.4.4, 1.5.2 and 2.0.1. It supports ordinary main-schema tables with selected numeric, decimal, temporal and string encodings, including Roaring-compressed BOOLEAN values and null masks. Some upgraded files with mixed layouts may be rejected. File readers reject WAL sidecars, row deletions and unsupported catalog entries or compression. Keep the source file unchanged. Existing DuckDB databases are read-only. Exports use storage version 69.
 
 For a closed, immutable storage 69 checkpoint with a matching version 2 WAL, Blood applications can call `bduck.read_duckdb_snapshot(database_bytes, wal_bytes, table)`. It returns one owned batch. This import accepts only complete, committed insert chunks for that table. It rejects writes to other tables, bulk row groups, updates, deletes, schema changes and incomplete tails. The WAL limit is 64 MiB and 65,536 records. The caller must ensure there are no checkpoint or recovery sidecars.
 

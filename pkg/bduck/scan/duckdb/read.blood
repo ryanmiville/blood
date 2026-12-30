@@ -812,6 +812,7 @@ priv fn Checkpoint.validity(mut db: Checkpoint, bytes: [u8], mut r: Metadata, st
                     for i in 0..segment.count { out[at + i] = .Null }
                 }
             },
+            13 => roaring_values(db.payload(bytes, segment)?, segment.count, db.version, .Validity(at), mut out)?,
             14 if kind == 25 => (),
             _ => fail .Unsupported("DuckDB validity compression ${segment.encoding}"),
         }
@@ -834,7 +835,9 @@ priv fn Checkpoint.column(mut db: Checkpoint, bytes: [u8], pointer: MetadataPoin
         } else {
             let payload = db.payload(bytes, segment)?
             if kind == 25 { text_values(payload, segment, mut remaining, mut out)? }
-            else { numeric_values(payload, kind, segment, mut out)? }
+            else if kind == 10 && segment.encoding == 13 {
+                roaring_values(payload, segment.count, db.version, .Boolean, mut out)?
+            } else { numeric_values(payload, kind, segment, mut out)? }
         }
     }
     if out.len() != end { fail .Invalid("DuckDB segment row count mismatch") }
@@ -946,8 +949,8 @@ priv fn scan_checkpoint(mut db: Checkpoint, bytes: [u8], table: StoredTable, sca
 
 /// Reads a main-schema table from a closed DuckDB checkpoint (storage 64–69).
 /// Preserves signed and unsigned integer widths through 128 bits for plain,
-/// constant, RLE and bit-packed data. Supports DECIMAL through
-/// precision 18, dates, times and timestamps without time zones,
+/// constant, RLE and bit-packed data. Reads Roaring validity and BOOLEAN
+/// data, DECIMAL through precision 18, dates, times and timestamps without time zones,
 /// and plain, dictionary or FSST-compressed VARCHAR. The file and cumulative
 /// metadata reads are each limited to 256 MiB, expanded data to 512 MiB.
 /// Does not replay WAL, apply deletes, or bind views. Catalog limits match

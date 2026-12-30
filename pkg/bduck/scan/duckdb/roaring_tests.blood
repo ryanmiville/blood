@@ -1,0 +1,105 @@
+namespace bduck
+
+// DuckDB v2.0.1 CLI. Each group of nine containers covers small arrays,
+// grouped arrays, small and grouped runs, a bitset and two empty arrays.
+// The final 17 rows occupy a partial bitset. BOOLEAN and validity encode
+// the same sequence in separate segments.
+//
+// ATTACH 'sample.duckdb' AS fixture (BLOCK_SIZE 65536);
+// USE fixture;
+// SET force_compression='roaring';
+// CREATE TABLE t AS WITH patterns AS (
+//  SELECT CASE (i//2048)%9
+//     WHEN 0 THEN x != 511
+//     WHEN 1 THEN x = 510
+//     WHEN 2 THEN x % 37 != 0
+//     WHEN 3 THEN x % 31 = 0
+//     WHEN 4 THEN x < 400 OR x BETWEEN 600 AND 1700
+//     WHEN 5 THEN x % 256 < 156
+//     WHEN 6 THEN x % 2 = 0
+//     WHEN 7 THEN true
+//     ELSE false
+//  END ok
+//  FROM (SELECT i, i%2048 AS x FROM range(86033) r(i))
+// ) SELECT ok, CASE WHEN ok THEN 1 END AS v FROM patterns;
+// CHECKPOINT;
+priv fn roaring_checkpoint() -> Vec<u8> fails { std.Malformed, std.compress.gzip.Error } {
+    let data = ""
+    data.push("H4sIAAAAAAACA+3ZTWhcRRwA8JlNm2zUmsZYSy+Kh0hBDI1EE8VKIcmlWqpoBLUiNdk0aYwpMSmFilbbgyhCtYJQLcRPqDe9VYRW")
+    data.push("besGUfRWwU8Qo4JY9WA92Od7u5vEbNNWBMHY3y8PZnbezJt5+38zzL7s7N8SPz/Ys7arp/OmqZrwt2y9umVVS+vpz3f0tXe0trYV")
+    data.push("rlt15uusfqpp5cDjh+8bvevonu7vN/4SAAAAgH9F04p8y2d/jL8S5z+dy81kKzXy5aTbVwcAAAALxrH25vOH2vYtn/6cVAl+/wMA")
+    data.push("AMCCt+LWo7vfG14/Mf17vy/kekOuL8Q0MxjCSEjTRcMbBx+ovBnozc5kR3pyOJSyaY3+UKqTJIVQ1z+4bWx8tJBVzlrXTBeUasSx")
+    data.push("JCmGODaZtUqPkaFCmjsvSTaFMJC9fUivuDUrWjJblMmKdlTEQvg2Jkl/eHpicbnOYJad+7YCOLvZeZ9Oq3QW9WdzOpt7SwbSXCiE")
+    data.push("2B/CplAMpQpp9clyLpabbQ7xSGN5es62fyRrn5vTvlK389TOZivHqs7iPJ1dXN1Xmis2zow3VvWXja2yqpUWqrPeT5KU6pWvE08/")
+    data.push("lEK28H04OT2ObLUshDXVX278R8EoXTsb3ExpWlIMO5aWhlcpLN1Lqe/cnJUxn93sXz6PV9bRuDkbuuedufO++lGdTnPzPL4nTvmf")
+    data.push("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/V4uXldMt+XKaxJOx")
+    data.push("riI0rx159sAXNSvXjT739te1V94yvvfgN/Utt23b9+7UBa13bJ848kND250Pv1z88aL2DY++9sHxZdffu2v/R7/W5/Ppka8Pl914")
+    data.push("z0PPv/XpieXX9oztefOT4w0t6+5/8vXJ7+qu6O7b+dI7XyWXrt6wfe+BY79dcs3tDz7zxsc/XXjVzUNP7C9O1TZ39T724qEvT4bd")
+    data.push("8f3wau3dMebKXghz/3rOceIlXuIlXuK1UOOVnNMa13fd0Phz1+GmxobS/iO3K1y+Jr80t2ievUqMHZ2/nzmxjzFvxUu8xEu8xMs+")
+    data.push("ZsHuYwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/mv+BDC4CukAMAIA")
+    std.compress.gzip.decompress(std.enc.base64_decode_vec(data, .Standard)?, 143360)?
+}
+
+test "DuckDB Roaring BOOLEAN and validity recover all container forms across metadata groups" {
+    let db = roaring_checkpoint()?
+    let batch = read_duckdb(db, "t")?
+    assert batch.rows == 86033
+    assert batch.columns[0].ty == .Bool && batch.columns[1].ty == .Integer
+    for i in 0..batch.rows {
+        let x = i % 2048
+        let expected = match (i / 2048) % 9 {
+            0 => x != 511,
+            1 => x == 510,
+            2 => x % 37 != 0,
+            3 => x % 31 == 0,
+            4 => x < 400 || (x >= 600 && x <= 1700),
+            5 => x % 256 < 156,
+            6 => x % 2 == 0,
+            7 => true,
+            _ => false,
+        }
+        assert batch.columns[0].values[i] is .Bool(b) && b == expected
+        if expected { assert batch.columns[1].values[i] is .Int(1) }
+        else { assert batch.columns[1].values[i] is .Null }
+    }
+}
+
+test "DuckDB Roaring rejects corrupt offsets, types, region counts, positions and runs" {
+    let original = roaring_checkpoint()?
+    // Offsets within the INTEGER validity segment. Corrupt an individual
+    // field and reseal its block so recovery tests the decoder itself.
+    let mutations: Vec<(u64, u8)> = [
+        (0, 1), (7, 255),                 // metadata offset alignment and bounds
+        (9, 8), (12, 8), (21, 0),        // array position, counts and duplicate
+        (155, 255), (157, 0),            // out-of-bounds and overlapping small runs
+        (160, 2), (169, 255), (183, 1),  // counts, order and implicit end at 2048
+        (2169, 78), (2184, 127),         // invalid run type and run count
+        (2212, 248), (2212, 249),        // excessive cardinality and inverted bitset
+    ]
+    for (offset, value) in mutations {
+        let bytes = original.clone()
+        bytes[80080 + offset] = value
+        seal_duckdb_block(mut bytes, 77824, 65536)
+        assert (try scan_duckdb(bytes, "t", Scan { names: ["v"] })) is .Err(.Invalid)
+    }
+}
+
+test "DuckDB Roaring bounds word-aligned partial bitsets and legacy segments without byte sizes" {
+    let data: Vec<u8> = Vec.filled(25, 0u8)
+    data[0] = 8
+    data[8] = 5
+    data[24] = 249
+    let out: Vec<Value> = []
+    for end in 0..data.len() {
+        assert (try roaring_values(data[0..end], 3, 69, .Boolean, mut out)) is .Err(.Invalid)
+    }
+    assert (try roaring_values(data, 65, 69, .Boolean, mut out)) is .Err(.Invalid)
+    assert (try roaring_values(data, std.u64.MAX, 69, .Boolean, mut out)) is .Err(.Invalid)
+    assert (try roaring_values(data, 3, 69, .Validity(0), mut out)) is .Err(.Invalid)
+    roaring_values(data, 3, 69, .Boolean, mut out)?
+    assert out.len() == 3 && out[0] is .Bool(true) && out[1] is .Bool(false) && out[2] is .Bool(true)
+    data.push(0)
+    assert (try roaring_values(data, 3, 69, .Validity(0), mut out)) is .Err(.Invalid)
+    roaring_values(data, 3, 68, .Validity(0), mut out)?
+    assert out[0] is .Bool(true) && out[1] is .Null && out[2] is .Bool(true)
+}
