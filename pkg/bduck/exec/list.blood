@@ -1,7 +1,7 @@
 namespace bduck
 
 @derive(Copy, Eq)
-priv enum ListCall { Extract, Slice, Length, Count, Contains, Position, Reverse }
+priv enum ListCall { Extract, Slice, Length, Count, Contains, Position, Reverse, Vector(VectorFunction) }
 
 // Several list functions share spellings with the VARCHAR operations.
 priv fn list_call(name: str, n: u64, sequence: bool) -> Option<ListCall> {
@@ -15,12 +15,20 @@ priv fn list_call(name: str, n: u64, sequence: bool) -> Option<ListCall> {
         "list_contains" | "array_contains" | "list_has" | "array_has" if n == 2 => .Some(.Contains),
         "array_position" | "list_position" | "list_indexof" | "array_indexof" if n == 2 => .Some(.Position),
         "list_reverse" | "array_reverse" if n == 1 => .Some(.Reverse),
+        "list_inner_product" | "list_dot_product" | "array_inner_product" | "array_dot_product"
+            if n == 2 => .Some(.Vector(.Dot)),
+        "list_negative_inner_product" | "list_negative_dot_product" | "array_negative_inner_product" |
+            "array_negative_dot_product" if n == 2 => .Some(.Vector(.NegativeDot)),
+        "list_distance" | "array_distance" | "<->" if n == 2 => .Some(.Vector(.Distance)),
+        "list_cosine_similarity" | "array_cosine_similarity" if n == 2 => .Some(.Vector(.Cosine)),
+        "list_cosine_distance" | "array_cosine_distance" | "<=>" if n == 2 => .Some(.Vector(.CosineDistance)),
+        "array_cross_product" if n == 2 => .Some(.Vector(.Cross)),
         _ => .None,
     }
 }
 
 priv fn list_info(call: ListCall, args: [Type], nodes: [Expr], expr: Expr) -> (Type, Option<u8>) fails { Error } {
-    if !(args[0] is .List | .Null) { fail .Bind("${expr.name} requires a LIST or ARRAY") }
+    if !(call is .Vector) && !(args[0] is .List | .Null) { fail .Bind("${expr.name} requires a LIST or ARRAY") }
     if args.len() == 2 {
         let literal = args[1] == .Text && nodes[expr.args[1]].kind is .Literal | .Param
         if (call == .Extract || call == .Length) && !integer_cell(args[1]) && args[1] != .Null && !literal {
@@ -31,6 +39,7 @@ priv fn list_info(call: ListCall, args: [Type], nodes: [Expr], expr: Expr) -> (T
         }
     }
     match call {
+        .Vector(op) => (vector_function_type(op, args, nodes, expr)?, .None),
         .Count | .Length => (.Int, .None),
         .Contains => (.Bool, .None),
         .Position => (.Integer, .None),
@@ -60,15 +69,25 @@ priv fn construct_list(nodes: [Expr], id: u64, input: Batch, row: u64, params: [
     .List(ListValue.new(ty, move values)?)
 }
 
-priv fn list_scalar(call: ListCall, args: [Value], nodes: [Expr], expr: Expr, input: Batch, params: [Value]) -> Value fails { Error } {
+priv fn list_scalar(call: ListCall, move args: Vec<Value>, nodes: [Expr], expr: Expr, input: Batch, params: [Value]) -> Value fails { Error } {
     if args[0] is .Null { return .Null }
     if call != .Position {
         for arg in args { if arg is .Null { return .Null } }
+    }
+    if call is .Vector && (args[0] is .Text || args[1] is .Text) {
+        let i: u64 = if args[0] is .Text { 0 } else { 1 }
+        let .List(other) = args[1 - i] else { fail .Bind("Expected a numeric LIST or ARRAY") }
+        let ty = if other.ty().element() == .Float { Type.Float } else { Type.Real }
+        args[i] = cast_list(args[i], ListType.new(ty)?, false)?
     }
     let .List(list) = args[0] else { fail .Bind("${expr.name} requires a LIST or ARRAY") }
     let values = list.values()
     let n = values.len().to_i64()
     match call {
+        .Vector(op) => {
+            let .List(right) = args[1] else { fail .Bind("${expr.name} requires two numeric vectors") }
+            vector_function(op, list, right, expr.name)?
+        },
         .Length => {
             if args.len() == 2 && scalar_integer(args[1])? != 1 { fail .Unsupported("Only dimension 1 is supported") }
             .Int(n)

@@ -1,0 +1,128 @@
+namespace bduck
+
+@derive(Copy, Eq)
+priv enum VectorFunction { Dot, NegativeDot, Distance, Cosine, CosineDistance, Cross }
+
+// INTEGER and DECIMAL vectors default to DOUBLE. A FLOAT input selects
+// single precision unless a DOUBLE input requires widening.
+priv fn vector_single(a: Type, b: Type) -> bool {
+    (a == .Float || b == .Float) && a != .Real && b != .Real
+}
+
+priv fn vector_function_type(op: VectorFunction, args: [Type], nodes: [Expr], expr: Expr) -> Type fails { Error } {
+    let fixed = op != .Cross && expr.name.starts_with("array_")
+    let length: Option<u64> = .None
+    let known_null = false
+    let input: [Type; 2] = [.Null, .Null]
+    for i in 0..2 {
+        let arg: view Expr = nodes[expr.args[i]]
+        if args[i] == .Null || (arg.kind == .Cast && nodes[arg.args[0]].kind == .Literal && nodes[arg.args[0]].value is .Null) {
+            known_null = true
+        }
+        if args[i] == .Null || (!fixed && args[i] == .Text && arg.kind is .Literal | .Param) {
+            continue
+        }
+        let .List(ty) = args[i] else { fail .Bind("${expr.name} requires two numeric lists or arrays") }
+        let _ = numeric_type(expr.name, ty.element())?
+        if op == .Cross && ty.length() is .Some(n) && n != 3 {
+            fail .Bind("array_cross_product requires three elements in each array")
+        }
+        if fixed {
+            if ty.length().is_none() { fail .Bind("${expr.name} requires fixed-length arrays") }
+            if !known_null && length.is_some() && length != ty.length() { fail .Bind("${expr.name} requires equal array sizes") }
+            length = ty.length()
+        }
+        input[i] = ty.element().to_owned()
+    }
+    if !(args[0] is .List || args[1] is .List) { fail .Bind("Cast an argument to select a vector type for ${expr.name}") }
+    if fixed && !known_null && !(input[0] is .Float | .Real || input[1] is .Float | .Real) {
+        fail .Bind("${expr.name} requires a FLOAT or DOUBLE array")
+    }
+    let ty = if vector_single(input[0], input[1]) { Type.Float } else { Type.Real }
+    if op == .Cross { return .List(ListType.new(ty, .None, .Some(3))?) }
+    ty
+}
+
+priv fn vector_number(v: Value, single: bool) -> f64 fails { Error } {
+    if single { cast_float(v)?.to_f64() } else { scalar_real(v)? }
+}
+
+priv fn vector_round(v: f64, single: bool) -> f64 {
+    if single { v.to_f32().to_f64() } else { v }
+}
+
+priv fn vector_fma(a: f64, b: f64, c: f64, single: bool) -> f64 {
+    if single { std.f32.fma(a.to_f32(), b.to_f32(), c.to_f32()).to_f64() } else { a.fma(b, c) }
+}
+
+priv fn vector_cross(left: [Value], right: [Value], single: bool) -> Value fails { Error } {
+    if left.len() != 3 || right.len() != 3 { fail .Invalid("array_cross_product requires two three-element vectors") }
+    let result: Vec<Value> = Vec.with_capacity(3)
+    for i in 0..3 {
+        let j = (i + 1) % 3
+        let k = (i + 2) % 3
+        let x = vector_number(left[j], single)?
+        let y = vector_number(right[k], single)?
+        let sub = vector_round(vector_number(left[k], single)? * vector_number(right[j], single)?, single)
+        result.push(.Real(vector_fma(x, y, -sub, single)))
+    }
+    let ty = ListType.new(if single { .Float } else { .Real }, .None, .Some(3))?
+    .List(ListValue.new(ty, move result)?)
+}
+
+priv fn vector_function(op: VectorFunction, a: ListValue, b: ListValue, name: str) -> Value fails { Error } {
+    let left = a.values()
+    let right = b.values()
+    let single = vector_single(a.ty().element(), b.ty().element())
+    for x in left { if x is .Null { fail .Invalid("$name cannot use NULL elements in the left argument") } }
+    for y in right { if y is .Null { fail .Invalid("$name cannot use NULL elements in the right argument") } }
+    if op == .Cross { return vector_cross(left, right, single)? }
+    if left.len() != right.len() { fail .Invalid("$name requires equal dimensions, got ${left.len()} and ${right.len()}") }
+    let cosine = op is .Cosine | .CosineDistance
+    if cosine && left.is_empty() { return .Null }
+    let x_scale = 1.0
+    let y_scale = 1.0
+    for pass in 0..2 {
+        let total = 0.0
+        let xx = 0.0
+        let yy = 0.0
+        let x_max = 0.0
+        let y_max = 0.0
+        for i in 0..left.len() {
+            let x = vector_number(left[i], single)?
+            let y = vector_number(right[i], single)?
+            if op == .Distance {
+                let d = vector_round(x - y, single)
+                total = vector_fma(d, d, total, single)
+                continue
+            }
+            if cosine {
+                x_max = std.num.max(x_max, x.abs())
+                y_max = std.num.max(y_max, y.abs())
+                x = vector_round(x / x_scale, single)
+                y = vector_round(y / y_scale, single)
+                xx = vector_fma(x, x, xx, single)
+                yy = vector_fma(y, y, yy, single)
+            }
+            total = vector_fma(x, y, total, single)
+        }
+        if op == .Dot { return .Real(total) }
+        if op == .NegativeDot { return .Real(-total) }
+        if op == .Distance { return .Real(vector_round(total.sqrt(), single)) }
+        let product = vector_round(xx * yy, single)
+        let minimum = if single { std.f32.MIN_POSITIVE.to_f64() } else { std.f64.MIN_POSITIVE }
+        if product < minimum || !product.is_finite() {
+            // A zero or non-finite vector has no direction. Finite nonzero
+            // vectors can still overflow or underflow when squared. Scale
+            // each by its largest component and retry just once.
+            if pass != 0 || x_max == 0.0 || y_max == 0.0 || !x_max.is_finite() || !y_max.is_finite() { break }
+            x_scale = x_max
+            y_scale = y_max
+            continue
+        }
+        let norm = vector_round(product.sqrt(), single)
+        let similarity = vector_round(total / norm, single).clamp(-1.0, 1.0)
+        return .Real(if op == .Cosine { similarity } else { vector_round(1.0 - similarity, single) })
+    }
+    .Real(std.f64.NAN)
+}

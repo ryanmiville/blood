@@ -1,0 +1,136 @@
+namespace bduck
+
+test "numeric list and array functions share aliases and preserve the selected width" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        for prefix in ["list", "array"] {
+            let out = db.query("""
+                SELECT ${prefix}_dot_product(x,y), ${prefix}_inner_product(x,y),
+                       ${prefix}_negative_dot_product(x,y), ${prefix}_negative_inner_product(x,y),
+                       ${prefix}_distance(x,y), ${prefix}_cosine_similarity(x,y), ${prefix}_cosine_distance(x,y)
+                FROM (VALUES ([1,0]::FLOAT[2], array_value(4,4))) v(x,y)
+                """)?
+            let expected = ["4.0", "4.0", "-4.0", "-4.0", "5.0", "0.70710677", "0.29289323"]
+            for i in 0..expected.len() {
+                assert out.columns[i].ty == .Float
+                assert out.columns[i].values[0].format(.None, .Float) == expected[i]
+            }
+        }
+        let widths = db.query("""
+            SELECT list_dot_product([1,2], [3,4]),
+                   list_distance([1,2]::HUGEINT[], [3,4]::UHUGEINT[]),
+                   list_inner_product([1,2]::DECIMAL(9,3)[], [3,4]),
+                   array_inner_product([1,2]::FLOAT[2], [3,4]::DOUBLE[2]),
+                   list_inner_product([1,2]::FLOAT[], [3,4]::DECIMAL(9,3)[2]),
+                   list_inner_product('[1,2]', [3,4]::FLOAT[]), list_dot_product([1,2], '[3,4]')
+            """)?
+        for i in [0u64, 1, 2, 3, 6] { assert widths.columns[i].ty == .Real }
+        for i in [4u64, 5] { assert widths.columns[i].ty == .Float }
+        for i in [0u64, 2, 3, 4, 5, 6] { assert widths.columns[i].values[0] is .Real(x) && x == 11.0 }
+    }
+}
+
+test "three-dimensional cross products return checked arrays and rounded FLOAT components" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT array_cross_product([1,2,3], [4,5,6]),
+                   array_cross_product(array_value(0,1,0), [1,0,0]::FLOAT[]),
+                   array_cross_product([1,2,3]::FLOAT[3], [3,2,1]::DOUBLE[3])[2],
+                   array_cross_product([1,2,3]::FLOAT[3], NULL)
+            """)?
+        assert out.columns[0].ty == .List(ListType.new(.Real, .None, .Some(3))?)
+        assert out.columns[1].ty == .List(ListType.new(.Float, .None, .Some(3))?)
+        assert out.columns[0].values[0].format() == "[-3.0, 6.0, -3.0]"
+        assert out.columns[1].values[0].format() == "[0.0, 0.0, -1.0]"
+        assert out.columns[2].ty == .Real && out.columns[2].values[0] is .Real(x) && x == 8.0
+        assert out.columns[3].ty == out.columns[1].ty && out.columns[3].values[0] is .Null
+    }
+}
+
+test "list distance operators preserve precedence and accept fixed-array parameters in ordered queries" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE points (id INT, p FLOAT[2])")?
+        let _ = db.query("INSERT INTO points VALUES (1,[0,1]), (2,[1,0]), (3,[-1,0]), (4,NULL)")?
+        let ty = ListType.new(.Float, .None, .Some(2))?
+        let x = ListValue.new(ty, [.Real(1.0), .Real(0.0)])?
+        let out = db.query_params("""
+            SELECT id, p <-> ?1 AS dist, p <=> ?1 AS angular, array_dot_product(p,?1)
+            FROM points ORDER BY dist
+            """, [.List(move x)])?
+        let ids = [2i64, 1, 3]
+        for i in 0..ids.len() {
+            assert out.columns[0].values[i] is .Int(n) && n == ids[i]
+            assert out.columns[2].values[i] is .Real(x) && x == i.to_f64()
+            assert out.columns[3].values[i] is .Real(x) && x == 1.0 - i.to_f64()
+        }
+        for i in 1..4 { assert out.columns[i].ty == .Float && out.columns[i].values[3] is .Null }
+        let ops = db.query("SELECT [1,2] <-> [1] + [2], [1] || [2] <=> [1,2], [1,2] <-> [3,4] < 3")?
+        assert ops.columns[0].values[0] is .Real(n) && n == 0.0
+        assert ops.columns[1].values[0] is .Real(n) && n == 0.0
+        assert ops.columns[2].values[0] is .Bool(true)
+        let named = db.query("SELECT [1] <=> [2]")?
+        assert named.columns[0].name == "(list_value(1) <=> list_value(2))"
+    }
+}
+
+test "numeric vectors distinguish empty inputs, null containers, zero norms and non-finite elements" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT list_inner_product([], []), list_distance([], []), list_negative_dot_product([], []),
+                   list_cosine_similarity([], []), list_cosine_distance([], []),
+                   list_inner_product([NULL], NULL), array_distance(NULL::FLOAT[1],NULL::DOUBLE[2]),
+                   list_cosine_similarity([0,0], [1,0]), array_cosine_distance([0]::FLOAT[1], [0]::FLOAT[1]),
+                   list_distance(['NaN'::DOUBLE], [1]), list_cosine_similarity(['inf'::DOUBLE], [1]),
+                   list_dot_product([1e308],[1e308]), list_distance([1e20]::FLOAT[], [0])
+            """)?
+        for i in 0..2 { assert out.columns[i].values[0] is .Real(x) && x.to_bits() == 0 }
+        assert out.columns[2].values[0] is .Real(x) && x.to_bits() == (-0.0f64).to_bits()
+        for i in 3..7 { assert out.columns[i].values[0] is .Null }
+        for i in 7..11 { assert out.columns[i].values[0] is .Real(x) && x.is_nan() }
+        for i in 11..13 { assert out.columns[i].values[0] is .Real(x) && x == std.f64.INFINITY }
+    }
+}
+
+test "cosine rescales finite vectors when squared norms leave the normal range" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT list_cosine_similarity([1e-308], [1e308]),
+                   list_cosine_similarity([1e308,1e308], [1e308,-1e308]),
+                   list_cosine_distance([1e-300,1e-300], [1,2]),
+                   list_cosine_similarity([1e-22,2e-22]::FLOAT[], [1,2]),
+                   list_inner_product([16777216,1,-16777216]::FLOAT[], [1,1,1]),
+                   list_inner_product([16777216,1,-16777216]::FLOAT[], [1,1,1]::DOUBLE[]),
+                   list_cosine_similarity([1,2,3]::FLOAT[], [4,5,6])::DOUBLE
+            """)?
+        let expected = [1.0f64, 0.0, 0.05131670194948623, 1.0, 0.0, 1.0, 0.9746319055557251]
+        for i in 0..expected.len() {
+            assert out.columns[i].values[0] is .Real(x) && (x - expected[i]).abs() < 1e-15
+        }
+    }
+}
+
+test "numeric vector signatures and runtime dimensions reject incompatible operands" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        for sql in [
+            "SELECT list_distance(NULL, NULL)", "SELECT list_cosine_distance([1], 2)",
+            "SELECT array_dot_product([1,2],[3,4])", "SELECT array_distance(array_value(1),array_value(2))",
+            "SELECT array_distance([1]::FLOAT[1], [1,2]::DOUBLE[2]) WHERE false",
+            "SELECT array_cross_product(array_value(1,2), [2,3,4])", "SELECT list_cross_product([1,2,3],[4,5,6])",
+            "SELECT list_inner_product([[1]], [[1]])", "SELECT list_cosine_similarity([true],[false])",
+            "SELECT list_distance(['1'], [2])", "SELECT list_dot_product('[1]'::VARCHAR, [2])",
+            "SELECT array_cosine_similarity([1]::FLOAT[1])",
+        ] { assert (try db.query(sql)) is .Err(.Bind) }
+        for sql in [
+            "SELECT list_inner_product([1,NULL],[2,3])", "SELECT list_distance([], [1])",
+            "SELECT list_dot_product(array_value(1,2),array_value(3))",
+            "SELECT array_cross_product([1,2],[3,4])", "SELECT array_cross_product([1,2,3], [1,NULL,3])",
+            "SELECT array_cosine_similarity([1]::FLOAT[1],[NULL]::FLOAT[1])",
+            "SELECT [1,2] <-> [1]", "SELECT [1,2] <=> [1,NULL]",
+        ] { assert (try db.query(sql)) is .Err(.Invalid) }
+    }
+}
