@@ -876,7 +876,14 @@ priv fn physical_kind(kind: u64) -> u64 {
     }
 }
 
-priv fn scan_checkpoint(mut db: Checkpoint, bytes: [u8], table: StoredTable, scan: Scan, wal: [u8] = []) -> Batch fails { Error } {
+priv fn scan_checkpoint(mut db: Checkpoint, bytes: [u8], table: StoredTable, scan: Scan) -> Batch fails { Error } {
+    let remaining = MAX_MATERIALIZED_BYTES
+    scan_checkpoint_with_limit(mut db, bytes, table, scan, mut remaining)?
+}
+
+priv fn scan_checkpoint_with_limit(
+    mut db: Checkpoint, bytes: [u8], table: StoredTable, scan: Scan, mut remaining: u64,
+) -> Batch fails { Error } {
     let selected = projected_names(scan.names)
     let indices: Vec<u64> = []
     let batch = Batch {}
@@ -910,7 +917,8 @@ priv fn scan_checkpoint(mut db: Checkpoint, bytes: [u8], table: StoredTable, sca
         if column.precision.is_some() { ty = .Decimal(column.scale) }
         batch.columns.push(Column { name: column.name.clone(), ty, precision: column.precision })
     }
-    let remaining = check_batch_size(table.rows, indices.len())?
+    let available = check_batch_size(table.rows, indices.len())?
+    charge_catalog(mut remaining, MAX_MATERIALIZED_BYTES - available)?
     let data = db.metadata(bytes, table.pointer)?
     let r = Metadata { data, version: db.version }
     r.table_stats(table.columns)?
@@ -928,7 +936,6 @@ priv fn scan_checkpoint(mut db: Checkpoint, bytes: [u8], table: StoredTable, sca
         let ty = batch.columns[i].ty
         finish_duckdb_values(table.columns[indices[i]], ty, mut batch.columns[i].values, 0)?
     }
-    if !wal.is_empty() { replay_wal(bytes, wal, db, table, mut batch, mut remaining)? }
     batch
 }
 
@@ -966,15 +973,24 @@ pub fn read_duckdb(bytes: [u8], table: str) -> Batch fails { Error } {
     scan_duckdb(bytes, table, Scan { all: true })?
 }
 
-priv fn scan_duckdb(bytes: [u8], table: str, scan: Scan, wal: [u8] = []) -> Batch fails { Error } {
-    let db = checkpoint(bytes)?
-    let tables = db.tables(bytes)?
-    for item in tables {
-        if std.text.eq_ignore_ascii_case(item.schema, "main") && std.text.eq_ignore_ascii_case(item.name, table) {
-            return scan_checkpoint(mut db, bytes, item, scan, wal)?
-        }
+priv fn main_tables(mut file: Checkpoint, bytes: [u8]) -> Map<str, StoredTable> fails { Error } {
+    let catalog = file.tables(bytes)?
+    let tables: Map<str, StoredTable> = Map.new()
+    for relation in move catalog {
+        if !std.text.eq_ignore_ascii_case(relation.schema, "main") { continue }
+        let name = std.text.ascii_lower_str(relation.name)
+        check_table_name(name)?
+        if tables.contains(name) { fail .Invalid("Duplicate DuckDB table '$name'") }
+        tables.insert(move name, move relation)
     }
-    fail .Bind("No DuckDB table 'main.$table'")
+    tables
+}
+
+priv fn scan_duckdb(bytes: [u8], table: str, scan: Scan) -> Batch fails { Error } {
+    let db = checkpoint(bytes)?
+    let tables = main_tables(mut db, bytes)?
+    let .Some(item) = tables.get_view(std.text.ascii_lower_str(table)) else { fail .Bind("No DuckDB table 'main.$table'") }
+    scan_checkpoint(mut db, bytes, item, scan)?
 }
 
 /// Load a read-only snapshot of the main schema from a closed, checkpointed
@@ -983,13 +999,11 @@ priv fn scan_duckdb(bytes: [u8], table: str, scan: Scan, wal: [u8] = []) -> Batc
 pub fn Database.open_duckdb(path: str) -> Database needs { std.sys.Fs } fails { Error } {
     let bytes = checkpoint_bytes(path)?
     let file = checkpoint(bytes)?
-    let catalog = file.tables(bytes)?
+    let catalog = main_tables(mut file, bytes)?
+    let entries = catalog.into_entries()
     let db = Database { read_only: true }
-    for relation in move catalog {
-        if !std.text.eq_ignore_ascii_case(relation.schema, "main") { continue }
-        let name = std.text.ascii_lower_str(relation.name)
-        check_table_name(name)?
-        if db.tables.contains(name) { fail .Invalid("Duplicate DuckDB table '$name'") }
+    for entry in move entries {
+        let (name, relation) = move entry
         db.tables.insert(move name, Table { data: .Duckdb(move relation), used: 0 })
     }
     db.snapshot = bytes.into_vec()
