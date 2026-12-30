@@ -1,0 +1,97 @@
+namespace bduck
+
+test "Parquet products stream a later fact through a connected chain in logical column order" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE events AS SELECT i id, i%4 k, 'unused' payload FROM range(5701) t(i);
+            CREATE TABLE rates AS SELECT * FROM (VALUES (0,1), (0,2), (1,2), (3,4)) r(x,y);
+            CREATE TABLE labels AS SELECT * FROM (VALUES (1,'A'), (2,'B'), (4,'D')) d(z,tag);
+            COPY events TO '/events.parquet';
+            COPY rates TO '/rates.parquet';
+            COPY labels TO '/labels.parquet';
+            CREATE TEMP VIEW pe AS SELECT * FROM '/events.parquet';
+            CREATE TEMP VIEW pr AS SELECT * FROM '/rates.parquet';
+            CREATE TEMP VIEW pl AS SELECT * FROM '/labels.parquet'
+            """)?
+        let tail = """
+            WHERE d.z=r.y AND e.k=r.x AND e.id>=100 AND e.id<5500 AND d.tag<>'D'
+            GROUP BY d.tag ORDER BY d.tag
+            """
+        let select = "SELECT d.tag, count(*) AS n, sum(e.id*r.y) AS total FROM"
+        let expected = db.query("$select labels d, events e, rates r $tail")?
+        db.options.join_rows = 7
+        for source in ["pl d, pe e, pr r", "pe e, pr r, pl d", "pr r, pl d, pe e"] {
+            let sql = "$select $source $tail"
+            let .Some(result) = joined_reduction(db, sql)? else { fail Error.Invalid("Expected product plan") }
+            assert result.rows == 2
+            check_vector_batch(db.query(sql)?, expected)?
+        }
+        db.options.join_rows = 6
+        assert joined_reduction(db, "$select pl d, pe e, pr r $tail")?.is_none()
+        db.options.join_rows = 0
+        assert joined_reduction(db, "SELECT first(e.id) FROM pe e, pr r WHERE e.k=r.x")?.is_none()
+        assert joined_reduction(db, "SELECT count(*) FROM pl d, pe e, pr r WHERE e.k=r.x")?.is_none()
+        assert joined_reduction(db, "SELECT e.k,count(*) FROM pe e, pr r WHERE e.k=r.x GROUP BY e.k")?.is_none()
+    }
+}
+
+test "Parquet product extracts only shared OR keys and retains null-safe comparisons and residuals" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE flags AS SELECT * FROM (VALUES (1,2), (1,4), (2,7), (NULL,3)) r(k,id);
+            CREATE TABLE events AS SELECT * FROM (VALUES (1,1), (1,2), (1,7), (2,8), (NULL,2)) s(k,id);
+            COPY flags TO '/flags.parquet';
+            COPY events TO '/events.parquet'
+            """)?
+        let select = "SELECT count(*),sum(e.id*f.id),sum(e.id*0.25) FROM"
+        let tail = """
+            WHERE (e.k IS NOT DISTINCT FROM f.k AND e.id<f.id AND f.id=3)
+            OR (f.k IS NOT DISTINCT FROM e.k AND e.id>f.id AND f.id=2)
+            """
+        let expected = db.query("$select flags f, events e $tail")?
+        let sql = "$select '/flags.parquet' f, read_parquet('/events.parquet') e $tail"
+        let .Some(got) = joined_reduction(db, sql)? else { fail Error.Invalid("Expected product plan") }
+        assert got.columns[0].values[0] is .Int(2)
+        check_vector_batch(got, expected)?
+        check_vector_batch(db.query(sql)?, expected)?
+        let sources = "FROM '/flags.parquet' f, '/events.parquet' e"
+        assert joined_reduction(db, "SELECT count(*) $sources WHERE f.k=e.k OR f.id=e.id")?.is_none()
+        let guarded = "SELECT count(*) $sources WHERE f.k=e.id AND 1//(e.id-8)>0"
+        assert joined_reduction(db, guarded)?.is_none()
+        assert (try db.query(guarded)) is .Err(.Invalid)
+        assert (try db.query("SELECT count(id) $sources WHERE f.k=e.k")) is .Err(.Bind)
+        assert joined_reduction(db, "SELECT sum(e.id::DOUBLE) $sources WHERE f.k=e.k")?.is_none()
+        assert joined_reduction(db, "SELECT sum(e.id::DECIMAL(38,1)) $sources WHERE f.k=e.k")?.is_none()
+    }
+}
+
+test "only completed scalar and existence filter probes can enter a Parquet product" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE prices AS SELECT * FROM (VALUES (1,2), (1,4), (2,1), (NULL,9)) r(k,v);
+            CREATE TABLE items AS SELECT * FROM (VALUES (1,7), (2,8), (NULL,2)) s(k,id);
+            COPY prices TO '/prices.parquet';
+            COPY items TO '/items.parquet'
+            """)?
+        let scope: Vec<Relation> = []
+        for filter in [
+            "p.v < (SELECT avg(v) FROM prices WHERE k=i.k)",
+            "EXISTS (SELECT * FROM prices t WHERE t.k=p.k AND t.v<>p.v)",
+            "NOT EXISTS (SELECT * FROM prices t WHERE t.k=i.k AND t.v<>p.v)",
+        ] {
+            let sql = "SELECT count(*) FROM '/items.parquet' i, '/prices.parquet' p WHERE p.k=i.k AND $filter"
+            let p = bound_parser(sql, [])?
+            let id = parse_query(mut p)?
+            let q = p.queries[id].clone()
+            assert !product_probes(p.nodes, q)
+            lower_subqueries(db, mut p, mut q, [], mut scope, 0)?
+            assert product_probes(p.nodes, q)
+            let .Some(result) = reduce_join(db, p.nodes, q, [])? else { fail Error.Invalid("Expected indexed product") }
+            let expected = db.query("SELECT count(*) FROM items i, prices p WHERE p.k=i.k AND $filter")?
+            check_vector_batch(result, expected)?
+        }
+    }
+}

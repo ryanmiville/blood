@@ -15,7 +15,8 @@ priv fn mixed_join_candidate(nodes: [Expr], q: Query) -> bool {
 
 // Use the aggregate planner's own order rules. A complete ordering of the
 // groups also keeps ties and LIMIT independent of the first row seen.
-priv fn reorder_group(nodes: [Expr], q: Query, schema: Batch, params: [Value]) -> bool fails { Error } {
+priv fn reorder_group(nodes: [Expr], q: Query, schema: Batch, params: [Value],
+    decimal_sums: bool = false, oversized: bool = false) -> bool fails { Error } {
     if !needs_grouping(nodes, q) || query_has_window(nodes, q) || q.qualify.is_some() ||
         q.group_all || !q.group_sets.is_empty() || !q.distinct_on.is_empty() { return false }
     for id in q.groups {
@@ -24,7 +25,7 @@ priv fn reorder_group(nodes: [Expr], q: Query, schema: Batch, params: [Value]) -
             let key = if order_slot(nodes, term.id, q.items) is .Some(index) { q.items[index].id } else { term.id }
             if same_expr(nodes, id, key) { break true }
         } else { false }
-        if !ordered { return false }
+        if !ordered && !oversized { return false }
     }
     let plan = GroupPlan { items: [], keys: q.groups.clone() }
     for item in q.items { group_slots(mut plan, nodes, item.id)? }
@@ -35,7 +36,11 @@ priv fn reorder_group(nodes: [Expr], q: Query, schema: Batch, params: [Value]) -
     for id in plan.calls {
         let agg = plan_aggregate(nodes, id, schema, params)?
         if !order_independent(agg.kind, agg.source) { return false }
-        if agg.kind == .Sum && !bounded_integer_sum(agg.source) { return false }
+        if agg.kind == .Sum && !bounded_integer_sum(agg.source) {
+            // Even i64.MAX inputs of 19 digits fit in a signed 128-bit
+            // accumulator. A wider prefix could overflow before cancelling.
+            if !decimal_sums || !(agg.source is .Decimal) || (agg.source_precision ?? 38) > 19 { return false }
+        }
     }
     true
 }

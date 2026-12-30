@@ -32,6 +32,11 @@ priv fn with_join_plan(
     run: (JoinFact, Batch, move JoinPipeline) -> () fails E,
 ) needs { std.sys.Fs } fails { Error, E } {
     if !needs_grouping(nodes, q) { return }
+    if q.sources.len() > 1 && q.sources[1].join == .Cross {
+        return with_parquet_product(db, nodes, q, params) { fact, schema, move join, oversized =>
+            if reorder_product(nodes, q, schema, params, oversized)? { run(fact, schema, move join)? }
+        }?
+    }
     let .Some(names) = join_dimensions(db, q)? else { return }
     with_join_fact(db, nodes, q, params) { fact, schema, rows =>
         let .Some((joined, join)) = prepare_join_pipeline(db, nodes, q, params, names, schema, rows)? else { return }
@@ -95,6 +100,12 @@ priv fn prepare_join_pipeline(
 priv fn reduce_join(db: Database, nodes: [Expr], q: Query, params: [Value])
     -> Option<Batch> needs { std.sys.Fs } fails { Error } {
     if !allow_vectors(q, db.options) && !can_spill_groups(q, db.options) { return .None }
+    if !q.subqueries.is_empty() {
+        if db.options.join_rows != 0 || db.options.group_rows != 0 || !product_probes(nodes, q) { return .None }
+        let lowered = q.clone()
+        lowered.subqueries.clear()
+        return reduce_join(db, nodes, lowered, params)?
+    }
     let result: Option<Batch> = .None
     with_join_plan(db, nodes, q, params) { fact, joined, move join =>
         if !allow_vectors(q, db.options) {

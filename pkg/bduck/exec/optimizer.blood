@@ -2,7 +2,7 @@ namespace bduck
 
 /// Track each original slot as joins combine the inputs in a different order.
 @derive(Copy)
-priv struct Join.Slot {
+priv struct JoinSlot {
     priv input: u64,
     priv column: u64,
 }
@@ -36,7 +36,7 @@ priv fn collect_references(nodes: [Expr], id: u64, mut columns: Vec<Join.Referen
 
 /// Equal endpoints identify a local filter. A predicate requiring more than
 /// two current inputs stays pending until some of those inputs have joined.
-priv fn available_step(term: Join.Predicate, slots: [Join.Slot]) -> Option<Join.Step> {
+priv fn available_step(term: Join.Predicate, slots: [JoinSlot]) -> Option<Join.Step> {
     if term.applied { return .None }
     if term.columns.is_empty() { return .Some(Join.Step { left: 0, right: 0 }) }
     let a = slots[term.columns[0].slot].input
@@ -52,7 +52,7 @@ priv fn available_step(term: Join.Predicate, slots: [Join.Slot]) -> Option<Join.
 
 /// Prefer a hash edge, then any available predicate, then a Cartesian product.
 /// Use observed row counts after each filter and join to break ties.
-priv fn choose_step(inputs: [Batch], active: [u64], terms: [Join.Predicate], slots: [Join.Slot]) -> Join.Step {
+priv fn choose_step(inputs: [Batch], active: [u64], terms: [Join.Predicate], slots: [JoinSlot]) -> Join.Step {
     let best = Join.Step { left: active[0], right: active[1] }
     let rank: u64 = 0
     for term in terms {
@@ -77,7 +77,7 @@ priv fn conjunction(mut nodes: Vec<Expr>, ids: [u64]) -> u64 {
     id
 }
 
-priv fn step_filter(mut nodes: Vec<Expr>, mut terms: Vec<Join.Predicate>, slots: [Join.Slot], step: Join.Step, width: u64) -> Option<u64> {
+priv fn step_filter(mut nodes: Vec<Expr>, mut terms: Vec<Join.Predicate>, slots: [JoinSlot], step: Join.Step, width: u64) -> Option<u64> {
     let ids: Vec<u64> = []
     for term in mut terms {
         if available_step(term, slots) != .Some(step) { continue }
@@ -132,7 +132,7 @@ priv fn literal_filter_column(nodes: [Expr], id: u64, schema: Batch, ranges: boo
 
 /// Derive a necessary single-input filter. An AND can lose either arm, but
 /// an OR needs a constraint in both arms. The original OR still checks pairs.
-priv fn input_filter(mut nodes: Vec<Expr>, id: u64, input: u64, slots: [Join.Slot], schema: Batch) -> Option<u64> {
+priv fn input_filter(mut nodes: Vec<Expr>, id: u64, input: u64, slots: [JoinSlot], schema: Batch) -> Option<u64> {
     if nodes[id].kind != .Binary { return .None }
     let a = nodes[id].args[0]
     let b = nodes[id].args[1]
@@ -179,10 +179,10 @@ priv fn visit_dimension_filters(mut bound: Vec<Expr>, ids: [u64], width: u64, sc
     if terms.is_empty() { return }
     let original = bound.len()
     defer restore_filter(mut bound, terms, original)
-    let slots: Vec<Join.Slot> = []
-    for column in 0..width { slots.push(Join.Slot { input: 0, column }) }
+    let slots: Vec<JoinSlot> = []
+    for column in 0..width { slots.push(JoinSlot { input: 0, column }) }
     for i in 0..sizes.len() {
-        for column in 0..sizes[i] { slots.push(Join.Slot { input: i + 1, column }) }
+        for column in 0..sizes[i] { slots.push(JoinSlot { input: i + 1, column }) }
     }
     for i in 0..sizes.len() {
         let local = Join.Step { left: i + 1, right: i + 1 }
@@ -232,11 +232,11 @@ priv fn optimized_joins(db: Database, mut nodes: Vec<Expr>, mut q: Query, move i
 
 priv fn join_group(db: Database, mut nodes: Vec<Expr>, q: Query, move inputs: Vec<Batch>, params: [Value],
     stored: [Option<StoredJoinInput>], move schema: Batch, ids: [u64]) -> Batch needs { std.sys.Fs } fails { Error } {
-    let slots: Vec<Join.Slot> = []
+    let slots: Vec<JoinSlot> = []
     let active: Vec<u64> = []
     for i in 0..inputs.len() {
         active.push(i)
-        for column in 0..inputs[i].columns.len() { slots.push(Join.Slot { input: i, column }) }
+        for column in 0..inputs[i].columns.len() { slots.push(JoinSlot { input: i, column }) }
     }
     let original = nodes.len()
     let terms: Vec<Join.Predicate> = []
@@ -300,4 +300,24 @@ priv fn join_group(db: Database, mut nodes: Vec<Expr>, q: Query, move inputs: Ve
         schema.columns[i].values = std.mem.take(mut result.columns[slots[i].column].values)
     }
     schema
+}
+
+// Apply only necessary comparisons against already converted literals.
+// Leave the original WHERE intact for all rows that survive the join.
+priv fn product_filter(bound: [Expr], root: u64, input: u64, slots: [JoinSlot], schema: Batch) -> Option<(Vec<Expr>, u64)> {
+    let nodes = bound.to_vec()
+    let ids: Vec<u64> = []
+    conjuncts(nodes, root, mut ids)
+    let terms: Vec<Join.Predicate> = []
+    for id in ids {
+        let local = if literal_filter_column(nodes, id, schema, true) is .Some(slot) && slots[slot].input == input { id }
+            else if nodes[id].name == "or" && input_filter(mut nodes, id, input, slots, schema) is .Some(selected) { selected }
+            else { continue }
+        let term = Join.Predicate { id: local, equi: false }
+        collect_references(nodes, local, mut term.columns)
+        terms.push(move term)
+    }
+    let step = Join.Step { left: input, right: input }
+    let .Some(predicate) = step_filter(mut nodes, mut terms, slots, step, 0) else { return .None }
+    .Some((move nodes, predicate))
 }

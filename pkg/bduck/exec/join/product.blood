@@ -1,0 +1,215 @@
+namespace bduck
+
+priv struct ProductFile {
+    priv file: ParquetPlan,
+    priv path: str,
+    priv stamp: std.sys.Stat,
+    priv rows: u64,
+}
+
+// A lowered filter probe owns its complete index. All captured columns
+// are ordinary expression arguments, so the projection and final WHERE
+// bind against the original FROM slots. Never execute a pending subquery.
+priv fn product_probes(nodes: [Expr], q: Query) -> bool {
+    if q.sources.len() < 2 || q.sources[1].join != .Cross { return false }
+    let .Some(root) = q.filter else { return false }
+    let ids: Vec<u64> = []
+    conjuncts(nodes, root, mut ids)
+    for sub in q.subqueries {
+        if sub.relation || !(sub.kind is .Scalar | .Exists) { return false }
+        let present = for id in ids {
+            if id == sub.node || (nodes[id].kind is .Binary | .Unary && nodes[id].args.contains(sub.node)) { break true }
+        } else { false }
+        if !present { return false }
+        let expr: view Expr = nodes[sub.node]
+        let .Some(boxed) = expr.probe else { return false }
+        let probe = boxed.view()
+        if probe.kind != sub.kind || probe.projection.is_some() || !probe.sources.is_empty() ||
+            probe.conditions.len() != expr.args.len() || probe.index.next.len() != probe.table.rows { return false }
+        let keyed = false
+        for i in 0..probe.conditions.len() {
+            if nodes[expr.args[i]].kind != .Column { return false }
+            let op = probe.conditions[i].op
+            if is_key(op) { keyed = true }
+            else if sub.kind != .Exists || op != "<>" { return false }
+        }
+        if !keyed || (sub.kind == .Scalar && probe.index.next.any({ link => link.is_some() })) { return false }
+    }
+    true
+}
+
+// A projection larger than the ordinary input batch cannot have a
+// materialized first-seen order. In that case use the fact's physical
+// order and the dimensions' original duplicate order to break ties.
+priv fn reorder_product(nodes: [Expr], q: Query, schema: Batch, params: [Value], oversized: bool) -> bool fails { Error } {
+    reorder_group(nodes, q, schema, params, true, oversized) catch { Error.Bind => false, _ => ? }
+}
+
+priv fn product_file(db: Database, nodes: [Expr], q: Query, source: Source, params: [Value])
+    -> Option<ProductFile> needs { std.sys.Fs } fails { Error } {
+    let .Some(files) = parquet_source(db, nodes, source, params)? else { return .None }
+    if !single_parquet_file(files, nodes, q, source, params)? { return .None }
+    let path = files.paths[0].clone()
+    let input = with_parquet_file<ProductFile>(path, files.expected) { fd =>
+        let (meta, stamp) = parquet_footer(fd, path, files.binary_as_string)?
+        let file = plan_parquet_input(move meta, source) { _ => parquet_scan_projection(nodes, q, source, params)? }?
+        let rows = parquet_fact_rows(file)?
+        ProductFile { file: move file, path: path.clone(), stamp, rows }
+    }?
+    .Some(move input)
+}
+
+priv fn product_dimension(input: ProductFile) -> Batch needs { std.sys.Fs } fails { Error } {
+    with_parquet_file<Batch>(input.path, .Some(input.stamp)) { fd =>
+        let file: view ParquetPlan = input.file
+        let groups = matching_parquet_groups(file)?
+        let columns = parquet_columns(file)
+        collect_parquet(file.meta, groups, file.indices, empty_like(file.schema)) { rg =>
+            read_local_group(file, fd, input.stamp.len, rg, columns)?
+        }?
+    }?
+}
+
+// Use every necessary equality that connects this source to the current
+// prefix. A disjunction contributes only equalities common to all arms.
+priv fn product_keys(edges: [JoinEquality], slots: [JoinSlot], offsets: [Option<u64>], source: u64) -> Vec<JoinKey> {
+    let keys: Vec<JoinKey> = []
+    for edge in edges {
+        let a = slots[edge.key.left]
+        let b = slots[edge.key.right]
+        let probe = if a.input == source { b } else if b.input == source { a } else { continue }
+        let build = if a.input == source { a } else { b }
+        let .Some(start) = offsets[probe.input] else { continue }
+        keys.push(JoinKey { left: start + probe.column, right: build.column,
+            ty: edge.key.ty.clone(), null_safe: edge.key.null_safe })
+    }
+    keys
+}
+
+priv fn product_chain(
+    db: Database, bound: [Expr], root: u64, params: [Value], inputs: [ProductFile], fact: u64,
+    slots: [JoinSlot], schema: Batch,
+) -> Option<JoinPipeline> needs { std.sys.Fs } fails { Error } {
+    let edges = required_equalities(bound, root, schema, true)?
+    let offsets: Vec<Option<u64>> = Vec.filled(inputs.len(), .None)
+    offsets[fact] = .Some(0)
+    let prefix = empty_like(inputs[fact].file.schema)
+    let chain = JoinPipeline { filter: product_filter(bound, root, fact, slots, schema) }
+    let available = MAX_MATERIALIZED_BYTES
+    let rows = if db.options.join_rows == 0 { std.u64.MAX } else { db.options.join_rows }
+    while chain.steps.len() + 1 < inputs.len() {
+        let (index, keys) = for i in 0..inputs.len() {
+            if offsets[i].is_some() { continue }
+            let found = product_keys(edges, slots, offsets, i)
+            if !found.is_empty() { break (i, move found) }
+        } else { return .None }
+        let input = inputs[index]
+        if input.rows > rows { return .None }
+        rows -= input.rows
+        let cells = input.file.schema.columns.len() * std.mem.size_of<Value>()
+        if cells == 0 || input.rows > available / cells { return .None }
+        let right = product_dimension(input)?
+        let used = validate_batch(right)?
+        if used > available { return .None }
+        available -= used
+        if product_filter(bound, root, index, slots, schema) is .Some((local, predicate)) {
+            apply_join_filter(local, predicate, params, mut right)?
+        }
+        offsets[index] = .Some(prefix.columns.len())
+        let next = join_schema(prefix, right)
+        let cost = next.columns.len() * (std.mem.size_of<Column>() + std.mem.size_of<Value>())
+        if cost > available { return .None }
+        available -= cost
+        chain.steps.push(JoinStage { right: move right, keys: move keys, residual: [] })
+        chain.frames.push(JoinFrame { page: empty_like(next) })
+        prefix = move next
+    }
+    let permutation: Vec<u64> = []
+    for slot in slots {
+        let .Some(start) = offsets[slot.input] else { return .None }
+        permutation.push(start + slot.column)
+    }
+    for i in 0..permutation.len() {
+        let j = permutation[i]
+        chain.swaps.push(j)
+        if j == i { continue }
+        for k in (i + 1)..permutation.len() {
+            if permutation[k] == i { permutation[k] = j; break }
+        }
+    }
+    .Some(move chain)
+}
+
+// The materialized optimizer can evaluate a local predicate before it
+// finds any matching pairs. Deferring a cast or failed operation until
+// after the probe could hide an error on an unmatched input row.
+priv fn product_operand(nodes: [Expr], id: u64, schema: Batch, params: [Value]) -> Option<Type> fails { Error } {
+    let expr: view Expr = nodes[id]
+    if expr.probe is .Some(boxed) {
+        let probe = boxed.view()
+        for i in 0..probe.conditions.len() {
+            let inner = probe.table.columns[probe.conditions[i].column].ty
+            let outer = infer(nodes, expr.args[i], schema, params)?
+            if inner != outer && !(integer_cell(inner) && integer_cell(outer)) { return .None }
+        }
+    } else if !(expr.kind is .Column | .Param | .Literal) &&
+        !((expr.kind is .Cast | .Unary | .Binary) && !(expr.value is .Null)) { return .None }
+    .Some(infer(nodes, id, schema, params)?)
+}
+
+priv fn product_predicate(nodes: [Expr], id: u64, schema: Batch, params: [Value]) -> bool fails { Error } {
+    let expr: view Expr = nodes[id]
+    if expr.kind == .Unary && expr.name == "not" { return product_predicate(nodes, expr.args[0], schema, params)? }
+    if expr.kind == .Binary && expr.name is "and" | "or" {
+        return product_predicate(nodes, expr.args[0], schema, params)? && product_predicate(nodes, expr.args[1], schema, params)?
+    }
+    if expr.probe.is_some() { return product_operand(nodes, id, schema, params)? == .Some(.Bool) }
+    if expr.kind == .Binary {
+        if !(expr.name is "=" | "<>" | "<" | "<=" | ">" | ">=" | "is not distinct from" | "like") { return false }
+    } else if expr.kind != .Call || !(expr.name is "between" | "in") || expr.members.is_some() { return false }
+    let .Some(a) = product_operand(nodes, expr.args[0], schema, params)? else { return false }
+    if expr.name == "like" && !text_type(a) { return false }
+    for i in 1..expr.args.len() {
+        let .Some(b) = product_operand(nodes, expr.args[i], schema, params)? else { return false }
+        if a == b || b is .Null { continue }
+        if !((integer_cell(a) || a is .Decimal | .Real) && (integer_cell(b) || b is .Decimal | .Real)) { return false }
+    }
+    true
+}
+
+priv fn with_parquet_product(
+    db: Database, nodes: [Expr], q: Query, params: [Value],
+    run: (JoinFact, Batch, move JoinPipeline, bool) -> () fails E,
+) needs { std.sys.Fs } fails { Error, E } {
+    let .Some(root) = q.filter else { return }
+    if q.sources.len() < 2 || q.receiver.is_some() || !q.outer_keys.is_empty() ||
+        !q.subqueries.is_empty() || !q.ctes.is_empty() { return }
+    for source in q.sources {
+        if source.join != .Cross || source.on.is_some() || source.asof || !source.using.is_empty() ||
+            source.ordinality || source.query.is_some() || !source.values.is_empty() { return }
+    }
+    let schema = Batch {}
+    let inputs: Vec<ProductFile> = []
+    let slots: Vec<JoinSlot> = []
+    let fact = 0u64
+    for i in 0..q.sources.len() {
+        let .Some(input) = product_file(db, nodes, q, q.sources[i], params)? else { return }
+        let part = empty_like(input.file.schema)
+        for column in 0..part.columns.len() { slots.push(JoinSlot { input: i, column }) }
+        schema.columns.append_move(move part.columns)
+        if i > 0 && input.rows > inputs[fact].rows { fact = i }
+        inputs.push(move input)
+    }
+    let bound = nodes.to_vec()
+    bind_expr(mut bound, root, schema) catch { Error.Bind => return, _ => ? }
+    let _ = infer(bound, root, schema, params)?
+    if !product_predicate(bound, root, schema, params)? { return }
+    let chain = product_chain(db, bound, root, params, inputs, fact, slots, schema)?
+    if chain.is_none() { return }
+    let source = inputs[fact]
+    let oversized = (try check_batch_size(source.rows, source.file.schema.columns.len())) is .Err
+    with_parquet_file<()>(source.path, .Some(source.stamp)) { fd =>
+        let .Some(plan) = std.mem.replace(mut chain, .None) else { return }
+        run(JoinFact.Parquet { file: source.file, fd, size: source.stamp.len }, schema, move plan, oversized)?
+    }?
+}

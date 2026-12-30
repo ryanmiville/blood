@@ -15,6 +15,19 @@ priv struct JoinFrame {
 priv struct JoinPipeline {
     priv steps: Vec<JoinStage> = [],
     priv frames: Vec<JoinFrame> = [],
+    priv swaps: Vec<u64> = [],
+    priv filter: Option<(Vec<Expr>, u64)> = .None,
+}
+
+// Match in physical chain order, bind and deliver in FROM order.
+priv fn emit_join_page(mut page: Batch, swaps: [u64], visit: (Batch) -> () fails E) fails E {
+    for i in 0..swaps.len() { page.columns.swap(i, swaps[i]) }
+    visit(page)?
+    let i = swaps.len()
+    while i != 0 {
+        i -= 1
+        page.columns.swap(i, swaps[i])
+    }
 }
 
 priv fn first_match(stage: JoinStage, index: JoinIndex, left: Batch, row: u64) -> Option<u64> fails { Error } {
@@ -28,7 +41,7 @@ priv fn first_match(stage: JoinStage, index: JoinIndex, left: Batch, row: u64) -
 // rows, so a single high-fanout fact cannot create a large intermediate.
 priv fn probe_join_row(
     steps: [JoinStage], indexes: [JoinIndex], nodes: [Expr], params: [Value],
-    left: Batch, row: u64, mut frames: Vec<JoinFrame>, visit: (Batch) -> () fails E,
+    left: Batch, row: u64, mut frames: Vec<JoinFrame>, swaps: [u64], visit: (Batch) -> () fails E,
 ) fails { Error, E } {
     let depth = 0u64
     frames[0].next = first_match(steps[0], indexes[0], left, row)?
@@ -52,7 +65,7 @@ priv fn probe_join_row(
             append_match(nodes, step.residual, params, frames[depth - 1].page, step.right, 0, j, mut page, mut text)?
         }
         if matched && depth + 1 == steps.len() && (page.rows == VECTOR_ROWS || text >= GROUP_PAGE_BYTES) {
-            visit(page)?
+            emit_join_page(mut page, swaps, visit)?
             clear_group_page(mut page)
             text = 0
         }
@@ -74,11 +87,16 @@ priv fn visit_join_inputs(
     }
     let frames = move join.frames
     let steps = move join.steps
+    let swaps = move join.swaps
+    let filter = move join.filter
     visit_fact_batches(fact) { left =>
-        for row in 0..left.rows {
-            probe_join_row(steps, indexes, nodes, params, left, row, mut frames, visit)?
+        let selected = if filter is .Some((bound, root)) { select_rows(bound, root, left, params)? } else { [] }
+        let count = if filter.is_some() { selected.len() } else { left.rows }
+        for i in 0..count {
+            let row = if filter.is_some() { selected[i] } else { i }
+            probe_join_row(steps, indexes, nodes, params, left, row, mut frames, swaps, visit)?
         }
     }?
     let last = frames.len() - 1
-    if frames[last].page.rows != 0 { visit(frames[last].page)? }
+    if frames[last].page.rows != 0 { emit_join_page(mut frames[last].page, swaps, visit)? }
 }
