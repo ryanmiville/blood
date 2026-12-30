@@ -1,0 +1,116 @@
+namespace bduck
+
+test "CSV globs and repeated lists align physical names before aliases and grouping" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        std.sys.Fs.make_dir_all("/parts/month")?
+        std.sys.write_text("/parts/a.csv", "id,code\n1,001\n2,002\n")?
+        std.sys.write_text("/parts/month/b.csv", "code,extra,id\nabc,x,3.5\n")?
+        let pattern = "/parts/**/*.csv"
+        let rows = db.query_params("FROM read_csv_auto([?,?]) r(i,c)", [.Text(pattern),.Text("/parts/a.csv")])?
+        assert rows.rows == 5
+        assert rows.columns[0].name == "i" && rows.columns[0].ty == .Real
+        assert rows.columns[0].values[2] is .Real(n) && n == 3.5
+        assert rows.columns[1].name == "c" && rows.columns[1].ty == .Text
+        assert rows.columns[1].values[0] is .Text("001") && rows.columns[1].values[2] is .Text("abc")
+        assert rows.columns[1].values[4] is .Text("002")
+        let totals = db.query("""
+            SELECT code,count(*),sum(id) FROM read_csv(['/parts/a.csv','/parts/**/*.csv'])
+            GROUP BY code ORDER BY code
+            """)?
+        assert totals.rows == 3 && totals.columns[1].values[0] is .Int(2)
+        assert totals.columns[2].values[2] is .Real(n) && n == 3.5
+        assert db.query("SELECT count(*) FROM '/parts/**/*.csv'")?.columns[0].values[0] is .Int(3)
+    }
+}
+
+test "CSV inference carries signedness and null evidence across files" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let max = "340282366920938463463374607431768211455"
+        std.sys.write_text("/a.csv", "k,x\n-1,\n")?
+        std.sys.write_text("/b.csv", "x,k\n3,$max\n")?
+        let rows = db.query("FROM read_csv('/?.csv')")?
+        assert rows.columns[0].ty == .Text && rows.columns[0].values[1] is .Text(s) && s == max
+        assert rows.columns[1].ty == .Int && rows.columns[1].values[0] is .Null
+        assert rows.columns[1].values[1] is .Int(3)
+    }
+}
+
+test "CSV streams share one offset and limit across empty and reordered files" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        std.sys.write_text("/a.csv", "id,tag\n")?
+        for part in 0..3 {
+            let data = "tag,id\n"
+            for i in 0..3000 { data.push("p$part,${part*3000+i}\n") }
+            std.sys.write_text("/p$part.csv", data)?
+        }
+        let sql = """
+            SELECT id,tag FROM read_csv(['/a.csv','/p?.csv'],header=true,types={'id':'INTEGER'})
+            WHERE id%2=0 LIMIT 2000 OFFSET 1499
+            """
+        let rows = db.query(sql)?
+        assert rows.rows == 2000 && rows.columns[0].values[0] is .Int(2998)
+        assert rows.columns[0].values[1999] is .Int(6996)
+        let seen: u64 = 0
+        let count = db.query_batches(sql, []) { record =>
+            let page = Batch.from_arrow(record)?
+            assert page.rows <= VECTOR_ROWS && page.columns[0].ty == .Integer
+            for row in 0..page.rows {
+                let id = 2998 + seen*2
+                assert page.columns[0].values[row] is .Int(n) && n == id.to_i64()
+                assert page.columns[1].values[row] is .Text(s) && s == "p${id/3000}"
+                seen += 1
+            }
+            true
+        }?
+        assert seen == count && count == 2000
+    }
+}
+
+test "CSV cancellation, errors and input limits span file boundaries" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        std.sys.write_text("/a.csv", "i\n1\n2\n")?
+        std.sys.write_text("/b.csv", "i\n3\nbroken,width\n")?
+        let sql = "FROM read_csv(['/a.csv','/b.csv'],all_varchar=true)"
+        assert db.query_batches(sql, []) { _ => false }? == 2
+        let stopped = db.query_batches(sql, []) { _ => fail SinkFailure {} } catch {
+            SinkFailure => 0u64,
+            _ => ?,
+        }
+        assert stopped == 0
+        assert db.query("$sql LIMIT 1 OFFSET 2")?.columns[0].values[0] is .Text("3")
+        assert db.query_batches("$sql LIMIT 2 OFFSET 1", []) { _ => true }? == 2
+        assert (try db.query(sql)) is .Err(.Invalid)
+        std.sys.write_text("/b.csv", "i\n3\n")?
+        let changed = try db.query_batches(sql, []) { _ =>
+            std.sys.write_text("/b.csv", "i\n3\n4\n") catch { e => fail Error.Io("$e") }
+            true
+        }
+        assert changed is .Err(.Io)
+    }
+}
+
+test "CSV files apply typed options to each prefix and reject incompatible headers" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        std.sys.write_text("/a.csv", "metadata\n1|001\n2|NA\n")?
+        std.sys.write_text("/b.csv", "metadata\n3|003\n")?
+        let data = db.query("""
+            FROM read_csv('/?.csv',header=false,skip=1,delim='|',nullstr='NA',
+                columns={'id':'INTEGER','tag':'VARCHAR'})
+            """)?
+        assert data.rows == 3 && data.columns[0].values[2] is .Int(3)
+        assert data.columns[1].values[1] is .Null && data.columns[1].values[2] is .Text("003")
+        std.sys.write_text("/a.csv", "id,x\n1,10\n")?
+        std.sys.write_text("/b.csv", "id,y\n2,20\n")?
+        assert (try db.query("SELECT id FROM read_csv('/?.csv')")) is .Err(.Invalid)
+        assert (try db.query("SELECT count(*) FROM read_csv('/?.csv')")) is .Err(.Invalid)
+        assert (try db.query("FROM read_csv(['/a.csv','/missing*.csv'])")) is .Err(.Io)
+        assert (try db.query("FROM read_csv(['/a.csv',NULL])")) is .Err(.Bind)
+        assert (try db.query("FROM read_csv([])")) is .Err(.Bind)
+        assert (try db.query("FROM read_csv()")) is .Err(.Bind)
+    }
+}

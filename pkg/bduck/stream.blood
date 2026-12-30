@@ -128,6 +128,12 @@ priv fn bind_projection(mut nodes: Vec<Expr>, q: Query, input: Batch, params: [V
     }
 }
 
+priv fn projection_input_rows(plan: Projection) -> u64 {
+    if plan.limit == 0 { return 0 }
+    if plan.filter.is_some() { return std.u64.MAX }
+    plan.skip.saturating_add(plan.limit)
+}
+
 priv fn project_vector(mut plan: Projection, nodes: [Expr], move input: Batch, params: [Value])
     -> Option<Batch> fails { Error } {
     if plan.filter is .Some(id) { input = filter_batch(nodes, id, input, params)? }
@@ -229,13 +235,12 @@ priv fn stream_csv(
     mut nodes: Vec<Expr>, q: Query, params: [Value], consume: (Batch) -> bool fails E,
 ) -> u64 needs { std.sys.Fs } fails { Error, E } {
     let source: view Source = q.sources[0]
-    let path = scan_path(nodes, source, params)?
-    let (fd, file) = open_csv(path, nodes, q, source, params)?
+    let (fd, file, files) = open_csv_files(nodes, q, source, params)?
     defer std.sys.Fs.close_quiet(move fd)
-    let _ = infer_csv(fd, mut file)?
+    let _ = infer_csv(fd, mut file, mut files)?
     let plan = bind_projection(mut nodes, q, file.layout.schema, params)?
-    let rows = csv_input_rows(plan)
-    visit_csv_vectors(fd, move file, rows) { move input =>
+    let rows = projection_input_rows(plan)
+    visit_csv_files(fd, move file, files, rows) { move input =>
         plan.emit(nodes, move input, params) { record => consume(record)? }?
     }?
     plan.finish(consume)?

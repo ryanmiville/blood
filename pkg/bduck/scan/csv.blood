@@ -65,6 +65,7 @@ priv fn csv_header(data: [u8], fields: [csv.FieldSpan], columns: [Column], nulls
 priv struct CsvLayout {
     priv schema: Batch,
     priv indices: Vec<u64>,
+    priv names: Vec<str> = [],
     priv width: u64,
     priv header: bool,
     priv skip: u64 = 0,
@@ -73,7 +74,7 @@ priv struct CsvLayout {
 }
 
 priv fn csv_layout(data: [u8], fields: [csv.FieldSpan], options: CsvOptions, projection: [str], all: bool,
-    target: [Column] = []) -> CsvLayout fails { Error } {
+    target: [Column] = [], keep_names: bool = false) -> CsvLayout fails { Error } {
     if fields.is_empty() && !(options.header is .Some(false)) { fail .Invalid("empty CSV header") }
     let out = Batch {}
     let names = std.BTreeMap.new<str, u64>()
@@ -114,7 +115,11 @@ priv fn csv_layout(data: [u8], fields: [csv.FieldSpan], options: CsvOptions, pro
     }
     let (schema, indices) = flat_projection(out, projection, all)
     let fixed = schema.columns.map { col => !(col.ty is .Null) }
-    CsvLayout { schema: move schema, indices: move indices, width, header: has_header, fixed: move fixed }
+    let layout = CsvLayout { schema: move schema, indices: move indices, width, header: has_header, fixed: move fixed }
+    if keep_names {
+        for col in mut out.columns { layout.names.push(std.mem.take(mut col.name)) }
+    }
+    layout
 }
 
 priv fn CsvLayout.accept(layout: CsvLayout, fields: [csv.FieldSpan], row: u64) -> bool fails { Error } {
@@ -247,27 +252,24 @@ priv struct CsvScan {
     priv delimiter: u8,
 }
 
-// Keep the same open file description for both passes. A fully typed scan
-// or a row count can continue immediately after the header.
-priv fn open_csv(path: str, nodes: [Expr], q: Query, source: Source, params: [Value])
+priv fn open_csv(files: CsvFiles, index: u64, projection: [str] = [], all: bool = false)
     -> (std.os.Fd, CsvScan) needs { std.sys.Fs } fails { Error } {
-    let scan = scan_plan(nodes, q, source, params)?
-    let options = csv_options(nodes, source, params)?
+    let path = files.paths[index]
+    let options: view CsvOptions = files.options
     let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { e => fail Error.Io("$e") }
     errdefer std.sys.Fs.close_quiet(move fd)
     let stamp = std.sys.Fs.stat_fd(fd) catch { e => fail Error.Io("$e") }
+    if index < files.stamps.len() && files.stamps[index] != stamp { fail .Io("CSV file '$path' changed during scan") }
     if !(stamp.kind is .File) { fail .Io("CSV input must be a regular file: '$path'") }
     let records = csv_records(fd, stamp.len, options.delimiter, options.skip)?
     let found = records.next(fd, stamp.len)?
     if !found && !(options.header is .Some(false)) { fail .Invalid("empty CSV") }
-    let layout = csv_layout(records.reader.buffer(), records.fields, options, scan.names, scan.all)?
-    layout.nulls = move options.nulls
+    let layout = csv_layout(records.reader.buffer(), records.fields, options, projection, all, [], files.paths.len() > 1)?
+    layout.nulls = options.nulls.clone()
     layout.skip = options.skip
     // A headerless scan learns its width from the first data record.
     // Hand those exact spans to the first consumer without reading again.
     records.pending = found && !layout.header
-    let name = if source.alias.is_empty() { source.name.clone() } else { source.alias.clone() }
-    qualify(mut layout.schema, name, source.columns)?
     (move fd, CsvScan { layout: move layout, records: move records, stamp, delimiter: options.delimiter })
 }
 
@@ -341,24 +343,20 @@ priv fn reduce_csv_integers(fd: std.os.Fd, mut file: CsvScan, move state: IntPar
     .Some(finish_partition(move state)?)
 }
 
-priv fn infer_csv(fd: std.os.Fd, mut file: CsvScan, move candidate: Option<IntPartition> = .None)
-    -> Option<Batch> needs { std.sys.Fs } fails { Error } {
-    if !file.layout.fixed.contains(false) { return .None }
-    let rows: u64 = 0
-    let negative = Vec.filled(file.layout.indices.len(), false)
-    if move candidate is .Some(state) {
-        let result = reduce_csv_integers(fd, mut file, move state, mut negative, mut rows)?
-        if result.is_some() { return move result }
-    }
+priv fn observe_csv(fd: std.os.Fd, mut file: CsvScan, mut negative: Vec<bool>, start: u64)
+    needs { std.sys.Fs } fails { Error } {
+    let rows = start
     while file.records.next(fd, file.stamp.len)? {
         if !file.layout.accept(file.records.fields, rows)? { continue }
         file.layout.observe(file.records.reader.buffer(), file.records.fields, mut negative)
         rows += 1
     }
     check_csv_file(fd, file.stamp)?
+}
+
+priv fn rewind_csv(fd: std.os.Fd, mut file: CsvScan) needs { std.sys.Fs } fails { Error } {
     file.records = csv_records(fd, file.stamp.len, file.delimiter, file.layout.skip)?
     if file.layout.header && !file.records.next(fd, file.stamp.len)? { fail .Io("CSV header disappeared during scan") }
-    .None
 }
 
 // Every complete record needs at least width - 1 delimiters and a
@@ -371,51 +369,49 @@ priv fn csv_capacity(scan: CsvScan) -> u64 {
 
 // Flush wide inputs as well as full vectors. A single record can be larger
 // than the ordinary field limit, but must fit the materialization budget.
-priv fn visit_csv_vectors(fd: std.os.Fd, move scan: CsvScan, limit: u64, consume: (move Batch) -> bool fails E)
-    needs { std.sys.Fs } fails { Error, E } {
+priv fn visit_csv_vectors(fd: std.os.Fd, mut scan: CsvScan, mut left: u64, consume: (move Batch) -> bool fails E)
+    -> bool needs { std.sys.Fs } fails { Error, E } {
     let batch = empty_like(scan.layout.schema)
     let remaining = MAX_MATERIALIZED_BYTES
     let rows: u64 = 0
     let target = csv.Options.rfc4180().max_field_bytes
     let capacity = csv_capacity(scan)
-    while rows < limit && scan.records.next(fd, scan.stamp.len)? {
+    while left > 0 && scan.records.next(fd, scan.stamp.len)? {
         if !scan.layout.accept(scan.records.fields, rows)? { continue }
         if batch.rows == 0 {
-            let count = std.num.min(capacity, limit - rows)
+            let count = std.num.min(capacity, left)
             for column in mut batch.columns { column.values = Vec.with_capacity(count) }
         }
         append_csv_row(scan.records.reader.buffer(), scan.records.fields, scan.layout.indices, scan.layout.nulls,
             mut batch, mut remaining)?
         rows += 1
+        left -= 1
         if batch.rows == VECTOR_ROWS || MAX_MATERIALIZED_BYTES - remaining >= target {
             check_csv_file(fd, scan.stamp)?
-            if !consume(move batch)? { return }
+            if !consume(move batch)? { return false }
             batch = empty_like(scan.layout.schema)
             remaining = MAX_MATERIALIZED_BYTES
         }
     }
     check_csv_file(fd, scan.stamp)?
-    if batch.rows > 0 { let _ = consume(move batch)? }
+    if batch.rows > 0 { return consume(move batch)? }
+    true
 }
 
-priv fn csv_input_rows(plan: Projection) -> u64 {
-    if plan.limit == 0 { return 0 }
-    if plan.filter.is_some() { return std.u64.MAX }
-    plan.skip.saturating_add(plan.limit)
-}
-
-priv fn scan_csv_file(path: str, mut nodes: Vec<Expr>, q: Query, source: Source, params: [Value], options: Options)
+priv fn scan_csv_files(mut nodes: Vec<Expr>, q: Query, source: Source, params: [Value], options: Options)
     -> Scanned needs { std.sys.Fs } fails { Error } {
-    let (fd, file) = open_csv(path, nodes, q, source, params)?
+    let (fd, file, files) = open_csv_files(nodes, q, source, params)?
     defer std.sys.Fs.close_quiet(move fd)
     let grouped = q.sources.len() == 1 && allow_vectors(q, options) && needs_grouping(nodes, q)
-    let integers: Option<IntPartition> = if grouped { csv_integer_plan(nodes, q, params, file.layout.schema, options) } else { .None }
-    if infer_csv(fd, mut file, move integers)? is .Some(result) { return .Projected(move result) }
+    let integers: Option<IntPartition> = if grouped && files.paths.len() == 1 {
+        csv_integer_plan(nodes, q, params, file.layout.schema, options)
+    } else { .None }
+    if infer_csv(fd, mut file, mut files, move integers)? is .Some(result) { return .Projected(move result) }
     if grouped {
         let candidate = prepare_reduction(nodes, q, params, file.layout.schema, options.group_rows == 0)?
         if move candidate is .Some(reduction) {
             let groups = group_scan(reduction.bound, reduction.plan, file.layout.schema, params)?
-            visit_csv_vectors(fd, move file, std.u64.MAX) { move batch =>
+            visit_csv_files(fd, move file, files, std.u64.MAX) { move batch =>
                 consume_groups(mut groups, reduction.bound, reduction.plan, reduction.query.filter, batch, params)?
                 true
             }?
@@ -426,14 +422,14 @@ priv fn scan_csv_file(path: str, mut nodes: Vec<Expr>, q: Query, source: Source,
     if prefix_projection(nodes, q) {
         let plan = bind_prefix(mut nodes, q, file.layout.schema, params)?
         let out = empty_like(plan.schema)
-        let rows = csv_input_rows(plan)
-        visit_csv_vectors(fd, move file, rows) { move batch =>
+        let rows = projection_input_rows(plan)
+        visit_csv_files(fd, move file, files, rows) { move batch =>
             collect_prefix(mut plan, nodes, move batch, params, mut out, mut remaining, "CSV")?
         }?
         return .Projected(move out)
     }
     let out = empty_like(file.layout.schema)
-    visit_csv_vectors(fd, move file, std.u64.MAX) { move batch =>
+    visit_csv_files(fd, move file, files, std.u64.MAX) { move batch =>
         append_scan_page(mut out, move batch, mut remaining, "CSV")?
         true
     }?

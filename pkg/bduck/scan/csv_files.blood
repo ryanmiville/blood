@@ -1,0 +1,86 @@
+namespace bduck
+
+priv struct CsvFiles {
+    priv paths: Vec<str>,
+    priv options: CsvOptions,
+    priv stamps: Vec<std.sys.Stat> = [],
+}
+
+// Keep the first descriptor across inference and delivery. A literal never
+// needs a directory listing, a reopen, or a second copy of the physical names.
+priv fn open_csv_files(nodes: [Expr], q: Query, source: Source, params: [Value])
+    -> (std.os.Fd, CsvScan, CsvFiles) needs { std.sys.Fs } fails { Error } {
+    if source.args.is_empty() { fail .Bind("Expected a CSV path or list of paths") }
+    let paths = expand_paths(file_arguments(nodes, source, params)?, true)?
+    let scan = scan_plan(nodes, q, source, params)?
+    let files = CsvFiles { paths: move paths, options: csv_options(nodes, source, params)? }
+    let (fd, first) = open_csv(files, 0, scan.names, scan.all)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let name = if source.alias.is_empty() { source.name.clone() } else { source.alias.clone() }
+    qualify(mut first.layout.schema, name, source.columns)?
+    (move fd, move first, move files)
+}
+
+// The first header determines output order. Later files can reorder fields
+// or add extra ones, but must contain every original name, even for COUNT(*).
+// SQL aliases apply to the result only, after physical name matching.
+priv fn open_next_csv(files: CsvFiles, index: u64, first: CsvLayout)
+    -> (std.os.Fd, CsvScan) needs { std.sys.Fs } fails { Error } {
+    let (fd, file) = open_csv(files, index)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let positions = std.BTreeMap.new<str, u64>()
+    for i in 0..file.layout.names.len() {
+        positions.insert(std.mem.take(mut file.layout.names[i]), i)
+    }
+    let slots: Vec<u64> = []
+    for name in first.names {
+        let slot = positions.get_cloned(name) ?? fail .Invalid("CSV file '${files.paths[index]}' lacks column '$name'")
+        slots.push(slot)
+    }
+    for i in first.indices { file.layout.indices.push(slots[i]) }
+    file.layout.schema = empty_like(first.schema)
+    file.layout.fixed = first.fixed.clone()
+    (move fd, move file)
+}
+
+// Carry the same type and signedness evidence across every selected field.
+// A late text promotion must retain earlier numeric spellings on replay.
+priv fn infer_csv(fd: std.os.Fd, mut first: CsvScan, mut files: CsvFiles, move candidate: Option<IntPartition> = .None)
+    -> Option<Batch> needs { std.sys.Fs } fails { Error } {
+    let infer = first.layout.fixed.contains(false)
+    if !infer && files.paths.len() == 1 { return .None }
+    let negative = Vec.filled(first.layout.indices.len(), false)
+    if infer {
+        let rows: u64 = 0
+        if move candidate is .Some(state) {
+            let result = reduce_csv_integers(fd, mut first, move state, mut negative, mut rows)?
+            if result.is_some() { return move result }
+        }
+        observe_csv(fd, mut first, mut negative, rows)?
+    }
+    if files.paths.len() > 1 { files.stamps.push(first.stamp) }
+    for i in 1..files.paths.len() {
+        let (next, file) = open_next_csv(files, i, first.layout)?
+        defer std.sys.Fs.close_quiet(move next)
+        if infer {
+            observe_csv(next, mut file, mut negative, 0)?
+            first.layout.schema = move file.layout.schema
+        } else { check_csv_file(next, file.stamp)? }
+        files.stamps.push(file.stamp)
+    }
+    if files.paths.len() > 1 { check_csv_file(fd, first.stamp)? }
+    if infer { rewind_csv(fd, mut first)? }
+    .None
+}
+
+priv fn visit_csv_files(fd: std.os.Fd, move first: CsvScan, files: CsvFiles, limit: u64,
+    consume: (move Batch) -> bool fails E) needs { std.sys.Fs } fails { Error, E } {
+    let left = limit
+    if !visit_csv_vectors(fd, mut first, mut left, consume)? { return }
+    for i in 1..files.paths.len() {
+        if left == 0 { break }
+        let (next, file) = open_next_csv(files, i, first.layout)?
+        defer std.sys.Fs.close_quiet(move next)
+        if !visit_csv_vectors(next, mut file, mut left, consume)? { return }
+    }
+}
