@@ -161,3 +161,69 @@ TO 'typed0.parquet' (FORMAT PARQUET, COMPRESSION SNAPPY, ROW_GROUP_SIZE 16384);
 Run `target/bduck-trust --bduck "$PWD/target/bduck" --workload queries.sql --parquet typed0.parquet --lazy --check-only`. Query numbers here start at one. For the ordering check, append the remaining grouping keys in ascending order after the original sort keys. Order Q18 by `UserID, SearchPhrase`, append `WatchID` to Q24 and append `SearchPhrase` to Q25. Keep the original limits and offsets.
 
 In Q33 all 1,000,000 groups had a count of one. Before the change, the default execution hit its 512 MiB logical budget with 910 MiB peak RSS. Compact count, sum and average state reduced peak RSS to 405 MiB and allowed completion. These figures are individual local runs. The hash table capacity, active row group and allocator overhead contribute to process memory beyond the logical budget.
+
+### Full public dataset
+
+On [99,997,497 rows](https://datasets.clickhouse.com/hits_compatible/hits.parquet), all 43 queries with explicit tie-breaking produced identical tab-separated output. The [signed-width bduck build](https://github.com/ryanmiville/blood/commit/d27aec472c5b98257ed00a469de66bbb804cc6a1) took 1,048.09 seconds in total. DuckDB 2.0.1 took 83.34 seconds. bduck finished sooner on 9 queries and used less peak resident memory on 41. Q24 took 80.47 seconds to return the wide projection, and grouping on Q34 and Q35 took a combined 283.28 seconds.
+
+These are single runs on the same 24 GiB Mac with other compilation and testing in progress. Each query launched a fresh CLI, DuckDB first and bduck second, without clearing the system file cache. Timings include process startup, view creation, execution and output. The settings differ between engines and the queries use extra ordering keys. Treat the figures as a local performance baseline. They cannot establish a general speed or size advantage or an official ClickBench score.
+
+Download the full file as `full.parquet`. Use this preparation in DuckDB for both engines. The resulting file had 3,052 row groups and occupied 14,276,211,974 bytes.
+
+```sql
+SET threads=3;
+SET memory_limit='2GB';
+COPY (SELECT * REPLACE (
+          epoch_ms(EventTime * 1000) AS EventTime,
+          DATE '1970-01-01' + EventDate::INT AS EventDate)
+      FROM read_parquet('full.parquet'))
+TO 'typedfull.parquet' (FORMAT PARQUET, COMPRESSION SNAPPY, ROW_GROUP_SIZE 32768);
+```
+
+Use `CREATE TEMP VIEW hits AS SELECT * FROM read_parquet('typedfull.parquet')` in each in-memory session. Append the indicated keys in ascending order to the original sort list. For Q18, add the entire `ORDER BY` clause. Leave limits and offsets unchanged. Run DuckDB with three threads, a 3 GB memory limit and a private temporary directory. Use bduck's default execution settings except on Q13–19, Q23, Q29 and Q31–36, which used `--group-rows 524288 --scratch DIR`. The build used for local scans omitted the optional remote package. Compare headerless output using tabs and `NULL` for missing values. Measure elapsed seconds and maximum resident set size with macOS `/usr/bin/time -l`. Memory figures below are rounded to the nearest MiB.
+
+| Query | bduck s | DuckDB s | bduck MiB | DuckDB MiB | Additional sort keys |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 1 | 0.24 | 0.54 | 255 | 334 | — |
+| 2 | 0.45 | 0.55 | 256 | 337 | — |
+| 3 | 2.26 | 0.61 | 256 | 339 | — |
+| 4 | 1.13 | 0.74 | 257 | 346 | — |
+| 5 | 2.25 | 0.90 | 783 | 715 | — |
+| 6 | 4.09 | 1.29 | 1106 | 1250 | — |
+| 7 | 4.49 | 0.57 | 256 | 334 | — |
+| 8 | 0.51 | 0.64 | 256 | 367 | `AdvEngineID` |
+| 9 | 5.04 | 1.15 | 707 | 839 | `RegionID` |
+| 10 | 11.21 | 1.39 | 708 | 852 | `RegionID` |
+| 11 | 4.08 | 0.96 | 278 | 442 | `MobilePhoneModel` |
+| 12 | 4.78 | 0.95 | 286 | 441 | `MobilePhone, MobilePhoneModel` |
+| 13 | 18.01 | 1.55 | 330 | 1327 | `SearchPhrase` |
+| 14 | 20.14 | 1.76 | 352 | 1682 | `SearchPhrase` |
+| 15 | 22.45 | 1.64 | 355 | 1434 | `SearchEngineID, SearchPhrase` |
+| 16 | 20.33 | 1.24 | 283 | 898 | `UserID` |
+| 17 | 42.27 | 2.50 | 335 | 2655 | `UserID, SearchPhrase` |
+| 18 | 63.13 | 4.29 | 340 | 2622 | `UserID, SearchPhrase` |
+| 19 | 61.14 | 5.90 | 358 | 3562 | `UserID, m, SearchPhrase` |
+| 20 | 0.43 | 0.90 | 257 | 353 | — |
+| 21 | 16.57 | 2.87 | 317 | 608 | — |
+| 22 | 15.85 | 2.28 | 319 | 643 | `SearchPhrase` |
+| 23 | 24.31 | 2.82 | 388 | 688 | `SearchPhrase` |
+| 24 | 80.47 | 1.11 | 353 | 719 | `WatchID` |
+| 25 | 6.15 | 0.70 | 266 | 363 | `SearchPhrase` |
+| 26 | 4.19 | 0.99 | 266 | 375 | — |
+| 27 | 6.57 | 0.68 | 265 | 363 | — |
+| 28 | 26.01 | 2.10 | 322 | 624 | `CounterID` |
+| 29 | 133.77 | 15.47 | 662 | 2780 | `k` |
+| 30 | 0.73 | 0.58 | 256 | 344 | — |
+| 31 | 12.88 | 1.35 | 363 | 933 | `SearchEngineID, ClientIP` |
+| 32 | 15.59 | 1.45 | 364 | 1215 | `WatchID, ClientIP` |
+| 33 | 71.99 | 4.22 | 353 | 3320 | `WatchID, ClientIP` |
+| 34 | 117.56 | 5.26 | 781 | 3651 | `URL` |
+| 35 | 165.72 | 5.30 | 804 | 3630 | `URL` |
+| 36 | 57.37 | 1.45 | 350 | 924 | `ClientIP` |
+| 37 | 0.73 | 0.72 | 423 | 478 | `URL` |
+| 38 | 0.50 | 0.66 | 276 | 356 | `Title` |
+| 39 | 0.51 | 0.69 | 275 | 394 | `URL` |
+| 40 | 1.03 | 0.74 | 774 | 557 | `TraficSourceID, SearchEngineID, AdvEngineID, Src, Dst` |
+| 41 | 0.38 | 0.61 | 267 | 353 | `URLHash, EventDate` |
+| 42 | 0.37 | 0.62 | 260 | 349 | `WindowClientWidth, WindowClientHeight` |
+| 43 | 0.41 | 0.60 | 257 | 347 | — |
