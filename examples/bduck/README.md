@@ -16,14 +16,20 @@ blood build --frozen -o sales
 ./sales
 ```
 
-The program prints `West  2 orders  42 total`. The tests look up a name containing an apostrophe, bind a `sql.duckdb.HugeInt` sum larger than `i64.MAX` into another query and round-trip `1969-12-31 23:59:59.999999999` through a `TIMESTAMP_NS` column using `sql.duckdb.Temporal`. A fourth test deletes a sales row, checkpoints the database and reads the surviving row by its `rowid` into an `i16`. Row IDs are local to a table and can change when data are reorganized. The unsigned ID test binds `u64.MAX`, retrieves it with an ordered aggregate and widens the ID to `UHUGEINT` before adding one. The ledger test applies a migration, binds an exact 38-digit amount, checks duplicate-key handling and reads the amount after reopening. Two more tests exercise retries and recovery. A repeated order changes the existing amount through `ON CONFLICT`, then `INSERT OR IGNORE` skips a duplicate. The recovery test applies a DuckDB write-ahead log containing an update, a delete and an insert to a read-only snapshot. It checks the new total and verifies the original checkpoint remains intact. See [main.blood](main.blood) for both database interfaces.
+The program prints `West  2 orders  42 total`. The [tests](main.blood) show how to use the engine and the typed SQL interface together.
+
+- Bind names containing apostrophes, handle duplicate orders with `ON CONFLICT` and `INSERT OR IGNORE`, and look up a surviving row by `rowid`. Row IDs can change when a table is reorganized.
+- Run a ledger migration and preserve a 38-digit decimal amount, large signed sums, unsigned IDs and timestamps to the nanosecond.
+- Store arbitrary bytes and signed calendar intervals, then read the exact values back and calculate a delivery date.
+- Recover an in-memory DuckDB snapshot and run two `sql.duckdb.with_transaction` callbacks beside a closed checkpoint on macOS or Linux. The second callback updates a row inserted by the first. The test reopens both commits and verifies the original checkpoint is unchanged.
+- Evaluate `gamma` and `nextafter` with the embedded engine.
 
 ## Use your own project
 
 The example pins all dependencies to the revision below. For direct columnar queries, add the engine to an existing Blood project.
 
 ```sh
-rev=e01b0d21ddedb0e4011f3591945c8a67453373d8
+rev=c0bed5eb37ac07d9240d9ac7ad402cdab58f9608
 blood pkg add "github:ryanmiville/blood@$rev" --path pkg/bduck --name bduck --caps Fs,Scheduler
 ```
 
