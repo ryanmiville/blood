@@ -275,18 +275,23 @@ priv fn get_table(db: Database, name: str, scan: Scan = Scan { all: true }) -> B
             if !scan.all && scan.names.is_empty() { return Batch { rows: layout.num_rows() } }
             load_stored(db.snapshot[at..at + len], layout, scan.names)?
         },
-        .Loaded(batch) => {
-            if scan.all { return batch.clone() }
-            let selected = projected_names(scan.names)
-            let result = Batch { rows: batch.rows }
-            for column in batch.columns {
-                if selected.contains(std.text.ascii_lower_str(column.name)) {
-                    result.columns.push(column.clone())
-                }
-            }
-            move result
-        },
+        .Loaded(batch) => scan_loaded(batch, scan),
     }
+}
+
+// Both resident tables and shared CTEs retain their original columns.
+// A consumer may need only the row count, as in COUNT(*).
+priv fn scan_loaded(batch: Batch, scan: Scan) -> Batch {
+    if scan.all { return batch.clone() }
+    let result = Batch { rows: batch.rows }
+    if scan.names.is_empty() { return move result }
+    let selected = projected_names(scan.names)
+    for column in batch.columns {
+        if selected.contains(std.text.ascii_lower_str(column.name)) {
+            result.columns.push(column.clone())
+        }
+    }
+    move result
 }
 
 priv fn put_table(mut db: Database, name: str, move table: Option<Batch>, move ids: RowIds = RowIds {},

@@ -1,5 +1,54 @@
 namespace bduck
 
+test "each CTE reference copies only the columns it needs and keeps the original row count" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let table = db.query("SELECT i AS id, repeat('abc', 20) AS payload, i % 2 AS bucket FROM range(5) t(i)")?
+        let scope: Vec<Relation> = [Relation { name: "events", table: move table }]
+        let cases: Vec<(str, Vec<str>)> = [
+            ("SELECT count(*) FROM events", []),
+            ("SELECT count(*) FILTER (WHERE BUCKET = 0) FROM events", ["bucket"]),
+            ("SELECT e.id FROM events e WHERE e.bucket = 1", ["id", "bucket"]),
+            ("SELECT * FROM events", ["id", "payload", "bucket"]),
+        ]
+        for (sql, names) in cases {
+            let p = Parser { tokens: tokenize(sql)? }
+            let id = parse_query(mut p)?
+            let q = p.queries[id].clone()
+            let keys: Vec<SetKey> = []
+            let .Input(batch) = read_source(db, mut p, q, q.sources[0], [], mut scope, 0, mut keys)?
+                else { fail Error.Invalid("Expected an input batch") }
+            assert batch.rows == 5
+            assert batch.columns.len() == names.len()
+            for i in 0..names.len() { assert batch.columns[i].name == names[i] }
+        }
+    }
+}
+
+test "shared CTEs keep correlation keys, hidden sort columns and positional aliases" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let source = """
+            WITH t(id,k,v,tag) AS (VALUES (1,1,5,'a'), (2,1,9,'b'), (3,2,7,'c'), (4,NULL,1,NULL))
+            """
+        let out = db.query("""
+            $source
+            SELECT (SELECT max(b.v) FROM t b WHERE b.k=a.k),
+                   EXISTS(SELECT * FROM t c WHERE c.v>a.v AND c.k=a.k)
+            FROM t a ORDER BY a.id
+            """)?
+        assert out.rows == 4
+        assert out.columns[0].values[0] is .Int(9)
+        assert out.columns[0].values[2] is .Int(7)
+        assert out.columns[0].values[3] is .Null
+        for i in 0..4 { assert out.columns[1].values[i] is .Bool(hit) && hit == (i == 0) }
+        let renamed = db.query("$source SELECT n FROM t a(i,n) ORDER BY a.i")?
+        assert renamed.columns[0].values[1] is .Int(1)
+        assert renamed.columns[0].values[3] is .Null
+        assert (try db.query("$source SELECT id FROM t a JOIN t b USING(k)")) is .Err(.Bind)
+    }
+}
+
 test "derived relations disambiguate labels after aliases but top-level SELECT keeps duplicates" {
     provide { std.sys.MemFs } {
         let db = Database.memory()
