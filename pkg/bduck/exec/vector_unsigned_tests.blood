@@ -1,0 +1,79 @@
+namespace bduck
+
+test "repeated unsigned integers preserve width and check each arithmetic operation" {
+    let sql = "SELECT x, x + 1, 1 + x, x - 1, x + -1, x + 256, x + ?, x % 2 FROM repeat(2::UTINYINT, 1) t(x)"
+    let result = vector_result(sql, [.Int(1)])?
+    let .Some(batch) = result else { fail Error.Invalid("missing unsigned vector plan") }
+    let types = [Type.UTinyInt, .UTinyInt, .UTinyInt, .UTinyInt, .Integer, .Integer, .Int, .UTinyInt]
+    for i in 0..types.len() { assert batch.columns[i].ty == types[i] }
+    check_vector_result(sql, [.Int(1)])?
+    check_vector_result("SELECT * FROM repeat(?::USMALLINT, 0)", [.Int(65535)])?
+    check_vector_result("SELECT x, sum(x), min(x), max(x) FROM repeat(4294967295::UINTEGER, 4097) t(x) GROUP BY x", [])?
+    check_vector_result("SELECT sum(x), sum(x + 1) FROM repeat(255::UTINYINT, 4) t(x) WHERE x < 255", [])?
+    for query in [
+        "SELECT x + 1 - 1 FROM repeat(255::UTINYINT, 1) t(x)",
+        "SELECT -x FROM repeat(1::UTINYINT, 1) t(x)",
+        "SELECT sum(x), avg(x - 1) FROM repeat(0::USMALLINT, 1) t(x)",
+        "SELECT sum(x), sum(x + 1) FROM repeat(4294967295::UINTEGER, 1) t(x)",
+        "SELECT x * x - 1 FROM repeat(65536::UINTEGER, 1) t(x)",
+        "SELECT count(*) FROM repeat(4294967295::UINTEGER, 1) t(x) WHERE x * x > 0",
+    ] {
+        assert (try vector_result(query, [])) is .Err(.Invalid)
+    }
+}
+
+test "wide unsigned inputs and operands bypass i64 vector lanes" {
+    for value in [Value.UInt(std.u64.MAX), .UHugeInt(uint.U128.MAX)] {
+        let sql = "SELECT x FROM repeat(?, 1) t(x)"
+        assert vector_result(sql, [value.clone()])?.is_none()
+        assert vector_result("SELECT i + ? FROM range(1) t(i)", [value.clone()])?.is_none()
+        provide { std.sys.MemFs } {
+            let db = Database.memory()
+            let result = db.query_params(sql, [value.clone()])?
+            assert result.columns[0].ty == type_of(value)
+            assert result.columns[0].values[0].format() == value.format()
+        }
+    }
+    let file = parquet.encode([parquet.Field { name: "x", column_type: .Uint64 }],
+        [parquet.Column { values: .Uint64([std.u64.MAX]) }])?
+    let scan = plan_parquet(file, ["x"], [])?
+    let p = Parser { tokens: tokenize("SELECT x FROM 'data.parquet'")? }
+    let id = parse_query(mut p)?
+    let result = vector_parquet(p.nodes, p.queries[id], [], scan) { _, _ =>
+        fail Error.Invalid("unexpected UINT64 vector read")
+    }?
+    assert result.is_none()
+}
+
+test "narrow unsigned Arrow and Parquet vectors zero extend all input widths" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/journal")?
+        let _ = db.query("""
+            CREATE TABLE t(a UTINYINT, b USMALLINT, c UINTEGER);
+            INSERT INTO t VALUES (0, 0, 0), (255, 65535, 4294967295);
+            COPY t TO '/numbers.parquet'
+            """)?
+        let stored = Database.open("/journal")?
+        for items in ["a, b, c, c - 1", "sum(a), sum(b), sum(c), sum(c - 1), min(a), max(c)"] {
+            let query = "SELECT $items FROM t WHERE a > 0"
+            assert stored_scan(stored, query)? is .Projected
+            let reference = db.query(query)?
+            check_vector_batch(stored.query(query)?, reference)?
+            check_vector_batch(db.query("SELECT $items FROM '/numbers.parquet' WHERE a > 0")?, reference)?
+        }
+    }
+}
+
+test "vector scans reject invalid unsigned annotations before discarding rows" {
+    for (kind, invalid) in [(parquet.ColumnType.Uint8, 256u32), (.Uint16, 65536u32)] {
+        let file = parquet.encode([parquet.Field { name: "x", column_type: kind }],
+            [parquet.Column { values: .Uint32([0, 1]) }])?
+        let scan = plan_parquet(file, ["x"], [])?
+        let p = Parser { tokens: tokenize("SELECT x FROM 'data.parquet' WHERE x = 0 LIMIT 1")? }
+        let id = parse_query(mut p)?
+        let result = try vector_parquet(p.nodes, p.queries[id], [], scan) { _, _ =>
+            [parquet.Column { values: .Uint32([0, invalid]) }]
+        }
+        assert result is .Err(.Invalid)
+    }
+}

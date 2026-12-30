@@ -114,7 +114,7 @@ priv fn bind_argument_order(nodes: [Expr], expr: Expr, input: Batch, params: [Va
         // Inside an aggregate, integers are constants, never SELECT positions.
         let key: view Expr = nodes[term.id]
         let literal = if key.kind == .Unary && key.name == "-" { key.args[0] } else { term.id }
-        if nodes[literal].kind == .Literal && !(nodes[literal].value is .Int | .HugeInt) {
+        if nodes[literal].kind == .Literal && !(nodes[literal].value is .Int | .HugeInt | .UHugeInt) {
             fail .Bind("ORDER BY non-integer literal has no effect")
         }
         if expr.distinct && !depends_on_arguments(nodes, term.id, expr.args[0..call_arity(expr)]) {
@@ -126,10 +126,16 @@ priv fn bind_argument_order(nodes: [Expr], expr: Expr, input: Batch, params: [Va
 priv fn order_independent(kind: Reduction, source: Type) -> bool {
     match kind {
         .Count | .CountIf | .Min | .Max | .BoolAnd | .BoolOr | .Quantile => true,
-        .Sum => source != .Real,
+        .Sum => !(source is .Real | .UHugeInt),
         .Avg | .First | .Last | .AnyValue | .ArgMin | .ArgMax | .StringAgg |
         .Variance | .VariancePop | .Stddev | .StddevPop => false,
     }
+}
+
+// Even i64.MAX copies of u64.MAX fit in a signed 128-bit total.
+// Prefix sums and reordered inputs may rely on this bound.
+priv fn bounded_integer_sum(source: Type) -> bool {
+    integer_cell(source) || source is .UBigInt | .Bool
 }
 
 priv fn plan_aggregate(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> Aggregate fails { Error } {
@@ -166,7 +172,8 @@ priv fn plan_aggregate(nodes: [Expr], id: u64, input: Batch, params: [Value]) ->
         },
         .Min | .Max | .First | .Last | .AnyValue | .ArgMin | .ArgMax => source,
         .Sum => {
-            if signed_integer(source) || source is .Bool | .HugeInt | .Null { .HugeInt }
+            if source == .UHugeInt { .Real }
+            else if bounded_integer_sum(source) || source is .HugeInt | .Null { .HugeInt }
             else { numeric_type(expr.name, source)? }
         },
         .Avg | .Variance | .VariancePop | .Stddev | .StddevPop | .Quantile => {
@@ -255,15 +262,16 @@ priv fn accumulate(
             state.text.push(text)
         },
         .Sum | .Avg | .CountIf => match agg.source {
-            // Any batch of BIGINT terms fits in 128 bits. HUGEINT terms
-            // require an overflow check after each addition in source order.
-            .TinyInt | .SmallInt | .Integer | .Int => state.integer_total.add_i64(scalar_integer(value)?),
+            .TinyInt | .SmallInt | .Integer | .Int | .UTinyInt | .USmallInt | .UInteger =>
+                state.integer_total.add_i64(scalar_integer(value)?),
             .Bool => if truth(value)? { state.integer_total.add_i64(1) },
-            .HugeInt => {
+            // Widen UBIGINT before adding. HUGEINT terms require an
+            // overflow check after each addition in source order.
+            .UBigInt | .HugeInt => {
                 let n = cast_huge_integer(value)?
                 state.integer_total = state.integer_total.checked_add(n) ?? fail .Invalid("HUGEINT addition overflow")
             },
-            .Real => state.total += scalar_real(value)?,
+            .Real | .UHugeInt => state.total += scalar_real(value)?,
             .Decimal => {
                 let term = if value is .Decimal { move value } else { cast(value, agg.source)? }
                 if state.count == 1 { state.value = move term }
@@ -319,7 +327,7 @@ priv fn finish_aggregate(state: Accumulator, agg: Aggregate) -> Value fails { Er
         },
         .Avg => {
             let total = if state.value is .Decimal(sum) { sum.to_f64() }
-                else if agg.source == .Real { state.total }
+                else if agg.source is .Real | .UHugeInt { state.total }
                 else { state.integer_total.to_f64() }
             .Real(total / state.count.to_f64())
         },

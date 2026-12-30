@@ -235,6 +235,48 @@ test "native journal preserves signed widths through row selection, projection a
     }
 }
 
+test "native unsigned widths and sparse row IDs survive projection, reopen and checkpoint" {
+    let input = Batch { rows: 3, columns: [
+        Column { name: "a", ty: .UTinyInt, values: [.Int(0), .Null, .Int(255)] },
+        Column { name: "b", ty: .USmallInt, values: [.Int(0), .Null, .Int(65535)] },
+        Column { name: "c", ty: .UInteger, values: [.Int(0), .Null, .Int(4294967295)] },
+        Column { name: "d", ty: .UBigInt, values: [.UInt(0), .Null, .UInt(std.u64.MAX)] },
+        Column { name: "e", ty: .UHugeInt, values: [.UHugeInt(uint.U128.ZERO), .Null, .UHugeInt(uint.U128.MAX)] },
+    ] }
+    let file = encode_arrow(input, .Native)?
+    let (layout, bytes) = inspect_arrow(file)?
+    assert bytes == validate_batch(input)?
+    let physical = [arrow.DataType.UInt8, .UInt16, .UInt32, .UInt64]
+    for i in 0..physical.len() {
+        assert layout.schema().fields[i].data_type == physical[i]
+        assert layout.primitive_view(file, i)?.byte_width() == 1u64 << i
+    }
+    assert layout.schema().fields[4].metadata == [UHUGEINT_EXTENSION.clone()]
+    let selected = load_stored(file, layout, ["E", "d", "B"], .Some([2, 0, 1]))?
+    assert selected.rows == 3 && selected.columns.len() == 3
+    assert selected.columns[0].values[0] is .Int(65535)
+    assert selected.columns[1].values[0] is .UInt(n) && n == std.u64.MAX
+    assert selected.columns[2].values[0] is .UHugeInt(n) && n == uint.U128.MAX
+    for column in selected.columns { assert column.values[2] is .Null }
+    provide { std.sys.MemFs } {
+        let db = Database.open("/unsigned")?
+        let ids = RowIds { gaps: [RowGap { position: 1, skipped: 4 }] }
+        put_table(mut db, "t", .Some(input.clone()), move ids)?
+        let saved = Database.open("/unsigned")?
+        saved.checkpoint()?
+        let reopened = Database.open("/unsigned")?
+        assert row_id(lookup_table(reopened, "t")?.ids, 2) == 6
+        for restored in [get_table(saved, "t")?, get_table(reopened, "t")?] {
+            for i in 0..input.columns.len() {
+                assert restored.columns[i].ty == input.columns[i].ty
+                for row in 0..input.rows {
+                    assert restored.columns[i].values[row].format() == input.columns[i].values[row].format()
+                }
+            }
+        }
+    }
+}
+
 test "Native inspection rejects extra records, compressed bodies and unsupported encodings" {
     let schema = arrow.Schema.new([arrow.Field.new("id", .Int64, false)])
     let record = arrow.RecordBatch.new(schema.clone(), [arrow.Array.from_i64s([1, 2])])?
@@ -242,9 +284,11 @@ test "Native inspection rejects extra records, compressed bodies and unsupported
     assert (try inspect_arrow(data)).is_err()
     let compressed = arrow.write_file_with(schema, [move record], arrow.IpcWriteOptions { compression: .Zstd })?
     assert (try inspect_arrow(compressed)).is_err()
-    let unsigned = arrow.Schema.new([arrow.Field.new("id", .UInt8, false)])
-    let other = arrow.RecordBatch.new(unsigned.clone(), [arrow.Array.from_u8s([1])])?
-    let other_file = arrow.write_file(unsigned, [move other])?
+    let narrow = arrow.Schema.new([arrow.Field.new("id", .Float32, false)])
+    let floats = arrow.PrimitiveBuilder.new<f32>()
+    floats.append(1.0f32)
+    let other = arrow.RecordBatch.new(narrow.clone(), [floats.finish()])?
+    let other_file = arrow.write_file(narrow, [move other])?
     assert (try inspect_arrow(other_file)).is_err()
 }
 

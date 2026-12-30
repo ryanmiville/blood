@@ -180,6 +180,104 @@ test "signed scalar functions preserve width except for floating operations and 
     }
 }
 
+test "unsigned absolute value and truncation retain width while rounding widens" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        for name in ["utinyint", "usmallint", "uinteger", "ubigint", "uhugeint"] {
+            let ty = parse_type(name)?
+            let result = db.query("""
+                SELECT abs(x), trunc(x), round(x), round(x,-1), round_even(x,-1),
+                       ceil(x), floor(x), sign(x), signbit(x), isfinite(x), isnan(x)
+                FROM (VALUES (25::$name), (NULL::$name)) t(x)
+                """)?
+            assert result.columns[0].ty == ty
+            assert result.columns[1].ty == ty
+            let rounded: Type = if ty == .UHugeInt { .Real } else if ty == .UBigInt { .HugeInt } else { .Int }
+            for i in 2..5 {
+                assert result.columns[i].ty == rounded
+                assert type_of(result.columns[i].values[0]) == rounded
+            }
+            assert result.columns[3].values[0].format() == (if ty == .UHugeInt { "30.0" } else { "30" })
+            assert result.columns[4].values[0].format() == (if ty == .UHugeInt { "20.0" } else { "20" })
+            assert result.columns[5].ty == .Real
+            assert result.columns[6].ty == .Real
+            assert result.columns[7].ty == .TinyInt
+            assert result.columns[7].values[0] is .Int(1)
+            assert result.columns[8].values[0] is .Bool(false)
+            assert result.columns[9].values[0] is .Bool(true)
+            assert result.columns[10].values[0] is .Bool(false)
+            for column in result.columns { assert column.values[1] is .Null }
+        }
+        let wide = db.query("""
+            SELECT round(255::utinyint,-1), round(65535::usmallint,-1), round(4294967295::uinteger,-1),
+                   round(18446744073709551615::ubigint,-1), round_even(18446744073709551615::ubigint,-1),
+                   abs('340282366920938463463374607431768211455'::uhugeint),
+                   trunc('340282366920938463463374607431768211455'::uhugeint)
+            """)?
+        let expected = ["260", "65540", "4294967300", "18446744073709551620", "18446744073709551620",
+                        "340282366920938463463374607431768211455", "340282366920938463463374607431768211455"]
+        for i in 0..expected.len() { assert wide.columns[i].values[0].format() == expected[i] }
+    }
+}
+
+test "unsigned GCD and LCM widen without converting through signed BIGINT" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let result = db.query("""
+            SELECT gcd(4294967295::uinteger, 15::utinyint), lcm(4294967295::uinteger, 2::usmallint),
+                   gcd(18446744073709551615::ubigint, 15::utinyint), lcm(18446744073709551615::ubigint, 2),
+                   gcd(18446744073709551615::ubigint, -1::bigint), lcm(0::ubigint, 3),
+                   factorial(3::utinyint), factorial(4::usmallint),
+                   make_date(2024::usmallint, 2::utinyint, 29::uinteger)
+            """)?
+        assert result.columns[0].ty == .Int
+        assert result.columns[1].ty == .Int
+        for i in 2..8 { assert result.columns[i].ty == .HugeInt }
+        let expected = ["15", "8589934590", "15", "36893488147419103230", "1", "0", "6", "24", "2024-02-29"]
+        for i in 0..expected.len() { assert result.columns[i].values[0].format() == expected[i] }
+        assert (try db.query("SELECT lcm(18446744073709551615::ubigint,18446744073709551614::ubigint)")) is .Err(.Invalid)
+        for sql in [
+            "SELECT gcd(3::uhugeint, 1)", "SELECT lcm(1::uhugeint, 3::hugeint)",
+            "SELECT factorial(3::uinteger)", "SELECT factorial(3::ubigint)",
+            "SELECT make_date(2024::ubigint, 1, 1)", "SELECT round(1::utinyint, 1::uinteger)",
+            "SELECT chr(65::uinteger)", "SELECT repeat('x', 3::ubigint)",
+        ] {
+            assert (try db.query(sql)) is .Err(.Bind)
+        }
+    }
+}
+
+test "unsigned MOD uses the arithmetic operand types and preserves full-width remainders" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let result = db.query("""
+            SELECT mod(255::utinyint, 2), mod(255::utinyint, 256), mod(255::utinyint, 2::tinyint),
+                   mod(65535::usmallint, 2::utinyint), mod(4294967295::uinteger, 2::integer),
+                   mod(18446744073709551615::ubigint, 2), mod(18446744073709551615::ubigint, 2::integer),
+                   mod('340282366920938463463374607431768211455'::uhugeint, 3),
+                   mod('340282366920938463463374607431768211455'::uhugeint, 3::integer),
+                   mod(123::utinyint, '2'), mod(123::utinyint, NULL)
+            """)?
+        let expected: Vec<Type> = [
+            .UTinyInt, .Integer, .Int, .USmallInt, .Int, .UBigInt, .HugeInt,
+            .UHugeInt, .Real, .UTinyInt, .UTinyInt,
+        ]
+        let values = ["1", "255", "1", "1", "1", "1", "1", "0", "1.0", "1", "NULL"]
+        for i in 0..expected.len() {
+            assert result.columns[i].ty == expected[i]
+            assert result.columns[i].values[0].format() == values[i]
+        }
+        assert (try db.query("SELECT mod(1::utinyint, '256')")) is .Err(.Invalid)
+        assert (try db.query("SELECT mod(1::ubigint, 0)")) is .Err(.Invalid)
+        assert (try db.query("SELECT mod(1::uhugeint, 0)")) is .Err(.Invalid)
+        let scaled = db.query("SELECT mod(123::ubigint, 1.5), mod(123::uhugeint, 1.5)")?
+        assert scaled.columns[0].values[0].format() == "0.0"
+        assert scaled.columns[1].values[0].format() == "0.0"
+    }
+    assert scalar("mod", [.UInt(std.u64.MAX), .UInt(2)])? is .UInt(1)
+    assert scalar("mod", [.UHugeInt(uint.U128.MAX), .Text("3")])? is .UHugeInt(n) && n.is_zero()
+}
+
 test "narrow scalar overflow is checked before an enclosing expression widens it" {
     provide { std.sys.Fs.Empty } {
         let db = Database.memory()

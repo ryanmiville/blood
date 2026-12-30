@@ -1,0 +1,66 @@
+namespace bduck
+
+// Mixed-sign arithmetic chooses a signed overload that can accept both
+// inputs. Unlike CASE and UNION it skips SMALLINT and INTEGER whenever
+// the unsigned operand is at least as wide as the signed one.
+priv fn arithmetic_type(left: Type, right: Type) -> Type {
+    if !integral_type(left) || !integral_type(right) || unsigned_integer(left) == unsigned_integer(right) {
+        return common_type(left, right)
+    }
+    let u = if unsigned_integer(left) { left } else { right }
+    let s = if unsigned_integer(left) { right } else { left }
+    if u == .UHugeInt { return .Real }
+    if u == .UBigInt || s == .HugeInt { return .HugeInt }
+    if s == .Integer && u != .UInteger { return .Integer }
+    if s == .SmallInt && u == .UTinyInt { return .SmallInt }
+    .Int
+}
+
+priv fn unsigned_operand(value: Value, ty: Type) -> uint.U128 fails { Error } {
+    if ty == .UBigInt { return uint.U128.from_u64(value.to_u64()?) }
+    cast_uhuge_integer(value)?
+}
+
+priv fn unsigned_operation(op: str, a: uint.U128, b: uint.U128) -> uint.U128 fails { Error } {
+    try {
+        match op {
+            "+" => a.checked_add(b)?,
+            "-" => a.checked_sub(b)?,
+            "*" => a.checked_mul(b)?,
+            "//" => a.div(b)?,
+            "%" => a.rem(b)?,
+            _ => fail .Unsupported("Unknown unsigned operator '$op'"),
+        }
+    } catch {
+        std.Overflow => fail .Invalid("Unsigned integer overflow in '$op'"),
+        std.DivByZero => fail .Invalid("Division by zero in '$op'"),
+        _ => ?,
+    }
+}
+
+// The binder has already considered literal narrowing. Preserve the bound
+// width at every step, including RANGE frame offsets outside the evaluator.
+priv fn typed_arithmetic(op: str, left: Value, right: Value, ty: Type) -> Value fails { Error } {
+    if left is .Null || right is .Null { return .Null }
+    if left is .Temporal || right is .Temporal { return arithmetic(op, left, right)? }
+    if ty is .UBigInt | .UHugeInt {
+        let n = unsigned_operation(op, unsigned_operand(left, ty)?, unsigned_operand(right, ty)?)?
+        if ty == .UBigInt { return .UInt(n.to_u64_checked() ?? fail .Invalid("UBIGINT overflow in '$op'")) }
+        return .UHugeInt(n)
+    }
+    if ty is .Decimal {
+        if op == "%" && (left is .UHugeInt || right is .UHugeInt) {
+            // DuckDB converts UHUGEINT to DECIMAL(38,0) before taking
+            // the remainder. Only the result needs to fit Decimal's 96 bits.
+            let limit = uint.U128.from_u64(10).checked_pow(38) ?? fail .Invalid("Invalid decimal width")
+            let wide = if left is .UHugeInt(n) { n } else { cast_uhuge_integer(right)? }
+            if wide.ge(limit) { fail .Invalid("UHUGEINT exceeds DECIMAL(38,0)") }
+            let result = huge_integer_operation(op, cast_huge_integer(left)?, cast_huge_integer(right)?)?
+            return cast(result, ty)?
+        }
+        return arithmetic(op, left, right)?
+    }
+    let result = arithmetic(op, cast(left, ty)?, cast(right, ty)?)?
+    if result is .Int(n) { let _ = checked_integer(n, ty)? }
+    move result
+}

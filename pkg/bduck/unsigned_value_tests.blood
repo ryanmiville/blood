@@ -1,0 +1,113 @@
+namespace bduck
+
+test "unsigned aliases and mixed integer comparisons follow DuckDB combination casts" {
+    let unsigned: Vec<Type> = [.UTinyInt, .USmallInt, .UInteger, .UBigInt, .UHugeInt]
+    let signed: Vec<Type> = [.TinyInt, .SmallInt, .Integer, .Int, .HugeInt]
+    let aliases = ["UINT8", "uint16", "UINT32", "uint64", "UINT128"]
+    let mixed: Vec<Vec<Type>> = [
+        [.SmallInt, .SmallInt, .Integer, .Int, .HugeInt],
+        [.Integer, .Integer, .Integer, .Int, .HugeInt],
+        [.Int, .Int, .Int, .Int, .HugeInt],
+        [.HugeInt, .HugeInt, .HugeInt, .HugeInt, .HugeInt],
+        [.SmallInt, .Integer, .Int, .HugeInt, .Real],
+    ]
+    for i in 0..unsigned.len() {
+        let u = unsigned[i]
+        assert unsigned_integer(u) && integral_type(u) && !signed_integer(u)
+        assert integral_type(signed[i]) && !unsigned_integer(signed[i])
+        assert integer_cell(u) == (i < 3)
+        assert integer_fits(0, u) == (i < 3)
+        assert parse_type(aliases[i])? == u && parse_type(integer_name(u))? == u
+        assert common_type(.Null, u) == u && common_type(u, .Bool) == u
+        assert common_type(.Real, u) == .Real && common_type(u, .Decimal(2)) == .Decimal(2)
+        assert common_type(u, .Text) == .Text && comparison_type(u, .Text) == u
+        for j in 0..unsigned.len() {
+            assert common_type(unsigned[j], u) == unsigned[std.num.max(i, j)]
+            assert common_type(u, signed[j]) == mixed[i][j]
+            assert common_type(signed[j], u) == mixed[i][j]
+            assert comparison_type(u, signed[j]) == mixed[i][j]
+            assert comparison_type(signed[j], u) == mixed[i][j]
+        }
+    }
+    assert !integral_type(.Bool) && !integral_type(.Decimal(0))
+    assert (try parse_type("uint")) is .Err(.Unsupported)
+}
+
+test "unsigned casts round before narrowing and reject negative text" {
+    for ty in [Type.UTinyInt, .USmallInt, .UInteger, .UBigInt, .UHugeInt] {
+        assert cast(.Null, ty)? is .Null
+        assert cast(.Bool(true), ty)?.format() == "1"
+        assert cast(.Real(2.5), ty)?.format() == "2"
+        assert cast(.Real(-0.5), ty)?.format() == "0"
+        assert cast(.Text("+2.5"), ty)?.format() == "3"
+        assert cast(.Text(" -00"), ty)?.format() == "0"
+        assert cast(.Text(" 0b11"), ty)?.format() == "3"
+        assert cast(.Text(" 3.25 "), ty)?.format() == "3"
+        assert cast(cast(.Text("-0.49"), .Decimal(2))?, ty)?.format() == "0"
+        assert (try cast(cast(.Text("-0.50"), .Decimal(2))?, ty)) is .Err(.Invalid)
+        assert (try cast(.Real(std.f64.NAN), ty)) is .Err(.Invalid)
+        assert (try cast(.Real(std.f64.INFINITY), ty)) is .Err(.Invalid)
+        assert (try cast(.Int(-1), ty)) is .Err(.Invalid)
+        assert (try cast(.HugeInt(uint.I128.MIN), ty)) is .Err(.Invalid)
+        for invalid in ["-", "-0 ", "-0.0", "-0e0", "-0.01", "-0_0", "-0xff", "0x-1", "1__2", "0xFF ", "0b1 "] {
+            assert (try cast(.Text(invalid.clone()), ty)) is .Err(.Invalid)
+        }
+    }
+    let limits: Vec<(Type, i64)> = [(.UTinyInt, 255), (.USmallInt, 65535), (.UInteger, 4294967295)]
+    for (ty, hi) in limits {
+        assert checked_integer(hi, ty)? == hi
+        assert (try checked_integer(-1, ty)) is .Err(.Invalid)
+        assert (try checked_integer(hi + 1, ty)) is .Err(.Invalid)
+        assert cast(.Text("${hi}.49"), ty)? is .Int(n) && n == hi
+        assert (try cast(.Text("${hi}.5"), ty)) is .Err(.Invalid)
+        assert (try cast(.UInt(std.u64.MAX), ty)) is .Err(.Invalid)
+        assert (try cast(.UHugeInt(uint.U128.MAX), ty)) is .Err(.Invalid)
+    }
+}
+
+test "UHUGEINT parses and formats full width integers and rounds once" {
+    let max = "340282366920938463463374607431768211455"
+    for text in [max.clone(), "+${max}.49999", "3.40282366920938463463374607431768211455e38",
+        "0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF", "0b${"1".repeat(128)}"] {
+        assert parse_uhuge_integer(text)? == uint.U128.MAX
+    }
+    for text in ["${max}.5", "340282366920938463463374607431768211456", "0x1${"0".repeat(32)}", "1e39"] {
+        assert (try parse_uhuge_integer(text)) is .Err(.Invalid)
+    }
+    let full = Value.UHugeInt(uint.U128.MAX)
+    assert type_of(full) == .UHugeInt
+    assert cast(full, .Text)?.format() == max
+    assert truth(full)? && !truth(.UHugeInt(uint.U128.ZERO))?
+    assert (try cast(full, .HugeInt)) is .Err(.Invalid)
+    assert (try cast(full, .UBigInt)) is .Err(.Invalid)
+    assert (try cast(full, .Decimal(0))) is .Err(.Invalid)
+    assert (try cast(cast(full, .Real)?, .UHugeInt)) is .Err(.Invalid)
+    let high = uint.U128.from_halves(1u64 << 63, 0)
+    assert cast(.Real(high.to_f64()), .UHugeInt)? is .UHugeInt(n) && n == high
+    assert key(.UHugeInt(high)) == key(.Real(high.to_f64()))
+    let previous = Value.UHugeInt(uint.U128.MAX.checked_sub(uint.U128.ONE)?)
+    assert key(previous) != key(full)
+    assert compare(previous, full)? == .Less
+    assert compare(full, .Text(max.clone()))? == .Equal
+}
+
+test "unsigned and signed comparisons and keys preserve integer precision" {
+    let hi = Value.UInt(std.u64.MAX)
+    let text = "18446744073709551615"
+    assert type_of(hi) == .UBigInt && hi.format() == text
+    assert truth(hi)? && !truth(.UInt(0))?
+    assert cast(.Text(text.clone()), .UBigInt)? is .UInt(n) && n == std.u64.MAX
+    assert (try cast(hi, .Int)) is .Err(.Invalid)
+    assert cast(hi, .HugeInt)? is .HugeInt(h) && h == uint.I128.from_u64(std.u64.MAX)
+    assert cast(cast(hi, .UHugeInt)?, .UBigInt)?.to_u64()? == std.u64.MAX
+    let d = cast(hi, .Decimal(2))?
+    assert d.format() == "${text}.00" && cast(d, .UBigInt)?.to_u64()? == std.u64.MAX
+    assert compare(hi, .Int(-1))? == .Greater
+    assert compare(hi, .UInt(std.u64.MAX - 1))? == .Greater
+    assert compare(hi, .UHugeInt(uint.U128.MAX))? == .Less
+    assert key(hi) == key(d) && key(hi) == key(cast(hi, .HugeInt)?) && key(hi) == key(cast(hi, .UHugeInt)?)
+    assert key(.Int(42)) == key(.UInt(42))
+    let wide = Value.UHugeInt(uint.U128.from_u64(65535))
+    assert (try compare_as(wide, .Int(2), comparison_type(.UHugeInt, .TinyInt))) is .Err(.Invalid)
+    assert compare_as(wide, .Int(2), comparison_type(.UHugeInt, .SmallInt))? == .Greater
+}

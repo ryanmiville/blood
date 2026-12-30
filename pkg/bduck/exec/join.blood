@@ -66,6 +66,8 @@ priv fn split_condition(nodes: [Expr], id: u64, schema: Batch, width: u64, mut c
             let a = schema.columns[part.left].ty
             let b = schema.columns[width + part.right].ty
             if a != b && (a is .Text || b is .Text || part.ty is .Decimal) { continue }
+            // A signed comparison can narrow UHUGEINT, even to SMALLINT.
+            if (a == .UHugeInt || b == .UHugeInt) && (signed_integer(part.ty) || part.ty == .HugeInt) { continue }
         }
         if !condition.keys.contains(part) { condition.keys.push(part) }
     }
@@ -97,13 +99,22 @@ priv enum Join.Side { Left, Right }
 // Integer equality is common enough that formatting a temporary string for
 // each build and probe row dominates the cost of the index.
 @derive(Eq, Hash)
-priv enum JoinValue { Integer(i64), Encoded(str) }
+priv enum JoinValue { Integer(i64), Unsigned(u64), Huge(uint.I128), UHuge(uint.U128), Encoded(str) }
 
-// All signed widths through BIGINT have the same key encoding. A probe
+// All Value.Int widths have the same key encoding. A probe
 // outside the column's range is a miss and needs no narrowing conversion.
 priv fn same_key_type(value: Value, ty: Type) -> bool {
-    if value is .Int { return signed_integer(ty) }
+    if value is .Int { return integer_cell(ty) }
     type_of(value) == ty
+}
+
+// Both sides have already been coerced to the same comparison type.
+priv fn integer_join_key(value: Value) -> JoinValue fails { Error } {
+    if value is .Int(n) { return .Integer(n) }
+    if value is .UInt(n) { return .Unsigned(n) }
+    if value is .HugeInt(n) { return .Huge(n) }
+    if value is .UHugeInt(n) { return .UHuge(n) }
+    fail .Invalid("Expected integer join key")
 }
 
 /// Without equality keys the single empty key visits every pair in a nested loop.
@@ -113,10 +124,9 @@ priv fn join_key(keys: [JoinKey], input: Batch, side: Join.Side, row: u64) -> Op
         let index = if side is .Left { part.left } else { part.right }
         let value: view Value = input.columns[index].values[row]
         if value is .Null && !part.null_safe { return .None }
-        if keys.len() == 1 && signed_integer(part.ty) && !(value is .Null) {
-            if value is .Int(n) { return .Some(.Integer(n)) }
-            let .Int(n) = cast(value, part.ty)? else { fail .Invalid("Expected integer join key") }
-            return .Some(.Integer(n))
+        if keys.len() == 1 && integral_type(part.ty) && !(value is .Null) {
+            if same_key_type(value, part.ty) { return .Some(integer_join_key(value)?) }
+            return .Some(integer_join_key(cast(value, part.ty)?)?)
         }
         if same_key_type(value, part.ty) || value is .Null {
             encoded.push(key(value))

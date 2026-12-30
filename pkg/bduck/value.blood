@@ -6,6 +6,8 @@ priv fn type_of(v: Value) -> Type {
         .Bool(_) => .Bool
         .Int(_) => .Int
         .HugeInt(_) => .HugeInt
+        .UInt(_) => .UBigInt
+        .UHugeInt(_) => .UHugeInt
         .Real(_) => .Real
         .Decimal(d) => .Decimal(d.scale())
         .Text(_) => .Text
@@ -13,13 +15,29 @@ priv fn type_of(v: Value) -> Type {
     }
 }
 
-// These types share the Value.Int representation. Their width belongs to
-// the column or bound expression and must be checked before storing a cell.
 priv fn signed_integer(ty: Type) -> bool {
     ty is .TinyInt | .SmallInt | .Integer | .Int
 }
 
-priv fn integer_name(ty: Type) -> str requires signed_integer(ty) || ty == .HugeInt {
+priv fn unsigned_integer(ty: Type) -> bool {
+    ty is .UTinyInt | .USmallInt | .UInteger | .UBigInt | .UHugeInt
+}
+
+priv fn integral_type(ty: Type) -> bool {
+    signed_integer(ty) || ty == .HugeInt || unsigned_integer(ty)
+}
+
+// The width of a Value.Int belongs to its column or bound expression.
+priv fn integer_cell(ty: Type) -> bool {
+    signed_integer(ty) || ty is .UTinyInt | .USmallInt | .UInteger
+}
+
+priv fn integer_name(ty: Type) -> str requires integral_type(ty) {
+    if ty == .UTinyInt { return "UTINYINT" }
+    if ty == .USmallInt { return "USMALLINT" }
+    if ty == .UInteger { return "UINTEGER" }
+    if ty == .UBigInt { return "UBIGINT" }
+    if ty == .UHugeInt { return "UHUGEINT" }
     if ty == .TinyInt { return "TINYINT" }
     if ty == .SmallInt { return "SMALLINT" }
     if ty == .Integer { return "INTEGER" }
@@ -32,12 +50,15 @@ priv fn integer_fits(n: i64, ty: Type) -> bool {
     if ty == .Integer { return n >= std.i32.MIN.to_i64() && n <= std.i32.MAX.to_i64() }
     if ty == .SmallInt { return n >= std.i16.MIN.to_i64() && n <= std.i16.MAX.to_i64() }
     if ty == .TinyInt { return n >= std.i8.MIN.to_i64() && n <= std.i8.MAX.to_i64() }
+    if ty == .UInteger { return n >= 0 && n <= std.u32.MAX.to_i64() }
+    if ty == .USmallInt { return n >= 0 && n <= std.u16.MAX.to_i64() }
+    if ty == .UTinyInt { return n >= 0 && n <= std.u8.MAX.to_i64() }
     false
 }
 
 priv fn checked_integer(n: i64, ty: Type) -> i64 fails { Error } {
     if integer_fits(n, ty) { return n }
-    if !signed_integer(ty) { fail .Invalid("Expected an integer type") }
+    if !integer_cell(ty) { fail .Invalid("Expected a Value.Int destination") }
     fail .Invalid("${integer_name(ty)} out of range")
 }
 
@@ -61,6 +82,11 @@ priv fn parse_type(name: str) -> Type fails { Error } {
         "int" | "integer" | "int4" | "int32" | "signed" | "integral" => .Integer
         "bigint" | "int8" | "int64" | "long" | "oid" => .Int
         "hugeint" | "int128" => .HugeInt
+        "utinyint" | "uint8" => .UTinyInt
+        "usmallint" | "uint16" => .USmallInt
+        "uinteger" | "uint32" => .UInteger
+        "ubigint" | "uint64" => .UBigInt
+        "uhugeint" | "uint128" => .UHugeInt
         "decimal" | "dec" | "numeric" => .Decimal(3)
         "double" | "double precision" | "float8" | "float" | "real" | "float4" => .Real
         "varchar" | "text" | "string" | "char" | "bpchar" | "nvarchar" => .Text
@@ -73,6 +99,30 @@ priv fn parse_type(name: str) -> Type fails { Error } {
         "timestamp_ns" => .Temporal(.TimestampNs)
         _ => fail .Unsupported("unsupported type '$name'")
     }
+}
+
+// DuckDB combination casts widen a signed and an unsigned integer to a
+// signed type. For UHUGEINT the next type is chosen from the signed side.
+priv fn unsigned_common(u: Type, other: Type) -> Type requires unsigned_integer(u) {
+    if other is .Null | .Bool { return u }
+    if unsigned_integer(other) {
+        if u == .UHugeInt || other == .UHugeInt { return .UHugeInt }
+        if u == .UBigInt || other == .UBigInt { return .UBigInt }
+        if u == .UInteger || other == .UInteger { return .UInteger }
+        if u == .USmallInt || other == .USmallInt { return .USmallInt }
+        return .UTinyInt
+    }
+    if u == .UHugeInt {
+        if other == .TinyInt { return .SmallInt }
+        if other == .SmallInt { return .Integer }
+        if other == .Integer { return .Int }
+        if other == .Int { return .HugeInt }
+        return .Real
+    }
+    if u == .UBigInt || other == .HugeInt { return .HugeInt }
+    if u == .UInteger || other == .Int { return .Int }
+    if u == .USmallInt || other == .Integer { return .Integer }
+    .SmallInt
 }
 
 priv fn common_type(a: Type, b: Type) -> Type {
@@ -91,6 +141,8 @@ priv fn common_type(a: Type, b: Type) -> Type {
     if a is .Decimal(x) && b is .Decimal(y) { return .Decimal(std.num.max(x, y)) }
     if a is .Decimal { return a }
     if b is .Decimal { return b }
+    if unsigned_integer(a) { return unsigned_common(a, b) }
+    if unsigned_integer(b) { return unsigned_common(b, a) }
     if a is .HugeInt || b is .HugeInt { return .HugeInt }
     if a is .Int || b is .Int { return .Int }
     if a is .Integer || b is .Integer { return .Integer }
@@ -113,6 +165,8 @@ priv fn truth(v: Value) -> bool fails { Error } {
         .Bool(b) => b
         .Int(i) => i != 0
         .HugeInt(i) => i != uint.I128.ZERO
+        .UInt(i) => i != 0
+        .UHugeInt(i) => !i.is_zero()
         .Real(x) => x != 0.0
         .Decimal(d) => !d.is_zero()
         .Temporal(t) => fail .Invalid("cannot cast ${temporal_name(t.unit())} to BOOLEAN")
@@ -164,30 +218,49 @@ priv fn decimal_from_mantissa(whole: decimal.Decimal, scale: u8) -> decimal.Deci
     }
 }
 
-priv fn parse_huge_integer(text: str) -> uint.I128 fails { Error } {
-    let trimmed = text.trim()
+priv fn integer_magnitude(trimmed: str) -> uint.U128 fails { Error } {
     if trimmed.starts_with("0x") || trimmed.starts_with("0X") || trimmed.starts_with("0b") || trimmed.starts_with("0B") {
         let radix: u8 = if std.text.ascii_lower(trimmed.byte(1)) == 'x' { 16 } else { 2 }
         let raw: view str = trimmed[2..trimmed.len()]
         let digits = numeric_text(raw.to_owned(), radix)?
-        if digits.starts_with("-") || digits.starts_with("+") { fail .Invalid("invalid integer '$trimmed'") }
-        return uint.I128.parse_radix(digits, radix.to_u32()) ?? fail .Invalid("invalid integer '$trimmed'")
+        return uint.U128.parse_radix(digits, radix.to_u32()) ?? fail .Invalid("invalid integer '$trimmed'")
     }
-    let s = numeric_text(trimmed, 10)?
+    // Only a decimal representation allows trailing whitespace.
+    let s = numeric_text(std.text.trim_end(trimmed), 10)?
     if !s.contains(".") && !s.contains("e") && !s.contains("E") {
-        return uint.I128.parse_dec(s) ?? fail .Invalid("cannot cast '$text' to HUGEINT")
+        let start: u64 = if s.starts_with("-") || s.starts_with("+") { 1 } else { 0 }
+        return uint.U128.parse_dec(s[start..s.len()]) ?? fail .Invalid("invalid integer '$trimmed'")
     }
     let d = decimal.Decimal.parse_exact(s) catch {
-        decimal.Inexact | std.Overflow => return rounded_mantissa(s, 0)?
-        std.Malformed { .. } => fail .Invalid("cannot cast '$text' to HUGEINT")
+        decimal.Inexact | std.Overflow => return rounded_magnitude(s, 0)?
+        std.Malformed { .. } => fail .Invalid("invalid integer '$trimmed'")
     }
-    decimal_integer(d)?
+    decimal_integer(d)?.magnitude()
+}
+
+priv fn parse_huge_integer(text: str) -> uint.I128 fails { Error } {
+    let trimmed = std.text.trim_start(text)
+    uint.I128.from_magnitude(integer_magnitude(trimmed)?, trimmed.starts_with("-")) ?? fail .Invalid("HUGEINT out of range")
+}
+
+priv fn parse_uhuge_integer(text: str) -> uint.U128 fails { Error } {
+    let trimmed = std.text.trim_start(text)
+    if trimmed.starts_with("-") {
+        // Accept a minus only on a sequence of zero digits. In particular,
+        // textual negative fractions are rejected even when they round to zero.
+        if trimmed.len() == 1 { fail .Invalid("invalid unsigned integer '$text'") }
+        for i in 1..trimmed.len() {
+            if trimmed.byte(i) != '0' { fail .Invalid("invalid unsigned integer '$text'") }
+        }
+        return uint.U128.ZERO
+    }
+    integer_magnitude(trimmed)?
 }
 
 priv fn parse_decimal(s: str, scale: u8) -> decimal.Decimal fails { Error } {
     let d = decimal.Decimal.parse_exact(s) catch {
         decimal.Inexact => {
-            let whole = rounded_mantissa(s, scale)?
+            let whole = uint.I128.from_magnitude(rounded_magnitude(s, scale)?, s.starts_with("-")) ?? fail .Invalid("DECIMAL out of range")
             return decimal_from_words(whole.lo, whole.hi, scale)?
         }
         std.Malformed { .. } => fail .Invalid("cannot cast '$s' to DECIMAL")
@@ -199,14 +272,14 @@ priv fn parse_decimal(s: str, scale: u8) -> decimal.Decimal fails { Error } {
 // The standard parser validated the syntax but the input exceeds its
 // precision. Shift the decimal point before rounding so an intermediate
 // rounding at scale 28 cannot turn an almost-half into a tie.
-priv fn rounded_mantissa(s: str, scale: u8) -> uint.I128 fails { Error } {
+priv fn rounded_magnitude(s: str, scale: u8) -> uint.U128 fails { Error } {
     let end = std.num.min(s.find("e") ?? s.len(), s.find("E") ?? s.len())
     let exponent: i64 = if end == s.len() { 0 } else {
         std.num.parse_i64(s[end + 1..s.len()]) catch { _ => fail .Invalid("DECIMAL exponent out of range") }
     }
     let point = (s.find(".") ?? end).to_i64().saturating_add(exponent).saturating_add(scale.to_i64())
     let sign: i64 = if s.starts_with("-") || s.starts_with("+") { 1 } else { 0 }
-    if point < sign { return uint.I128.ZERO }
+    if point < sign { return uint.U128.ZERO }
     let mantissa: view str = s[0..end]
     let digits = mantissa.to_owned().replace(".", "")
     let at = point.to_u64()
@@ -215,12 +288,11 @@ priv fn rounded_mantissa(s: str, scale: u8) -> uint.I128 fails { Error } {
         if at - digits.len() > 38 { fail .Invalid("Number out of range") }
         digits.push("0".repeat(at - digits.len()))
     }
-    let whole = if point == sign { uint.I128.ZERO } else {
-        uint.I128.parse_dec(digits[0..at]) ?? fail .Invalid("Number out of range")
+    let whole = if point == sign { uint.U128.ZERO } else {
+        uint.U128.parse_dec(digits[sign.to_u64()..at]) ?? fail .Invalid("Number out of range")
     }
     if at < digits.len() && digits.byte(at) >= '5' {
-        let step = if s.starts_with("-") { -1i64 } else { 1i64 }
-        whole = whole.checked_add(uint.I128.from_i64(step)) ?? fail .Invalid("Number out of range")
+        whole = whole.checked_add(uint.U128.ONE) ?? fail .Invalid("Number out of range")
     }
     whole
 }
@@ -242,6 +314,11 @@ priv fn cast_decimal(v: Value, scale: u8) -> decimal.Decimal fails { Error } {
         .Bool(b) => decimal_scale(if b { decimal.Decimal.ONE } else { decimal.Decimal.ZERO }, scale)?
         .Int(i) => decimal_scale(decimal.Decimal.from_i64(i), scale)?
         .HugeInt(i) => decimal_scale(decimal_from_words(i.lo, i.hi, 0)?, scale)?
+        .UInt(i) => decimal_scale(decimal_from_words(i, 0, 0)?, scale)?
+        .UHugeInt(i) => {
+            let signed = i.to_i128() ?? fail .Invalid("DECIMAL out of range")
+            decimal_scale(decimal_from_words(signed.lo, signed.hi, 0)?, scale)?
+        }
         .Real(x) => decimal_from_real(x, scale)?
         .Decimal(d) => decimal_scale(d, scale)?
         .Text(s) => parse_decimal(numeric_text(s.trim(), 10)?, scale)?
@@ -255,6 +332,8 @@ priv fn cast_huge_integer(v: Value) -> uint.I128 fails { Error } {
         .Bool(b) => if b { uint.I128.ONE } else { uint.I128.ZERO }
         .Int(n) => uint.I128.from_i64(n)
         .HugeInt(n) => n
+        .UInt(n) => uint.I128.from_u64(n)
+        .UHugeInt(n) => n.to_i128() ?? fail .Invalid("HUGEINT out of range")
         .Real(x) => uint.I128.from_f64_trunc(x.round_ties_even()) ?? fail .Invalid("HUGEINT out of range")
         .Decimal(d) => decimal_integer(d)?
         .Text(s) => parse_huge_integer(s)?
@@ -262,14 +341,20 @@ priv fn cast_huge_integer(v: Value) -> uint.I128 fails { Error } {
     }
 }
 
+priv fn cast_uhuge_integer(v: Value) -> uint.U128 fails { Error } {
+    if v is .UHugeInt(n) { return n }
+    if v is .UInt(n) { return uint.U128.from_u64(n) }
+    if v is .Text(s) { return parse_uhuge_integer(s)? }
+    if v is .Real(x) {
+        return uint.U128.from_f64_trunc(x.round_ties_even()) ?? fail .Invalid("UHUGEINT out of range")
+    }
+    cast_huge_integer(v)?.to_u128() ?? fail .Invalid("UHUGEINT out of range")
+}
+
 /// Convert a non-NULL value to an unsigned 64-bit integer. Floating-point
 /// ties round to even. Decimal and text ties round away from zero.
 pub fn Value.to_u64(v: Value) -> u64 fails { Error } {
-    if v is .Text(s) {
-        let text = s.trim()
-        if text.starts_with("-") && text != "-0" { fail .Invalid("cannot cast '$s' to UBIGINT") }
-    }
-    cast_huge_integer(v)?.to_u64() ?? fail .Invalid("UBIGINT out of range")
+    cast_uhuge_integer(v)?.to_u64_checked() ?? fail .Invalid("UBIGINT out of range")
 }
 
 /// Apply SQL CAST conversion, preserving NULL for every destination type.
@@ -285,8 +370,14 @@ pub fn cast(v: Value, ty: Type) -> Value fails { Error } {
     }
     if ty is .Decimal(scale) { return .Decimal(cast_decimal(v, scale)?) }
     if ty is .HugeInt { return .HugeInt(cast_huge_integer(v)?) }
-    if signed_integer(ty) {
-        let rounded = if v is .Int(n) { n } else {
+    if ty is .UHugeInt { return .UHugeInt(cast_uhuge_integer(v)?) }
+    if ty is .UBigInt { return .UInt(v.to_u64()?) }
+    if integer_cell(ty) {
+        let rounded = if v is .Int(n) { n } else if unsigned_integer(ty) {
+            let n = v.to_u64()?
+            if n > std.u32.MAX.to_u64() { fail .Invalid("${integer_name(ty)} out of range") }
+            n.to_i64()
+        } else {
             cast_huge_integer(v)?.to_i64() ?? fail .Invalid("${integer_name(ty)} out of range")
         }
         return .Int(checked_integer(rounded, ty)?)
@@ -296,6 +387,8 @@ pub fn cast(v: Value, ty: Type) -> Value fails { Error } {
         .Bool(b) => .Real(if b { 1.0 } else { 0.0 })
         .Int(i) => .Real(i.to_f64())
         .HugeInt(i) => .Real(i.to_f64())
+        .UInt(i) => .Real(i.to_f64())
+        .UHugeInt(i) => .Real(i.to_f64())
         .Real(x) => .Real(x)
         .Decimal(d) => .Real(d.to_f64())
         .Temporal(t) => fail .Invalid("cannot cast ${temporal_name(t.unit())} to DOUBLE")
@@ -316,11 +409,17 @@ priv fn comparison_decimal(v: Value, scale: u8) -> decimal.Decimal fails { Error
 // SQL predicates handle unknowns before comparing. Sorting and grouping
 // use a total order with NULL last and every NaN equal to every other NaN.
 priv fn compare(a: Value, b: Value) -> Ordering fails { Error } {
+    if a is .Int(x) && b is .Int(y) { return x.cmp(y) }
+    compare_as(a, b, comparison_type(type_of(a), type_of(b)))?
+}
+
+// When a column supplies the width, use its declared comparison type.
+// The runtime Int cell alone cannot distinguish INTEGER from UINTEGER.
+priv fn compare_as(a: Value, b: Value, ty: Type) -> Ordering fails { Error } {
     if a is .Null { return if b is .Null { .Equal } else { .Greater } }
     if b is .Null { return .Less }
-    if a is .Text(x) && b is .Text(y) { return x.cmp(y) }
-    if a is .Int(x) && b is .Int(y) { return x.cmp(y) }
-    let ty = comparison_type(type_of(a), type_of(b))
+    if ty == .Text && a is .Text(x) && b is .Text(y) { return x.cmp(y) }
+    if ty == .Int && a is .Int(x) && b is .Int(y) { return x.cmp(y) }
     if ty is .Decimal(scale) {
         return comparison_decimal(a, scale)?.cmp(comparison_decimal(b, scale)?)
     }
@@ -329,6 +428,9 @@ priv fn compare(a: Value, b: Value) -> Ordering fails { Error } {
     if left is .Bool(x) && right is .Bool(y) { return x.cmp(y) }
     if left is .Int(x) && right is .Int(y) { return x.cmp(y) }
     if left is .HugeInt(x) && right is .HugeInt(y) { return x.cmp(y) }
+    if left is .UInt(x) && right is .UInt(y) { return x.cmp(y) }
+    if left is .UHugeInt(x) && right is .UHugeInt(y) { return x.cmp(y) }
+    if left is .Text(x) && right is .Text(y) { return x.cmp(y) }
     if left is .Real(x) && right is .Real(y) { return x.cmp(y) }
     if left is .Temporal(x) && right is .Temporal(y) { return x.raw().cmp(y.raw()) }
     fail .Invalid("incompatible comparison")
@@ -353,6 +455,8 @@ priv fn key(v: Value) -> str {
         .Bool(b) => if b { "t" } else { "f" }
         .Int(i) => "i$i:"
         .HugeInt(i) => "i$i:"
+        .UInt(i) => "i$i:"
+        .UHugeInt(i) => "i$i:"
         .Temporal(t) => {
             // Normalize units without narrowing the DATE range to i64 nanoseconds.
             if t.is_infinite() { return if t.raw() < 0 { "u-inf:" } else { "u+inf:" } }
@@ -368,6 +472,7 @@ priv fn key(v: Value) -> str {
             if x.is_nan() { return "q" }
             if in_integer_range(x) && x == x.trunc() { return "i${x.to_i64()}:" }
             if x == x.trunc() && (try uint.I128.from_f64_trunc(x)) is .Ok(i) { return "i$i:" }
+            if x == x.trunc() && (try uint.U128.from_f64_trunc(x)) is .Ok(i) { return "i$i:" }
             "r${x.to_bits()}:"
         }
         .Text(s) => {
@@ -397,6 +502,8 @@ pub fn Value.format(v: Value) -> str {
         .Bool(b) => if b { "true" } else { "false" }
         .Int(i) => "$i"
         .HugeInt(i) => "$i"
+        .UInt(i) => "$i"
+        .UHugeInt(i) => "$i"
         .Real(x) => format_real(x)
         .Decimal(d) => d.to_str()
         .Text(s) => s.clone()

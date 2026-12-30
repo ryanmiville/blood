@@ -32,7 +32,7 @@ test "empty scalar subqueries preserve the result type and EXISTS tests rows" {
 test "scalar subqueries keep each integer width for both values and typed NULLs" {
     provide { std.sys.MemFs } {
         let db = Database.memory()
-        let widths: Vec<Type> = [.TinyInt, .SmallInt, .Integer, .Int]
+        let widths: Vec<Type> = [.TinyInt, .SmallInt, .Integer, .Int, .UTinyInt, .USmallInt, .UInteger, .UBigInt, .UHugeInt]
         for ty in widths {
             let name = integer_name(ty)
             let b = db.query("""
@@ -40,12 +40,30 @@ test "scalar subqueries keep each integer width for both values and typed NULLs"
                        7::BIGINT IN (SELECT 7::$name), 4294967296::BIGINT IN (SELECT 7::$name)
                 """)?
             for i in 0..3 { assert b.columns[i].ty == ty }
-            assert b.columns[0].values[0] is .Int(7)
+            assert b.columns[0].values[0].format() == "7"
             assert b.columns[1].values[0] is .Null
             assert b.columns[2].values[0] is .Null
             assert b.columns[3].values[0] is .Bool(true)
             assert b.columns[4].values[0] is .Bool(false)
         }
+    }
+}
+
+test "unsigned scalar and membership subqueries compare the declared widths at their limits" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            SELECT (SELECT '18446744073709551615'::UBIGINT),
+                   (SELECT '340282366920938463463374607431768211455'::UHUGEINT),
+                   (-1)::BIGINT IN (SELECT '18446744073709551615'::UBIGINT),
+                   1::UTINYINT IN (SELECT '340282366920938463463374607431768211455'::UHUGEINT),
+                   '18446744073709551615'::UBIGINT IN (SELECT '18446744073709551615'::UHUGEINT)
+            """)?
+        assert b.columns[0].values[0] is .UInt(n) && n == std.u64.MAX
+        assert b.columns[1].values[0] is .UHugeInt(n) && n == uint.U128.MAX
+        assert b.columns[2].values[0] is .Bool(false)
+        assert b.columns[3].values[0] is .Bool(false)
+        assert b.columns[4].values[0] is .Bool(true)
     }
 }
 

@@ -1,0 +1,68 @@
+namespace bduck
+
+test "mixed arithmetic chooses the same signed overload in either operand order" {
+    let signed: Vec<Type> = [.TinyInt, .SmallInt, .Integer, .Int, .HugeInt]
+    let unsigned: Vec<Type> = [.UTinyInt, .USmallInt, .UInteger, .UBigInt, .UHugeInt]
+    let expected: Vec<Vec<Type>> = [
+        [.Int, .SmallInt, .Integer, .Int, .HugeInt],
+        [.Int, .Int, .Integer, .Int, .HugeInt],
+        [.Int, .Int, .Int, .Int, .HugeInt],
+        [.HugeInt, .HugeInt, .HugeInt, .HugeInt, .HugeInt],
+        [.Real, .Real, .Real, .Real, .Real],
+    ]
+    for i in 0..unsigned.len() {
+        for j in 0..signed.len() {
+            assert arithmetic_type(unsigned[i], signed[j]) == expected[i][j]
+            assert arithmetic_type(signed[j], unsigned[i]) == expected[i][j]
+            assert arithmetic_type(unsigned[i], unsigned[j]) == unsigned[std.num.max(i, j)]
+        }
+    }
+    assert arithmetic_type(.UBigInt, .Null) == .UBigInt
+    assert arithmetic_type(.Real, .UHugeInt) == .Real
+    assert arithmetic_type(.UInteger, .Decimal(2)) == .Decimal(2)
+}
+
+test "unsigned arithmetic preserves all bits through division and remainder" {
+    for (expression, expected) in [
+        ("170141183460469231731687303715884105728 + 1", "170141183460469231731687303715884105729"),
+        ("340282366920938463463374607431768211455 - 1", "340282366920938463463374607431768211454"),
+        ("18446744073709551616::UHUGEINT * 18446744073709551615::UBIGINT", "340282366920938463444927863358058659840"),
+        ("340282366920938463463374607431768211455::UHUGEINT // 18446744073709551615::UBIGINT", "18446744073709551617"),
+        ("340282366920938463463374607431768211455::UHUGEINT % 18446744073709551614::UBIGINT", "3"),
+        ("mod(340282366920938463463374607431768211455::UHUGEINT, 11)", "2"),
+    ] {
+        let result = evaluate_expression(expression)?
+        assert result is .UHugeInt
+        assert result.format() == expected
+    }
+    assert evaluate_expression("0::UBIGINT + 18446744073709551615")? is .UInt(x) && x == std.u64.MAX
+    assert evaluate_expression("18446744073709551615::UBIGINT // 3")? is .UInt(6148914691236517205)
+    assert evaluate_expression("18446744073709551615::UBIGINT + 1::INTEGER")?.format() == "18446744073709551616"
+    assert evaluate_expression("3::UHUGEINT / 2")? is .Real(x) && x == 1.5
+    assert evaluate_expression("1::UHUGEINT + (-1)")? is .Real(x) && x == 0.0
+    assert evaluate_expression("NULL::UBIGINT // 0")? is .Null
+}
+
+test "unsigned operations check each intermediate result and reject zero divisors" {
+    for expression in [
+        "(255::UTINYINT + 1)::BIGINT", "0::USMALLINT - 1", "65536::UINTEGER * 65536",
+        "(18446744073709551615::UBIGINT + 1)::UHUGEINT", "0::UBIGINT - 1",
+        "4294967296::UBIGINT * 4294967296", "1::UBIGINT // 0", "1::UBIGINT % 0",
+        "340282366920938463463374607431768211455::UHUGEINT + 1", "0::UHUGEINT - 1",
+        "18446744073709551616::UHUGEINT * 18446744073709551616", "1::UHUGEINT // 0", "1::UHUGEINT % 0",
+    ] {
+        assert (try evaluate_expression(expression)) is .Err(.Invalid)
+    }
+    assert (try typed_arithmetic("+", .Int(127), .Int(1), .TinyInt)) is .Err(.Invalid)
+    assert (try typed_arithmetic("-", .Int(0), .Int(1), .UInteger)) is .Err(.Invalid)
+}
+
+test "unsigned decimal remainder checks the input precision before reducing" {
+    let wide = "99999999999999999999999999999999999999::UHUGEINT"
+    assert evaluate_expression("$wide % 7::DECIMAL(8,0)")?.format() == "1"
+    assert evaluate_expression("(-11)::DECIMAL(8,0) % $wide")?.format() == "-11"
+    assert (try evaluate_expression("100000000000000000000000000000000000000::UHUGEINT % 7::DECIMAL(8,0)")) is .Err(.Invalid)
+    assert evaluate_expression("11.5 % 5::UBIGINT")?.format() == "1.5"
+    assert evaluate_expression("5::UBIGINT + 0.25")?.format() == "5.25"
+    assert evaluate_expression("11::UHUGEINT % 2.5")? is .Real(x) && x == 1.0
+}

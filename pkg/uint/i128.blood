@@ -46,6 +46,17 @@ priv fn unsigned_bits(x: I128) -> U128 {
     U128.from_halves(x.hi.to_u64(), x.lo)
 }
 
+/// Preserve the numeric value, rejecting negative inputs.
+pub fn I128.to_u128(x: I128) -> U128 fails { std.Overflow } {
+    if x.hi < 0 { fail std.Overflow {} }
+    unsigned_bits(x)
+}
+
+/// Preserve the numeric value, rejecting inputs above I128.MAX.
+pub fn U128.to_i128(x: U128) -> I128 fails { std.Overflow } {
+    I128.from_magnitude(x, false)?
+}
+
 /// Encode all 128 bits in little-endian two's complement.
 pub fn I128.to_le_bytes(x: I128) -> [u8; 16] {
     unsigned_bits(x).to_le_bytes()
@@ -87,31 +98,12 @@ pub fn I128.parse_dec(s: str) -> I128 fails { std.Malformed, std.Overflow } {
 
 /// Truncates toward zero. Non-finite and out-of-range values fail.
 pub fn I128.from_f64_trunc(x: f64) -> I128 fails { std.Overflow } {
-    let limit = std.f64.from_bits((1023u64 + 127) << 52)
-    if !(x >= -limit && x < limit) { fail std.Overflow {} }
-    // Scaling by 2^64 is exact for every value with a nonzero high word.
-    let base = 18446744073709551616.0
-    let magnitude = x.abs()
-    let hi = (magnitude / base).trunc()
-    let lo = magnitude - hi * base
-    I128.from_magnitude(U128.from_halves(hi.to_u64(), lo.to_u64()), x < 0.0)?
+    I128.from_magnitude(U128.from_f64_trunc(x.abs())?, x < 0.0)?
 }
 
 /// Convert to binary64, rounding once to nearest with ties to even.
 pub fn I128.to_f64(a: I128) -> f64 {
-    let (hi, lo) = a.magnitude().split()
-    let value = if hi == 0 {
-        lo.to_f64()
-    } else {
-        // Keep the top 64 bits. The low 11 participate only in rounding
-        // to 53 bits, so their last bit can also record a nonzero tail.
-        let left = hi.leading_zeros()
-        let right = 64u64 - left
-        let top = if left == 0 { hi } else { (hi << left) | (lo >> right) }
-        if (lo << left) != 0 { top |= 1 }
-        // The u64 conversion rounds. Scaling by 2^right is exact.
-        top.to_f64() * std.f64.from_bits((1023u64 + right) << 52)
-    }
+    let value = a.magnitude().to_f64()
     if a.hi < 0 { -value } else { value }
 }
 

@@ -10,8 +10,14 @@ priv fn map_error(e: bduck.Error) -> sql.Error {
     }
 }
 
-// DuckDB's HUGEINT logical type uses a signed, little-endian 16-byte
-// payload here. Never accept an untagged blob as a number.
+// Only binary cells from this adapter with the requested logical type
+// may be decoded. A blob or an equally wide integer of another type fails.
+priv fn extension_bytes(v: sql.Val, expected: u32) -> [u8] from { v } fails { sql.Error } {
+    let .Some((dialect, tag, binary, bytes)) = v.as_ext() else { fail .Decode }
+    if dialect != .Duckdb || tag != expected || !binary { fail .Decode }
+    bytes
+}
+
 priv const HUGEINT: u32 = 16
 
 priv fn huge_value(n: uint.I128) -> sql.Val {
@@ -20,8 +26,7 @@ priv fn huge_value(n: uint.I128) -> sql.Val {
 
 priv fn decode_huge(v: sql.Val) -> uint.I128 fails { sql.Error } {
     if v is .Int(i) { return uint.I128.from_i64(i) }
-    let .Some((dialect, tag, binary, bytes)) = v.as_ext() else { fail .Decode }
-    if dialect != .Duckdb || tag != HUGEINT || !binary { fail .Decode }
+    let bytes = extension_bytes(v, HUGEINT)?
     uint.I128.from_le_slice_exact(bytes) ?? fail .Decode
 }
 
@@ -53,6 +58,8 @@ priv fn bind(v: sql.Val) -> bduck.Value fails { sql.Error } {
         .Text(s) => .Text(s.clone())
         .Ext { tag, .. } => match tag {
             HUGEINT => .HugeInt(decode_huge(v) ?? fail .Usage),
+            UBIGINT => .UInt(decode_ubigint(v) ?? fail .Usage),
+            UHUGEINT => .UHugeInt(decode_uhugeint(v) ?? fail .Usage),
             TEMPORAL => .Temporal(decode_temporal(v) ?? fail .Usage),
             _ => fail .Usage,
         }
@@ -69,6 +76,11 @@ priv fn into_val(move v: bduck.Value) -> sql.Val {
         .HugeInt(x) => {
             let small: Option<i64> = try x.to_i64()
             if small is .Some(n) { .Int(n) } else { huge_value(x) }
+        }
+        .UInt(x) => if x <= std.i64.MAX.to_u64() { .Int(x.to_i64()) } else { ubigint_value(x) }
+        .UHugeInt(x) => {
+            let (hi, lo) = x.split()
+            if hi == 0 && lo <= std.i64.MAX.to_u64() { .Int(lo.to_i64()) } else { uhugeint_value(x) }
         }
         .Decimal(x) => .Text(bduck.Value.Decimal(x).format())
         .Text(s) => .Text(move s)

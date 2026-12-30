@@ -159,3 +159,63 @@ test "unsupported constraints cannot silently replace an existing table" {
         assert original.columns[0].values[0] is .Int(i) && i == 7
     }
 }
+
+test "direct INSERT VALUES uses the destination width for every row" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE x(d UBIGINT); INSERT INTO x VALUES (0), ('18446744073709551615')")?
+        let result = db.query("SELECT * FROM x")?
+        assert result.rows == 2 && result.columns[0].ty == .UBigInt
+        assert result.columns[0].values[0] is .UInt(0)
+        assert result.columns[0].values[1] is .UInt(n) && n == std.u64.MAX
+        let sorted = db.query("INSERT INTO x VALUES ('9'), ('10') ORDER BY 1 LIMIT 1 RETURNING *")?
+        assert sorted.columns[0].values[0] is .UInt(9)
+        let nested = db.query("INSERT INTO x VALUES ((SELECT 0)), ('18446744073709551615') RETURNING *")?
+        assert nested.columns[0].values[1] is .UInt(n) && n == std.u64.MAX
+        let wrapped = db.query("INSERT INTO x ((VALUES (0), ('18446744073709551615'))) ORDER BY 1 DESC RETURNING *")?
+        assert wrapped.columns[0].values[0] is .UInt(n) && n == std.u64.MAX
+        let _ = db.query("CREATE TABLE t(values BIGINT); INSERT INTO t(values) VALUES (0), ('2147483648')")?
+        assert db.query("FROM t")?.columns[0].values[1] is .Int(2147483648)
+    }
+}
+
+test "INSERT VALUES maps bound parameters and NULLs to reordered target columns" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE x(a UINTEGER, b SMALLINT, c UHUGEINT, d VARCHAR)")?
+        let params: Vec<Value> = [
+            .Text("340282366920938463463374607431768211455"), .Text("0001"), .Text("4294967295"),
+            .Null, .Int(12), .Null,
+        ]
+        let result = db.query_params("INSERT INTO x(c,d,a) VALUES (0,0,0), (?,?,?), (?,?,?) RETURNING *", params)?
+        assert result.changed == 3
+        assert result.columns[0].ty == .UInteger && result.columns[0].values[1] is .Int(4294967295)
+        assert result.columns[0].values[2] is .Null
+        for value in result.columns[1].values { assert value is .Null }
+        assert result.columns[2].values[1] is .UHugeInt(n) && n == uint.U128.MAX
+        assert result.columns[2].values[2] is .Null
+        assert result.columns[3].values[1] is .Text(s) && s == "0001"
+        assert result.columns[3].values[2] is .Text(s) && s == "12"
+    }
+}
+
+test "INSERT VALUES checks target widths before LIMIT and preserves independent query typing" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE x(d UBIGINT, a DECIMAL(4,1))")?
+        for sql in [
+            "INSERT INTO x(d) VALUES (0), ('-1') LIMIT 1",
+            "INSERT INTO x(a) VALUES (0), ('1234.6') LIMIT 1",
+            "INSERT INTO x(d) VALUES (0), ('18446744073709551616')",
+            "INSERT INTO x(d) VALUES (0), ('2147483648'::INTEGER)",
+            "INSERT INTO x(d) VALUES (0), (CASE WHEN TRUE THEN '18446744073709551615' ELSE 0 END)",
+            "INSERT INTO x(d) SELECT * FROM (VALUES (0), ('18446744073709551615'))",
+            "INSERT INTO x(d) VALUES (0), ('18446744073709551615') UNION ALL SELECT 1",
+            "INSERT INTO x(d) (VALUES (0), ('18446744073709551615')) UNION ALL SELECT 1",
+        ] {
+            assert (try db.query(sql)) is .Err(.Invalid)
+        }
+        assert (try db.query("INSERT INTO x BY NAME VALUES (1)")) is .Err(.Bind)
+        assert db.query("FROM x")?.rows == 0
+    }
+}

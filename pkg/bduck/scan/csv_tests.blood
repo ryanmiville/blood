@@ -13,6 +13,19 @@ test "CSV inference promotes numbers and keeps mixed fields verbatim" {
     assert batch.columns[3].values[0] is .Text(s) && s == "001"
 }
 
+test "CSV preserves unsigned 128-bit endpoints without rounding mixed integer fields" {
+    let big = "340282366920938463463374607431768211455"
+    let outside = "340282366920938463463374607431768211456"
+    let batch = read_csv("a,b,c,d,e\n1,$big,-1,$big,3\n$big,2,$big,-1,$outside\n")?
+    assert batch.columns[0].ty == .UHugeInt && batch.columns[1].ty == .UHugeInt
+    assert batch.columns[0].values[1] is .UHugeInt(n) && n == uint.U128.MAX
+    assert batch.columns[1].values[0] is .UHugeInt(n) && n == uint.U128.MAX
+    for i in 2..5 { assert batch.columns[i].ty == .Text }
+    assert batch.columns[2].values[1] is .Text(s) && s == big
+    assert batch.columns[3].values[0] is .Text(s) && s == big
+    assert batch.columns[4].values[1] is .Text(s) && s == outside
+}
+
 test "CSV distinguishes quoted empty fields from nulls and handles multiline quotes" {
     let batch = read_csv("\"full,name\",note\n\"a\"\"b\",\"line\nbreak\"\n,\"\"\n")?
     assert batch.columns[0].name == "full,name"

@@ -401,8 +401,8 @@ test "QUALIFY rejects missing windows, bad aliases and invalid clause ordering" 
     }
 }
 
-test "signed window widths survive navigation, filtered exclusions and DISTINCT" {
-    for ty in [Type.TinyInt, Type.SmallInt, Type.Integer, Type.Int] {
+test "integer cell window widths survive navigation, filtered exclusions and DISTINCT" {
+    for ty in [Type.TinyInt, Type.SmallInt, Type.Integer, Type.Int, Type.UTinyInt, Type.USmallInt, Type.UInteger] {
         let input = Batch { rows: 4, columns: [
             Column { name: "x", ty, values: [.Int(127), .Int(127), .Null, .Int(1)] },
         ] }
@@ -432,4 +432,34 @@ test "narrow window defaults and RANGE endpoints check the bound integer width" 
     assert (try window_result("lag(x, 1, 128) over ()", input)) is .Err(.Invalid)
     assert (try window_result("sum(x) over (order by x range between current row and 1 following)", input)) is .Err(.Invalid)
     assert window_result("sum(x) over (order by x range between current row and 1::smallint following)", input)? == ["127"]
+}
+
+test "wide unsigned windows retain exact prefix differences and navigation defaults" {
+    let input = Batch { rows: 3, columns: [
+        Column { name: "x", ty: .UBigInt, values: [.UInt(std.u64.MAX), .UInt(std.u64.MAX), .UInt(1)] },
+    ] }
+    let running = "sum(x) over (rows unbounded preceding exclude current row)"
+    assert window_result(running, input)? == ["NULL", "18446744073709551615", "36893488147419103230"]
+    assert window_result("lag(x, 1, 0) over ()", input)? == ["0", "18446744073709551615", "18446744073709551615"]
+    assert (try window_result("lag(x, 1, -1) over ()", input)) is .Err(.Invalid)
+    let wide = Batch { rows: 2, columns: [
+        Column { name: "x", ty: .UHugeInt, values: [.UHugeInt(uint.U128.MAX), .UHugeInt(uint.U128.ONE)] },
+    ] }
+    assert window_result("sum(x) over (rows between current row and unbounded following exclude current row)", wide)? == ["1.0", "NULL"]
+    assert window_result("lag(x, 1, 0) over ()", wide)? == ["0", "340282366920938463463374607431768211455"]
+}
+
+test "unsigned RANGE endpoints check width and preserve explicit promotion" {
+    let preceding = "sum(x) over (order by x range 1 preceding)"
+    for ty in [Type.UTinyInt, Type.USmallInt, Type.UInteger, Type.UBigInt, Type.UHugeInt] {
+        let value = cast(.Int(0), ty)?
+        let input = Batch { rows: 1, columns: [Column { name: "x", ty, values: [move value] }] }
+        assert (try window_result(preceding, input)) is .Err(.Invalid)
+    }
+    let wide = Batch { rows: 1, columns: [Column { name: "x", ty: .UBigInt, values: [.UInt(0)] }] }
+    assert (try window_result("sum(x) over (order by x range 9223372036854775808 preceding)", wide)) is .Err(.Invalid)
+    let narrow = Batch { rows: 1, columns: [Column { name: "x", ty: .UTinyInt, values: [.Int(255)] }] }
+    let upper = "sum(x) over (order by x range between current row and 1 following)"
+    assert (try window_result(upper, narrow)) is .Err(.Invalid)
+    assert window_result("sum(x) over (order by x range between current row and 1::usmallint following)", narrow)? == ["255"]
 }

@@ -178,6 +178,26 @@ test "correlated scalar and existence probes accept wider keys without narrowing
     }
 }
 
+test "correlated scalar, residual and membership probes use the declared unsigned types" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let b = db.query("""
+            WITH t(k,v) AS (VALUES (1::UINTEGER,'340282366920938463463374607431768211455'::UHUGEINT),
+                                   (2::UINTEGER,2::UHUGEINT))
+            SELECT i, (SELECT v FROM t WHERE k=a.i), (SELECT count(*) FROM t WHERE v > a.i),
+                   a.i IN (SELECT v FROM t WHERE k=a.i)
+            FROM (VALUES (1::UTINYINT),(2::UTINYINT),(3::UTINYINT)) a(i) ORDER BY i
+            """)?
+        assert b.columns[1].values[0] is .UHugeInt(n) && n == uint.U128.MAX
+        assert b.columns[1].values[2] is .Null
+        assert b.columns[2].values[0] is .Int(2)
+        assert b.columns[2].values[1] is .Int(1)
+        assert b.columns[3].values[0] is .Bool(false)
+        assert b.columns[3].values[1] is .Bool(true)
+        assert b.columns[3].values[2] is .Bool(false)
+    }
+}
+
 @budget(max_heap_allocs: 0)
 priv fn test_probe(nodes: [Expr], input: Batch, row: u64) -> Value fails { Error } {
     eval(nodes, 2, input, row, [])?

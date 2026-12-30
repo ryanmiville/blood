@@ -2,7 +2,7 @@ namespace bduck
 
 priv const VECTOR_ROWS: u64 = 2048
 
-// Use i64 lanes for signed integers. Each step retains its SQL result
+// Use i64 lanes for Value.Int inputs. Each step retains its SQL result
 // type so a later operation cannot hide an intermediate overflow.
 @derive(Copy)
 priv enum IntOperand { Input(u64), Scalar(i64) }
@@ -36,14 +36,16 @@ priv fn int_program(
 ) -> Option<IntProgram> fails { Error } {
     let expr: view Expr = nodes[id]
     if int_operand(nodes, id, params, projection)? is .Some(first) {
-        return .Some(IntProgram { first, ty: infer(nodes, id, schema, params)? })
+        let ty = infer(nodes, id, schema, params)?
+        if !integer_cell(ty) { return .None }
+        return .Some(IntProgram { first, ty })
     }
     if !(expr.kind is .Binary | .Unary) { return .None }
     let .Some(program) = int_program(nodes, expr.args[0], schema, params, projection)? else { return .None }
     if expr.kind == .Unary {
         if expr.name == "-" {
             program.ty = negation_type(nodes, expr.args[0], program.ty, params)?
-            if program.ty == .HugeInt { return .None }
+            if !integer_cell(program.ty) { return .None }
             program.ops.push((.Negate, program.ty))
         }
         else if expr.name != "+" { return .None }
@@ -61,8 +63,9 @@ priv fn int_program(
         _ => return .None,
     }
     let right = infer(nodes, expr.args[1], schema, params)?
-    program.ty = binary_result_type(expr.name, program.ty, right,
-        integer_literal(nodes, expr.args[0]), integer_literal(nodes, expr.args[1]))?
+    if !integer_cell(right) { return .None }
+    program.ty = expression_binary_type(expr.name, nodes, expr.args[0], expr.args[1], program.ty, right)?
+    if !integer_cell(program.ty) { return .None }
     program.ops.push((op, program.ty))
     .Some(move program)
 }
@@ -256,7 +259,7 @@ priv fn plan_vectors(
     // Physical integers can also encode DECIMAL or temporal columns.
     for i in 0..schema.columns.len() {
         if !projection.is_empty() && projection[i] is .Utf8ByteLength { continue }
-        if !signed_integer(schema.columns[i].ty) { return .None }
+        if !integer_cell(schema.columns[i].ty) { return .None }
     }
     let plan = IntPlan { grouped: needs_grouping(nodes, q) }
     // The caller still applies OFFSET and LIMIT. Only an unordered projection
@@ -612,7 +615,9 @@ priv fn vector_stored(
     for i in 0..fields.columns.len() {
         let column: view Column = fields.columns[i]
         if !scan.all && !selected.contains(std.text.ascii_lower_str(column.name)) { continue }
-        if !(layout.schema().fields[i].data_type is .Int8 | .Int16 | .Int32 | .Int64) { return .None }
+        if !(layout.schema().fields[i].data_type is .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32) {
+            return .None
+        }
         let data = layout.primitive_view(bytes, i) catch { e => fail arrow_error(e) }
         if data.null_count() != 0 { return .None }
         columns.push(data)
@@ -635,6 +640,9 @@ priv fn vector_stored(
                 .SmallInt => { for row in 0..n { batch.input[i][row] = columns[i].i16_at(at + row).to_i64() } },
                 .Integer => { for row in 0..n { batch.input[i][row] = columns[i].i32_at(at + row).to_i64() } },
                 .Int => { for row in 0..n { batch.input[i][row] = columns[i].i64_at(at + row) } },
+                .UTinyInt => { for row in 0..n { batch.input[i][row] = columns[i].u8_at(at + row).to_i64() } },
+                .USmallInt => { for row in 0..n { batch.input[i][row] = columns[i].u16_at(at + row).to_i64() } },
+                .UInteger => { for row in 0..n { batch.input[i][row] = columns[i].u32_at(at + row).to_i64() } },
                 _ => return .None,
             }
         }
@@ -656,7 +664,7 @@ priv fn vector_parquet(
     for column in projection {
         if column is .Value(index) {
             let leaf: view parquet.LeafColumn = scan.meta.leaves[index]
-            if !(leaf.phys_type is .Int32 | .Int64) || leaf.is_unsigned { return .None }
+            if !(leaf.phys_type is .Int32 | .Int64) || (leaf.phys_type == .Int64 && leaf.is_unsigned) { return .None }
         }
     }
     let .Some(plan) = plan_vectors(nodes, q, scan.schema, params, projection)? else { return .None }
@@ -676,7 +684,11 @@ priv fn vector_parquet(
             // An INT32 payload can violate a narrower annotation. Check
             // every decoded value before a filter or LIMIT discards it.
             let ty = scan.schema.columns[i].ty
-            if (ty is .TinyInt | .SmallInt) && columns[i].values is .Int32(xs) {
+            if ty is .TinyInt | .SmallInt {
+                let .Int32(xs) = columns[i].values else { return .None }
+                for x in xs { let _ = checked_integer(x.to_i64(), ty)? }
+            } else if ty is .UTinyInt | .USmallInt {
+                let .Uint32(xs) = columns[i].values else { return .None }
                 for x in xs { let _ = checked_integer(x.to_i64(), ty)? }
             }
         }
@@ -690,6 +702,9 @@ priv fn vector_parquet(
             for i in 0..columns.len() {
                 match columns[i].values {
                     .Int32(xs) => {
+                        for row in 0..n { batch.input[i][row] = xs[at + row].to_i64() }
+                    },
+                    .Uint32(xs) => {
                         for row in 0..n { batch.input[i][row] = xs[at + row].to_i64() }
                     },
                     .Int64(xs) => batch.input[i].items.copy_from_slice(0, xs, at, n),

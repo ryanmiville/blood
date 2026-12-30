@@ -9,6 +9,43 @@ priv fn show_u128(x: uint.U128) -> str {
     s
 }
 
+test "unsigned binary64 conversions check the full range after truncating toward zero" {
+    let limit = 0x47f0_0000_0000_0000u64
+    assert uint.U128.MAX.to_f64().to_bits() == limit
+    assert uint.U128.from_f64_trunc(std.f64.from_bits(limit - 1))? ==
+        uint.U128.from_halves(0xffff_ffff_ffff_f800, 0)
+    assert uint.U128.from_f64_trunc(18446744073709551616.0)? == uint.U128.from_halves(1, 0)
+    assert uint.U128.from_f64_trunc(1.875)? == uint.U128.ONE
+    for x in [-0.0f64, -0.75, std.f64.from_bits(1), -std.f64.from_bits(1)] {
+        assert uint.U128.from_f64_trunc(x)? == uint.U128.ZERO
+    }
+    for x in [-1.0f64, -1.875, std.f64.from_bits(limit), std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NAN] {
+        assert (try uint.U128.from_f64_trunc(x)) is .Err
+    }
+    for exponent in 0u64..128u64 {
+        let x = std.f64.from_bits(((1023u64 + exponent) << 52) | 0x000f_ffff_ffff_ffffu64)
+        assert uint.U128.from_f64_trunc(x)?.to_f64() == x.trunc()
+    }
+}
+
+test "unsigned binary64 rounding agrees with decimal parsing at every midpoint and on random limbs" {
+    for exponent in 53u64..128u64 {
+        let base = uint.U128.ONE.shl(exponent)
+        let half = uint.U128.ONE.shl(exponent - 53)
+        for factor in [1u64, 3u64] {
+            let midpoint = base.checked_add(half.checked_mul(uint.U128.from_u64(factor))?)?
+            for x in [midpoint.checked_sub(uint.U128.ONE)?, midpoint, midpoint.checked_add(uint.U128.ONE)?] {
+                assert x.to_f64().to_bits() == std.num.parse_f64(show_u128(x))?.to_bits()
+            }
+        }
+    }
+    let rng = std.rand.seeded(0x318f_57a1_2819_c9f2u64)
+    for _ in 0..4096 {
+        let x = uint.U128.from_halves(rng.next(), rng.next())
+        assert x.to_f64().to_bits() == std.num.parse_f64(show_u128(x))?.to_bits()
+    }
+}
+
 priv fn show_u256(x: uint.U256) -> str {
     let s: str = ""
     std.Show.show(x, mut s)

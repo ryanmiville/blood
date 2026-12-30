@@ -128,14 +128,15 @@ priv fn set_column_type(a: Column, b: Column) -> (Type, Option<u8>) {
         let width = std.num.min(38, whole + scale)
         return (.Decimal(width - whole), .Some(width))
     }
-    if a.ty == .HugeInt || b.ty == .HugeInt { return (ty, .Some(38)) }
+    if a.ty is .HugeInt | .UHugeInt || b.ty is .HugeInt | .UHugeInt { return (ty, .Some(38)) }
     let precision = if a.ty is .Decimal { a.precision } else { b.precision }
     let other = if a.ty is .Decimal { b.ty } else { a.ty }
-    if signed_integer(other) && precision is .Some(p) {
+    if integral_type(other) && precision is .Some(p) {
         let digits: u8 = match other {
-            .TinyInt => 3,
-            .SmallInt => 5,
-            .Integer => 10,
+            .TinyInt | .UTinyInt => 3,
+            .SmallInt | .USmallInt => 5,
+            .Integer | .UInteger => 10,
+            .UBigInt => 20,
             _ => 19,
         }
         return (ty, .Some(std.num.min(38, std.num.max(p, digits + scale))))
@@ -201,17 +202,32 @@ priv fn combine_batches(move left: Batch, move right: Batch, op: SetOperation) -
     distinct_rows(left)
 }
 
-priv fn values_batch(nodes: [Expr], rows: [Vec<u64>], params: [Value]) -> Batch fails { Error } {
+priv fn values_batch(nodes: [Expr], source: Source, params: [Value]) -> Batch fails { Error } {
+    let rows = source.values.view_of()
     if rows.is_empty() { fail .Bind("VALUES requires rows") }
+    let typed = !source.value_types.is_empty()
+    if typed && source.value_types.len() != rows[0].len() {
+        fail .Bind("Expected ${source.value_types.len()} columns but got ${rows[0].len()}")
+    }
     let unit = Batch { rows: 1 }
     let out = Batch { rows: rows.len() }
     for c in 0..rows[0].len() {
         let types = ResultTypes {}
-        for row in rows { include_result(mut types, nodes, row[c], infer(nodes, row[c], unit, params)?)? }
-        let ty = types.ty
+        for row in rows {
+            let ty = infer(nodes, row[c], unit, params)?
+            if !typed { include_result(mut types, nodes, row[c], ty)? }
+        }
+        let (ty, precision) = if typed { source.value_types[c] } else { (types.ty, Option<u8>.None) }
         let values: Vec<Value> = Vec.with_capacity(rows.len())
-        for row in rows { values.push(cast(eval(nodes, row[c], unit, 0, params)?, ty)?) }
-        out.columns.push(Column { name: "col$c", ty, values: move values })
+        for row in rows {
+            let value = eval(nodes, row[c], unit, 0, params)?
+            if ty is .Decimal(scale) && precision is .Some(width) {
+                values.push(cast_fixed_decimal(value, scale, width)?)
+            } else {
+                values.push(cast(value, ty)?)
+            }
+        }
+        out.columns.push(Column { name: "col$c", ty, precision, values: move values })
     }
     out
 }

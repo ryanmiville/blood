@@ -1,0 +1,55 @@
+namespace bduck
+
+test "unsigned widths apply across comparison lists, ranges and conditional branches" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let maximum = "340282366920938463463374607431768211455"
+        let result = db.query_params("""
+            SELECT n IN (1, '$maximum'), n BETWEEN 0 AND '$maximum', n <> n-1,
+                   n IS DISTINCT FROM NULL, n IS NOT DISTINCT FROM NULL,
+                   n IN (0, NULL), 1 IN (SELECT $maximum::UHUGEINT),
+                   CASE n WHEN '$maximum' THEN n ELSE 0 END,
+                   COALESCE(NULL::UHUGEINT, 1), greatest(0, n), least(n, 1),
+                   1::UTINYINT IN ('300', 1), 1::UTINYINT IN ('300', 300)
+            FROM (SELECT ? AS n) t
+            """, [.UHugeInt(uint.U128.MAX)])?
+        for i in 0..4 { assert result.columns[i].values[0] is .Bool(true) }
+        assert result.columns[4].values[0] is .Bool(false)
+        assert result.columns[5].values[0] is .Null
+        assert result.columns[6].values[0] is .Bool(false)
+        for i in 7..11 {
+            assert result.columns[i].ty == .UHugeInt
+            let expected = if i % 2 == 1 { uint.U128.MAX } else { uint.U128.from_u64(1) }
+            assert result.columns[i].values[0] is .UHugeInt(n) && n == expected
+        }
+        assert result.columns[11].values[0] is .Bool(true)
+        assert result.columns[12].values[0] is .Bool(false)
+        for sql in [
+            "SELECT 1::UTINYINT IN ('300', 2)",
+            "SELECT x IN ('300', 1) FROM (VALUES (1::UTINYINT)) t(x)",
+            "SELECT '300' BETWEEN 0::UTINYINT AND 255::UTINYINT",
+            "SELECT $maximum::UHUGEINT IN (SELECT 1)",
+            "SELECT $maximum::UHUGEINT IN (1::INTEGER, $maximum::UHUGEINT)",
+            "SELECT -1::UBIGINT", "SELECT -1::UHUGEINT"
+        ] { assert (try db.query(sql)) is .Err(.Invalid) }
+    }
+}
+
+test "unsigned decimal set operations preserve scale and declared whole digits" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let result = db.query("""
+            SELECT 1::decimal(3,1), 1::decimal(3,1), 1::decimal(3,1), 1::decimal(3,1), 1::decimal(3,1)
+            UNION ALL SELECT 1::utinyint, 1::usmallint, 1::uinteger, 18446744073709551615::ubigint, 1::uhugeint
+            """)?
+        let widths: Vec<u8> = [4, 6, 11, 21, 38]
+        for i in 0..widths.len() {
+            assert result.columns[i].ty == .Decimal(1)
+            assert result.columns[i].precision == .Some(widths[i])
+        }
+        assert result.columns[3].values[1].format() == "18446744073709551615.0"
+        let days = db.query("SELECT 1::UTINYINT + DATE '2024-02-28', DATE '2024-03-01' - 1::USMALLINT")?
+        for column in days.columns { assert column.values[0].format() == "2024-02-29" }
+        assert (try db.query("SELECT DATE '2024-01-01' + 1::UINTEGER")) is .Err(.Bind)
+    }
+}

@@ -119,6 +119,32 @@ pub fn U128.to_u64_saturating(x: U128) -> u64 {
     if x.limbs[1u64] != 0u64 { std.u64.MAX } else { x.limbs[0u64] }
 }
 
+/// Truncate toward zero, rejecting non-finite values and results outside 0..2^128.
+pub fn U128.from_f64_trunc(x: f64) -> U128 fails { std.Overflow } {
+    let limit = std.f64.from_bits((1023u64 + 128) << 52)
+    if !(x > -1.0 && x < limit) { fail std.Overflow {} }
+    if x < 1.0 { return U128.ZERO }
+    // Scaling by 2^64 is exact for every value with a nonzero high word.
+    let base = 18446744073709551616.0
+    let hi = (x / base).trunc()
+    let lo = x - hi * base
+    U128.from_halves(hi.to_u64(), lo.to_u64())
+}
+
+/// Convert to binary64, rounding once to nearest with ties to even.
+pub fn U128.to_f64(x: U128) -> f64 {
+    let (hi, lo) = x.split()
+    if hi == 0 { return lo.to_f64() }
+    // Keep the top 64 bits. The low 11 participate only in rounding
+    // to 53 bits, so their last bit can also record a nonzero tail.
+    let left = hi.leading_zeros()
+    let right = 64u64 - left
+    let top = if left == 0 { hi } else { (hi << left) | (lo >> right) }
+    if (lo << left) != 0 { top |= 1 }
+    // The u64 conversion rounds. Scaling by 2^right is exact.
+    top.to_f64() * std.f64.from_bits((1023u64 + right) << 52)
+}
+
 /// Zero-extends `x` to `U256`.
 @inline
 pub fn U128.to_u256(x: U128) -> U256 {

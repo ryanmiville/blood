@@ -1,0 +1,65 @@
+namespace sql.duckdb
+
+// Parameters always carry the declared type, including zero. Results
+// share sql.Val.Int when their value fits a signed 64-bit cell.
+priv const UBIGINT: u32 = 18
+priv const UHUGEINT: u32 = 19
+
+priv fn ubigint_value(n: u64) -> sql.Val {
+    let bytes = Vec.with_capacity<u8>(8)
+    bytes.push_u64_le(n)
+    sql.ext(.Duckdb, UBIGINT, true, move bytes)
+}
+
+priv fn uhugeint_value(n: uint.U128) -> sql.Val {
+    sql.ext(.Duckdb, UHUGEINT, true, n.to_le_bytes().to_vec())
+}
+
+priv fn decode_ubigint(v: sql.Val) -> u64 fails { sql.Error } {
+    if v is .Int { return sql.FromVal.from_val<u64>(v)? }
+    let bytes = extension_bytes(v, UBIGINT)?
+    if bytes.len() != 8 { fail .Decode }
+    std.bytes.load_u64_le(bytes, 0)
+}
+
+priv fn decode_uhugeint(v: sql.Val) -> uint.U128 fails { sql.Error } {
+    if v is .Int { return uint.U128.from_u64(sql.FromVal.from_val<u64>(v)?) }
+    let bytes = extension_bytes(v, UHUGEINT)?
+    uint.U128.from_le_slice_exact(bytes) ?? fail .Decode
+}
+
+/// Bind or decode the full UBIGINT range, including values above i64.MAX.
+@derive(Copy, Eq, Show)
+pub struct UBigInt {
+    pub value: u64,
+}
+
+impl sql.ToVal for UBigInt {
+    fn to_val(n: UBigInt) -> sql.Val fails { sql.Error } { ubigint_value(n.value) }
+}
+
+impl sql.Param for UBigInt {
+    fn write_sql(n: UBigInt, mut b: sql.QueryBuilder) { b.push_val(ubigint_value(n.value)) }
+}
+
+impl sql.FromVal for UBigInt {
+    fn from_val(v: sql.Val) -> UBigInt fails { sql.Error } { UBigInt { value: decode_ubigint(v)? } }
+}
+
+/// Bind or decode the full unsigned 128-bit UHUGEINT range.
+@derive(Copy, Eq, Show)
+pub struct UHugeInt {
+    pub value: uint.U128,
+}
+
+impl sql.ToVal for UHugeInt {
+    fn to_val(n: UHugeInt) -> sql.Val fails { sql.Error } { uhugeint_value(n.value) }
+}
+
+impl sql.Param for UHugeInt {
+    fn write_sql(n: UHugeInt, mut b: sql.QueryBuilder) { b.push_val(uhugeint_value(n.value)) }
+}
+
+impl sql.FromVal for UHugeInt {
+    fn from_val(v: sql.Val) -> UHugeInt fails { sql.Error } { UHugeInt { value: decode_uhugeint(v)? } }
+}

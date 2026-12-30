@@ -107,7 +107,10 @@ test "ordered Parquet limits still check late values and predicates" {
         std.sys.Fs.write("/late.parquet", bytes)?
         std.sys.Fs.write("/scores.parquet", topk_file()?)?
         let db = Database.memory()
-        assert (try db.query("SELECT id FROM '/late.parquet' ORDER BY id LIMIT 1")) is .Err(.Invalid)
+        let smallest = db.query("SELECT id FROM '/late.parquet' ORDER BY id LIMIT 1")?
+        assert smallest.columns[0].ty == .UBigInt && smallest.columns[0].values[0] is .UInt(1)
+        let largest = db.query("SELECT id FROM '/late.parquet' ORDER BY id DESC LIMIT 1")?
+        assert largest.columns[0].values[0] is .UInt(n) && n == std.u64.MAX
         let predicate = "id < 2054 OR CAST(label AS INTEGER) > 0"
         assert (try db.query("SELECT id FROM '/scores.parquet' WHERE $predicate ORDER BY id LIMIT 1")) is .Err(.Invalid)
     }
@@ -161,7 +164,7 @@ test "ordered scan fetches only winning payload rows and validates groups with n
     }
 }
 
-test "ordered scans validate fallible conversions even on unselected payload rows" {
+test "ordered scans fetch unsigned payload without narrowing selected rows" {
     let fields = [
         parquet.Field { name: "k", column_type: .Int64 },
         parquet.Field { name: "s", column_type: .String },
@@ -173,9 +176,12 @@ test "ordered scans validate fallible conversions even on unselected payload row
         parquet.Column { values: .Uint64([0, 1, std.u64.MAX]) },
     ])?
     provide { std.sys.MemFs } {
-        std.sys.Fs.write("/invalid.parquet", data)?
+        std.sys.Fs.write("/unsigned.parquet", data)?
         let db = Database.memory()
-        assert (try db.query("SELECT * FROM '/invalid.parquet' ORDER BY k LIMIT 1")) is .Err(.Invalid)
+        let first = db.query("SELECT * FROM '/unsigned.parquet' ORDER BY k LIMIT 1")?
+        assert first.columns[2].ty == .UBigInt && first.columns[2].values[0] is .UInt(0)
+        let last = db.query("SELECT * FROM '/unsigned.parquet' ORDER BY k DESC LIMIT 1")?
+        assert last.columns[2].values[0] is .UInt(n) && n == std.u64.MAX
     }
 }
 

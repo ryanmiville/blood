@@ -84,3 +84,47 @@ test "Parquet grouped spill binds parameters, preserves short filtered inputs an
         assert std.sys.Fs.list("/")?.len() == 1
     }
 }
+
+test "UBIGINT counts and exact totals agree across streaming and external groups" {
+    let writer = parquet.Writer.new([
+        parquet.Field { name: "g", column_type: .Uint32 },
+        parquet.Field { name: "x", column_type: .Uint64, nullable: true },
+    ])?
+    let data: Vec<u8> = []
+    for tail in [0u64, 1] {
+        writer.write_row_group([
+            parquet.Column { values: .Uint32([std.u32.MAX, 0, std.u32.MAX]) },
+            parquet.Column { values: .Uint64([std.u64.MAX, 0, tail]), valid: .Some([true, false, true]) },
+        ], mut data)?
+    }
+    writer.finish(mut data)?
+    let sql = """
+        SELECT g, min(x), max(x), count(DISTINCT x), sum(x), avg(x), sum(x) FILTER (x > 1)
+        FROM '/wide.parquet' GROUP BY g ORDER BY g DESC LIMIT 2
+        """
+    let file = plan_parquet(data, [], [])?
+    let p = Parser { tokens: tokenize(sql)? }
+    let id = parse_query(mut p)?
+    let out = reduce_parquet(p.nodes, p.queries[id], [], file, Options {}) { rg, _ =>
+        parquet.read_row_group_slice(data, file.meta, rg, file.indices)?
+    }?
+    let .Some(batch) = out else { fail Error.Invalid("Expected streaming UBIGINT groups") }
+    assert batch.rows == 2
+    assert batch.columns[0].ty == .UInteger && batch.columns[0].values[0] is .Int(n) && n == std.u32.MAX.to_i64()
+    assert batch.columns[1].ty == .UBigInt && batch.columns[1].values[0] is .UInt(0)
+    assert batch.columns[2].ty == .UBigInt && batch.columns[2].values[0] is .UInt(n) && n == std.u64.MAX
+    assert batch.columns[3].values[0] is .Int(3)
+    assert batch.columns[4].ty == .HugeInt && batch.columns[4].values[0].format() == "36893488147419103231"
+    assert batch.columns[5].ty == .Real && batch.columns[5].values[0] is .Real(n) && n == 9223372036854775808.0
+    assert batch.columns[6].values[0].format() == "36893488147419103230"
+    assert batch.columns[3].values[1] is .Int(0)
+    for i in 4..7 { assert batch.columns[i].values[1] is .Null }
+    provide { std.sys.MemFs } {
+        let options = Options { group_rows: 1, scratch: "/" }
+        let spilled = spill_parquet_groups(p.nodes, p.queries[id], [], file, options) { rg, _ =>
+            parquet.read_row_group_slice(data, file.meta, rg, file.indices)?
+        }?
+        let .Some(result) = spilled else { fail Error.Invalid("Expected external UBIGINT groups") }
+        check_vector_batch(result, batch)?
+    }
+}

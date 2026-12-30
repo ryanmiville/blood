@@ -118,9 +118,16 @@ priv fn encode_parquet(batch: Batch) -> Vec<u8> fails { Error } {
                 (kind, .Int32(col.values.map { v => if v is .Int(n) { n.to_i32() } else { 0i32 } }))
             },
             .Int => (.Int64, .Int64(col.values.map { v => if v is .Int(n) { n } else { 0 } })),
-            // DuckDB writes HUGEINT as Parquet DOUBLE. A caller that needs
-            // every decimal digit can project an explicit VARCHAR instead.
+            .UTinyInt | .USmallInt | .UInteger => {
+                let kind: parquet.ColumnType = if col.ty == .UTinyInt { .Uint8 }
+                    else if col.ty == .USmallInt { .Uint16 } else { .Uint32 }
+                (kind, .Uint32(col.values.map { v => if v is .Int(n) { n.to_u32() } else { 0u32 } }))
+            },
+            .UBigInt => (.Uint64, .Uint64(col.values.map { v => if v is .UInt(n) { n } else { 0u64 } })),
+            // DuckDB writes both 128-bit integer types as Parquet DOUBLE.
+            // Project VARCHAR explicitly to retain every decimal digit.
             .HugeInt => (.Double, .Double(col.values.map { v => if v is .HugeInt(n) { n.to_f64() } else { 0.0 } })),
+            .UHugeInt => (.Double, .Double(col.values.map { v => if v is .UHugeInt(n) { n.to_f64() } else { 0.0 } })),
             .Real => (.Double, .Double(col.values.map { v => if v is .Real(x) { x } else { 0.0 } })),
             .Decimal(scale) => parquet_decimal_storage(col, scale),
             .Temporal(unit) => parquet_temporal_storage(col, unit)?,

@@ -69,6 +69,33 @@ test "mixed signed widths share integer hash keys and preserve wider unmatched v
     }
 }
 
+test "unsigned hash joins preserve adjacent high keys and widen mixed signed results" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let sql = """
+            WITH l(k) AS (VALUES ('18446744073709551615'::UBIGINT),('18446744073709551614'::UBIGINT),(0::UBIGINT)),
+                 r(k) AS (VALUES ('340282366920938463463374607431768211455'::UHUGEINT),
+                                 ('18446744073709551615'::UHUGEINT),(0::UHUGEINT))
+            SELECT l.k, r.k FROM l JOIN r USING(k) ORDER BY l.k
+            """
+        let matches = db.query(sql)?
+        assert matches.rows == 2
+        assert matches.columns[0].values[0] is .UInt(0)
+        assert matches.columns[0].values[1] is .UInt(n) && n == std.u64.MAX
+        assert matches.columns[1].values[1] is .UHugeInt(n) && n == uint.U128.from_u64(std.u64.MAX)
+        compare_join_plans(sql, "/")?
+        let widened = db.query("""
+            SELECT k FROM (VALUES ((-1)::BIGINT),(0::BIGINT)) l(k)
+            FULL JOIN (VALUES (0::UBIGINT),('18446744073709551615'::UBIGINT)) r(k) USING(k)
+            ORDER BY k
+            """)?
+        assert widened.rows == 3
+        assert widened.columns[0].ty == .HugeInt
+        assert widened.columns[0].values[0] is .HugeInt(n) && n == uint.I128.from_i64(-1)
+        assert widened.columns[0].values[2] is .HugeInt(n) && n == uint.I128.from_u64(std.u64.MAX)
+    }
+}
+
 test "bound join keys and residual parameters use the combined schema" {
     provide { std.sys.MemFs } {
         let a = join_input("a", [.Int(1)], [.Int(2)])
@@ -249,6 +276,10 @@ test "disjunction guards can skip a fallible key conversion" {
         let guarded = "(a.score > 10 AND a.id = b.id) OR (a.score < 0 AND b.id = a.id)"
         assert join_on(.Inner, a, b, guarded)?.rows == 0
         let required = "(a.score > 5 AND a.id = b.id) OR (a.score < 0 AND b.id = a.id)"
+        assert (try join_on(.Inner, a, b, required)) is .Err(.Invalid)
+        b.columns[0].ty = .UHugeInt
+        b.columns[0].values[0] = .UHugeInt(uint.U128.MAX)
+        assert join_on(.Inner, a, b, guarded)?.rows == 0
         assert (try join_on(.Inner, a, b, required)) is .Err(.Invalid)
     }
 }

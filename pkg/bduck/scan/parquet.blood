@@ -17,13 +17,13 @@ priv fn parquet_type(leaf: parquet.LeafColumn, schema: parquet.SchemaElement) ->
     if leaf.is_non_lex_bytes { fail .Unsupported("Parquet logical type of column '${leaf.name}'") }
     match leaf.phys_type {
         .Boolean => .Bool
-        .Int32 if !leaf.is_unsigned => match schema.integer_width {
-            .Some(8) => .TinyInt,
-            .Some(16) => .SmallInt,
-            .Some(32) | .None => .Integer,
+        .Int32 => match schema.integer_width {
+            .Some(8) => if leaf.is_unsigned { .UTinyInt } else { .TinyInt },
+            .Some(16) => if leaf.is_unsigned { .USmallInt } else { .SmallInt },
+            .Some(32) | .None => if leaf.is_unsigned { .UInteger } else { .Integer },
             .Some(_) => fail .Invalid("Invalid INT32 width for '${leaf.name}'"),
         }
-        .Int32 | .Int64 => .Int
+        .Int64 => if leaf.is_unsigned { .UBigInt } else { .Int }
         .Float | .Double => .Real
         .ByteArray if leaf.is_utf8 => .Text
         .ByteArray | .FixedLenByteArray | .Int96 => fail .Unsupported("Parquet column '${leaf.name}' of type ${leaf.phys_type}")
@@ -57,7 +57,7 @@ priv fn parquet_column(leaf: parquet.LeafColumn, schema: parquet.SchemaElement) 
 
 // Apply statistics only when the executor compares values in their original type.
 priv fn parquet_predicate(filter: ScanFilter, leaf: parquet.LeafColumn, ty: Type) -> Option<parquet.Predicate> {
-    if ty != type_of(filter.value) && !(signed_integer(ty) && filter.value is .Int) { return .None }
+    if ty != type_of(filter.value) && !(integer_cell(ty) && filter.value is .Int) { return .None }
     let op: parquet.CmpOp = match filter.op {
         "=" | "==" => .Eq
         "!=" | "<>" => .Ne
@@ -78,8 +78,9 @@ priv fn parquet_predicate(filter: ScanFilter, leaf: parquet.LeafColumn, ty: Type
             if !leaf.is_utf8 { return .None }
             .Bytes { v: std.bytes.of_str(v) }
         }
-        // The SQL unit can differ from the unit of the physical statistics.
-        .Null | .Bool | .HugeInt | .Decimal | .Temporal => return .None
+        // Parquet predicates use signed i64 literals. Temporal statistics
+        // may also differ from the SQL unit.
+        .Null | .Bool | .HugeInt | .UInt | .UHugeInt | .Decimal | .Temporal => return .None
     }
     .Some(parquet.Predicate { col_index: leaf.col_index, op, value: move value })
 }
@@ -158,11 +159,11 @@ priv fn append_parquet(
             append_values(mut out, xs, col.valid, rows) { v => Value.Int(checked_integer(v.to_i64(), ty)?) }?
         }
         .Int64(xs) => append_values(mut out, xs, col.valid, rows) { v => Value.Int(v) }
-        .Uint32(xs) => append_values(mut out, xs, col.valid, rows) { v => Value.Int(v.to_i64()) }
-        .Uint64(xs) => append_values(mut out, xs, col.valid, rows) { v =>
-            if v > std.i64.MAX.to_u64() { fail Error.Invalid("Parquet integer exceeds signed 64-bit range") }
-            Value.Int(v.to_i64())
-        }?
+        .Uint32(xs) => {
+            let ty = out.ty
+            append_values(mut out, xs, col.valid, rows) { v => Value.Int(checked_integer(v.to_i64(), ty)?) }?
+        }
+        .Uint64(xs) => append_values(mut out, xs, col.valid, rows) { v => Value.UInt(v) }
         .Float(xs) => append_values(mut out, xs, col.valid, rows) { v => Value.Real(v.to_f64()) }
         .Double(xs) => append_values(mut out, xs, col.valid, rows) { v => Value.Real(v) }
         .String(xs) => append_values(mut out, xs, col.valid, rows) { v => Value.Text(v.clone()) }
@@ -197,6 +198,8 @@ priv fn parquet_projection(move meta: parquet.FileMetaData, names: [str], filter
 /// Read selected row groups and leaf columns in the supplied order, including
 /// duplicates. Pass metadata from the same file. The callback returns exactly
 /// the requested byte range. The combined result must fit the batch limit.
+/// Integer annotations preserve signedness and width. Unsigned 64-bit
+/// columns return Value.UInt with all 64 bits, including the high bit.
 /// Millisecond timestamps become microsecond TIMESTAMP values. Both this
 /// reader and Parquet COPY reject finite values outside that range and
 /// preserve DuckDB's positive and negative infinity sentinels.

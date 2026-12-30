@@ -12,16 +12,14 @@ priv fn group_storage(agg: Aggregate, nodes: [Expr], input: Batch) -> GroupStora
         // keep the aggregate evaluator's canonical cross-type key.
         if agg.arg is .Some(id) && nodes[id].kind == .Column {
             let slot = resolve_column(input, nodes[id])?
-            if signed_integer(agg.source) { return .DistinctInt(slot) }
+            if integer_cell(agg.source) || agg.source == .UBigInt { return .DistinctInt(slot) }
             if agg.source == .Text { return .DistinctText(slot) }
         }
         return .General
     }
     if agg.kind == .Count { return .Count }
-    if signed_integer(agg.source) || agg.source is .HugeInt | .Bool {
-        if agg.kind is .Sum | .Avg | .CountIf { return .Integer }
-        if agg.kind is .Min | .Max { return .Extremum }
-    }
+    if agg.kind is .Sum | .Avg | .CountIf && (bounded_integer_sum(agg.source) || agg.source == .HugeInt) { return .Integer }
+    if agg.kind is .Min | .Max && (integral_type(agg.source) || agg.source == .Bool) { return .Extremum }
     .General
 }
 
@@ -161,7 +159,12 @@ priv fn consume_groups(
                 .DistinctInt(slot) | .DistinctText(slot) => {
                     let .Some(value) = input.columns[slot].values.get_view(row) else { fail .Invalid("Missing row $row in column $slot") }
                     if !aggregate_accepts(agg.filter, nodes, input, row, params)? || value is .Null { continue }
-                    if reduction.storage is .DistinctInt && value is .Int(n) {
+                    if reduction.storage is .DistinctInt {
+                        // A set belongs to one typed column. The raw bits
+                        // distinguish all UBIGINTs without narrowing a value.
+                        let n = if value is .Int(i) { i }
+                            else if value is .UInt(u) { u.to_i64() }
+                            else { fail .Invalid("Unexpected DISTINCT column type") }
                         if reduction.integers[group].insert(n) {
                             charge_distinct(mut scan.remaining, std.mem.size_of<i64>())?
                         }

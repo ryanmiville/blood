@@ -151,7 +151,7 @@ priv fn index_probe(move probe: Probe, move result: Batch) -> Probe fails { Erro
             })
         }
     }
-    if keys.len() == 1 && signed_integer(keys[0].ty) { probe.integer_key = .Some(keys[0].left) }
+    if keys.len() == 1 && integral_type(keys[0].ty) { probe.integer_key = .Some(keys[0].left) }
     if !keys.is_empty() { probe.index = join_index(keys, result, .Right)? }
     probe.table = move result
     probe
@@ -163,11 +163,11 @@ priv struct OuterRow {
     priv nodes: [Expr],
     priv args: [u64],
     priv row: u64,
-    priv computed: Vec<Value> = [],
+    priv computed: Vec<(Value, Type)> = [],
 }
 
 priv fn outer_value(outer: OuterRow, input: Batch, i: u64) -> view Value from { outer, input } fails { Error } {
-    if !outer.computed.is_empty() { return outer.computed[i] }
+    if !outer.computed.is_empty() { return outer.computed[i].0 }
     let column = resolve_column(input, outer.nodes[outer.args[i]])?
     if outer.row >= input.columns[column].values.len() { fail .Invalid("Missing outer row") }
     input.columns[column].values[outer.row]
@@ -179,8 +179,11 @@ priv fn row_matches(probe: Probe, outer: OuterRow, input: Batch, row: u64, index
         let term: view Correlation = probe.conditions[i]
         let inner: view Value = probe.table.columns[term.column].values[row]
         let arg = outer_value(outer, input, i)?
-        let match_value = if term.inner_first { binary_value(term.op, inner, arg)? }
-            else { binary_value(term.op, arg, inner)? }
+        let arg_type = if outer.computed.is_empty() { input.columns[resolve_column(input, outer.nodes[outer.args[i]])?].ty }
+            else { outer.computed[i].1 }
+        let ty = comparison_type(probe.table.columns[term.column].ty, arg_type)
+        let match_value = if term.inner_first { typed_compare(term.op, inner, arg, ty)? }
+            else { typed_compare(term.op, arg, inner, ty)? }
         if !truth(match_value)? { return false }
     }
     true
@@ -191,7 +194,9 @@ priv fn probe_value(probe: Probe, nodes: [Expr], args: [u64], input: Batch, row:
     let outer = OuterRow { nodes, args: args[first..args.len()], row }
     for id in outer.args {
         if nodes[id].kind == .Column { continue }
-        for arg in outer.args { outer.computed.push(eval(nodes, arg, input, row, params)?) }
+        for arg in outer.args {
+            outer.computed.push((eval(nodes, arg, input, row, params)?, infer(nodes, arg, input, params)?))
+        }
         break
     }
     let encoded = ""
@@ -204,13 +209,16 @@ priv fn probe_value(probe: Probe, nodes: [Expr], args: [u64], input: Batch, row:
             // raw keys when the encodings agree.
             let column = probe.conditions[i].column
             if !(value is .Null) && !same_key_type(value, probe.table.columns[column].ty) { indexed = false }
-            if probe.integer_key == .Some(i) && value is .Int(n) { typed = .Some(.Integer(n)) }
+            if indexed && probe.integer_key == .Some(i) && !(value is .Null) { typed = .Some(integer_join_key(value)?) }
             else { encoded.push(key(value)) }
         }
     }
     let next: Option<u64> = if indexed { probe.index.heads.lookup(typed ?? .Encoded(move encoded)) }
         else if probe.table.rows > 0 { .Some(0) } else { .None }
     let needle: Value = if probe.kind == .In { eval(nodes, args[0], input, row, params)? } else { .Null }
+    let target = if probe.kind == .In {
+        comparison_type(infer(nodes, args[0], input, params)?, probe.table.columns[0].ty)
+    } else { Type.Null }
     let found: Option<u64> = .None
     let unknown = false
     let states: Vec<Accumulator> = []
@@ -226,7 +234,7 @@ priv fn probe_value(probe: Probe, nodes: [Expr], args: [u64], input: Batch, row:
                 if found.is_some() { fail .Invalid("Scalar subquery returned more than one row") }
                 found = .Some(candidate)
             } else {
-                let result = binary_value("=", needle, probe.table.columns[0].values[candidate])?
+                let result = typed_compare("=", needle, probe.table.columns[0].values[candidate], target)?
                 if result is .Null { unknown = true }
                 else if truth(result)? { return .Bool(true) }
             }

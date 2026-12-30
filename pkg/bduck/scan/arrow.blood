@@ -52,10 +52,13 @@ priv fn arrow_error(error: arrow.Error) -> Error {
     .Invalid("Arrow $error")
 }
 
-// Decimal128 permits at most 38 decimal digits. The signed 128-bit endpoints
-// need 39, so HUGEINT has its own extension over a 16-byte binary slot.
+// Decimal128 permits at most 38 digits. The signed and unsigned 128-bit
+// endpoints need 39, so both use tagged 16-byte binary slots.
 priv const HUGEINT_EXTENSION: arrow.MetadataEntry = arrow.MetadataEntry {
     key: "ARROW:extension:name", value: "bduck.hugeint",
+}
+priv const UHUGEINT_EXTENSION: arrow.MetadataEntry = arrow.MetadataEntry {
+    key: "ARROW:extension:name", value: "bduck.uhugeint",
 }
 
 // Native dates and timestamps reserve ticks for infinity. Native clocks
@@ -72,9 +75,10 @@ priv fn temporal_encoding(field: arrow.Field) -> ArrowEncoding {
 }
 
 priv fn arrow_field_type(field: arrow.Field) -> (Type, Option<u8>) fails { Error } {
-    let hugeint = field.metadata.contains(HUGEINT_EXTENSION)
+    let hugeint: Option<Type> = if field.metadata.contains(HUGEINT_EXTENSION) { .Some(.HugeInt) }
+        else if field.metadata.contains(UHUGEINT_EXTENSION) { .Some(.UHugeInt) } else { .None }
     let temporal = temporal_encoding(field) == .Native
-    if hugeint || temporal {
+    if hugeint.is_some() || temporal {
         let named = false
         let parameters = false
         for entry in field.metadata {
@@ -94,10 +98,10 @@ priv fn arrow_field_type(field: arrow.Field) -> (Type, Option<u8>) fails { Error
     arrow_type(field.data_type, hugeint)?
 }
 
-priv fn arrow_type(ty: arrow.DataType, hugeint: bool) -> (Type, Option<u8>) fails { Error } {
-    if hugeint && !(ty is .Dictionary) {
-        if ty is .FixedSizeBinary { byte_width } && byte_width == 16 { return (.HugeInt, .None) }
-        fail .Invalid("Arrow HUGEINT requires FixedSizeBinary(16)")
+priv fn arrow_type(ty: arrow.DataType, hugeint: Option<Type>) -> (Type, Option<u8>) fails { Error } {
+    if hugeint is .Some(logical) && !(ty is .Dictionary) {
+        if ty is .FixedSizeBinary { byte_width } && byte_width == 16 { return (logical, .None) }
+        fail .Invalid("Arrow 128-bit integer requires FixedSizeBinary(16)")
     }
     match ty {
         .Null => (.Null, .None),
@@ -105,7 +109,11 @@ priv fn arrow_type(ty: arrow.DataType, hugeint: bool) -> (Type, Option<u8>) fail
         .Int8 => (.TinyInt, .None),
         .Int16 => (.SmallInt, .None),
         .Int32 => (.Integer, .None),
-        .Int64 | .UInt8 | .UInt16 | .UInt32 | .UInt64 => (.Int, .None),
+        .Int64 => (.Int, .None),
+        .UInt8 => (.UTinyInt, .None),
+        .UInt16 => (.USmallInt, .None),
+        .UInt32 => (.UInteger, .None),
+        .UInt64 => (.UBigInt, .None),
         .Float32 | .Float64 => (.Real, .None),
         .Decimal128 { scale, precision } => {
             if scale < 0 || scale > decimal.Decimal.MAX_SCALE.to_i8() {
@@ -209,20 +217,24 @@ priv fn arrow_time(ty: arrow.DataType, values: arrow.PrimitiveView, row: u64, en
     }
 }
 
-priv fn arrow_primitive(values: arrow.PrimitiveArray, row: u64, encoding: ArrowEncoding) -> Value fails { Error } {
+priv fn arrow_integer(ty: Type, values: arrow.PrimitiveView, row: u64) -> Value fails { Error } {
+    match ty {
+        .TinyInt => .Int(values.i8_at(row).to_i64()),
+        .SmallInt => .Int(values.i16_at(row).to_i64()),
+        .Integer => .Int(values.i32_at(row).to_i64()),
+        .Int => .Int(values.i64_at(row)),
+        .UTinyInt => .Int(values.u8_at(row).to_i64()),
+        .USmallInt => .Int(values.u16_at(row).to_i64()),
+        .UInteger => .Int(values.u32_at(row).to_i64()),
+        .UBigInt => .UInt(values.u64_at(row)),
+        _ => fail .Invalid("Expected an Arrow integer column"),
+    }
+}
+
+priv fn arrow_primitive(ty: Type, values: arrow.PrimitiveArray, row: u64, encoding: ArrowEncoding) -> Value fails { Error } {
     match values.data_type() {
-        .Int8 => .Int(values.i8_at(row).to_i64()),
-        .Int16 => .Int(values.i16_at(row).to_i64()),
-        .Int32 => .Int(values.i32_at(row).to_i64()),
-        .Int64 => .Int(values.i64_at(row)),
-        .UInt8 => .Int(values.u8_at(row).to_i64()),
-        .UInt16 => .Int(values.u16_at(row).to_i64()),
-        .UInt32 => .Int(values.u32_at(row).to_i64()),
-        .UInt64 => {
-            let n = values.u64_at(row)
-            if n > std.i64.MAX.to_u64() { fail .Invalid("Arrow UInt64 exceeds BIGINT") }
-            .Int(n.to_i64())
-        },
+        .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32 | .UInt64 =>
+            arrow_integer(ty, values.view(), row)?,
         .Float32 => .Real(values.f32_at(row).to_f64()),
         .Float64 => .Real(values.f64_at(row)),
         .Date32 | .Date64 | .Time32 | .Time64 | .Timestamp | .Duration =>
@@ -236,17 +248,21 @@ priv fn arrow_primitive(values: arrow.PrimitiveArray, row: u64, encoding: ArrowE
 }
 
 // arrow_field_type validates the extension and width before decoding any slots.
-priv fn arrow_hugeint(bytes: [u8]) -> Value fails { Error } {
+priv fn arrow_hugeint(ty: Type, bytes: [u8]) -> Value fails { Error } {
+    if ty == .UHugeInt {
+        let n = uint.U128.from_le_slice_exact(bytes) catch { std.Malformed => fail .Invalid("Invalid Arrow UHUGEINT width") }
+        return .UHugeInt(n)
+    }
     let n = uint.I128.from_le_slice_exact(bytes) catch { std.Malformed => fail .Invalid("Invalid Arrow HUGEINT width") }
     .HugeInt(n)
 }
 
-priv fn arrow_value(array: arrow.Array, row: u64, encoding: ArrowEncoding, mut remaining: u64) -> Value fails { Error } {
+priv fn arrow_value(ty: Type, array: arrow.Array, row: u64, encoding: ArrowEncoding, mut remaining: u64) -> Value fails { Error } {
     if array.is_null(row) { return .Null }
     match array {
         .Null => .Null,
         .Boolean(values) => .Bool(values.value(row)),
-        .Primitive(values) => arrow_primitive(values, row, encoding)?,
+        .Primitive(values) => arrow_primitive(ty, values, row, encoding)?,
         .Binary(values) => {
             let len = values.bytes_at(row).len()
             if len > remaining { fail .Limit("batch exceeds the materialization limit") }
@@ -256,8 +272,8 @@ priv fn arrow_value(array: arrow.Array, row: u64, encoding: ArrowEncoding, mut r
             }
             .Text(move s)
         },
-        .Dictionary(values) => arrow_value(values.values(), values.key_index(row), encoding, mut remaining)?,
-        .FixedSizeBinary(values) => arrow_hugeint(values.bytes_at(row))?,
+        .Dictionary(values) => arrow_value(ty, values.values(), values.key_index(row), encoding, mut remaining)?,
+        .FixedSizeBinary(values) => arrow_hugeint(ty, values.bytes_at(row))?,
         .List | .FixedSizeList | .Struct => fail .Unsupported("nested Arrow column"),
     }
 }
@@ -276,15 +292,16 @@ priv fn append_arrow(mut out: Batch, batch: arrow.RecordBatch, mut remaining: u6
     for i in 0..out.columns.len() {
         let idx = if indices.is_empty() { i } else { indices[i] }
         let array = batch.column(idx)
+        let ty = out.columns[i].ty
         let encoding = temporal_encoding(batch.schema().fields[idx])
         for row in 0..batch.num_rows() {
-            out.columns[i].values.push(arrow_value(array, row, encoding, mut remaining)?)
+            out.columns[i].values.push(arrow_value(ty, array, row, encoding, mut remaining)?)
         }
     }
 }
 
-/// Import scalar Arrow columns, preserving signed integer widths and decoding dictionaries.
-/// Unsigned integers that fit in BIGINT widen to BIGINT. Float32 widens to DOUBLE.
+/// Import scalar Arrow columns, preserving integer widths and signedness.
+/// Dictionaries are decoded and Float32 widens to DOUBLE.
 /// Date64 must hold whole days. Time32 widens to microseconds, while Time64
 /// and timestamps without a time zone retain their resolution.
 /// Standard Arrow dates and timestamps that collide with SQL infinity fail.
@@ -379,7 +396,7 @@ priv fn temporal_array(values: [Value], unit: TemporalUnit, encoding: ArrowEncod
     ticks.finish_as(move ty) catch { e => fail arrow_error(e) }
 }
 
-// validate_batch checks every signed value against its declared width
+// validate_batch checks every integer against its declared width
 // before either the interchange or native writer narrows the shared i64 cells.
 priv fn integer_array<T: arrow.Primitive + std.Storable>(values: [Value], narrow: (i64) -> T) -> arrow.Array {
     let builder = arrow.PrimitiveBuilder.with_capacity<T>(values.len())
@@ -404,10 +421,22 @@ priv fn arrow_array(column: Column, encoding: ArrowEncoding) -> arrow.Array fail
         .SmallInt => integer_array<i16>(column.values) { v => v.to_i16() },
         .Integer => integer_array<i32>(column.values) { v => v.to_i32() },
         .Int => integer_array<i64>(column.values) { v => v },
-        .HugeInt => {
+        .UTinyInt => integer_array<u8>(column.values) { v => v.to_u8() },
+        .USmallInt => integer_array<u16>(column.values) { v => v.to_u16() },
+        .UInteger => integer_array<u32>(column.values) { v => v.to_u32() },
+        .UBigInt => {
+            let builder = arrow.PrimitiveBuilder.with_capacity<u64>(n)
+            for value in column.values {
+                if value is .UInt(v) { builder.append(v) } else { builder.append_null() }
+            }
+            builder.finish()
+        },
+        .HugeInt | .UHugeInt => {
             let builder = arrow.FixedSizeBinaryBuilder.with_capacity(16, n) catch { e => fail arrow_error(e) }
             for value in column.values {
                 if value is .HugeInt(v) {
+                    builder.append(v.to_le_bytes()) catch { e => fail arrow_error(e) }
+                } else if value is .UHugeInt(v) {
                     builder.append(v.to_le_bytes()) catch { e => fail arrow_error(e) }
                 } else {
                     builder.append_null()
@@ -440,8 +469,9 @@ priv fn arrow_array(column: Column, encoding: ArrowEncoding) -> arrow.Array fail
 }
 
 /// Export columns in order, preserving nulls and row counts even for zero columns.
-/// HUGEINT uses the `bduck.hugeint` extension on FixedSizeBinary(16), with
-/// little-endian signed two's-complement values and no extension parameters.
+/// HUGEINT and UHUGEINT use `bduck.hugeint` and `bduck.uhugeint` respectively
+/// on FixedSizeBinary(16), with little-endian two's-complement or unsigned
+/// values and no extension parameters.
 /// Standard Arrow export rejects SQL 24:00:00 and infinite dates or timestamps.
 pub fn Batch.to_arrow(batch: Batch) -> arrow.RecordBatch fails { Error } {
     arrow_record(batch, .Interchange)?
@@ -455,6 +485,7 @@ priv fn arrow_record(batch: Batch, encoding: ArrowEncoding, gaps: [RowGap] = [])
         let array = arrow_array(column, encoding)?
         let field = arrow.Field.new(column.name, array.data_type(), true)
         if column.ty == .HugeInt { field.metadata.push(HUGEINT_EXTENSION.clone()) }
+        if column.ty == .UHugeInt { field.metadata.push(UHUGEINT_EXTENSION.clone()) }
         if encoding == .Native && column.ty is .Temporal { field.metadata.push(TEMPORAL_EXTENSION.clone()) }
         fields.push(move field)
         arrays.push(move array)

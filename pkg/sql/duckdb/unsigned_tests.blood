@@ -1,0 +1,112 @@
+namespace sql.duckdb
+
+@derive(Copy, sql.Row)
+priv struct UnsignedRow {
+    priv id: UBigInt,
+    priv amount: UHugeInt,
+    priv missing: Option<UHugeInt>,
+}
+
+test "unsigned parameters retain their declared types even when the result fits i64" {
+    for n in [0u64, std.i64.MAX.to_u64(), std.i64.MAX.to_u64() + 1, std.u64.MAX] {
+        let id = UBigInt { value: n }
+        let amount = UHugeInt { value: uint.U128.from_u64(n) }
+        let id_cell = sql.ToVal.to_val(id)?
+        let amount_cell = sql.ToVal.to_val(amount)?
+        assert bind(id_cell)? is .UInt(v) && v == n
+        assert bind(amount_cell)? is .UHugeInt(v) && v == amount.value
+        let a = into_val(.UInt(n))
+        let b = into_val(.UHugeInt(amount.value))
+        assert sql.FromVal.from_val<UBigInt>(a)? == id
+        assert sql.FromVal.from_val<UHugeInt>(b)? == amount
+        if n <= std.i64.MAX.to_u64() {
+            assert a == sql.int(n.to_i64())
+            assert b == a
+        } else {
+            assert a == id_cell
+            assert b == amount_cell
+        }
+    }
+    let wide = UHugeInt { value: uint.U128.from_halves(1, 2) }
+    let cell = into_val(.UHugeInt(wide.value))
+    let .Some((dialect, tag, binary, bytes)) = cell.as_ext() else { assert false; return }
+    assert dialect == .Duckdb && tag == UHUGEINT && binary && bytes.len() == 16
+    assert std.bytes.load_u64_le(bytes, 0) == 2
+    assert std.bytes.load_u64_le(bytes, 8) == 1
+    assert sql.FromVal.from_val<UHugeInt>(cell)? == wide
+}
+
+test "unsigned extensions reject signed values, wrong tags, nonbinary data and malformed widths" {
+    let id = sql.ToVal.to_val(UBigInt { value: std.u64.MAX })?
+    let amount = sql.ToVal.to_val(UHugeInt { value: uint.U128.MAX })?
+    let signed = sql.ToVal.to_val(HugeInt { value: uint.I128.MAX })?
+    assert (try sql.FromVal.from_val<HugeInt>(amount)) is .Err(.Decode)
+    assert (try sql.FromVal.from_val<UBigInt>(amount)) is .Err(.Decode)
+    assert (try sql.FromVal.from_val<UHugeInt>(id)) is .Err(.Decode)
+    for cell in [sql.int(-1), move signed, sql.bytes(Vec.filled(16, 0u8)), sql.text("1")] {
+        assert (try sql.FromVal.from_val<UBigInt>(cell)) is .Err(.Decode)
+        assert (try sql.FromVal.from_val<UHugeInt>(cell)) is .Err(.Decode)
+    }
+    for (tag, width) in [(UBIGINT, 8u64), (UHUGEINT, 16u64)] {
+        for cell in [
+            sql.ext(.Postgres, tag, true, Vec.filled(width, 0u8)),
+            sql.ext(.Duckdb, tag, false, Vec.filled(width, 0u8)),
+            sql.ext(.Duckdb, tag, true, Vec.filled(width - 1, 0u8)),
+            sql.ext(.Duckdb, tag, true, Vec.filled(width + 1, 0u8)),
+            sql.ext(.Duckdb, std.u32.MAX, true, Vec.filled(width, 0u8)),
+        ] {
+            assert (try bind(cell)) is .Err(.Usage)
+            assert (try sql.FromVal.from_val<UBigInt>(cell)) is .Err(.Decode)
+            assert (try sql.FromVal.from_val<UHugeInt>(cell)) is .Err(.Decode)
+        }
+    }
+}
+
+test "unsigned columns preserve both maxima and nullable fields after reopening" {
+    provide { std.sys.MemFs } {
+        let path = "/unsigned.bduck"
+        let id = UBigInt { value: std.u64.MAX }
+        let amount = UHugeInt { value: uint.U128.MAX }
+        let missing: Option<UHugeInt> = .None
+        provide { Open(path) } {
+            sql.exec_script("CREATE TABLE readings (id UBIGINT, amount UHUGEINT, missing UHUGEINT)")?
+            assert sql"INSERT INTO readings VALUES ($id, $amount, $missing)".exec()? == 1
+        }
+        provide { Open(path) } {
+            let row = sql"SELECT missing, amount, id FROM readings WHERE id = $id".query_one<UnsignedRow>()?
+            assert row.id == id
+            assert row.amount == amount
+            assert row.missing.is_none()
+        }
+    }
+}
+
+test "prepared statements and interpolated parameters preserve the full unsigned range" {
+    provide { Memory } {
+        let id = UBigInt { value: std.u64.MAX }
+        let amount = UHugeInt { value: uint.U128.MAX }
+        assert sql"SELECT $id".scalar<UBigInt>()? == id
+        assert sql"SELECT $amount".scalar<UHugeInt>()? == amount
+        let stmt = sql.frag("SELECT ?").prepare()?
+        assert stmt.scalar<UBigInt>([sql.ToVal.to_val(id)?])? == id
+        assert stmt.scalar<UHugeInt>([sql.ToVal.to_val(amount)?])? == amount
+        assert (try sql"SELECT $id".scalar<u64>()) is .Err(.Decode)
+        assert (try sql"SELECT $amount".scalar<i64>()) is .Err(.Decode)
+        assert (try sql"SELECT ${std.u64.MAX}".scalar<UBigInt>()) is .Err(.Usage)
+    }
+}
+
+test "small unsigned SQL results decode through the common scalar interface" {
+    provide { Memory } {
+        assert sql"SELECT 255::UTINYINT".scalar<u8>()? == 255
+        assert sql"SELECT 65535::USMALLINT".scalar<u16>()? == 65535
+        assert sql"SELECT 4294967295::UINTEGER".scalar<u32>()? == std.u32.MAX
+        for ty in ["UBIGINT", "UHUGEINT"] {
+            let query = "SELECT CAST(9223372036854775807 AS $ty)"
+            assert sql.scalar<i64>(query, [])? == std.i64.MAX
+            assert sql.scalar<u64>(query, [])? == std.i64.MAX.to_u64()
+        }
+        assert sql"SELECT 0::UBIGINT".scalar<UBigInt>()?.value == 0
+        assert sql"SELECT 0::UHUGEINT".scalar<UHugeInt>()?.value == uint.U128.ZERO
+    }
+}

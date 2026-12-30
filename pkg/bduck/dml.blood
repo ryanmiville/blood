@@ -145,14 +145,49 @@ priv fn parse_returning(mut p: Parser, table: Batch) -> Vec<Item> fails { Error 
     expand_stars(mut p.nodes, items, table)?
 }
 
+priv fn insert_slots(table: Batch, names: [str]) -> Vec<Option<u64>> fails { Error } {
+    let slots: Vec<Option<u64>> = Vec.filled(table.columns.len(), .None)
+    if names.is_empty() {
+        for i in 0..slots.len() { slots[i] = .Some(i) }
+    } else {
+        for i in 0..names.len() {
+            let target = column_index(table, "", names[i])?
+            if slots[target].is_some() { fail .Bind("Duplicate insert column '${names[i]}'") }
+            slots[target] = .Some(i)
+        }
+    }
+    slots
+}
+
+// Distinguish a parenthesized VALUES source from the column list (values).
+priv fn starts_insert_values(mut p: Parser) -> bool {
+    let start = p.at
+    defer p.at = start
+    while eat(mut p, "(") {}
+    eat(mut p, "values") && peek(p) == "("
+}
+
+// ORDER BY, LIMIT and wrapping parentheses retain the target types.
+// A set operation binds its operands independently.
+priv fn insert_values_query(p: Parser, root: u64) -> Option<u64> {
+    let id = root
+    loop {
+        let q: view Query = p.queries[id]
+        if q.compound.is_some() { return .None }
+        if !q.wrapped { return .Some(id) }
+        id = q.sources[0].query ?? return .None
+    }
+}
+
 priv fn insert_rows(db: Database, mut p: Parser, mut table: Batch, params: [Value]) -> Batch
     needs { std.sys.Fs } fails { Error } {
-    let names: Vec<str> = if eat(mut p, "(") { parse_names(mut p)? } else { [] }
+    let names: Vec<str> = if !starts_insert_values(mut p) && eat(mut p, "(") { parse_names(mut p)? } else { [] }
     let by_name = eat(mut p, "by") && !eat(mut p, "position")
     if by_name {
         expect(mut p, "name")?
         if !names.is_empty() { fail .Syntax("BY NAME conflicts with an explicit column list") }
     }
+    let values = starts_insert_values(mut p)
     let query: Option<u64> = if eat(mut p, "default") {
         expect(mut p, "values")?
         .None
@@ -160,26 +195,33 @@ priv fn insert_rows(db: Database, mut p: Parser, mut table: Batch, params: [Valu
         .Some(parse_query(mut p)?)
     }
     let items = parse_returning(mut p, table)?
+    let slots: Vec<Option<u64>> = if by_name { [] } else { insert_slots(table, names)? }
+    let direct: Option<u64> = if values && query is .Some(id) { insert_values_query(p, id) } else { .None }
+    let width = if names.is_empty() { table.columns.len() } else { names.len() }
+    if direct is .Some(id) {
+        if by_name { fail .Bind("INSERT BY NAME requires a SELECT source") }
+        let targets: Vec<(Type, Option<u8>)> = Vec.filled(width, (Type.Null, Option<u8>.None))
+        for i in 0..slots.len() {
+            if slots[i] is .Some(j) { targets[j] = (table.columns[i].ty, table.columns[i].precision) }
+        }
+        p.queries[id].sources[0].value_types = move targets
+    }
     let source = if query is .Some(id) { run_query(db, mut p, id, params)? } else { Batch { rows: 1 } }
     let _ = check_batch_size(table.rows + source.rows, table.columns.len())?
     if by_name {
         for column in source.columns { names.push(column.name.clone()) }
+        slots = insert_slots(table, names)?
+        width = names.len()
     }
-    let slots: Vec<Option<u64>> = Vec.filled(table.columns.len(), .None)
-    if !names.is_empty() {
-        for i in 0..names.len() {
-            let target = column_index(table, "", names[i])?
-            if slots[target].is_some() { fail .Bind("Duplicate insert column '${names[i]}'") }
-            slots[target] = .Some(i)
-        }
-    } else {
-        for i in 0..slots.len() { slots[i] = .Some(i) }
-    }
-    let width = if names.is_empty() { table.columns.len() } else { names.len() }
     if query.is_some() && width != source.columns.len() {
         fail .Bind("Expected $width columns but got ${source.columns.len()}")
     }
     for i in 0..slots.len() {
+        if direct.is_some() && slots[i] is .Some(j) {
+            let cells = std.mem.take(mut source.columns[j].values)
+            table.columns[i].values.append_move(move cells)
+            continue
+        }
         let ty = table.columns[i].ty
         for row in 0..source.rows {
             let value: Value = if query.is_some() && slots[i] is .Some(j) {

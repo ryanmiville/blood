@@ -33,7 +33,7 @@ priv fn parameter_index(expr: Expr, params: [Value]) -> u64 fails { Error } {
 }
 
 priv fn numeric_type(op: str, ty: Type) -> Type fails { Error } {
-    if signed_integer(ty) || ty is .HugeInt | .Real | .Decimal | .Null { return ty }
+    if integral_type(ty) || ty is .Real | .Decimal | .Null { return ty }
     fail .Bind("Operator '$op' requires numeric arguments")
 }
 
@@ -106,14 +106,28 @@ priv fn negation_type(nodes: [Expr], id: u64, ty: Type, params: [Value]) -> Type
     ty
 }
 
-priv fn binary_result_type(op: str, left: Type, right: Type,
-    left_literal: Option<i64>, right_literal: Option<i64>) -> Type fails { Error } {
-    if left_literal is .Some(n) && right_literal.is_none() && integer_fits(n, right) {
-        return binary_type(op, right, right)?
+priv fn literal_fits(n: i64, ty: Type) -> bool {
+    if ty == .HugeInt { return true }
+    if ty is .UBigInt | .UHugeInt { return n >= 0 }
+    integer_fits(n, ty)
+}
+
+priv fn literal_number(nodes: [Expr], id: u64) -> bool {
+    if nodes[id].kind == .Literal && nodes[id].value is .HugeInt { return true }
+    integer_literal(nodes, id).is_some()
+}
+
+priv fn adopts_width(nodes: [Expr], id: u64, target: Type) -> bool {
+    if nodes[id].kind == .Literal && nodes[id].value is .HugeInt(n) {
+        return (target == .UBigInt && n.hi == 0) || (target == .UHugeInt && n.hi >= 0)
     }
-    if right_literal is .Some(n) && left_literal.is_none() && integer_fits(n, left) {
-        return binary_type(op, left, left)?
-    }
+    if integer_literal(nodes, id) is .Some(n) { return literal_fits(n, target) }
+    false
+}
+
+priv fn expression_binary_type(op: str, nodes: [Expr], a: u64, b: u64, left: Type, right: Type) -> Type fails { Error } {
+    if !literal_number(nodes, b) && adopts_width(nodes, a, right) { return binary_type(op, right, right)? }
+    if !literal_number(nodes, a) && adopts_width(nodes, b, left) { return binary_type(op, left, left)? }
     binary_type(op, left, right)?
 }
 
@@ -123,13 +137,13 @@ priv fn binary_type(op: str, left: Type, right: Type) -> Type fails { Error } {
     }
     match op {
         "+" | "-" | "*" | "/" | "//" | "%" => {
-            let ty = common_type(numeric_type(op, left)?, numeric_type(op, right)?)
+            let ty = arithmetic_type(numeric_type(op, left)?, numeric_type(op, right)?)
             if op == "/" || (op == "//" && ty is .Decimal) { return .Real }
             if op == "%" {
                 if ty is .Null { return .Int }
                 if ty is .Decimal && (left is .Null || right is .Null) { return .Null }
-                // A signed HUGEINT and a scaled DECIMAL cannot share a 38-digit mantissa.
-                if ty is .Decimal(scale) && scale > 0 && (left is .HugeInt || right is .HugeInt) { return .Real }
+                // A 128-bit integer and a scaled DECIMAL cannot share a 38-digit mantissa.
+                if ty is .Decimal(scale) && scale > 0 && (left is .HugeInt | .UHugeInt || right is .HugeInt | .UHugeInt) { return .Real }
             }
             if op == "*" && left is .Decimal(a) && right is .Decimal(b) {
                 let scale = a.to_u64() + b.to_u64()
@@ -156,15 +170,15 @@ priv fn binary_type(op: str, left: Type, right: Type) -> Type fails { Error } {
 priv struct ResultTypes {
     priv ty: Type = .Null,
     priv flexible: bool = true,
-    priv number: Option<i64> = .None,
+    priv number: Option<u64> = .None,
 }
 
 priv fn include_result(mut types: ResultTypes, nodes: [Expr], id: u64, ty: Type, first: bool = false) fails { Error } {
     let previous = types.number
-    let number = integer_literal(nodes, id)
+    let number = literal_number(nodes, id)
     // Only the first pair can use a literal on the left. After that the
     // accumulated type is concrete even if both inputs were literals.
-    types.number = if first { number } else { .None }
+    types.number = if first && number { .Some(id) } else { .None }
     if ty == .Null { return }
     let expr: view Expr = nodes[id]
     let literal = ty == .Text && (expr.kind is .Literal | .Param)
@@ -176,15 +190,15 @@ priv fn include_result(mut types: ResultTypes, nodes: [Expr], id: u64, ty: Type,
     } else if ty is .Temporal {
         if !types.flexible { fail .Bind("Temporal values require a compatible type or an explicit cast") }
         types.ty = ty
-    } else if previous is .Some(n) && number.is_none() && integer_fits(n, ty) {
+    } else if previous is .Some(prev) && !number && adopts_width(nodes, prev, ty) {
         types.ty = ty
-    } else if number is .Some(n) && integer_fits(n, types.ty) {
+    } else if number && adopts_width(nodes, id, types.ty) {
         return
-    } else if literal && signed_integer(types.ty) {
+    } else if literal && integral_type(types.ty) {
         return
-    } else if signed_integer(ty) && types.ty == .Text && types.flexible {
+    } else if integral_type(ty) && types.ty == .Text && types.flexible {
         types.ty = ty
-    } else if (types.ty == .Text && signed_integer(ty)) || (ty == .Text && signed_integer(types.ty)) {
+    } else if (types.ty == .Text && integral_type(ty)) || (ty == .Text && integral_type(types.ty)) {
         fail .Bind("Combining VARCHAR and integer results requires an explicit cast")
     } else {
         types.ty = common_type(types.ty, ty)
@@ -226,14 +240,13 @@ priv fn infer(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> Type fai
                 (expr.name == "<" || expr.name == "<=" || expr.name == ">" || expr.name == ">=") {
                 let _ = argument_result(nodes, expr, [left, right])?
             }
-            if left == .Text && signed_integer(right) && nodes[expr.args[0]].kind == .Literal {
+            if left == .Text && integral_type(right) && nodes[expr.args[0]].kind == .Literal {
                 return binary_type(expr.name, right, right)?
             }
-            if right == .Text && signed_integer(left) && nodes[expr.args[1]].kind == .Literal {
+            if right == .Text && integral_type(left) && nodes[expr.args[1]].kind == .Literal {
                 return binary_type(expr.name, left, left)?
             }
-            binary_result_type(expr.name, left, right, integer_literal(nodes, expr.args[0]),
-                integer_literal(nodes, expr.args[1]))?
+            expression_binary_type(expr.name, nodes, expr.args[0], expr.args[1], left, right)?
         },
         .Cast => {
             let _ = infer(nodes, expr.args[0], input, params)?
@@ -259,8 +272,8 @@ priv fn infer(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> Type fai
             if expr.name == "in" {
                 if expr.members is .Some(members) {
                     let ty = members.view().column.ty
-                    if (signed_integer(args[0]) && ty == .Text) ||
-                        (args[0] == .Text && signed_integer(ty) && !(nodes[expr.args[0]].kind is .Literal | .Param)) {
+                    if (integral_type(args[0]) && ty == .Text) ||
+                        (args[0] == .Text && integral_type(ty) && !(nodes[expr.args[0]].kind is .Literal | .Param)) {
                         fail .Bind("Comparing VARCHAR and integer values in an IN subquery requires an explicit cast")
                     }
                 }
@@ -293,10 +306,18 @@ priv fn unary_value(op: str, value: Value) -> Value fails { Error } {
     }
     if value is .Null { return .Null }
     if op == "not" { return .Bool(!truth(value)?) }
-    if op == "+" && value is .Int | .HugeInt | .Real | .Decimal { return value.clone() }
+    if op == "+" && value is .Int | .HugeInt | .UInt | .UHugeInt | .Real | .Decimal { return value.clone() }
     if op == "-" {
         if value is .Real(x) { return .Real(-x) }
         if value is .Decimal(x) { return .Decimal(x.neg()) }
+        if value is .UInt(x) {
+            if x != 0 { fail .Invalid("UBIGINT overflow in negation") }
+            return .UInt(0)
+        }
+        if value is .UHugeInt(x) {
+            if !x.is_zero() { fail .Invalid("UHUGEINT overflow in negation") }
+            return .UHugeInt(x)
+        }
         if value is .HugeInt(x) {
             return .HugeInt(x.checked_neg() ?? fail .Invalid("HUGEINT overflow in negation"))
         }
@@ -347,7 +368,7 @@ priv fn huge_integer_operation(op: str, a: uint.I128, b: uint.I128) -> Value fai
 
 priv fn decimal_operand(value: Value) -> decimal.Decimal fails { Error } {
     if value is .Decimal(x) { return x }
-    if value is .Int | .HugeInt { return cast_decimal(value, 0)? }
+    if value is .Int | .HugeInt | .UInt | .UHugeInt { return cast_decimal(value, 0)? }
     fail .Bind("Expected an integer or DECIMAL")
 }
 
@@ -373,7 +394,7 @@ priv fn arithmetic(op: str, a: Value, b: Value) -> Value fails { Error } {
     }
     if a is .Decimal || b is .Decimal {
         if binary_type(op, type_of(a), type_of(b))? is .Decimal(scale) {
-            if op == "%" && (a is .HugeInt || b is .HugeInt) {
+            if op == "%" && scale == 0 && (a is .HugeInt | .UInt || b is .HugeInt | .UInt) {
                 // The remainder fits the scale-zero decimal even when the HUGEINT operand does not.
                 let value = huge_integer_operation(op, cast_huge_integer(a)?, cast_huge_integer(b)?)?
                 return cast(value, .Decimal(0))?
@@ -522,10 +543,32 @@ priv fn bind_expr(mut nodes: Vec<Expr>, id: u64, input: Batch) fails { Error } {
     }
 }
 
-// Value.Int carries all four signed widths. Consult the declared type
-// when a comparison has to parse the other operand from text.
+priv fn typed_compare(op: str, left: Value, right: Value, ty: Type) -> Value fails { Error } {
+    if left is .Null || right is .Null { return binary_value(op, left, right)? }
+    let order = compare_as(left, right, ty)?
+    .Bool(match op {
+        "=" | "is not distinct from" => order == .Equal,
+        "<>" | "is distinct from" => order != .Equal,
+        "<" => order == .Less,
+        ">" => order == .Greater,
+        "<=" => order != .Greater,
+        ">=" => order != .Less,
+        _ => fail .Bind("Invalid comparison operator '$op'"),
+    })
+}
+
+// Cells can share a representation even when the operator's SQL type differs.
 priv fn typed_binary(op: str, nodes: [Expr], a: u64, b: u64, left: Value, right: Value, input: Batch, params: [Value]) -> Value fails { Error } {
     if op != "||" && op != "and" && op != "or" {
+        if left is .UInt | .UHugeInt || right is .UInt | .UHugeInt {
+            let l = infer(nodes, a, input, params)?
+            let r = infer(nodes, b, input, params)?
+            if l == .Text || (!literal_number(nodes, b) && adopts_width(nodes, a, r)) { l = r }
+            if r == .Text || (!literal_number(nodes, a) && adopts_width(nodes, b, l)) { r = l }
+            let ty = binary_type(op, l, r)?
+            if ty == .Bool { return typed_compare(op, left, right, comparison_type(l, r))? }
+            return typed_arithmetic(op, left, right, ty)?
+        }
         if left is .Int && right is .Text {
             return binary_value(op, left, cast(right, infer(nodes, a, input, params)?)?)?
         }
@@ -567,25 +610,48 @@ priv fn membership(nodes: [Expr], expr: Expr, input: Batch, row: u64, params: [V
     let value = eval(nodes, expr.args[0], input, row, params)?
     if expr.members is .Some(members) {
         let ty = members.view().column.ty
-        if signed_integer(ty) && value is .Text { value = cast(value, ty)? }
-        return matches_member(members.view(), value)?
+        let input_type = infer(nodes, expr.args[0], input, params)?
+        if integral_type(ty) && (value is .Text || adopts_width(nodes, expr.args[0], ty)) {
+            value = cast(value, ty)?
+            input_type = ty
+        }
+        return matches_member(members.view(), value, input_type)?
     }
     if value is .Null { return .Null }
     let unknown = false
     let target: Option<Type> = .None
+    let invalid: Option<str> = .None
     for i in 1..expr.args.len() {
-        let candidate = eval(nodes, expr.args[i], input, row, params)?
-        if candidate is .Null { unknown = true; continue }
-        if (value is .Int && candidate is .Text) || (value is .Text && candidate is .Int) {
-            if target.is_none() { target = .Some(comparison_width(nodes, expr, input, params)?) }
-            if target is .Some(ty) && signed_integer(ty) {
-                if value is .Text { value = cast(value, ty)? }
-                else { candidate = cast(candidate, ty)? }
-            }
+        let result = try membership_item(nodes, expr, i, input, row, params, value, mut target)
+        match result {
+            .Ok(.Bool(true)) => return .Bool(true),
+            .Ok(.Null) => unknown = true,
+            .Ok(_) => (),
+            .Err(.Invalid(reason)) => {
+                // A matching constant can settle an IN list even if another
+                // constant cannot be converted. Column casts are still required.
+                for arg in expr.args {
+                    if references_column(nodes, arg) { fail .Invalid(move reason) }
+                }
+                if invalid.is_none() { invalid = .Some(move reason) }
+            },
+            .Err(e) => fail move e,
         }
-        if compare(value, candidate)? is .Equal { return .Bool(true) }
     }
+    if invalid is .Some(reason) { fail .Invalid(move reason) }
     if unknown { .Null } else { .Bool(false) }
+}
+
+priv fn membership_item(nodes: [Expr], expr: Expr, index: u64, input: Batch, row: u64, params: [Value],
+    value: Value, mut target: Option<Type>) -> Value fails { Error } {
+    let candidate = eval(nodes, expr.args[index], input, row, params)?
+    if candidate is .Null { return .Null }
+    if target.is_none() && (value is .UInt | .UHugeInt || candidate is .UInt | .UHugeInt ||
+        (value is .Int | .HugeInt && candidate is .Text) || (value is .Text && candidate is .Int | .HugeInt)) {
+        target = .Some(comparison_width(nodes, expr, input, params)?)
+    }
+    if target is .Some(ty) { return .Bool(compare_as(value, candidate, ty)? is .Equal) }
+    .Bool(compare(value, candidate)? is .Equal)
 }
 
 priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value]) -> Value fails { Error } {
@@ -611,13 +677,10 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
             let value = eval(nodes, expr.args[0], input, row, params)?
             let lo = eval(nodes, expr.args[1], input, row, params)?
             let hi = eval(nodes, expr.args[2], input, row, params)?
-            if (value is .Text || lo is .Text || hi is .Text) && (value is .Int || lo is .Int || hi is .Int) {
+            if value is .UInt | .UHugeInt || lo is .UInt | .UHugeInt || hi is .UInt | .UHugeInt ||
+                ((value is .Text || lo is .Text || hi is .Text) && (value is .Int | .HugeInt || lo is .Int | .HugeInt || hi is .Int | .HugeInt)) {
                 let ty = comparison_width(nodes, expr, input, params)?
-                if signed_integer(ty) {
-                    value = cast(value, ty)?
-                    lo = cast(lo, ty)?
-                    hi = cast(hi, ty)?
-                }
+                return binary_value("and", typed_compare(">=", value, lo, ty)?, typed_compare("<=", value, hi, ty)?)?
             }
             binary_value("and", binary_value(">=", value, lo)?, binary_value("<=", value, hi)?)?
         },
@@ -642,15 +705,15 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
             // also contributes to the result type of an extremum.
             if expr.name == "greatest" || expr.name == "least" {
                 let ty = infer(nodes, id, input, params)?
-                if ty is .Temporal || signed_integer(ty) {
+                if ty is .Temporal || integral_type(ty) {
                     for i in 0..args.len() { args[i] = cast(args[i], ty)? }
                 }
                 return cast(scalar(expr.name, args)?, ty)?
             }
-            if expr.name == "mod" && (args[0] is .Text || args[1] is .Text) {
+            if expr.name == "mod" {
                 let ty = infer(nodes, id, input, params)?
-                if signed_integer(ty) {
-                    for i in 0..2 { args[i] = cast(args[i], ty)? }
+                if integral_type(ty) || args[0] is .UInt | .UHugeInt || args[1] is .UInt | .UHugeInt {
+                    return typed_arithmetic("%", args[0], args[1], ty)?
                 }
             }
             let result = scalar(expr.name, args)?
@@ -667,7 +730,8 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
 priv fn checked_result(nodes: [Expr], id: u64, input: Batch, params: [Value], move result: Value) -> Value fails { Error } {
     if result is .Int(n) {
         let ty = infer(nodes, id, input, params)?
-        if signed_integer(ty) { let _ = checked_integer(n, ty)? }
+        if integer_cell(ty) { let _ = checked_integer(n, ty)? }
+        else if integral_type(ty) { return cast(result, ty)? }
     }
     move result
 }

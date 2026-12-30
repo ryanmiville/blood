@@ -157,12 +157,15 @@ test "Arrow preserves scalar types, nulls, and empty text" {
     assert batch.columns[4].values[1] is .Null
 }
 
-test "signed Arrow integers retain widths and endpoints in records, files and streams" {
+test "Arrow integer cells retain widths and endpoints in records, files and streams" {
     let cases: Vec<(Type, arrow.DataType, i64, i64)> = [
         (.TinyInt, .Int8, -128, 127),
         (.SmallInt, .Int16, -32768, 32767),
         (.Integer, .Int32, -2147483648, 2147483647),
         (.Int, .Int64, std.i64.MIN, std.i64.MAX),
+        (.UTinyInt, .UInt8, 0, 255),
+        (.USmallInt, .UInt16, 0, 65535),
+        (.UInteger, .UInt32, 0, 4294967295),
     ]
     for (ty, physical, low, high) in cases {
         let column = Column { name: "x", ty, values: [.Int(low), .Null, .Int(high)] }
@@ -189,13 +192,13 @@ test "signed Arrow integers retain widths and endpoints in records, files and st
     }
 }
 
-test "unsigned Arrow integers widen to BIGINT without sign extension" {
+test "unsigned Arrow primitives retain signedness and the full UInt64 range" {
     let words = arrow.PrimitiveBuilder.new<u16>()
     words.append(std.u16.MAX)
     let dwords = arrow.PrimitiveBuilder.new<u32>()
     dwords.append(std.u32.MAX)
     let wide = arrow.PrimitiveBuilder.new<u64>()
-    wide.append(std.i64.MAX.to_u64())
+    wide.append(std.u64.MAX)
     let schema = arrow.Schema.new([
         arrow.Field.new("a", .UInt8, false),
         arrow.Field.new("b", .UInt16, false),
@@ -206,13 +209,85 @@ test "unsigned Arrow integers widen to BIGINT without sign extension" {
         arrow.Array.from_u8s([255]), words.finish(), dwords.finish(), wide.finish(),
     ])?
     let result = Batch.from_arrow(record)?
-    for column in result.columns { assert column.ty == .Int }
+    let types = [Type.UTinyInt, .USmallInt, .UInteger, .UBigInt]
+    for i in 0..types.len() { assert result.columns[i].ty == types[i] }
     assert result.columns[0].values[0] is .Int(255)
     assert result.columns[1].values[0] is .Int(65535)
     assert result.columns[2].values[0] is .Int(4294967295)
-    assert result.columns[3].values[0] is .Int(n) && n == std.i64.MAX
+    assert result.columns[3].values[0] is .UInt(n) && n == std.u64.MAX
     let exported = result.to_arrow()?
-    for field in exported.schema().fields { assert field.data_type == .Int64 }
+    for i in 0..types.len() {
+        assert exported.schema().fields[i].data_type == record.schema().fields[i].data_type
+    }
+}
+
+test "UBIGINT and UHUGEINT retain endpoints, nulls and little-endian words" {
+    let n = uint.U128 { limbs: [0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210] }
+    let input = Batch { rows: 4, columns: [
+        Column { name: "b", ty: .UBigInt, values: [.UInt(0), .Null, .UInt(std.u64.MAX), .UInt(1u64 << 63)] },
+        Column { name: "h", ty: .UHugeInt, values: [
+            .UHugeInt(uint.U128.ZERO), .Null, .UHugeInt(uint.U128.MAX), .UHugeInt(n),
+        ] },
+    ] }
+    let record = input.to_arrow()?
+    assert record.schema().fields[0].data_type == .UInt64
+    let field = record.schema().fields[1]
+    assert field.data_type == arrow.DataType.FixedSizeBinary { byte_width: 16 }
+    assert field.metadata == [arrow.MetadataEntry { key: "ARROW:extension:name", value: "bduck.uhugeint" }]
+    let .FixedSizeBinary(data) = record.column(1) else { assert false }
+    assert !data.is_valid(1)
+    assert std.bytes.load_u64_le(data.bytes_at(3), 0) == n.limbs[0]
+    assert std.bytes.load_u64_le(data.bytes_at(3), 8) == n.limbs[1]
+    let stream = arrow.write_stream(record.schema(), [record.clone()])?
+    for result in [Batch.from_arrow(record)?, read_arrow(encode_arrow(input)?)?, read_arrow(stream)?] {
+        assert result.columns[0].ty == .UBigInt && result.columns[1].ty == .UHugeInt
+        assert result.columns[0].values[0] is .UInt(0)
+        assert result.columns[0].values[1] is .Null
+        assert result.columns[0].values[2] is .UInt(x) && x == std.u64.MAX
+        assert result.columns[0].values[3] is .UInt(x) && x == 1u64 << 63
+        assert result.columns[1].values[0] is .UHugeInt(x) && x == uint.U128.ZERO
+        assert result.columns[1].values[1] is .Null
+        assert result.columns[1].values[2] is .UHugeInt(x) && x == uint.U128.MAX
+        assert result.columns[1].values[3] is .UHugeInt(x) && x == n
+    }
+    let empty = read_arrow(arrow.write_stream(record.schema(), [])?)?
+    assert empty.rows == 0 && empty.columns[0].ty == .UBigInt && empty.columns[1].ty == .UHugeInt
+    let .Primitive(keys) = arrow.Array.from_u8s([3, 1, 2]) else { assert false }
+    let dict = arrow.DictionaryArray.from_parts(.UInt8, false, move keys, record.column(1).to_owned())?
+    let array = arrow.Array.Dictionary(move dict)
+    let encoded = arrow.Field.new("h", array.data_type(), true)
+    encoded.metadata = field.metadata.clone()
+    let batch = arrow.RecordBatch.new(arrow.Schema.new([move encoded]), [move array])?
+    let decoded = Batch.from_arrow(batch)?
+    assert decoded.columns[0].ty == .UHugeInt
+    assert decoded.columns[0].values[0] is .UHugeInt(x) && x == n
+    assert decoded.columns[0].values[1] is .Null
+    assert decoded.columns[0].values[2] is .UHugeInt(x) && x == uint.U128.MAX
+}
+
+test "UHUGEINT extension rejects ambiguous tags, invalid parameters and wrong storage" {
+    let field = arrow.Field.new("x", .FixedSizeBinary { byte_width: 16 }, true)
+    let tag = arrow.MetadataEntry { key: "ARROW:extension:name", value: "bduck.uhugeint" }
+    let signed = arrow.MetadataEntry { key: "ARROW:extension:name", value: "bduck.hugeint" }
+    let params = arrow.MetadataEntry { key: "ARROW:extension:metadata", value: "big-endian" }
+    let cases: Vec<Vec<arrow.MetadataEntry>> = [
+        [tag.clone(), tag.clone()], [tag.clone(), move signed], [tag.clone(), move params],
+    ]
+    for metadata in cases {
+        field.metadata = metadata.clone()
+        let record = arrow.RecordBatch.new_empty(arrow.Schema.new([field.clone()]))?
+        assert (try Batch.from_arrow(record)) is .Err(.Invalid)
+        let file = arrow.write_file(record.schema(), [record.clone()])?
+        assert (try inspect_arrow(file)) is .Err(.Invalid)
+    }
+    field.metadata = [move tag]
+    for ty in [arrow.DataType.UInt64, arrow.DataType.FixedSizeBinary { byte_width: 8 }] {
+        field.data_type = ty.clone()
+        let record = arrow.RecordBatch.new_empty(arrow.Schema.new([field.clone()]))?
+        assert (try Batch.from_arrow(record)) is .Err(.Invalid)
+        let file = arrow.write_file(record.schema(), [record.clone()])?
+        assert (try inspect_arrow(file)) is .Err(.Invalid)
+    }
 }
 
 test "Arrow streams and files concatenate batches in order and retain schemas without records" {
@@ -282,16 +357,20 @@ test "Arrow imports dictionary strings and widens numeric values" {
     assert batch.columns[1].values[1] is .Null
 }
 
-test "Arrow rejects inconsistent batches, out-of-range unsigned values, and oversized nulls" {
+test "Arrow rejects inconsistent batches, mismatched unsigned cells, and oversized nulls" {
     let invalid = Batch { rows: 1, columns: [Column { name: "x", ty: .Bool, values: [.Int(1)] }] }
     assert (try invalid.to_arrow()) is .Err(.Invalid(_))
     invalid.columns[0].values.clear()
     assert (try invalid.to_arrow()) is .Err(.Invalid(_))
-    let unsigned = arrow.PrimitiveBuilder.new<u64>()
-    unsigned.append(std.u64.MAX)
-    let schema = arrow.Schema.new([arrow.Field.new("id", .UInt64, false)])
-    let record = arrow.RecordBatch.new(move schema, [unsigned.finish()])?
-    assert (try Batch.from_arrow(record)) is .Err(.Invalid(_))
+    let invalid_cells: Vec<(Type, Value)> = [
+        (.UInteger, .UInt(1)), (.UBigInt, .Int(1)), (.Int, .UInt(1)),
+        (.UHugeInt, .HugeInt(uint.I128.ZERO)), (.HugeInt, .UHugeInt(uint.U128.ZERO)),
+    ]
+    for (ty, value) in invalid_cells {
+        let batch = Batch { rows: 1, columns: [Column { name: "x", ty, values: [value.clone()] }] }
+        assert (try batch.to_arrow()) is .Err(.Invalid)
+        assert (try encode_arrow(batch, .Native)) is .Err(.Invalid)
+    }
     let null_schema = arrow.Schema.new([arrow.Field.new("x", .Null, true)])
     let huge = arrow.RecordBatch.new(move null_schema, [.Null(arrow.NullArray.new(std.i64.MAX.to_u64()))])?
     assert (try Batch.from_arrow(huge)) is .Err(.Limit(_))

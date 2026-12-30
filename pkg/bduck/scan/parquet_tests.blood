@@ -1,9 +1,14 @@
 namespace bduck
 
-test "Parquet preserves signed widths and rejects narrow values outside their annotation" {
-    for (kind, ty, boundary) in [(parquet.ColumnType.Int8, Type.TinyInt, 128i32), (.Int16, .SmallInt, 32768)] {
+test "Parquet preserves integer widths and rejects narrow values outside their annotation" {
+    for (kind, ty, boundary) in [
+        (parquet.ColumnType.Int8, Type.TinyInt, 128i32), (.Int16, .SmallInt, 32768),
+        (.Uint8, .UTinyInt, 256), (.Uint16, .USmallInt, 65536),
+    ] {
+        let unsigned = unsigned_integer(ty)
+        let values: parquet.Column.Values = if unsigned { .Uint32([0]) } else { .Int32([0]) }
         let bytes = parquet.encode([parquet.Field { name: "n", column_type: kind }],
-            [parquet.Column { values: .Int32([0]) }],
+            [parquet.Column { values: move values }],
             parquet.Writer.Options { codec: .Uncompressed, dictionary: false, statistics: false })?
         let plan = plan_parquet(bytes, [], [ScanFilter { name: "n", op: ">", value: .Int(-1) }])?
         assert plan.schema.columns[0].ty == ty
@@ -11,11 +16,38 @@ test "Parquet preserves signed widths and rejects narrow values outside their an
         let .Some(cm) = plan.meta.row_groups[0].columns[0].meta_data else { fail Error.Invalid("Missing chunk") }
         // The only physical value is the final four bytes of the plain page.
         let at = cm.data_page_offset.to_u64() + cm.total_compressed_size.to_u64() - 4
-        for n in [-boundary - 1, boundary] {
+        let below = if unsigned { -1i32 } else { -boundary - 1 }
+        for n in [below, boundary] {
             std.bytes.store_u32_le(mut bytes.items, at, n.to_u32())
             let invalid = plan_parquet(bytes, [], [])?
             assert (try load_parquet(bytes, move invalid)) is .Err(.Invalid)
         }
+    }
+}
+
+test "unsigned Parquet rows preserve the high bit through projected and filtered reads" {
+    let bytes = parquet.encode([parquet.Field { name: "id", column_type: .Uint64, nullable: true }], [
+        parquet.Column { values: .Uint64([0, 1u64 << 63, std.u64.MAX, 0]), valid: .Some([true, true, true, false]) },
+    ])?
+    let plan = plan_parquet(bytes, [], [ScanFilter { name: "id", op: "=", value: .UInt(std.u64.MAX) }])?
+    assert plan.preds.is_empty()
+    let projected = Batch.read_parquet_with(bytes.len(), plan.meta, [0], [0]) { at, len => bytes.slice(at, at + len) }?
+    assert projected.columns[0].ty == .UBigInt
+    assert projected.columns[0].values[0] is .UInt(0)
+    assert projected.columns[0].values[1] is .UInt(n) && n == 1u64 << 63
+    assert projected.columns[0].values[2] is .UInt(n) && n == std.u64.MAX
+    assert projected.columns[0].values[3] is .Null
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/high.parquet", bytes)?
+        let db = Database.memory()
+        let above = db.query_params("SELECT id FROM '/high.parquet' WHERE id > ?", [.UInt(1u64 << 63)])?
+        assert above.rows == 1 && above.columns[0].values[0] is .UInt(n) && n == std.u64.MAX
+        assert db.query_batches("FROM '/high.parquet'", []) { batch =>
+            let streamed = Batch.from_arrow(batch)?
+            assert streamed.columns[0].ty == .UBigInt
+            assert streamed.columns[0].values[2] is .UInt(n) && n == std.u64.MAX
+            true
+        }? == 4
     }
 }
 
@@ -240,7 +272,7 @@ test "Parquet materializes all selected types when no columns are specified" {
     assert batch.rows == 1
     assert batch.columns[0].values[0] is .Bool(b) && b
     assert batch.columns[1].values[0] is .Real(n) && n == 0.25
-    assert batch.columns[2].ty == .Int
+    assert batch.columns[2].ty == .UInteger
     assert batch.columns[2].values[0] is .Int(n) && n == 4_000_000_000i64
 }
 

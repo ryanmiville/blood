@@ -14,10 +14,27 @@ provide { sql.duckdb.Memory } {
 
 `Memory` gives each scope a fresh catalog and disables filesystem access. For a persistent catalog, provide `sql.duckdb.Open(path)` under `std.sys.Fs`. SQL on that connection can access files through the supplied filesystem. Use trusted statement text and bind values separately. Each connection sees its own snapshot. Reopen to see changes from another writer.
 
+## Unsigned integers
+
+Use `sql.duckdb.UBigInt` for the full `UBIGINT` range and `sql.duckdb.UHugeInt` for `UHUGEINT`. These wrappers keep the unsigned type when binding parameters, even for zero. Their `value` fields hold `u64` and [`uint.U128`](../../uint/README.md), respectively. Both work in scalar results, derived rows and nullable fields.
+
+```blood
+provide { sql.duckdb.Memory } {
+    let id = sql.duckdb.UBigInt { value: std.u64.MAX }
+    let amount = sql.duckdb.UHugeInt { value: uint.U128.MAX }
+    assert sql"SELECT $id".scalar<sql.duckdb.UBigInt>()? == id
+    assert sql"SELECT $amount".scalar<sql.duckdb.UHugeInt>()? == amount
+}
+```
+
+The shared `sql.Val.Int` cell holds an `i64`. A plain `u64` parameter binds as a signed integer and fails with `sql.Error.Usage` above `i64.MAX`. All `UTINYINT`, `USMALLINT` and `UINTEGER` results fit in that cell. Larger unsigned types also use it when the value fits, so `.scalar<i64>()` and `.scalar<u64>()` both work in that range.
+
+Above `i64.MAX`, results use a binary `sql.Val.Ext` cell specific to their unsigned type. Decode them with the matching wrapper. Plain integers and mismatched wrappers fail with `sql.Error.Decode`. Use an explicit SQL cast to change the result type.
+
 ## Statements and transactions
 
-- Bind `NULL`, boolean, signed 64-bit integer, `sql.duckdb.HugeInt`, `sql.duckdb.Temporal`, double and UTF-8 text values through `sql"…"`, `?`, `?1` or `$1`. Blob and unrecognized extension values fail with `sql.Error.Usage`. Reusable `sql.Stmt` handles bind fresh values on each call. The engine parses each execution and keeps no plan cache.
-- Signed integer results through `BIGINT` decode into `i8`, `i16`, `i32` and `i64` with range checks. Integer parameters bind as `BIGINT`. Use `?::INTEGER` to enforce a signed 32-bit parameter or supply a day offset.
+- Bind `NULL`, boolean, integer, `sql.duckdb.HugeInt`, the unsigned wrappers above, `sql.duckdb.Temporal`, double and UTF-8 text values through `sql"…"`, `?`, `?1` or `$1`. Blob and unrecognized extension values fail with `sql.Error.Usage`. Reusable `sql.Stmt` handles bind fresh values on each call. The engine parses each execution and keeps no plan cache.
+- Signed integer results through `BIGINT` decode into `i8`, `i16`, `i32` and `i64` with range checks. Plain integer parameters bind as `BIGINT`. Use `?::INTEGER` to enforce a signed 32-bit parameter or supply a day offset.
 - Dates, times and timestamps use `sql.duckdb.Temporal` in scalar results and derived rows. Its `value` holds a `bduck.Temporal` with the original unit and signed count. Use `CAST(column AS VARCHAR)` to decode formatted text as `str`.
 - For sums that can exceed 64 bits, use `.scalar<sql.duckdb.HugeInt>()` or a field of that type in a derived row. Its `value` field holds a signed [uint.I128](../../uint/README.md). Results that fit in `i64` also decode as `i64`. Wider values use a DuckDB-specific binary `sql.Val.Ext` cell and fail to decode as `i64`.
 - Decimal results use text to preserve the exact value and scale. Use `bduck.Batch` for access to typed decimal columns.

@@ -310,11 +310,12 @@ test "empty selection skips decimal expressions and preserves the global COUNT" 
     }
 }
 
-test "signed widths survive grouping, streaming reductions and sorted DISTINCT" {
-    for ty in [Type.TinyInt, Type.SmallInt, Type.Integer, Type.Int] {
+test "integer cell widths survive grouping, streaming reductions and sorted DISTINCT" {
+    for ty in [Type.TinyInt, Type.SmallInt, Type.Integer, Type.Int, Type.UTinyInt, Type.USmallInt, Type.UInteger] {
+        let last: i64 = if unsigned_integer(ty) { 2 } else { -2 }
         let input = Batch { rows: 5, columns: [
             Column { name: "g", ty, values: [.Int(2), .Int(1), .Int(2), .Int(2), .Int(1)] },
-            Column { name: "x", ty, values: [.Int(127), .Null, .Int(127), .Int(1), .Int(-2)] },
+            Column { name: "x", ty, values: [.Int(127), .Null, .Int(127), .Int(1), .Int(last)] },
             Column { name: "p", ty: .Bool, values: [.Bool(false), .Bool(true), .Bool(true), .Bool(true), .Bool(false)] },
         ] }
         let sql = """
@@ -366,4 +367,30 @@ test "signed widths survive grouping, streaming reductions and sorted DISTINCT" 
         assert mixed.columns[6].values[0].format() == "318.75"
         assert mixed.columns[7].values[0] is .Real(n) && n == 106.25
     }
+}
+
+test "UHUGEINT sums and averages return DOUBLE while grouping and extrema keep all bits" {
+    let almost = uint.U128.MAX.checked_sub(uint.U128.ONE)?
+    let input = Batch { rows: 4, columns: [
+        Column { name: "x", ty: .UHugeInt, values: [.UHugeInt(uint.U128.MAX), .Null, .UHugeInt(almost), .UHugeInt(uint.U128.MAX)] },
+    ] }
+    let sql = "SELECT min(x), max(x), sum(x), avg(x), count(DISTINCT x)"
+    let out = grouped_query(sql, input)?
+    assert out.columns[0].ty == .UHugeInt && out.columns[0].values[0] is .UHugeInt(n) && n == almost
+    assert out.columns[1].ty == .UHugeInt && out.columns[1].values[0] is .UHugeInt(n) && n == uint.U128.MAX
+    assert out.columns[2].ty == .Real && out.columns[2].values[0] is .Real(x) && x == uint.U128.MAX.to_f64() * 3.0
+    assert out.columns[3].ty == .Real && out.columns[3].values[0] is .Real(x) && x == uint.U128.MAX.to_f64()
+    assert out.columns[4].values[0] is .Int(2)
+    let keyed = grouped_query("SELECT x, count(*) GROUP BY x", input)?
+    assert keyed.rows == 3 && keyed.columns[1].values[0] is .Int(2)
+    let p = Parser { tokens: tokenize(sql)? }
+    let id = parse_query(mut p)?
+    let plan = plan_groups(mut p.nodes, p.queries[id], input, [])?
+    assert !sorted_aggregates(plan.aggregates)
+    let scan = group_scan(p.nodes, plan, input, [])?
+    assert scan.ordinary[0].storage == .Extremum
+    assert scan.ordinary[2].storage == .General
+    assert scan.ordinary[3].storage == .General
+    consume_groups(mut scan, p.nodes, plan, .None, input, [])?
+    assert scan.ordinary[2].states[0].total == uint.U128.MAX.to_f64() * 3.0
 }

@@ -18,6 +18,15 @@ priv fn csv_type(bytes: [u8]) -> Type {
         let text = std.text.from_utf8_slice(bytes) catch { std.Malformed => return .Text }
         let wide: Option<uint.I128> = try uint.I128.parse_dec(text)
         if wide.is_some() { return .HugeInt }
+        let unsigned: Option<uint.U128> = try uint.U128.parse_dec(text)
+        if unsigned.is_some() { return .UHugeInt }
+        // Preserve integer spellings beyond the available widths. Parsing
+        // them as DOUBLE could silently round distinct keys to one value.
+        let start: u64 = if bytes[0] == '-' || bytes[0] == '+' { 1 } else { 0 }
+        let digits = for i in start..bytes.len() {
+            if !std.text.is_ascii_digit(bytes[i]) { break false }
+        } else { true }
+        if digits { return .Text }
     }
     if (try std.num.parse_f64_bytes(bytes)).is_ok() { return .Real }
     .Text
@@ -31,7 +40,8 @@ priv fn csv_value(data: [u8], field: csv.FieldSpan, ty: Type) -> Value fails { E
         .Bool => .Bool(std.bytes.eq_ignore_ascii_case(bytes, 0, bytes.len(), "true"))
         .Int => .Int(std.num.parse_i64_bytes(bytes) catch { e => fail .Invalid("invalid CSV integer") })
         .Real => .Real(std.num.parse_f64_bytes(bytes) catch { e => fail .Invalid("invalid CSV number") })
-        .TinyInt | .SmallInt | .Integer | .Decimal | .HugeInt | .Temporal => cast(.Text(csv_text(data, field)?), ty)?
+        .TinyInt | .SmallInt | .Integer | .Decimal | .HugeInt | .Temporal |
+        .UTinyInt | .USmallInt | .UInteger | .UBigInt | .UHugeInt => cast(.Text(csv_text(data, field)?), ty)?
         .Text => .Text(csv_text(data, field)?)
     }
 }
@@ -58,6 +68,7 @@ priv fn read_csv(data: [u8], all_varchar: bool = false, projection: [str] = []) 
     }
 
     // Infer from all records before converting so mixed columns retain their original spelling.
+    let negative = Vec.filled(indices.len(), false)
     while (cursor.next_row(data, options, mut fields) catch { e => fail .Invalid("CSV: $e") }) is .Some {
         if fields.is_empty() {
             if width == 1 { out.rows += 1 }
@@ -75,7 +86,12 @@ priv fn read_csv(data: [u8], all_varchar: bool = false, projection: [str] = []) 
             let bytes = field.slice(data)
             if bytes.is_empty() && field.quoting == .Plain { continue }
             let inferred = csv_type(bytes)
-            if current != .Null && current != inferred && (current == .Bool || inferred == .Bool) {
+            if signed_integer(inferred) || inferred == .HugeInt {
+                if !bytes.is_empty() && bytes[0] == '-' { negative[i] = true }
+            }
+            if (current == .UHugeInt && integral_type(inferred)) || (inferred == .UHugeInt && integral_type(current)) {
+                out.columns[i].ty = if negative[i] { .Text } else { .UHugeInt }
+            } else if current != .Null && current != inferred && (current == .Bool || inferred == .Bool) {
                 out.columns[i].ty = .Text
             } else {
                 out.columns[i].ty = common_type(current, inferred)
