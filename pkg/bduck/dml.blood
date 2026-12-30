@@ -13,10 +13,21 @@ priv fn mutate(mut db: Database, mut p: Parser, params: [Value]) -> Batch
     require_writable(db)?
     if eat(mut p, "alter") { return alter_table(mut db, mut p)? }
     if eat(mut p, "create") {
-        if eat(mut p, "temp") || eat(mut p, "temporary") { return create_parquet_view(mut db, mut p, params)? }
-        return create_table(mut db, mut p, params)?
+        let replace = eat(mut p, "or")
+        if replace { expect(mut p, "replace")? }
+        let temporary = eat(mut p, "temp") || eat(mut p, "temporary")
+        if eat(mut p, "macro") {
+            if !temporary { fail .Unsupported("Only temporary scalar macros are supported") }
+            return create_macro(mut db, mut p, replace)?
+        }
+        if temporary {
+            if replace { fail .Unsupported("OR REPLACE requires a table or temporary macro") }
+            return create_parquet_view(mut db, mut p, params)?
+        }
+        return create_table(mut db, mut p, params, replace)?
     }
     if eat(mut p, "drop") {
+        if eat(mut p, "macro") { return drop_macro(mut db, mut p)? }
         if eat(mut p, "view") { return drop_parquet_view(mut db, mut p)? }
         expect(mut p, "table")?
         let optional = eat(mut p, "if")
@@ -111,10 +122,8 @@ priv fn autocommit_inputs(db: Database, p: Parser) -> Option<Set<str>> {
     .Some(move inputs)
 }
 
-priv fn create_table(mut db: Database, mut p: Parser, params: [Value]) -> Batch
+priv fn create_table(mut db: Database, mut p: Parser, params: [Value], replace: bool) -> Batch
     needs { std.sys.Fs } fails { Error } {
-    let replace = eat(mut p, "or")
-    if replace { expect(mut p, "replace")? }
     expect(mut p, "table")?
     let optional = eat(mut p, "if")
     if optional {
@@ -222,7 +231,7 @@ priv fn insert_rows(db: Database, mut p: Parser, mut table: Batch, mut ids: RowI
     }
     let conflict = parse_conflict(mut p, table, constraints, mode)?
     let returning = parse_returning(mut p)?
-    let items = expand_stars(mut p.nodes, returning, table, params)?
+    if query.is_none() { expand_macros(db, mut p)? }
     let slots: Vec<Option<u64>> = if by_name { [] } else { insert_slots(table, names)? }
     let direct: Option<u64> = if values && query is .Some(id) { insert_values_query(p, id) } else { .None }
     let width = if names.is_empty() { table.columns.len() } else { names.len() }
@@ -240,6 +249,7 @@ priv fn insert_rows(db: Database, mut p: Parser, mut table: Batch, mut ids: RowI
         p.queries[id].sources[0].targets = move targets
     }
     let source = if query is .Some(id) { run_query(db, mut p, id, params)? } else { Batch { rows: 1 } }
+    let items = expand_stars(mut p.nodes, returning, table, params)?
     if by_name {
         for column in source.columns { names.push(column.name.clone()) }
         slots = insert_slots(table, names)?
@@ -333,6 +343,7 @@ priv fn change_rows(db: Database, mut p: Parser, mut table: Batch, mut ids: RowI
         return joined_change(db, mut p, mut table, mut ids, command, move change, params, defaults, constraints)?
     }
     let returning = parse_returning(mut p)?
+    expand_macros(db, mut p)?
     if command == "delete" {
         for item in returning {
             if needs_rowid(p.nodes, item.id) { change.with_id = true }

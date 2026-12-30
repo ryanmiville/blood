@@ -1,0 +1,230 @@
+namespace bduck
+
+// Formal columns refer only to the definition's own slots. The caller's
+// column names and bound SQL parameters stay in its separate expression arena.
+priv struct ScalarMacro {
+    priv slots: Map<str, u64> = Map.new(),
+    priv defaults: Vec<Option<u64>> = [],
+    priv nodes: Vec<Expr> = [],
+    priv root: u64 = 0,
+}
+
+priv fn drop_macro(mut db: Database, mut p: Parser) -> Batch fails { Error } {
+    if db.in_transaction() { fail .Invalid("Cannot drop a temporary macro inside a transaction") }
+    let optional = eat(mut p, "if")
+    if optional { expect(mut p, "exists")? }
+    let name = mutation_name(mut p)?
+    end_statement(p)?
+    if db.macros.remove(name).is_none() && !optional { fail .Bind("Unknown macro '$name'") }
+    Batch {}
+}
+
+priv fn create_macro(mut db: Database, mut p: Parser, replace: bool) -> Batch fails { Error } {
+    if db.in_transaction() { fail .Invalid("Cannot create a temporary macro inside a transaction") }
+    let optional = eat(mut p, "if")
+    if optional {
+        if replace { fail .Syntax("OR REPLACE conflicts with IF NOT EXISTS") }
+        expect(mut p, "not")?
+        expect(mut p, "exists")?
+    }
+    let name = mutation_name(mut p)?
+    if is_aggregate(name) || name is "struct_pack" | "columns" | "unnest" | "grouping" | "grouping_id" {
+        fail .Unsupported("Cannot replace '$name' with a scalar macro")
+    }
+    let def = ScalarMacro {}
+    let input = Batch {}
+    expect(mut p, "(")?
+    if !eat(mut p, ")") {
+        let has_default = false
+        loop {
+            let arg = std.text.ascii_lower_str(field_identifier(mut p, true)?)
+            if def.slots.contains(arg) { fail .Bind("Duplicate macro parameter '$arg'") }
+            def.slots.insert(arg.clone(), def.defaults.len())
+            input.columns.push(Column { name: move arg, ty: .Null })
+            if eat(mut p, ":=") || eat(mut p, "=>") {
+                def.defaults.push(.Some(parse_expr(mut p)?))
+                has_default = true
+            } else {
+                if has_default { fail .Syntax("Required parameters must precede defaults") }
+                def.defaults.push(.None)
+            }
+            if !eat(mut p, ",") { break }
+        }
+        expect(mut p, ")")?
+    }
+    expect(mut p, "as")?
+    if peek(p) == "table" { fail .Unsupported("Table macros are not supported") }
+    let first = p.nodes.len()
+    def.root = parse_expr(mut p)?
+    end_statement(p)?
+    if db.macros.contains(name) {
+        if optional { return Batch {} }
+        if !replace { fail .Bind("Macro '$name' already exists") }
+    }
+    for id in 0..p.nodes.len() {
+        let node: view Expr = p.nodes[id]
+        if node.kind == .Param { fail .Bind("Bound SQL parameters cannot appear in macro definitions") }
+        if node.kind == .Column {
+            if id < first { fail .Bind("Macro defaults cannot reference columns") }
+            if !node.qualifier.is_empty() || !def.slots.contains(std.text.ascii_lower_str(node.name)) {
+                fail .Bind("Unknown macro parameter '${node.name}'")
+            }
+        }
+        if node.window.is_some() || (node.kind == .Call && is_aggregate(node.name)) {
+            fail .Unsupported("A scalar macro cannot contain aggregates or windows")
+        }
+    }
+    // Validate a copy so nested calls resolve against the current definitions
+    // again on each invocation, including after CREATE OR REPLACE.
+    def.nodes = std.mem.take(mut p.nodes)
+    let check = Parser { tokens: [], nodes: def.nodes.clone() }
+    expand_macros(db, mut check, name)?
+    for fallback in def.defaults {
+        if fallback is .Some(id) { let _ = infer(check.nodes, id, Batch {}, [])? }
+    }
+    let _ = infer(check.nodes, def.root, input, [])?
+    db.macros.insert(move name, move def)
+    Batch {}
+}
+
+priv fn named_argument(node: Expr) -> bool {
+    node.kind == .Call && node.origin == .Internal && node.name == ":=" && node.args.len() == 1
+}
+
+priv struct MacroBudget {
+    priv active: Set<str> = Set.new(),
+    priv remaining: u64 = 65_536,
+    priv bytes: u64 = MAX_MATERIALIZED_BYTES,
+}
+
+// Repeated slots share child IDs, but every subsequent expression walk pays
+// for the full tree. Charge each occurrence before exposing the expanded DAG.
+priv fn charge_macro(mut budget: MacroBudget, node: Expr) fails { Error } {
+    if budget.remaining == 0 { fail .Limit("Macro expansion limit exceeded") }
+    budget.remaining -= 1
+    let bytes = node.name.len() + node.qualifier.len() + payload_bytes(node.value)
+    budget.bytes = budget.bytes.checked_sub(bytes) ?? fail .Limit("Macro expansion exceeds the materialization limit")
+}
+
+priv fn charge_argument(mut budget: MacroBudget, nodes: [Expr], id: u64) fails { Error } {
+    let node: view Expr = nodes[id]
+    charge_macro(mut budget, node)?
+    for child in node.args { charge_argument(mut budget, nodes, child)? }
+    if node.window is .Some(w) {
+        for key in w.partition { charge_argument(mut budget, nodes, key)? }
+        for key in w.order { charge_argument(mut budget, nodes, key.id)? }
+        for key in frame_offsets(w) { charge_argument(mut budget, nodes, key)? }
+    }
+}
+
+priv fn macro_expr(db: Database, mut p: Parser, def: ScalarMacro, id: u64, args: [u64],
+    mut budget: MacroBudget) -> u64 fails { Error } {
+    enter_parse(mut p)?
+    defer p.depth -= 1
+    let node: view Expr = def.nodes[id]
+    if node.kind == .Column {
+        let slot = def.slots.get(std.text.ascii_lower_str(node.name)) ?? fail .Bind("Unknown macro parameter '${node.name}'")
+        charge_argument(mut budget, p.nodes, args[slot])?
+        return args[slot]
+    }
+    charge_macro(mut budget, node)?
+    let out = node.to_owned()
+    for i in 0..node.args.len() {
+        out.args[i] = macro_expr(db, mut p, def, node.args[i], args, mut budget)?
+    }
+    if out.origin == .Function && (budget.active.contains(out.name) || db.macros.contains(out.name)) {
+        return macro_call(db, mut p, out, mut budget)?
+    }
+    append_expr(mut p, move out)?
+}
+
+priv fn macro_call(db: Database, mut p: Parser, call: Expr, mut budget: MacroBudget) -> u64 fails { Error } {
+    let name: view str = call.name
+    if !budget.active.insert(name.to_owned()) { fail .Bind("Recursive macro '$name'") }
+    defer { let _ = budget.active.remove(name) }
+    let .Some(def) = db.macros.get_view(name) else { fail .Bind("Unknown macro '$name'") }
+    check_scalar_call(call)?
+    if call.args.len() > def.defaults.len() { fail .Bind("Too many arguments for macro '$name'") }
+    if def.defaults.len() > budget.remaining { fail .Limit("Macro expansion limit exceeded") }
+    budget.remaining -= def.defaults.len()
+    let slots = Vec.filled<Option<u64>>(def.defaults.len(), .None)
+    let named = false
+    for i in 0..call.args.len() {
+        let id = call.args[i]
+        let arg: view Expr = p.nodes[id]
+        if named_argument(arg) {
+            named = true
+            let key = std.text.ascii_lower_str(arg.qualifier)
+            let slot = def.slots.get(key) ?? fail .Bind("Unknown parameter '$key' for macro '$name'")
+            if slots[slot].is_some() { fail .Bind("Duplicate argument '$key' for macro '$name'") }
+            slots[slot] = .Some(arg.args[0])
+        } else {
+            if named { fail .Bind("Positional arguments must precede named arguments") }
+            slots[i] = .Some(id)
+        }
+    }
+    let args: Vec<u64> = []
+    for i in 0..slots.len() {
+        if slots[i] is .Some(id) { args.push(id) }
+        else if def.defaults[i] is .Some(id) { args.push(macro_expr(db, mut p, def, id, [], mut budget)?) }
+        else { fail .Bind("Missing argument ${i + 1} for macro '$name'") }
+    }
+    macro_expr(db, mut p, def, def.root, args, mut budget)?
+}
+
+priv fn expand_macros(db: Database, mut p: Parser, defining: str = "", start: u64 = 0) fails { Error } {
+    if db.macros.is_empty() && defining.is_empty() { return }
+    let count = p.nodes.len()
+    let changed = Vec.filled(count, false)
+    let any = false
+    let first_window = count
+    for id in start..count {
+        let node: view Expr = p.nodes[id]
+        if node.origin == .Function && (node.name == defining || db.macros.contains(node.name)) {
+            p.nodes[id].origin = .Macro
+            changed[id] = true
+            any = true
+        } else if node.window.is_some() {
+            // Named keys can refer forward in the arena. Save the written
+            // window label now and propagate final key heights below.
+            first_window = std.num.min(first_window, id)
+            changed[id] = true
+        } else if node.kind != .Column {
+            for child in node.args {
+                if changed[child] { changed[id] = true; break }
+            }
+        }
+    }
+    if !any { return }
+    if start == 0 {
+        for q in mut p.queries { preserve_labels(p.nodes, mut q, changed) }
+    }
+    let budget = MacroBudget {}
+    if !defining.is_empty() { let _ = budget.active.insert(defining.clone()) }
+    // Parser order puts arguments before calls. Retain the original call ID
+    // so projections, filters and all other query references stay valid.
+    let forwarded: Map<u64, u64> = Map.new()
+    for id in start..count {
+        if !changed[id] { continue }
+        if p.nodes[id].origin == .Macro {
+            let call = p.nodes[id].clone()
+            let result = macro_call(db, mut p, call, mut budget)?
+            if result < count && p.nodes[result].kind == .Call { forwarded.insert(result, id) }
+            let replacement = p.nodes[result].clone()
+            p.nodes[id] = move replacement
+        }
+        p.nodes[id].height = expression_height(p.nodes, p.nodes[id])?
+    }
+    for id in first_window..count {
+        if changed[id] { p.nodes[id].height = expression_height(p.nodes, p.nodes[id])? }
+    }
+    // An identity macro can forward a subquery as its entire result. Lower
+    // that placeholder at the outer call ID, even through nested identities.
+    if !forwarded.is_empty() {
+        for q in mut p.queries {
+            for sub in mut q.subqueries {
+                while forwarded.lookup(sub.node) is .Some(next) { sub.node = next }
+            }
+        }
+    }
+}

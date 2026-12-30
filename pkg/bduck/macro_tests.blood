@@ -1,0 +1,129 @@
+namespace bduck
+
+test "joined writes expand macros in the source, assignment, condition and RETURNING" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TEMP MACRO plus_one(x) AS x+1;
+            CREATE TABLE balances(id INT PRIMARY KEY, amount INT);
+            INSERT INTO balances VALUES (1,5),(2,20)
+        """)?
+        let changed = db.query("""
+            UPDATE balances b SET amount=plus_one(b.amount+s.units)
+            FROM (SELECT plus_one(0) AS id, 3 AS units) s
+            WHERE b.id=s.id AND plus_one(s.units)>0 RETURNING plus_one(amount)
+        """)?
+        assert changed.rows == 1 && changed.columns[0].values[0] is .Int(10)
+        let removed = db.query("""
+            DELETE FROM balances b USING (VALUES (1)) s(id)
+            WHERE b.id=plus_one(s.id) RETURNING plus_one(amount)
+        """)?
+        assert removed.rows == 1 && removed.columns[0].values[0] is .Int(21)
+        let merged = db.query("""
+            MERGE INTO balances b USING (VALUES (1)) s(id) ON b.id=s.id
+            WHEN MATCHED THEN UPDATE SET amount=plus_one(b.amount) RETURNING plus_one(amount)
+        """)?
+        assert merged.rows == 1 && merged.columns[0].values[0] is .Int(11)
+    }
+}
+
+test "temporary scalar macros expand expressions and preserve caller labels" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let result = db.query("""
+            CREATE TEMP MACRO twice(x) AS x + x;
+            CREATE TEMPORARY MACRO scale(x, factor := 2, bias := 1+1) AS twice(x) * factor + bias;
+            SELECT scale(i), scale(i, 3), scale(i, bias := 9), scale(factor => 5, x => i)
+            FROM range(4) t(i) WHERE twice(i) >= 4 ORDER BY twice(i)
+            """)?
+        assert result.rows == 2
+        assert result.columns[0].name == "scale(i)"
+        assert result.columns[2].name == "scale(i, bias := 9)"
+        assert result.columns[0].values[0] is .Int(10)
+        assert result.columns[1].values[1] is .Int(20)
+        assert result.columns[2].values[0] is .Int(17)
+        assert result.columns[3].values[1] is .Int(32)
+        assert db.query("SELECT twice(NULL)")?.columns[0].values[0] is .Null
+        assert db.query("SELECT twice(twice(6))")?.columns[0].values[0] is .Int(24)
+        assert db.query("SELECT twice(sum(i)) FROM range(3) t(i)")?.columns[0].values[0].format() == "6"
+        let _ = db.query("CREATE TEMP MACRO ident(x) AS x")?
+        let sub = db.query("SELECT ident(ident((SELECT 42))), twice((SELECT 11))")?
+        assert sub.columns[0].values[0] is .Int(42)
+        assert sub.columns[1].values[0] is .Int(22)
+        let keyword = db.query("CREATE TEMP MACRO label(x) AS x; SELECT label(1)")?
+        assert keyword.columns[0].name == "\"label\"(1)"
+    }
+}
+
+test "macro calls in bound and prepared queries resolve current session definitions" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let q = prepare("SELECT plus_one(i + ?) AS n FROM range(?) t(i)")?
+        let _ = db.query("CREATE TEMP MACRO inc(x) AS x + 1; CREATE TEMP MACRO plus_one(x) AS inc(x)")?
+        assert q.query(db, [.Int(2), .Int(2)])?.columns[0].values[1] is .Int(4)
+        let _ = db.query("CREATE OR REPLACE TEMP MACRO inc(x) AS x + 10")?
+        let count = q.query_batches(db, [.Int(3), .Int(1)]) { batch =>
+            assert Batch.from_arrow(batch)?.columns[0].values[0] is .Int(13)
+            true
+        }?
+        assert count == 1
+        let _ = db.query("CREATE TEMP MACRO surround(x) AS upper(x) || x")?
+        let text = db.query_params("SELECT surround(?)", [.Text("Ab")])?
+        assert text.columns[0].values[0] is .Text("ABAb")
+        let _ = db.query("DROP MACRO inc; DROP MACRO IF EXISTS inc")?
+        assert (try q.query(db, [.Int(2), .Int(2)])) is .Err(.Bind)
+        assert (try db.query("DROP MACRO inc")) is .Err(.Bind)
+    }
+}
+
+test "macro expansion precedes window and parallel planning" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TEMP MACRO parity(i) AS i % 2; CREATE TEMP MACRO twice(i) AS i+i")?
+        let win = db.query("SELECT row_number() OVER (PARTITION BY parity(i) ORDER BY i) FROM range(5) t(i) ORDER BY i")?
+        assert win.columns[0].name.contains("parity(i)")
+        assert win.columns[0].values[4] is .Int(3)
+        let parallel = db.query_parallel("SELECT sum(twice(i)) FROM range(5) t(i)", [], 2)?
+        assert parallel.columns[0].values[0].format() == "20"
+    }
+}
+
+test "temporary macro lifetime follows the session across catalog refresh" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/macros.bduck")?
+        let _ = db.query("CREATE TEMP MACRO answer() AS 42; CREATE TEMP MACRO IF NOT EXISTS answer() AS 99")?
+        let writer = Database.open("/macros.bduck")?
+        assert (try writer.query("SELECT answer()")) is .Err(.Bind)
+        let _ = writer.query("CREATE TABLE nums(v BIGINT); CHECKPOINT")?
+        db.refresh()?
+        assert db.query("SELECT answer()")?.columns[0].values[0] is .Int(42)
+        db.begin()?
+        assert (try db.query("DROP MACRO answer")) is .Err(.Invalid)
+        assert (try db.query("CREATE TEMP MACRO another() AS 5")) is .Err(.Invalid)
+        let _ = db.query("INSERT INTO nums VALUES (answer()); UPDATE nums SET v = answer()+1")?
+        assert db.query("FROM nums")?.columns[0].values[0] is .Int(43)
+        db.rollback()?
+        assert db.query("FROM nums")?.rows == 0
+        assert db.query("SELECT answer()")?.columns[0].values[0] is .Int(42)
+    }
+}
+
+test "invalid or recursive macros fail without replacing the previous definition" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TEMP MACRO f(x) AS x+x; CREATE TEMP MACRO g(y) AS f(y)")?
+        for sql in [
+            "CREATE MACRO permanent(x) AS x", "CREATE TEMP MACRO f(x) AS 0",
+            "CREATE TEMP MACRO bad(x,X) AS x", "CREATE TEMP MACRO bad(x) AS y",
+            "CREATE TEMP MACRO bad(x, y:=x) AS x+y", "CREATE TEMP MACRO bad(x:=1, y) AS x+y",
+            "CREATE TEMP MACRO bad(x) AS bad(x)", "CREATE OR REPLACE TEMP MACRO f(x) AS g(x)",
+            "CREATE OR REPLACE TEMP MACRO f(x) AS missing(x)", "DROP MACRO f trailing",
+            "SELECT f()", "SELECT f(1,2)", "SELECT f(y:=1)", "SELECT f(DISTINCT 1)",
+        ] { assert (try db.query(sql)).is_err() }
+        assert (try db.query_params("CREATE TEMP MACRO bad(x) AS x + ?", [.Int(1)])) is .Err(.Bind)
+        assert db.query("SELECT g(3)")?.columns[0].values[0] is .Int(6)
+        let expr = "1"
+        for _ in 0..20 { expr = "f($expr)" }
+        assert (try db.query("SELECT $expr")) is .Err(.Limit)
+    }
+}

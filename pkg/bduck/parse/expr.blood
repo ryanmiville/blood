@@ -28,9 +28,17 @@ priv fn append_expr(mut p: Parser, move node: Expr) -> u64 fails { Error } {
     id
 }
 
-priv fn parse_expr_list(mut p: Parser) -> Vec<u64> fails { Error } {
-    let args: Vec<u64> = [parse_expr(mut p)?]
-    while eat(mut p, ",") { args.push(parse_expr(mut p)?) }
+priv fn parse_expr_list(mut p: Parser, named: bool = false) -> Vec<u64> fails { Error } {
+    let args: Vec<u64> = []
+    loop {
+        if named && peek(p, 1) is ":=" | "=>" {
+            let name = field_identifier(mut p, true)?
+            p.at += 1
+            let value = parse_expr(mut p)?
+            args.push(append_expr(mut p, Expr { kind: .Call, name: ":=", qualifier: move name, args: [value] })?)
+        } else { args.push(parse_expr(mut p)?) }
+        if !eat(mut p, ",") { break }
+    }
     args
 }
 
@@ -135,7 +143,7 @@ priv fn parse_window(mut p: Parser) -> (str, Window) fails { Error } {
 
 priv fn parse_call(mut p: Parser, move name: str) -> u64 fails { Error } {
     if name == "struct_pack" { return parse_struct_pack(mut p, false)? }
-    let node = Expr { kind: .Call, name: move name }
+    let node = Expr { kind: .Call, name: move name, origin: .Function }
     if node.name == "grouping_id" { node.name = "grouping" }
     if node.name == "grouping" && (peek(p) == "distinct" || peek(p) == "all") {
         fail .Syntax("GROUPING does not accept ALL or DISTINCT")
@@ -144,7 +152,7 @@ priv fn parse_call(mut p: Parser, move name: str) -> u64 fails { Error } {
     if !eat(mut p, ")") {
         node.distinct = eat(mut p, "distinct")
         let all = !node.distinct && eat(mut p, "all")
-        if peek(p) != "order" { node.args = parse_expr_list(mut p)? }
+        if peek(p) != "order" { node.args = parse_expr_list(mut p, true)? }
         else if all || node.distinct { fail .Syntax("ALL and DISTINCT require an argument") }
         if node.name == "substring" && node.args.len() == 1 && eat(mut p, "from") {
             node.args.push(parse_expr(mut p)?)

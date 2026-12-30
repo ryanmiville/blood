@@ -32,6 +32,18 @@ Prepare a reusable query with `let report = bduck.prepare("SELECT sum(price) FRO
 
 `SHOW TABLES` lists tables and temporary views in name order. Use `SHOW TABLES FROM main` for tables alone. `DESCRIBE main.orders`, `DESC orders` and `PRAGMA table_info('orders')` inspect types, nullability, keys and defaults in column order. Native defaults show the converted value, so an expression like `18 + 1` appears as `19`. These statements read catalog metadata or a temporary view's Parquet footer.
 
+## Temporary scalar macros
+
+A session can name a scalar expression and reuse it in queries or writes.
+
+```sql
+CREATE TEMP MACRO gross(price, rate := 0.05) AS price * (1 + rate);
+SELECT gross(20), gross(20, rate := 0.10);
+DROP MACRO gross;
+```
+
+Use `CREATE OR REPLACE TEMP MACRO` to update a definition. Prepared queries see the current definition when executed. Definitions belong to one open database handle. Create or drop them outside transactions. Recursive, typed, overloaded and table macros are unsupported. A body cannot contain an aggregate, window or subquery.
+
 ## Files and Arrow
 
 Use `EXCLUDE`, `REPLACE` and `RENAME` in that order to edit a projection. For example, `SELECT * EXCLUDE (notes) REPLACE (price * 2 AS price) RENAME (sku AS id) FROM read_parquet(?)` keeps the original column order. On a single local Parquet source, both ordinary and streaming queries can skip excluded columns. Columns referenced by filters, sort keys or replacement expressions still need to be read.
