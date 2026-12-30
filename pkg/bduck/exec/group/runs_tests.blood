@@ -23,6 +23,9 @@ test "group runs merge more than two levels of single-row runs and uneven pages 
             }
             with_scratch("/") { fd =>
                 let runs = GroupRuns { rows_per_run: limit, order: [0, 1] }
+                // Model a wide page to force at least three levels without
+                // writing tens of thousands of IPC files for this test.
+                if limit == 1 { runs.page_limit = GROUP_MERGE_BYTES / 32 }
                 push_group_rows(mut runs, fd, group_run_input(0, 13))?
                 push_group_rows(mut runs, fd, Batch {})?
                 push_group_rows(mut runs, fd, group_run_input(13, n - 13))?
@@ -38,6 +41,32 @@ test "group runs merge more than two levels of single-row runs and uneven pages 
             assert actual == expected
             assert std.sys.Fs.list("/")?.is_empty()
         }
+    }
+}
+
+test "transient text pages bound the decoded working set without constructing dictionaries" {
+    provide { std.sys.MemFs } {
+        with_scratch("/") { fd =>
+            let runs = GroupRuns { rows_per_run: VECTOR_ROWS, order: [0, 1], prefix: .Some(0) }
+            let input = group_run_input(0, VECTOR_ROWS + 1)
+            let label = "λ".repeat(128)
+            input.columns.push(Column { name: "label", ty: .Text, values: Vec.filled(input.rows, Value.Text(label.clone())) })
+            push_group_rows(mut runs, fd, move input)?
+            assert runs.count == 1 && runs.page_limit == GROUP_PAGE_BYTES
+            let run = read_group_extent(fd, 0, runs.end)?
+            let page = read_group_extent(fd, run.at, run.end)?
+            assert page.remaining < VECTOR_ROWS
+            let bytes = std.sys.Fs.read_exact_at(fd, page.at, page.end - page.at)?
+            let reader = arrow.FileReader.new(bytes)?
+            assert reader.schema().fields[2].data_type == .Utf8
+            let seen: u64 = 0
+            visit_group_runs(move runs, fd) { rows =>
+                assert validate_batch(rows)? <= GROUP_PAGE_BYTES
+                for value in rows.columns[2].values { assert value is .Text(s) && s == label }
+                seen += rows.rows
+            }?
+            assert seen == VECTOR_ROWS + 1
+        }?
     }
 }
 
@@ -83,7 +112,8 @@ test "wide group rows get single-row pages and reduce the merge fan-in" {
     provide { std.sys.MemFs } {
         let input = group_run_input(0, 25)
         let payload = Column { name: "payload", ty: .Text, values: Vec.filled(25, Value.Null) }
-        payload.values[17] = .Text("a".repeat(GROUP_PAGE_BYTES * 2 + 1))
+        let size = GROUP_MERGE_BYTES / 16 + 1
+        payload.values[17] = .Text("a".repeat(size))
         input.columns.push(move payload)
         let seen: u64 = 0
         let pages: u64 = 0
@@ -94,7 +124,7 @@ test "wide group rows get single-row pages and reduce the merge fan-in" {
             visit_group_runs(move runs, fd) { page =>
                 if seen == 1 {
                     assert page.rows == 1 && page.columns[1].values[0] is .Int(17)
-                    assert page.columns[2].values[0] is .Text(text) && text.len() == GROUP_PAGE_BYTES * 2 + 1
+                    assert page.columns[2].values[0] is .Text(text) && text.len() == size
                 }
                 seen += page.rows
                 pages += 1

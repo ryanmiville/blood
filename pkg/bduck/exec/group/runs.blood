@@ -6,7 +6,9 @@ namespace bduck
 // No list of runs or page offsets grows with the size of the input.
 priv const GROUP_HEADER: u64 = 16
 priv const GROUP_RUN_BYTES: u64 = 128 * 1024 * 1024
-priv const GROUP_PAGE_BYTES: u64 = 2 * 1024 * 1024
+// Budget a quarter MiB per reader so up to 256 runs can merge in
+// one pass. Wider individual rows raise page_limit for the whole pass.
+priv const GROUP_PAGE_BYTES: u64 = 256 * 1024
 priv const GROUP_MERGE_BYTES: u64 = 64 * 1024 * 1024
 
 priv struct GroupRuns {
@@ -69,7 +71,9 @@ priv fn write_group_header(fd: std.os.Fd, at: u64, size: u64, rows: u64)
 
 priv fn write_group_page(fd: std.os.Fd, at: u64, page: Batch) -> u64
     needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    let data = encode_arrow(page, .Native)?
+    // A run is read once. Avoid hashing and cloning every distinct
+    // string for a dictionary probe on each transient page.
+    let data = encode_arrow(page, .Native, [], [], .Plain)?
     if data.len() > GROUP_MERGE_BYTES { fail .Limit("GROUP BY encoded page exceeds 64 MiB") }
     let body = group_extent(at, GROUP_HEADER)?
     let end = group_extent(body, data.len())?

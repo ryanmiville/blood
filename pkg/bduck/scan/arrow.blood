@@ -777,9 +777,12 @@ priv fn native_text_dictionary(values: [Value]) -> Option<arrow.Array> fails { E
     .Some(.Dictionary(move dict))
 }
 
-priv fn arrow_column(column: Column, encoding: ArrowEncoding, mut padding: u64, top_level: bool = false)
+@derive(Copy, Eq)
+priv enum ArrowText { Plain, Adaptive }
+
+priv fn arrow_column(column: Column, encoding: ArrowEncoding, mut padding: u64, text: ArrowText = .Plain)
     -> (arrow.Field, arrow.Array) fails { Error } {
-    let array = if top_level && encoding == .Native && column.ty == .Text &&
+    let array = if text == .Adaptive && encoding == .Native && column.ty == .Text &&
         native_text_dictionary(column.values)? is .Some(dict) {
         move dict
     } else { arrow_array(column, encoding, mut padding)? }
@@ -800,12 +803,12 @@ priv fn arrow_column(column: Column, encoding: ArrowEncoding, mut padding: u64, 
 }
 
 priv fn arrow_record(batch: Batch, encoding: ArrowEncoding, gaps: [RowGap] = [],
-    move metadata: Vec<arrow.MetadataEntry> = []) -> arrow.RecordBatch fails { Error } {
+    move metadata: Vec<arrow.MetadataEntry> = [], text: ArrowText = .Adaptive) -> arrow.RecordBatch fails { Error } {
     let padding = MAX_MATERIALIZED_BYTES - validate_batch(batch)?
     let fields: Vec<arrow.Field> = []
     let arrays: Vec<arrow.Array> = []
     for column in batch.columns {
-        let (field, array) = arrow_column(column, encoding, mut padding, true)?
+        let (field, array) = arrow_column(column, encoding, mut padding, text)?
         fields.push(move field)
         arrays.push(move array)
     }
@@ -815,9 +818,9 @@ priv fn arrow_record(batch: Batch, encoding: ArrowEncoding, gaps: [RowGap] = [],
 }
 
 priv fn encode_arrow(batch: Batch, encoding: ArrowEncoding = .Interchange, gaps: [RowGap] = [],
-    move metadata: Vec<arrow.MetadataEntry> = [])
+    move metadata: Vec<arrow.MetadataEntry> = [], text: ArrowText = .Adaptive)
     -> std.bytes.Bytes fails { Error } {
-    let record = arrow_record(batch, encoding, gaps, move metadata)?
+    let record = arrow_record(batch, encoding, gaps, move metadata, text)?
     let writer = arrow.FileWriter.new(record.schema().to_owned()) catch { e => fail arrow_error(e) }
     writer.write_batch(record) catch { e => fail arrow_error(e) }
     writer.finish() catch { e => fail arrow_error(e) }
