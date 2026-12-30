@@ -304,7 +304,7 @@ priv fn MetadataWriter.statistics(mut w: MetadataWriter, ty: Type, values: [Valu
     w.end()
 }
 
-priv fn MetadataWriter.segment(mut w: MetadataWriter, mut db: CheckpointWriter, data: [u8], ty: Type, values: [Value], validity: bool) fails { Error } {
+priv fn MetadataWriter.segment(mut w: MetadataWriter, mut db: CheckpointWriter, data: [u8], ty: Type, values: [Value], validity: bool, overflow: [u64]) fails { Error } {
     let (block, offset) = db.payload(data)?
     w.property(101, values.len())
     w.field(102)
@@ -315,32 +315,89 @@ priv fn MetadataWriter.segment(mut w: MetadataWriter, mut db: CheckpointWriter, 
     w.property(103, 1)
     w.field(104)
     w.statistics(ty, values, validity)
+    if !overflow.is_empty() {
+        w.property(105, 1)
+        w.property(1, overflow.len())
+        for id in overflow { binfmt.push_sleb128(mut w.bytes, id.to_i64()) }
+        w.end()
+    }
     w.property(106, 1)
     binfmt.push_uleb128(mut w.bytes, data.len())
     w.end()
 }
 
-// Offsets grow from the front of the segment, UTF-8 payloads from its end.
-priv fn duckdb_text_segment(values: [Value]) -> (Vec<u8>, u64) fails { Error } {
-    let data: Vec<u8> = []
+// DuckDB v2.0.1 storage/checkpoint/write_overflow_strings_to_disk.cpp.
+// One segment owns every block in its chain, even if several strings
+// share that block. Reserve the last eight bytes for the next block ID.
+priv const DUCK_STRING_SPACE: u64 = DUCK_BLOCK - 16
+priv const DUCK_STRING_LIMIT: u64 = 4096
+
+priv struct OverflowWriter {
+    priv blocks: Vec<u64> = [],
+    priv used: u64 = DUCK_STRING_SPACE,
+}
+
+priv fn OverflowWriter.extend(mut w: OverflowWriter, mut db: CheckpointWriter) fails { Error } {
+    let id = db.allocate_block()?
+    db.references[id] = 1
+    if !w.blocks.is_empty() {
+        let last = w.blocks[w.blocks.len() - 1]
+        db.bytes.put_u64_le(12288 + (last + 1) * DUCK_BLOCK - 8, id)
+    }
+    w.blocks.push(id)
+    w.used = 0
+}
+
+priv fn OverflowWriter.write(mut w: OverflowWriter, mut db: CheckpointWriter, text: str) -> (u64, u64) fails { Error } {
+    if text.len() > MAX_CATALOG_BYTES { fail .Limit("DuckDB export exceeds $MAX_CATALOG_BYTES bytes") }
+    if w.used + 8 >= DUCK_STRING_SPACE { w.extend(mut db)? }
+    let block = w.blocks[w.blocks.len() - 1]
+    let offset = w.used
+    db.bytes.put_u32_le(12288 + block * DUCK_BLOCK + 8 + offset, text.len().to_u32())
+    w.used += 4
+    let at: u64 = 0
+    while at < text.len() {
+        if w.used == DUCK_STRING_SPACE { w.extend(mut db)? }
+        let id = w.blocks[w.blocks.len() - 1]
+        let n = std.num.min(text.len() - at, DUCK_STRING_SPACE - w.used)
+        db.bytes.copy_from_str(12288 + id * DUCK_BLOCK + 8 + w.used, text, at, n)
+        w.used += n
+        at += n
+    }
+    (block, offset)
+}
+
+// Offsets grow from the front of the segment. UTF-8 payloads and
+// overflow markers grow from the end. A negative offset tags a marker.
+priv fn CheckpointWriter.text_segment(mut db: CheckpointWriter, values: [Value], mut overflow: OverflowWriter) -> (Vec<u8>, u64) fails { Error } {
     let size: u64 = 0
     let count: u64 = 0
     for value in values {
         let len = if value is .Text(s) { s.len() } else { 0u64 }
-        if len >= 4096 { fail .Unsupported("DuckDB export requires text values below 4096 bytes") }
+        if len >= DUCK_STRING_LIMIT { len = DUCK_STRING_MARKER }
         if 8 + (count + 1) * 4 + size + len > DUCK_BLOCK - 8 { break }
         size += len
         count += 1
     }
-    data.push_u32_le(size.to_u32())
-    data.push_u32_le((8 + count * 4 + size).to_u32())
+    let end = 8 + count * 4 + size
+    let data: Vec<u8> = Vec.filled(end, 0)
+    data.put_u32_le(0, size.to_u32())
+    data.put_u32_le(4, end.to_u32())
     let pos: u64 = 0
     for i in 0..count {
-        if values[i] is .Text(s) { pos += s.len() }
-        data.push_u32_le(pos.to_u32())
-    }
-    for i in 0..count {
-        if values[count - i - 1] is .Text(s) { data.push_str(s) }
+        if values[i] is .Text(s) {
+            if s.len() >= DUCK_STRING_LIMIT {
+                let (block, offset) = overflow.write(mut db, s)?
+                pos += DUCK_STRING_MARKER
+                data.put_u64_le(end - pos, block)
+                data.put_u32_le(end - pos + 8, offset.to_u32())
+                data.put_u32_le(8 + i * 4, (-pos.to_i32()).to_u32())
+                continue
+            }
+            pos += s.len()
+            data.copy_from_str(end - pos, s, 0, s.len())
+        }
+        data.put_u32_le(8 + i * 4, pos.to_u32())
     }
     (move data, count)
 }
@@ -411,12 +468,13 @@ priv fn MetadataWriter.column_data(mut w: MetadataWriter, mut db: CheckpointWrit
     let count: u64 = 0
     while at < values.len() {
         let remaining = values[at..values.len()]
+        let overflow = OverflowWriter {}
         let (data, n) = if column.ty is .Text | .Null {
-            duckdb_text_segment(remaining)?
+            db.text_segment(remaining, mut overflow)?
         } else {
             duckdb_fixed_segment(column, remaining)?
         }
-        segments.segment(mut db, data, column.ty, remaining[0..n], false)?
+        segments.segment(mut db, data, column.ty, remaining[0..n], false, overflow.blocks)?
         at += n
         count += 1
     }
@@ -425,7 +483,7 @@ priv fn MetadataWriter.column_data(mut w: MetadataWriter, mut db: CheckpointWrit
     w.bytes.push_bytes(segments.bytes)
     w.field(101)
     w.property(100, 1)
-    w.segment(mut db, valid, column.ty, values, true)?
+    w.segment(mut db, valid, column.ty, values, true, [])?
     w.end()
     w.end()
 }
@@ -473,7 +531,7 @@ priv fn CheckpointWriter.table(mut db: CheckpointWriter, batch: Batch) -> u64 fa
 /// table and uncompressed data. Untyped NULL columns become nullable VARCHAR.
 /// Preserves FLOAT, DOUBLE and signed and unsigned integer widths through
 /// 128 bits. Supports dates, times and timestamps at their original precision,
-/// explicit DECIMAL precision through 38, up to 256 columns, 4095-byte strings
+/// explicit DECIMAL precision through 38, up to 256 columns, overflow strings
 /// and 4096-byte names. The 256 MiB file limit includes headers, metadata
 /// and table data. Identical checkpoints carry
 /// the same database ID. Only publish to a new path without WAL files.

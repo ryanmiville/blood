@@ -1,0 +1,106 @@
+namespace bduck
+
+// DuckDB v2.0.1 CLI. Three ZSTD vectors including a zero-output frame
+// and a short final vector. Both of the latter start on overflow block 1.
+// ATTACH 'zstd-fixture.duckdb' AS f (BLOCK_SIZE 16384);
+// USE f;
+// SET force_compression='zstd';
+// CREATE TABLE words AS SELECT CASE WHEN i%17=0 THEN NULL WHEN i>=2048 AND i<4096 THEN '' ELSE repeat('🦆é',11) END AS v FROM range(4100) t(i);
+// CHECKPOINT;
+priv fn zstd_checkpoint() -> Vec<u8> fails { std.Malformed, std.compress.gzip.Error } {
+    let data = ""
+    data.push("H4sIAAAAAAAAA+3dPWgTYRzH8f+TqI3QQRGqgkLAQUGoiQjWpcSoi1lchK61d0kjxIDFZlBqEHFwcGkQhBYnhQ5uviGKQ1Fa0Loo")
+    data.push("FRwcRAQdGkSoIO3jPfeSN1JpaUKQfj8kfa7P89zvee5uysNxt3/63J33O/Y+OXn2ROpbWFZl9HBvrDe+cnufdbQvHj9iH4v9O2dy")
+    data.push("MTI+9imeWhj5MDWfsm6tbnQAAAAAALBWp/c9nZxYvvxDNW8OV5YEEn4Z8YpT7Z0WAAAAAABooY+Fn/OP8wePB//rBpWOCb/k9z8A")
+    data.push("AAAAAP+drvHbYw+f/yoEv/ctCQ1JyBLlbGRF8uKUm3KD2Qv+ysCQaTEfpzEn7qbTIy1uH61tUWnTzewXVmm3dnMhf9Ea0XpGvK1Z")
+    data.push("bzc1ajsbu7XOiAwHCw+mquhTtpSU1mm5HvW6ZJ2tujWJ1jFHbDvxaXM0Zkrdw+JWqbRIRt5I8q3sqt2hfPf+jekp7++cXNvzTkpf")
+    data.push("uszksqKU89H6vKjfCe+IqtG2mLqMqLp4s5/TvbgluAbKPa1ee2hNw9vm1E6EvQGVO2Ki2b0dDes7K9z+0WwfdwRnatVap2ZGittM")
+    data.push("Y5BjiVSmUHM9I/7VVs7RtuU6rvIYqmMHEw7VlI0no9y4FgYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAbVDqedZvfY8/6PQ8AAAAAAAA")
+    data.push("AAAAAADA+h14dGgp6j/5POnXJf2vaZOBnEjMe+C8khdn7kU6NVMAAAAAAAAAAAAAANDoyteboUysfzB4L3rw7vOgHPDL7qhXzpXr")
+    data.push("347+2i93+uVWv+yp6ZNc55cMMsgggwwyyCCDDDLIIIMMMsgggwwyyCCDDDLIIIMMMsgggwwyyOhshvfsgEs1zw54VZ5Nba/cX7Cs")
+    data.push("l/QfvagX9Gf9Ul/VmooNVrGxCQAAAAAAAAAAAAC0yF9npMq5APAAAA==")
+
+    std.compress.gzip.decompress(std.enc.base64_decode_vec(data, .Standard)?, 61440)?
+}
+
+test "DuckDB ZSTD vectors preserve NULL, empty text and UTF-8 across pages" {
+    let bytes = zstd_checkpoint()?
+    let db = checkpoint(bytes)?
+    let table = main_tables(mut db, bytes)?.get("words")?
+    let budget = 4100 * std.mem.size_of<Value>() + 127380
+    let remaining = budget
+    let (result, _) = scan_checkpoint_with_limit(mut db, bytes, table, Scan { all: true }, mut remaining)?
+    assert remaining == 0
+    assert result.rows == 4100
+    let expected = "🦆é".repeat(11)
+    for i in 0..result.rows {
+        if i % 17 == 0 { assert result.columns[0].values[i] is .Null }
+        else if i >= 2048 && i < 4096 { assert result.columns[0].values[i] is .Text("") }
+        else { assert result.columns[0].values[i] is .Text(s) && s == expected }
+    }
+    remaining = budget - 1
+    assert (try scan_checkpoint_with_limit(mut db, bytes, table, Scan { all: true }, mut remaining)) is .Err(.Limit)
+    db.compressed_remaining = 23 + 9 + 22 - 1
+    remaining = budget
+    assert (try scan_checkpoint_with_limit(mut db, bytes, table, Scan { all: true }, mut remaining)) is .Err(.Limit)
+}
+
+test "DuckDB ZSTD validates vector pages, alignment, lengths, frame bounds and row boundaries" {
+    let bytes = zstd_checkpoint()?
+    let at: u64 = 12288 + 2 * 16384
+    // Offsets relative to the primary block, including its checksum.
+    let changes: Vec<(u64, u8)> = [
+        (8, 0), (16, 2), (32, 84), (32, 89), (39, 255),
+        (48, 0), (72, 22), (72, 24), (80, 8), (80, 10),
+        (100, 65), (88 + 8 + 8192, 0),
+    ]
+    for (offset, value) in changes {
+        let altered = bytes.clone()
+        altered[at + offset] = value
+        seal_duckdb_block(mut altered, at, 16384)
+        assert (try read_duckdb(altered, "words")) is .Err(.Invalid)
+    }
+    // Keep the total intact, but split a two-byte scalar between rows.
+    let split = bytes.clone()
+    split[at + 100] = 65
+    split[at + 104] = 67
+    seal_duckdb_block(mut split, at, 16384)
+    assert (try read_duckdb(split, "words")) is .Err(.Invalid("Invalid DuckDB UTF-8"))
+    let damaged = bytes.clone()
+    damaged[12288 + 16384 + 8192 + 8] ^= 1
+    assert (try read_duckdb(damaged, "words")) is .Err(.Invalid("DuckDB block checksum mismatch"))
+}
+
+// DuckDB v2.0.1 CLI. The second frame starts twelve bytes before the
+// next-page link, splitting a literal UTF-8 scalar between blocks.
+// ATTACH 'zstd-linked.duckdb' AS f (BLOCK_SIZE 16384);
+// USE f;
+// SET force_compression='zstd';
+// CREATE TABLE words AS SELECT repeat('🦆é', 11) AS v FROM range(4066);
+// CHECKPOINT;
+priv fn linked_zstd_checkpoint() -> Vec<u8> fails { std.Malformed, std.compress.gzip.Error } {
+    let data = ""
+    data.push("H4sIAAAAAAAAA+3dO2hTURyA8f9JVK7oEDvp4quLINREKkZdYm0Xu9gh4NBFkps0Qg1oaEGHVgQnwbqIoNJFCnVRREXEzSIt+FgE")
+    data.push("xUGsSweX4FKV6vGc+4hp0kgKDaX6/ciXe3vfjym3LRm7lr7ztrT9SHf6WO9cVJoytL8j3pFoPD+ZPZhMJDrdQ/G/b+dp/tKV9PkX")
+    data.push("H/qn+mYzG69/bG7vAAAAAABguY63P7l969eFL2rp2dHKI4FUMHT8QU9rDwsAAAAAAKyg98Nf3z0u7j0a/qxrVBZMBUM+/wMAAAAA")
+    data.push("sOY83LXh5oHJ2c7w835WIhmJZEWZkYJIUcxw3eCpwpngyUDGzrEvM3NQvFGzRE68ZbR2ReXsYna9qMp5U9cPF89mz2k9Lf7YjL+a")
+    data.push("GnLNyDat8yID4YMHO2k0oFwZU1rn5PMOf5GCGVv0TGLl2DN2zeZz9mzsIW0eMGNiT0ckLy+l65VsLY9PXH4+Wf/+Wj49c97I1P2Y")
+    data.push("PbqCKGVeWp8W9W3EP6XKtkfstiOLtm3XMYu2hddfeZfUn62Wt2vXXtcbUX9n9g66lcc2taqf7zT424+lVvD2YM7mz1QzZVpGvd2H")
+    data.push("2/GOPjiEqpvpBLdambNtyU1sRt1zrUDtNSg3WA4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAWmXT3YWrcw/6XPvP5Erm9Uzvlh4RZ0JJ")
+    data.push("qnwxttpHBwAAAAAAAAAAAAAAAAAAAAAAAAAAAADA/+Hwj/bvpXsn2nSNpJnXv9O8xSLect2OP9wdrBcOu4iIiIiIiIiIiIiIiIiI")
+    data.push("iGjNt+fRvp9ysiQSL4/Xf4fAwrz9DoHVPkYiIiIiIiIiIiIiIiIiIqJ/qerf1Svx/Qa1JGp6APAAAA==")
+
+    std.compress.gzip.decompress(std.enc.base64_decode_vec(data, .Standard)?, 61440)?
+}
+
+test "DuckDB ZSTD reassembles a frame spanning two blocks and rejects unowned continuations" {
+    let bytes = linked_zstd_checkpoint()?
+    let result = read_duckdb(bytes, "words")?
+    assert result.rows == 4066
+    let expected = "🦆é".repeat(11)
+    for value in result.columns[0].values { assert value is .Text(s) && s == expected }
+    let at: u64 = 12288 + 2 * 16384
+    bytes.put_u64_le(at + 16384 - 8, 0)
+    seal_duckdb_block(mut bytes, at, 16384)
+    assert (try read_duckdb(bytes, "words")) is .Err(.Invalid("Unowned DuckDB overflow block"))
+}

@@ -1,0 +1,85 @@
+namespace bduck
+
+// DuckDB v2.0.1 CLI. The NULL inherits a negative offset. The second
+// overflow value starts partway through block 1 and ends in block 5.
+// ATTACH 'incoming.duckdb' AS f (BLOCK_SIZE 16384);
+// USE f;
+// SET force_compression='uncompressed';
+// CREATE TABLE words(v VARCHAR);
+// INSERT INTO words VALUES ('alpha'),(repeat('a',4096)),(NULL),(''),(repeat('é🦆',12000)),('omega');
+// CHECKPOINT;
+priv fn overflow_checkpoint() -> Vec<u8> fails { std.Malformed, std.compress.gzip.Error } {
+    let data = ""
+    data.push("H4sIAAAAAAAAA+3cTWgcZRzA4f+7u1lzjJ5ssVB7FUIjgvUisSoVRFDwA49LdzbZYhIxkHoRQkN7K1T8oDcRRKigUBFBkCAI2kqr")
+    data.push("4EFFqSIeetIGBS8i05nd2Tabamkh0bR5fiTPvJmP3Xd3Tjtk9sLKrh+PvvrEgYeeevDR8/W4phbuHt89PvHv2/e0790zMXFPdt/u")
+    data.push("qz/O5zP5O8/etvTM+ZPnXh49s3D42p5dkiRJkiRdb7PfP5l2/rD9t/TPm+u3DEaT1XK0v3h4Y6clSZIkSZLWse8O/v7th3N3PTD4")
+    data.push("O1/TpR0nq6XP/5IkSZIk3XAtH3v88Jvzrx0ffN5vR21/1NqRikE3Yi6KZWOm1Z2trgzsL7eUP8XGmegNiz060dsnz7NInXK38rh6")
+    data.push("6vTWjhyce6E9n+enoj863T8sLWTFYFueT0VMDy48lKsWq1IWr6c870Szv0c3mkNXJNaz8hVn0ewUT98sZ5Smo7cmdSKm4kx88n7j")
+    data.push("bNy++ohPT6y88faRvl/GoTu+ii++bpTz60ZKMZJq9cZInh+ItLf/qi49fBaPXPkM5YHFvou1wVlIvTe2v33kOmeQlW9vs/d85WnM")
+    data.push("YrL33x1Dd3cMXd9JqxxuzbrBSUq9qV1eW6w5FYtj5cbBEe2IwQxWndDR6nSn4sVu0Km8emuvaw2m26yWtbjyjVhZey1MkiRJkiRJ")
+    data.push("kiRJkiRJkiRJkiRJkiRJkjag7eceO3lix86XYiyiJUmSJEmSbvomt6WhL5UjSZIkSZIkSZIkSZIkSZIkSZL/r7Xq/v/xt957et83")
+    data.push("o/dvhjmRJEmSJEmSJEmSJEmSJEmSJEmSJEmSJLnVrFf3//+89Mr8Bztaf2+GOZEkSZIkSZIkSZIkSZIkSZIkSZIkSZIkudVsVPf/")
+    data.push("H+++eOzO7KOPN8OcSJIkSZIkSZIkSZIkSZIkSZIkSZIkSZLcao5U9/9PH/nps19P73t3M8yJJEmSJEmSJEmSJEmSJEnyRjQkSZIk")
+    data.push("SZIkSVqHji4t/7n8x9nZXcV4b/Fbfi/AhTzPy99bi/EvxbLcNjeTTbVSdVBjLCKtepDWc89Pt/rDv/Kt3X946iRJkiRJkiRJkiRJ")
+    data.push("kiRJkiRJkiRJkiRJN1EXAfuGgEcA8AEA")
+
+    std.compress.gzip.decompress(std.enc.base64_decode_vec(data, .Standard)?, 126976)?
+}
+
+test "DuckDB overflow text shares blocks and charges UTF-8 bytes exactly once per value" {
+    let bytes = overflow_checkpoint()?
+    let db = checkpoint(bytes)?
+    let table = main_tables(mut db, bytes)?.get("words")?
+    let budget = 6 * std.mem.size_of<Value>() + 76106
+    let remaining = budget
+    let (rows, _) = scan_checkpoint_with_limit(mut db, bytes, table, Scan { all: true }, mut remaining)?
+    assert remaining == 0
+    assert rows.columns[0].values[0] is .Text("alpha")
+    assert rows.columns[0].values[1] is .Text(s) && s == "a".repeat(4096)
+    assert rows.columns[0].values[2] is .Null
+    assert rows.columns[0].values[3] is .Text("")
+    assert rows.columns[0].values[4] is .Text(s) && s == "é🦆".repeat(12000)
+    assert rows.columns[0].values[5] is .Text("omega")
+    remaining = budget - 6
+    assert (try scan_checkpoint_with_limit(mut db, bytes, table, Scan { all: true }, mut remaining)) is .Err(.Limit)
+}
+
+test "DuckDB rejects damaged overflow lists, pointers, lengths, cycles, UTF-8 and checksums" {
+    let original = overflow_checkpoint()?
+    // Block-relative offsets include the checksum.
+    let changes: Vec<(u64, u64, u8)> = [
+        (0, 0x157, 255), (0, 0x158, 6), (0, 0x159, 1), (0, 0x159, 7),
+        (6, 0x14, 240), (6, 0x39, 0), (6, 0x44, 255),
+        (1, 11, 255), (1, 12, 255), (1, 16376, 0), (1, 16376, 1), (2, 16376, 1),
+    ]
+    for (block, offset, value) in changes {
+        let bytes = original.clone()
+        let at = 12288 + block * 16384
+        bytes[at + offset] = value
+        seal_duckdb_block(mut bytes, at, 16384)
+        assert (try read_duckdb(bytes, "words")) is .Err(.Invalid)
+    }
+    let damaged = original.clone()
+    damaged[12288 + 4 * 16384 + 42] ^= 1
+    assert (try read_duckdb(damaged, "words")) is .Err(.Invalid("DuckDB block checksum mismatch"))
+}
+
+test "DuckDB exports chained UTF-8, packed overflow entries and a full block" {
+    let long = "é🦆".repeat(122223)
+    let full = "z".repeat(DUCK_STRING_SPACE - 4)
+    let batch = Batch { rows: 7, columns: [Column { name: "v", ty: .Text, values: [
+        .Text(full.clone()), .Text("a".repeat(4096)), .Null, .Text(""), .Text(long.clone()), .Text("end"), .Null,
+    ] }] }
+    let bytes = encode_duckdb(batch, "words")?
+    // One metadata block, four overflow blocks, one shared payload block.
+    assert bytes.len() == 12288 + 6 * DUCK_BLOCK
+    let rows = read_duckdb(bytes, "words")?
+    assert rows.columns[0].values[0] is .Text(s) && s == full
+    assert rows.columns[0].values[1] is .Text(s) && s == "a".repeat(4096)
+    assert rows.columns[0].values[2] is .Null
+    assert rows.columns[0].values[3] is .Text("")
+    assert rows.columns[0].values[4] is .Text(s) && s == long
+    assert rows.columns[0].values[5] is .Text("end")
+    assert rows.columns[0].values[6] is .Null
+    assert encode_duckdb(rows, "words")? == bytes
+}
