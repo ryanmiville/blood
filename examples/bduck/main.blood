@@ -433,3 +433,45 @@ test "combine two regional exports and read the result in Arrow batches" {
         assert rows == 1
     }
 }
+
+test "ingest supplier files by declared type and total units from a read-only sales attachment" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.write_text("/batch.txt", "daily export\n001|13\n002|NA\n003|29\n")?
+        let db = bduck.Database.memory()
+        let data = db.query_params("""
+            SELECT sku, units FROM read_csv(?, skip=1, header=false, delim='|',
+                nullstr='NA', columns={'sku':'VARCHAR','units':'INTEGER'})
+            """, [.Text("/batch.txt")])?
+        assert data.columns[0].values[0] is .Text("001")
+        assert data.columns[1].values[1] is .Null
+        std.sys.Fs.write("/inventory.duckdb", bduck.encode_duckdb(data, "lines")?)?
+        db.attach_read_only("/inventory.duckdb", "shipment")?
+        let totals = db.query_parallel("SELECT count(*), sum(units) FROM shipment.lines WHERE units >= ?", [.Int(10)], 2)?
+        assert totals.columns[0].values[0] is .Int(2)
+        assert totals.columns[1].values[0].format() == "42"
+    }
+}
+
+test "export partitioned shipments and copy the projected Arrow records to CSV and JSON" {
+    provide { std.sys.MemFs } {
+        let db = bduck.Database.memory()
+        for n in 1..3 {
+            std.sys.Fs.make_dir_all("/shipments/zone=$n")?
+            let _ = db.query("""
+                COPY (SELECT i AS units FROM range(3000) t(i))
+                TO '/shipments/zone=$n/lines.parquet' (COMPRESSION ZSTD, ROW_GROUP_SIZE 2048)
+            """)?
+        }
+        let count = db.query_params("""
+            COPY (SELECT zone, units FROM read_parquet(?) WHERE units > 0) TO '/shipments.arrow'
+        """, [.Text("/shipments/zone=*/lines.parquet")])?
+        assert count.changed == 5998
+        for suffix in ["csv", "json"] {
+            let path = "/shipments.$suffix"
+            let _ = db.query("COPY (SELECT * FROM '/shipments.arrow') TO '$path'")?
+            let result = db.query("SELECT count(*), sum(units) FROM '$path' WHERE zone=2")?
+            assert result.columns[0].values[0] is .Int(2999)
+            assert result.columns[1].values[0].format() == "4498500"
+        }
+    }
+}

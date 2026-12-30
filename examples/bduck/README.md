@@ -20,7 +20,8 @@ The program prints `West  2 orders  42 total`. The [tests](main.blood) show how 
 
 - Interpolate missing hourly readings from a CSV with two timestamp formats using `try_strptime`, `time_bucket`, `generate_series` and `fill`.
 - Checkpoint an order table, append larger integers and use `query_parallel` to sum the new orders after reopening.
-
+- Import a headerless supplier file with explicit types to preserve leading zeros. Attach a DuckDB checkpoint and sum the units sold.
+- Find Parquet partitions by wildcard, export a filtered Arrow file and verify the CSV and JSON totals.
 - Bind names containing apostrophes, handle duplicate orders with `ON CONFLICT` and `INSERT OR IGNORE`, and look up a surviving row by `rowid`. Row IDs can change when a table is reorganized.
 - Run a ledger migration and preserve a 38-digit decimal amount, large signed sums, unsigned IDs and timestamps to the nanosecond.
 - Store arbitrary bytes and signed calendar intervals, then read the exact values back and calculate a delivery date.
@@ -39,7 +40,7 @@ The program prints `West  2 orders  42 total`. The [tests](main.blood) show how 
 The example pins all dependencies to the revision below. For direct columnar queries, add the engine to an existing Blood project.
 
 ```sh
-rev=dea191fd236cfbec912f0c97352dfec2b629284f
+rev=dedb9a21a19feb95c1e8cfe581371bd3ba089a4a
 blood pkg add "github:ryanmiville/blood@$rev" --path pkg/bduck --name bduck --caps Fs,Scheduler
 ```
 
