@@ -141,8 +141,8 @@ test "Parquet EXISTS retains integer inequality witnesses per equality key" {
             }
             if budget == 0 {
                 let .Some(boxed) = p.nodes[node].probe else { fail Error.Invalid("Expected a correlated EXISTS") }
-                assert boxed.view().table.rows == 3
-                assert boxed.view().index.heads.len() == 2
+                assert boxed.view().table.rows == 0
+                assert boxed.view().endpoints.len() == 2
             }
         }
     }
@@ -167,4 +167,41 @@ test "Parquet EXISTS preserves inequality after adjacent integers round to one f
             assert b.columns[2].values[i] is .Bool(v) && v == (i == 1 || i == 2)
         }
     }
+}
+
+test "Parquet EXISTS checks all integer keys that compare equal to one float" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE keys(k BIGINT,v INTEGER);
+            INSERT INTO keys VALUES (16777216,-2),(16777217,-3),(16777218,-2),(16777218,NULL);
+            COPY keys TO '/keys.parquet' (FORMAT PARQUET)
+            """)?
+        for budget in [0u64,1] {
+            db.options.join_rows = budget
+            let b = db.query("""
+                SELECT i, EXISTS(SELECT 1 FROM read_parquet('/keys.parquet') t WHERE t.v<>-2+a.d AND t.k=a.i::FLOAT)
+                FROM (VALUES (16777216,0),(16777218,0),(16777219,0)) a(i,d) ORDER BY i
+                """)?
+            assert b.rows == 3
+            for i in 0..b.rows {
+                assert b.columns[1].values[i] is .Bool(found) && found == (i == 0)
+            }
+        }
+    }
+}
+
+test "Parquet EXISTS charges one pair per integer key" {
+    let state = Existence {
+        join_rows: 0, columns: [0,1], residual: .Some(1),
+        keys: [JoinKey { left: 0, right: 0, ty: .Int }],
+        remaining: std.mem.size_of<i64>() + std.mem.size_of<IntegerEndpoints>(),
+    }
+    let input = Batch { rows: 3, columns: [
+        Column { name: "k", ty: .Int, values: [.Int(1),.Int(1),.Int(2)] },
+        Column { name: "v", ty: .Int, values: [.Int(9),.Int(-1),.Int(8)] },
+    ] }
+    assert (try add_existence_rows(mut state, [], .None, input, [])) is .Err(.Limit)
+    assert state.endpoints.len() == 1
+    assert state.endpoints.lookup(1) is .Some(pair) && pair.low == -1 && pair.high == 9
 }

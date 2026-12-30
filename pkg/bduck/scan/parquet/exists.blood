@@ -7,6 +7,7 @@ priv struct Existence {
     priv keys: Vec<JoinKey> = [],
     priv columns: Vec<u64> = [],
     priv residual: Option<u64> = .None,
+    priv endpoints: Map<i64, IntegerEndpoints> = Map.new(),
     priv table: Batch = Batch {},
     priv index: JoinIndex = JoinIndex { next: [] },
     priv remaining: u64 = MAX_MATERIALIZED_BYTES,
@@ -25,6 +26,29 @@ priv fn retain_endpoints(mut column: Column, first: u64, second: u64, value: i64
 
 priv fn add_existence_rows(mut state: Existence, nodes: [Expr], filter: Option<u64>, input: Batch, params: [Value])
     fails { Error } {
+    // A single non-null integer key and one integer inequality fit in
+    // three machine words. Keep the schema for the ordinary type rules.
+    // With a join budget use the row representation for ordered fallback.
+    if state.join_rows == 0 && state.keys.len() == 1 && !state.keys[0].null_safe &&
+        integer_cell(state.keys[0].ty) && state.residual is .Some(slot) {
+        let key = state.keys[0].right
+        let other = state.columns[slot]
+        for row in 0..input.rows {
+            if filter is .Some(id) && !truth(eval(nodes, id, input, row, params)?)? { continue }
+            let .Int(k) = input.columns[key].values[row] else { continue }
+            let .Int(v) = input.columns[other].values[row] else { continue }
+            if state.endpoints.lookup(k) is .Some(pair) {
+                if v >= pair.low && v <= pair.high { continue }
+                state.endpoints.insert(k, IntegerEndpoints { low: std.num.min(v, pair.low), high: std.num.max(v, pair.high) })
+            } else {
+                let cost = std.mem.size_of<i64>() + std.mem.size_of<IntegerEndpoints>()
+                state.remaining = state.remaining.checked_sub(cost) ??
+                    fail .Limit("Correlated EXISTS keys exceed the materialization limit")
+                state.endpoints.insert(k, IntegerEndpoints { low: v, high: v })
+            }
+        }
+        return
+    }
     for row in 0..input.rows {
         if filter is .Some(id) && !truth(eval(nodes, id, input, row, params)?)? { continue }
         let .Some(key) = join_key(state.keys, input, .Right, row)? else { continue }
@@ -126,6 +150,7 @@ priv fn parquet_exists(db: Database, mut nodes: Vec<Expr>, mut q: Query, receive
             true
         }?
         probe.index = move state.index
+        probe.endpoints = move state.endpoints
         nodes[receiver.node].probe = .Some(Box.new(move probe))
         .Some(move state.table)
     }?

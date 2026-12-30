@@ -37,6 +37,12 @@ priv struct OuterCapture {
     priv start: u64,
 }
 
+@derive(Copy)
+priv struct IntegerEndpoints {
+    priv low: i64,
+    priv high: i64,
+}
+
 priv struct Probe {
     priv kind: Quantifier,
     priv conditions: Vec<Correlation> = [],
@@ -45,6 +51,7 @@ priv struct Probe {
     priv index: JoinIndex = JoinIndex { next: [] },
     priv integer_key: Option<u64> = .None,
     priv ordered_integer: bool = false,
+    priv endpoints: Map<i64, IntegerEndpoints> = Map.new(),
     priv projection: Option<CorrelatedProjection> = .None,
     priv sort_rows: u64 = 0,
     priv sources: Vec<DerivedSource> = [],
@@ -266,20 +273,48 @@ priv fn outer_value(outer: OuterRow, input: Batch, i: u64) -> view Value from { 
     input.columns[column].values[outer.row]
 }
 
+priv fn condition_matches(probe: Probe, outer: OuterRow, input: Batch, i: u64, inner: Value) -> bool fails { Error } {
+    let term: view Correlation = probe.conditions[i]
+    let arg = outer_value(outer, input, i)?
+    let arg_type = if !outer.computed.is_empty() && outer.computed[i] is .Some(value) { value.1 }
+        else { input.columns[resolve_column(input, outer.nodes[outer.args[i]])?].ty }
+    let ty = comparison_type(probe.table.columns[term.column].ty, arg_type)
+    let match_value = if term.inner_first { typed_compare(term.op, inner, arg, ty)? }
+        else { typed_compare(term.op, arg, inner, ty)? }
+    truth(match_value)?
+}
+
 priv fn row_matches(probe: Probe, outer: OuterRow, input: Batch, row: u64, indexed: bool) -> bool fails { Error } {
     for i in 0..probe.conditions.len() {
         if indexed && probe.integer_key == .Some(i) { continue }
         let term: view Correlation = probe.conditions[i]
         let inner: view Value = probe.table.columns[term.column].values[row]
-        let arg = outer_value(outer, input, i)?
-        let arg_type = if !outer.computed.is_empty() && outer.computed[i] is .Some(value) { value.1 }
-            else { input.columns[resolve_column(input, outer.nodes[outer.args[i]])?].ty }
-        let ty = comparison_type(probe.table.columns[term.column].ty, arg_type)
-        let match_value = if term.inner_first { typed_compare(term.op, inner, arg, ty)? }
-            else { typed_compare(term.op, arg, inner, ty)? }
-        if !truth(match_value)? { return false }
+        if !condition_matches(probe, outer, input, i, inner)? { return false }
     }
     true
+}
+
+priv fn endpoint_matches(probe: Probe, outer: OuterRow, input: Batch, slot: u64, pair: IntegerEndpoints) -> bool fails { Error } {
+    condition_matches(probe, outer, input, slot, .Int(pair.low))? ||
+        (pair.high != pair.low && condition_matches(probe, outer, input, slot, .Int(pair.high))?)
+}
+
+// Integer equality can probe directly. Mixed comparisons may coerce two
+// different keys to the same value, so check each key in insertion order.
+priv fn probe_endpoints(probe: Probe, outer: OuterRow, input: Batch, slot: u64) -> bool fails { Error } {
+    let value = outer_value(outer, input, slot)?
+    if value is .Null { return false }
+    if value is .Int(key) {
+        let .Some(pair) = probe.endpoints.lookup(key) else { return false }
+        return endpoint_matches(probe, outer, input, 1 - slot, pair)?
+    }
+    let keys = probe.endpoints.keys_view()
+    let pairs = probe.endpoints.values_view()
+    for i in 0..keys.len() {
+        if condition_matches(probe, outer, input, slot, .Int(keys[i]))? &&
+            endpoint_matches(probe, outer, input, 1 - slot, pairs[i])? { return true }
+    }
+    false
 }
 
 priv fn probe_value(probe: Probe, nodes: [Expr], expr: Expr, input: Batch, row: u64, params: [Value]) -> Value fails { Error } {
@@ -302,6 +337,9 @@ priv fn evaluate_probe(probe: Probe, nodes: [Expr], expr: Expr, input: Batch, ro
         if nodes[id].kind == .Column { continue }
         if outer.computed.is_empty() { outer.computed = Vec.filled(outer.args.len(), .None) }
         outer.computed[i] = .Some((eval(nodes, id, input, row, params)?, infer(nodes, id, input, params)?))
+    }
+    if !probe.endpoints.is_empty() && probe.integer_key is .Some(slot) {
+        return .Bool(probe_endpoints(probe, outer, input, slot)?)
     }
     let encoded = ""
     let typed: Option<JoinValue> = .None
