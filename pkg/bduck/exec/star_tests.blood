@@ -1,0 +1,86 @@
+namespace bduck
+
+test "star replacements preserve their original slots and read original input columns" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE t(i INTEGER, j INTEGER, k INTEGER); INSERT INTO t VALUES (1,2,3)")?
+        let one = db.query("SELECT * REPLACE i+100 AS i FROM t")?
+        assert one.columns.len() == 3 && one.columns[0].values[0] is .Int(101)
+        let multiple = db.query("""
+            SELECT * EXCLUDE (j,k) REPLACE (i+100 AS i),
+                   * EXCLUDE (j) REPLACE (i+100 AS i),
+                   * EXCLUDE (j,k) REPLACE (i+101 AS i) FROM t
+            """)?
+        assert multiple.columns.len() == 4
+        let expected = [101i64, 101, 3, 102]
+        for i in 0..4 { assert multiple.columns[i].values[0] is .Int(n) && n == expected[i] }
+        let swapped = db.query("SELECT a.* REPLACE (j AS i, i AS \"J\",) RENAME (k AS z) FROM t AS a")?
+        assert swapped.columns[0].values[0] is .Int(2)
+        assert swapped.columns[1].name == "J" && swapped.columns[1].values[0] is .Int(1)
+        assert swapped.columns[2].name == "z"
+        let prior = db.query("SELECT i+4 AS x, * EXCLUDE j REPLACE (x+rowid AS i) FROM t")?
+        assert prior.columns[1].values[0] is .Int(5)
+        let single = db.query("SELECT * EXCLUDE (i,j,k), 42 FROM t")?
+        assert single.columns.len() == 1 && single.columns[0].values[0] is .Int(42)
+    }
+}
+
+test "star edits bind aliases, hidden keys, DISTINCT ON and ORDER BY ALL after expansion" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE t AS FROM (VALUES (3,20,4),(1,10,9),(2,20,8)) t(i,j,k)")?
+        let out = db.query("SELECT * RENAME i AS x, x+5 AS y FROM t WHERE x>1 ORDER BY x DESC")?
+        assert out.rows == 2 && out.columns[0].name == "x" && out.columns[3].values[0] is .Int(8)
+        let sorted = db.query("SELECT * EXCLUDE i FROM t ORDER BY i+j")?
+        assert sorted.columns.len() == 2 && sorted.columns[1].values[1] is .Int(8)
+        let changed = db.query("SELECT * REPLACE (-i AS i) FROM t ORDER BY i")?
+        assert changed.columns[0].values[0] is .Int(-3)
+        let grouped = db.query("SELECT * EXCLUDE i REPLACE (max(j) AS j) FROM t GROUP BY ALL ORDER BY ALL")?
+        assert grouped.rows == 3 && grouped.columns[1].values[1] is .Int(4)
+        let distinct = db.query("SELECT DISTINCT ON (j) * EXCLUDE j FROM t ORDER BY j,i DESC")?
+        assert distinct.rows == 2 && distinct.columns.len() == 2 && distinct.columns[0].values[1] is .Int(3)
+        let by_name = db.query("SELECT DISTINCT ON (x) * EXCLUDE i RENAME j AS x FROM t ORDER BY x,k")?
+        assert by_name.rows == 2 && by_name.columns[1].values[1] is .Int(4)
+        let window = db.query("SELECT * EXCLUDE (i,k) REPLACE (row_number() OVER (ORDER BY k) AS j) FROM t ORDER BY ALL")?
+        assert window.columns[0].values[2] is .Int(3)
+    }
+}
+
+test "qualified star edits respect join scopes and keep merged USING values" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE a AS FROM (VALUES (1,2),(3,4)) a(i,j); CREATE TABLE b AS SELECT 1 AS i, 5 AS k")?
+        let names = db.query("SELECT * RENAME (a.i AS id, a.j AS v) FROM a FULL JOIN b USING (i) ORDER BY id")?
+        assert names.columns.len() == 3 && names.columns[0].name == "id" && names.columns[1].name == "v"
+        let moved = db.query("SELECT * EXCLUDE (a.i) FROM a LEFT JOIN b USING (i) ORDER BY ALL")?
+        assert moved.columns.len() == 3 && moved.columns[1].values[1] is .Int(3)
+        let selected = db.query("SELECT a.* REPLACE (a.i+b.i AS i), b.* EXCLUDE i FROM a,b WHERE a.i=b.i")?
+        assert selected.columns.len() == 3 && selected.columns[0].values[0] is .Int(2)
+        let shared = db.query("SELECT * REPLACE (42 AS i) FROM a,b")?
+        assert shared.columns.len() == 3 && shared.columns[0].values[0] is .Int(42)
+        let alias = db.query("SELECT x FROM (SELECT COLUMNS(* RENAME (i AS x,)) FROM a)")?
+        assert alias.rows == 2 && alias.columns[0].values[1] is .Int(3)
+    }
+}
+
+test "star edits reject conflicts, missing names and empty projections" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE t(i INTEGER, j INTEGER)")?
+        for clause in [
+            "* REPLACE (i+1 AS i, i+2 AS I)", "* EXCLUDE (i,I)", "* EXCLUDE i REPLACE (1 AS i)",
+            "* EXCLUDE i RENAME (i AS j)", "* REPLACE (1 AS i) RENAME i AS j",
+            "* RENAME (i AS y) EXCLUDE j", "* REPLACE (1 i)", "* RENAME (i y)",
+        ] {
+            assert (try db.query("SELECT $clause FROM t")) is .Err(.Syntax)
+        }
+        for clause in [
+            "* EXCLUDE k", "t.* REPLACE (i+1 AS k)", "* RENAME k AS m", "* EXCLUDE (i,j)",
+            "* EXCLUDE rowid", "t.* EXCLUDE a.i", "* REPLACE (missing AS i)", "count(* EXCLUDE i)",
+        ] {
+            assert (try db.query("SELECT $clause FROM t")) is .Err(.Bind)
+        }
+        assert (try db.query("SELECT * EXCLUDE j FROM t ORDER BY 2")) is .Err(.Bind)
+        assert (try db.query("SELECT EXISTS(SELECT * EXCLUDE missing FROM t)")) is .Err(.Bind)
+    }
+}

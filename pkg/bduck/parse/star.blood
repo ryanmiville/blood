@@ -1,0 +1,66 @@
+namespace bduck
+
+priv fn star_clause(action: StarAction) -> str {
+    match action {
+        .Exclude => "EXCLUDE",
+        .Replace => "REPLACE",
+        .Rename => "RENAME",
+    }
+}
+
+priv fn add_star_edit(mut star: Expr, move edit: StarEdit) fails { Error } {
+    for i in 0..star.edits.len() {
+        let old: view StarEdit = star.edits[i]
+        if !std.text.eq_ignore_ascii_case(old.name, edit.name) { continue }
+        if !old.qualifier.is_empty() && !edit.qualifier.is_empty() &&
+            !std.text.eq_ignore_ascii_case(old.qualifier, edit.qualifier) { continue }
+        if old.action is .Rename && edit.action is .Rename {
+            star.edits[i] = move edit
+            return
+        }
+        let first = star_clause(old.action)
+        let second = star_clause(edit.action)
+        if first == second { fail .Syntax("Duplicate entry \"${edit.name}\" in $first list") }
+        fail .Syntax("Column \"${edit.name}\" cannot occur in both $first and $second list")
+    }
+    star.edits.push(move edit)
+}
+
+priv fn parse_star(mut p: Parser, move qualifier: str) -> u64 fails { Error } {
+    let star = Expr { kind: .Star, qualifier: move qualifier }
+    for clause in ["exclude", "replace", "rename"] {
+        if !eat(mut p, clause) { continue }
+        let list = eat(mut p, "(")
+        loop {
+            let action: StarAction = .Exclude
+            if clause == "replace" {
+                let id = parse_expr(mut p)?
+                if p.nodes[id].kind == .Star { fail .Bind("Cannot replace a column with a star") }
+                // REPLACE (expr) AS name is a single parenthesized expression.
+                if list && star.args.is_empty() && eat(mut p, ")") { list = false }
+                expect(mut p, "as")?
+                action = .Replace(star.args.len())
+                star.args.push(id)
+            }
+            let name = identifier(mut p)?
+            let source = ""
+            if eat(mut p, ".") {
+                // DuckDB replaces one output per name, even for a qualified target.
+                if clause != "replace" { source = name.clone() }
+                name = identifier(mut p)?
+            }
+            if clause == "rename" {
+                expect(mut p, "as")?
+                action = .Rename(identifier(mut p)?)
+            }
+            add_star_edit(mut star, StarEdit { name: move name, qualifier: move source, action: move action })?
+            if !list || eat(mut p, ")") { break }
+            expect(mut p, ",")?
+            if eat(mut p, ")") { break }
+        }
+    }
+    if peek(p) == "exclude" || peek(p) == "replace" || peek(p) == "rename" {
+        fail .Syntax("Expected EXCLUDE, REPLACE and RENAME in that order")
+    }
+    append_expr(mut p, move star)?
+}

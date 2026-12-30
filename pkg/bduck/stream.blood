@@ -80,12 +80,14 @@ priv struct Projection {
 }
 
 priv fn bind_projection(mut nodes: Vec<Expr>, q: Query, input: Batch, params: [Value]) -> Projection fails { Error } {
-    expand_aliases(mut nodes, q, input)?
+    let query = q.clone()
+    let hidden: u64 = 0
+    bind_select_list(mut nodes, mut query, input, mut hidden)?
     if q.filter is .Some(id) {
         bind_expr(mut nodes, id, input)?
         let _ = infer(nodes, id, input, params)?
     }
-    let items = expand_stars(mut nodes, q.items, input)?
+    let items = expand_stars(mut nodes, query.items, input)?
     for item in items { bind_expr(mut nodes, item.id, input)? }
     let schema = project(nodes, items, input, params)?
     Projection { items: move items, filter: q.filter, schema: move schema, skip: q.offset, limit: q.limit ?? std.u64.MAX }
@@ -141,10 +143,13 @@ priv fn stream_parquet(
     let source: view Source = q.sources[0]
     let fd = open_parquet(path, expected)?
     defer std.sys.Fs.close_quiet(move fd)
-    let scan = scan_plan(nodes, q, source, params)?
-    let (file, size) = local_parquet(fd, path, scan, source, binary_as_string)?
+    let (file, size, expanded) = parquet_scan_plan(fd, path, binary_as_string, mut nodes, q, source, params)?
     if expected is .Some(stamp) { check_view_file(fd, path, stamp)? }
-    let plan = bind_projection(mut nodes, q, file.schema, params)?
+    let plan = if expanded.items.is_empty() { bind_projection(mut nodes, q, file.schema, params)? } else {
+        let query = q.clone()
+        query.items = move expanded.items
+        bind_projection(mut nodes, query, file.schema, params)?
+    }
     let columns = parquet_columns(file)
     for rg in 0..file.meta.row_groups.len() {
         if plan.sent == plan.limit { break }

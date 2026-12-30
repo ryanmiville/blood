@@ -32,8 +32,9 @@ priv fn read_source(db: Database, mut p: Parser, q: Query, source: Source, param
         match name {
             "read_csv" | "read_csv_auto" | "read_arrow" | "read_parquet" | "parquet_scan" |
             "duckdb_file_columns" | "read_duckdb" | "delta_scan" | "iceberg_scan" =>
-                match move scan_file(p.nodes, q, source, params, db.options)? {
+                match move scan_file(mut p.nodes, q, source, params, db.options)? {
                     .Input(input) => move input,
+                    .Expanded(input, items) => return .Expanded(move input, move items),
                     .Projected(result) => return .Projected(move result),
                 },
             _ => fail .Unsupported("Unknown table function '$name'"),
@@ -46,10 +47,11 @@ priv fn read_source(db: Database, mut p: Parser, q: Query, source: Source, param
         if found is .Some(i) { scope[i].table.clone() }
         else {
             let scan = if db.parquet_views.get_view(name) is .Some(v) {
-                scan_parquet_file(v.path, p.nodes, q, source, params, db.options, .Some(v.stamp), v.binary_as_string)?
+                scan_parquet_file(v.path, mut p.nodes, q, source, params, db.options, .Some(v.stamp), v.binary_as_string)?
             } else { scan_table(db, p.nodes, q, source, name, params)? }
             match move scan {
                 .Input(input) => move input,
+                .Expanded(input, items) => return .Expanded(move input, move items),
                 .Projected(result) => return .Projected(move result),
             }
         }
@@ -65,7 +67,7 @@ priv fn uses_alias(nodes: [Expr], id: u64, items: [Item]) -> bool {
     if expr.kind == .Column {
         if !expr.qualifier.is_empty() { return false }
         for item in items {
-            if !item.alias.is_empty() && std.text.eq_ignore_ascii_case(expr.name, item.alias) { return true }
+            if !item.implicit && !item.alias.is_empty() && std.text.eq_ignore_ascii_case(expr.name, item.alias) { return true }
         }
         return false
     }
@@ -78,6 +80,9 @@ priv fn uses_alias(nodes: [Expr], id: u64, items: [Item]) -> bool {
 // Compute keys that are absent from the SELECT list alongside the visible
 // columns. DISTINCT ON and ORDER BY can share a hidden expression.
 priv fn add_sort_keys(nodes: [Expr], mut q: Query) -> u64 fails { Error } {
+    // Modified stars can introduce aliases and remove keys. Bind them once
+    // the input schema is known, before deciding which keys are hidden.
+    if modified_stars(nodes, q.items) { return 0 }
     let width = q.items.len()
     for id in q.distinct_on {
         if nodes[id].kind == .Star { continue }
@@ -169,7 +174,7 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
         && q.compound.is_none() && q.order.is_empty() && q.offset == 0
     if exists_only && q.distinct_on.is_empty() && !q.sources.is_empty() && q.items.len() == 1 && q.items[0].alias.is_empty()
         && p.nodes[q.items[0].id].kind == .Star && p.nodes[q.items[0].id].qualifier.is_empty()
-        && !needs_grouping(p.nodes, q) {
+        && p.nodes[q.items[0].id].edits.is_empty() && !needs_grouping(p.nodes, q) {
         q.items.clear()
     }
     let projected: Option<Batch> = if q.sources.len() == 2 && scope.is_empty() {
@@ -190,6 +195,11 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
         let scanned = read_source(db, mut p, q, q.sources[i], params, mut scope, depth, mut keys)?
         let batch = match move scanned {
             .Input(data) => move data,
+            .Expanded(data, expanded) => {
+                hidden = expanded.hidden
+                q.items = move expanded.items
+                move data
+            },
             .Projected(result) => {
                 set_expressions(mut keys, p.nodes, q.items, hidden, result.columns.len())
                 resolve_order(mut p.nodes, mut q)
@@ -200,13 +210,13 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
         else if i == 0 { input = move batch }
         else { input = join_batches(p.nodes, q.sources[i], input, batch, params, db.options)? }
     }
-    if !optimize { expand_aliases(mut p.nodes, q, input)? }
+    if !optimize { bind_select_list(mut p.nodes, mut q, input, mut hidden)? }
     if q.receiver is .Some(receiver) && !optimize {
         prepare_correlation(mut p.nodes, mut q, receiver, input, params)?
     }
     let selected: Vec<u64> = []
     if optimize {
-        input = optimized_joins(mut p.nodes, mut q, move inputs, params, db.options)?
+        input = optimized_joins(mut p.nodes, mut q, move inputs, params, mut hidden, db.options)?
     } else if q.filter is .Some(id) {
         bind_expr(mut p.nodes, id, input)?
         selected = select_rows(p.nodes, id, input, params)?

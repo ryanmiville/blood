@@ -32,6 +32,8 @@ provide { std.sys.Fs.Empty } {
 
 ## Files and Arrow
 
+Use `EXCLUDE`, `REPLACE` and `RENAME` in that order to edit a projection. For example, `SELECT * EXCLUDE (notes) REPLACE (price * 2 AS price) RENAME (sku AS id) FROM read_parquet(?)` keeps the original column order. On a single local Parquet source, both ordinary and streaming queries can skip excluded columns. Columns referenced by filters, sort keys or replacement expressions still need to be read.
+
 ```sql
 CREATE TABLE orders AS
     SELECT id, amount::DECIMAL(15,2) AS amount

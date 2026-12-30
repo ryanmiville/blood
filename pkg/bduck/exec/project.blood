@@ -45,6 +45,11 @@ priv fn has_window(nodes: [Expr], id: u64) -> bool {
     false
 }
 
+priv fn modified_stars(nodes: [Expr], items: [Item]) -> bool {
+    for item in items { if !nodes[item.id].edits.is_empty() { return true } }
+    false
+}
+
 priv fn expand_stars(mut nodes: Vec<Expr>, items: [Item], input: Batch) -> Vec<Item> fails { Error } {
     let out: Vec<Item> = []
     for item in items {
@@ -62,19 +67,77 @@ priv fn expand_stars(mut nodes: Vec<Expr>, items: [Item], input: Batch) -> Vec<I
             continue
         }
         if !item.alias.is_empty() { fail .Bind("Cannot alias a star expression") }
-        let before = out.len()
-        let qualifier = nodes[item.id].qualifier.clone()
-        for i in 0..input.columns.len() {
-            let col: view Column = input.columns[i]
-            if col.hidden || (col.qualified_only && qualifier.is_empty()) { continue }
-            if !qualifier.is_empty() && !std.text.eq_ignore_ascii_case(col.qualifier, qualifier) { continue }
-            let id = nodes.len()
-            nodes.push(Expr { kind: .Column, name: col.name.clone(), qualifier: col.qualifier.clone(), args: [i] })
-            out.push(Item { id, alias: col.name.clone(), implicit: true })
-        }
-        if before == out.len() { fail .Bind("Star expression has no matching columns") }
+        let star = nodes[item.id].clone()
+        expand_star(mut nodes, star, input, mut out)?
     }
+    if !items.is_empty() && out.is_empty() { fail .Bind("SELECT list is empty after resolving * expressions") }
     out
+}
+
+priv fn expand_star(mut nodes: Vec<Expr>, star: Expr, input: Batch, mut out: Vec<Item>) fails { Error } {
+    let matched = Vec.filled(star.edits.len(), false)
+    let bare = star.qualifier.is_empty()
+    let deferred: Map<str, u64> = Map.new()
+    let before = out.len()
+    for i in 0..input.columns.len() {
+        let col: view Column = input.columns[i]
+        if col.hidden || (!bare && !std.text.eq_ignore_ascii_case(col.qualifier, star.qualifier)) { continue }
+        // A coalesced USING key immediately precedes its first qualified input.
+        let source = if bare && col.qualifier.is_empty() && i + 1 < input.columns.len() &&
+            input.columns[i + 1].qualified_only && std.text.eq_ignore_ascii_case(input.columns[i + 1].name, col.name) {
+            i + 1
+        } else { i }
+        let edit: Option<u64> = for j in 0..star.edits.len() {
+            let target: view StarEdit = star.edits[j]
+            if !std.text.eq_ignore_ascii_case(col.name, target.name) { continue }
+            if !target.qualifier.is_empty() && !std.text.eq_ignore_ascii_case(target.qualifier, input.columns[source].qualifier) {
+                continue
+            }
+            break .Some(j)
+        } else { .None }
+        let alias = col.name.clone()
+        let implicit = true
+        let slot = i
+        if bare && col.qualified_only {
+            if edit is .Some(j) && star.edits[j].action is .Exclude { matched[j] = true; continue }
+            // A qualifier can exclude only the first occurrence of a USING
+            // key. Emit the merged value at the next surviving occurrence.
+            let .Some(original) = deferred.remove(std.text.ascii_lower_str(col.name)) else {
+                if edit is .Some(j) { matched[j] = true }
+                continue
+            }
+            slot = original
+        }
+        if edit is .Some(j) {
+            let first = !matched[j]
+            matched[j] = true
+            let target: view StarEdit = star.edits[j]
+            match target.action {
+                .Exclude => {
+                    if bare && !target.qualifier.is_empty() { deferred.insert(std.text.ascii_lower_str(col.name), i) }
+                    continue
+                },
+                .Replace(index) => {
+                    if first { out.push(Item { id: star.args[index], alias: target.name.clone() }) }
+                    continue
+                },
+                .Rename(name) => {
+                    alias = name.clone()
+                    implicit = false
+                },
+            }
+        }
+        let id = nodes.len()
+        nodes.push(Expr { kind: .Column, name: col.name.clone(), qualifier: input.columns[slot].qualifier.clone(), args: [slot] })
+        out.push(Item { id, alias: move alias, implicit })
+    }
+    for i in 0..matched.len() {
+        if matched[i] { continue }
+        let target: view StarEdit = star.edits[i]
+        let scope = if bare { "FROM clause" } else { star.qualifier.clone() }
+        fail .Bind("Column \"${target.name}\" in ${star_clause(target.action)} list not found in $scope")
+    }
+    if star.edits.is_empty() && before == out.len() { fail .Bind("Star expression has no matching columns") }
 }
 
 priv fn project(nodes: [Expr], items: [Item], input: Batch, params: [Value]) -> Batch fails { Error } {

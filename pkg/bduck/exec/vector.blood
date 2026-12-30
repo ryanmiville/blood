@@ -253,7 +253,7 @@ priv struct IntPlan {
 priv fn plan_vectors(
     nodes: [Expr], q: Query, schema: Batch, params: [Value], projection: [parquet.Projection] = [],
 ) -> Option<IntPlan> fails { Error } {
-    if q.having.is_some() || q.qualify.is_some() || q.groups.len() > 1 { return .None }
+    if q.having.is_some() || q.qualify.is_some() || q.groups.len() > 1 || modified_stars(nodes, q.items) { return .None }
     if needs_group_order_binding(nodes, q) { return .None }
     for id in q.outer_keys { let _ = resolve_column(schema, nodes[id])? }
     for id in q.distinct_on { if nodes[id].kind == .Star { return .None } }
@@ -647,7 +647,8 @@ priv fn parallel_parquet(db: Database, nodes: [Expr], q: Query, params: [Value],
     } else {
         fail .Unsupported("Expected an integer sequence, local Parquet file or temporary Parquet view")
     }
-    with_parquet_file<IntPartition>(path, nodes, q, source, params, expected, strings) { fd, size, move file =>
+    with_parquet_file<IntPartition>(path, expected) { fd =>
+        let (file, size) = local_parquet(fd, path, source, strings) { _ => scan_plan(nodes, q, source, params)? }?
         let .Some((plan, columns)) = plan_parquet_vectors(nodes, q, params, file)? else {
             fail .Unsupported("Expected an integer projection or reduction over Parquet")
         }

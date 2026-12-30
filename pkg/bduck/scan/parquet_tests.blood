@@ -66,6 +66,48 @@ test "unannotated integer columns adopt their signed physical width" {
     assert plan.schema.columns[1].ty == .Int
 }
 
+test "Parquet star edits project after binding names and before reading payloads" {
+    let bytes = parquet.encode([
+        parquet.Field { name: "id", column_type: .Int64 },
+        parquet.Field { name: "raw", column_type: .Binary },
+        parquet.Field { name: "k", column_type: .Int64 },
+    ], [
+        parquet.Column { values: .Int64([2, 1, 3]) },
+        parquet.Column { values: .Binary([[255u8], [255u8], [255u8]]) },
+        parquet.Column { values: .Int64([7, 9, 7]) },
+    ])?
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        std.sys.Fs.write("/wide.parquet", bytes)?
+        let file = "'/wide.parquet'"
+        let rows = db.query("SELECT p.* EXCLUDE p.raw RENAME k AS x FROM $file p ORDER BY ALL")?
+        assert rows.columns.len() == 2 && rows.columns[1].name == "x"
+        assert rows.columns[0].values[0] is .Int(1) && rows.columns[1].values[0] is .Int(9)
+        let replace = db.query("SELECT * EXCLUDE k REPLACE (k+1 AS raw) FROM $file ORDER BY id")?
+        assert replace.columns[1].name == "raw" && replace.columns[1].values[0] is .Int(10)
+        let filtered = db.query("SELECT * EXCLUDE (raw,id) FROM $file WHERE id=1")?
+        assert filtered.rows == 1 && filtered.columns[0].values[0] is .Int(9)
+        let aliases = db.query("SELECT a.* EXCLUDE (payload, key) FROM $file a(key,payload,n) WHERE key=1")?
+        assert aliases.rows == 1 && aliases.columns[0].name == "n" && aliases.columns[0].values[0] is .Int(9)
+        let sorted = db.query("SELECT * EXCLUDE (k,raw) FROM $file ORDER BY k DESC")?
+        assert sorted.columns[0].values[0] is .Int(1)
+        let distinct = db.query("SELECT DISTINCT ON (k) * EXCLUDE (k,raw) FROM $file ORDER BY id")?
+        assert distinct.rows == 2 && distinct.columns[0].values[1] is .Int(2)
+        let by_alias = db.query("SELECT DISTINCT ON (raw) * REPLACE (k AS raw) FROM $file ORDER BY id")?
+        assert by_alias.rows == 2 && by_alias.columns[1].values[1] is .Int(7)
+        let constant = db.query("SELECT * EXCLUDE (id,raw,k), 42 FROM $file")?
+        assert constant.rows == 3 && constant.columns[0].values[2] is .Int(42)
+        assert (try db.query("SELECT * EXCLUDE absent FROM $file")) is .Err(.Bind)
+        assert (try db.query("SELECT * EXCLUDE raw FROM $file WHERE raw IS NULL")) is .Err(.Unsupported)
+        assert (try db.query("SELECT * EXCLUDE raw, * EXCLUDE k FROM $file")) is .Err(.Unsupported)
+        assert db.query_batches("SELECT * EXCLUDE (raw,id) FROM $file WHERE id=1", []) { batch =>
+            let out = Batch.from_arrow(batch)?
+            assert out.columns.len() == 1 && out.columns[0].values[0] is .Int(9)
+            true
+        }? == 1
+    }
+}
+
 test "binary_as_string decodes unannotated Parquet with the same semantics in views and streams" {
     let bytes = parquet.encode([
         parquet.Field { name: "id", column_type: .Int64 },
