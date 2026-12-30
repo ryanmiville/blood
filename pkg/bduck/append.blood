@@ -1,0 +1,76 @@
+namespace bduck
+
+/// Append one owned batch to an existing table and return the inserted row count.
+/// Source columns are positional. Supply target column names in source order
+/// to reorder them or let omitted columns take their SQL defaults. Like INSERT,
+/// a failed conversion or constraint check publishes none of the new rows.
+pub fn Database.append(mut db: Database, name: str, move batch: Batch, columns: [str] = []) -> u64
+    needs { std.sys.Fs } fails { Error } {
+    let target = append_target(db, name, columns)?
+    let _ = validate_batch(batch)?
+    // Owned input, like INSERT VALUES, has no other catalog dependencies.
+    finish_append(mut db, move target, move batch, .Some(Set.new()))?
+}
+
+priv struct AppendTarget {
+    priv name: str,
+    priv table: Batch,
+    priv ids: RowIds,
+    priv slots: Vec<Option<u64>>,
+    priv width: u64,
+}
+
+priv fn append_target(db: Database, name: str, columns: [str]) -> AppendTarget fails { Error } {
+    require_writable(db)?
+    let key = std.text.ascii_lower_str(name)
+    require_table_target(db, key)?
+    let stored = lookup_table(db, key)?
+    let (table, ids) = mutation_base(db, key, stored)?
+    let slots = insert_slots(table, columns)?
+    let width = if columns.is_empty() { table.columns.len() } else { columns.len() }
+    AppendTarget { name: move key, table: move table, ids: move ids, slots: move slots, width }
+}
+
+priv fn finish_append(mut db: Database, move target: AppendTarget, move source: Batch,
+    inputs: Option<Set<str>> = .None) -> u64
+    needs { std.sys.Fs } fails { Error } {
+    let stored = lookup_table(db, target.name)?
+    let defaults = column_defaults(target.table, stored.constraints)?
+    let before = target.table.rows
+    let added = append_columns(mut target.table, move source, target.slots, target.width, defaults)?
+    if added == 0 { return 0 }
+    append_ids(mut target.ids, before, added, db.in_transaction())?
+    let constraints = stored.constraints.clone()
+    put_table(mut db, target.name, .Some(move target.table), move target.ids, move constraints, .None, inputs)?
+    added
+}
+
+// INSERT, COPY and owned batches share one positional conversion step.
+// insert_slots guarantees that a source column is consumed at most once.
+priv fn append_columns(mut table: Batch, move source: Batch, slots: [Option<u64>], width: u64,
+    defaults: [Value], defaults_only: bool = false) -> u64 fails { Error } {
+    if !defaults_only && width != source.columns.len() {
+        fail .Bind("Expected $width columns but got ${source.columns.len()}")
+    }
+    let remaining = check_batch_size(table.rows + source.rows, table.columns.len())?
+    for i in 0..slots.len() {
+        if !defaults_only && slots[i] is .Some(j) {
+            let ty = table.columns[i].ty
+            let precision = table.columns[i].precision
+            if ty == source.columns[j].ty && precision == source.columns[j].precision {
+                let cells = std.mem.take(mut source.columns[j].values)
+                table.columns[i].values.append_move(move cells)
+            } else {
+                for cell in source.columns[j].values {
+                    let value = cast_result(cell, ty, precision, source.columns[j].ty)?
+                    table.columns[i].values.push(move value)
+                }
+            }
+        } else {
+            charge_default(mut remaining, defaults[i], source.rows)?
+            for _ in 0..source.rows { table.columns[i].values.push(defaults[i].clone()) }
+        }
+    }
+    table.rows += source.rows
+    source.rows
+}

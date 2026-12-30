@@ -1,0 +1,77 @@
+namespace bduck
+
+test "owned append casts in target order, fills defaults and journals rows and constraints" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/orders")?
+        let _ = db.query("""
+            CREATE TABLE orders(id INTEGER PRIMARY KEY, item VARCHAR NOT NULL, qty TINYINT DEFAULT 2);
+            INSERT INTO orders VALUES (0,'old',1), (1,'kept',1);
+            DELETE FROM orders WHERE id=0
+            """)?
+        let batch = Batch {
+            rows: 2,
+            columns: [
+                Column { name: "label", ty: .Text, values: [.Text("tea"), .Text("pie")] },
+                Column { name: "number", ty: .Text, values: [.Text("2"), .Text("3")] },
+            ],
+        }
+        assert db.append("ORDERS", move batch, ["item", "ID"])? == 2
+        let next = Database.open("/orders")?
+        let rows = next.query("SELECT rowid, * FROM orders ORDER BY id")?
+        assert rows.rows == 3
+        assert rows.columns[0].values[0] is .Int(1) && rows.columns[0].values[2] is .Int(3)
+        assert rows.columns[1].values[1] is .Int(2)
+        assert rows.columns[2].values[2] is .Text(item) && item == "pie"
+        assert rows.columns[3].values[2] is .Int(2)
+        let duplicate = next.query("VALUES (4,'water',4), (3,'tea',2)")?
+        assert (try next.append("orders", move duplicate)).is_err()
+        assert next.query("FROM orders")?.rows == 3
+        let last = next.query("VALUES (4,'water',4)")?
+        assert next.append("orders", move last)? == 1
+        assert next.query("SELECT rowid FROM orders WHERE id=4")?.columns[0].values[0] is .Int(4)
+    }
+}
+
+test "owned append validates batch shape and values and participates in transactions" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE t(i TINYINT PRIMARY KEY)")?
+        let short = Batch { rows: 2, columns: [Column { name: "i", ty: .TinyInt, values: [.Int(3)] }] }
+        assert (try db.append("t", move short)).is_err()
+        let invalid = Batch { rows: 1, columns: [Column { name: "i", ty: .TinyInt, values: [.Int(300)] }] }
+        assert (try db.append("t", move invalid)).is_err()
+        let empty = db.query("FROM t")?
+        assert db.append("t", move empty)? == 0
+        db.begin()?
+        let valid = db.query("VALUES (10),(11)")?
+        assert db.append("t", move valid)? == 2
+        let overflow = db.query("VALUES (12),(128)")?
+        assert (try db.append("t", move overflow)).is_err()
+        let wide = db.query("VALUES (13,14)")?
+        assert (try db.append("t", move wide)) is .Err(.Bind)
+        assert db.query("FROM t")?.rows == 2
+        db.rollback()?
+        assert db.query("FROM t")?.rows == 0
+        db.begin(.ReadOnly)?
+        let denied = db.query("VALUES (15)")?
+        assert (try db.append("t", move denied)) is .Err(.Unsupported)
+        db.rollback()?
+    }
+}
+
+test "owned append autocommits merge unrelated changes but guard the target" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/store")?
+        let _ = db.query("CREATE TABLE a(id INT); CREATE TABLE b(id INT)")?
+        let other = Database.open("/store")?
+        let _ = other.query("INSERT INTO b VALUES (1)")?
+        let row = db.query("VALUES (2)")?
+        assert db.append("a", move row)? == 1
+        assert db.query("FROM b")?.rows == 1
+        let stale = other.query("VALUES (3)")?
+        assert (try other.append("a", move stale)) is .Err(.Io)
+        assert other.query("FROM a")?.rows == 0
+        other.refresh()?
+        assert other.query("FROM a")?.columns[0].values[0] is .Int(2)
+    }
+}

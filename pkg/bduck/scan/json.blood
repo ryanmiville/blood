@@ -184,21 +184,25 @@ priv fn json_columns(nodes: [JsonNode], rows: u64) -> (Batch, bool) fails { Erro
     (move out, expand)
 }
 
-priv fn json_batch(data: [u8], format: JsonFormat) -> Batch fails { Error, std.json.Bad } {
+priv fn json_batch(data: [u8], format: JsonFormat, move schema: Batch) -> Batch fails { Error, std.json.Bad } {
     let nodes: Vec<JsonNode> = [JsonNode {}]
     let rows: u64 = 0
     json_records(data, format) { doc =>
         if doc.raw()?.len() > 16777216 { fail .Limit("JSON record exceeds 16 MiB") }
+        if !schema.columns.is_empty() && doc.kind()? != .Object { fail .Invalid("Expected a JSON object") }
         infer_json(doc, 0, 0, mut nodes)?
         rows += 1
     }?
-    let (out, expand) = json_columns(nodes, rows)?
+    let (out, expand) = if schema.columns.is_empty() { json_columns(nodes, rows)? } else {
+        schema.rows = rows
+        (move schema, true)
+    }
     let remaining = check_batch_size(rows, out.columns.len())?
     json_records(data, format) { doc =>
         let row = parse_json_bytes(doc.raw()?)?
         for column in mut out.columns {
             let value = if !expand { from_json_value(row, column.ty)? }
-                else if row.get_view(column.name) is .Some(cell) { from_json_value(cell, column.ty)? }
+                else if row.get_view(column.name) is .Some(cell) { from_json_value(cell, column.ty, column.precision)? }
                 else { Value.Null }
             charge_element(mut remaining, value)?
             column.values.push(move value)
@@ -208,9 +212,9 @@ priv fn json_batch(data: [u8], format: JsonFormat) -> Batch fails { Error, std.j
     move out
 }
 
-priv fn read_json(data: [u8], format: JsonFormat = .Auto) -> Batch fails { Error } {
+priv fn read_json(data: [u8], format: JsonFormat = .Auto, move schema: Batch = Batch {}) -> Batch fails { Error } {
     if data.len() > MAX_CATALOG_BYTES { fail .Limit("JSON input exceeds the file size limit") }
-    json_batch(data, format) catch {
+    json_batch(data, format, move schema) catch {
         std.json.Bad { at, .. } => fail .Invalid("Malformed JSON at byte $at"),
         _ => ?,
     }

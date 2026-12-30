@@ -40,10 +40,7 @@ priv fn mutate(mut db: Database, mut p: Parser, params: [Value]) -> Batch
     let name = std.text.ascii_lower_str(identifier(mut p)?)
     require_table_target(db, name)?
     let stored = lookup_table(db, name)?
-    let (table, ids) = if stored.data is .Duckdb(relation) {
-        require_wal_target(relation)?
-        wal_base(db.snapshot, relation)?
-    } else { (get_table(db, name)?, stored.ids.clone()) }
+    let (table, ids) = mutation_base(db, name, stored)?
     let defaults = if command == "insert" || command == "update" || command == "merge" {
         column_defaults(table, stored.constraints)?
     } else { [] }
@@ -72,6 +69,14 @@ priv fn mutate(mut db: Database, mut p: Parser, params: [Value]) -> Batch
         put_table(mut db, name, .Some(move table), move ids, move constraints, .None, inputs)?
     }
     result
+}
+
+priv fn mutation_base(db: Database, name: str, stored: Table) -> (Batch, RowIds) fails { Error } {
+    if stored.data is .Duckdb(relation) {
+        require_wal_target(relation)?
+        return wal_base(db.snapshot, relation)?
+    }
+    (get_table(db, name)?, stored.ids.clone())
 }
 
 // Each statement has one query arena, including every nested SELECT,
@@ -225,32 +230,13 @@ priv fn insert_rows(db: Database, mut p: Parser, mut table: Batch, mut ids: RowI
         p.queries[id].sources[0].targets = move targets
     }
     let source = if query is .Some(id) { run_query(db, mut p, id, params)? } else { Batch { rows: 1 } }
-    let remaining = check_batch_size(table.rows + source.rows, table.columns.len())?
     if by_name {
         for column in source.columns { names.push(column.name.clone()) }
         slots = insert_slots(table, names)?
         width = names.len()
     }
-    if query.is_some() && width != source.columns.len() {
-        fail .Bind("Expected $width columns but got ${source.columns.len()}")
-    }
-    for i in 0..slots.len() {
-        if direct.is_some() && slots[i] is .Some(j) {
-            let cells = std.mem.take(mut source.columns[j].values)
-            table.columns[i].values.append_move(move cells)
-            continue
-        }
-        let ty = table.columns[i].ty
-        if query.is_none() || slots[i].is_none() { charge_default(mut remaining, defaults[i], source.rows)? }
-        for row in 0..source.rows {
-            let value: Value = if query.is_some() && slots[i] is .Some(j) {
-                cast_result(source.columns[j].values[row], ty, table.columns[i].precision, source.columns[j].ty)?
-            } else { defaults[i].clone() }
-            table.columns[i].values.push(move value)
-        }
-    }
     let before = table.rows
-    table.rows += source.rows
+    let added = append_columns(mut table, move source, slots, width, defaults, query.is_none())?
     let (start, changed) = if move conflict is .Some(action) {
         if mode == .Replace {
             action.update = replacement_change(mut p, table, constraints[action.keys[0]], slots)?
@@ -258,7 +244,7 @@ priv fn insert_rows(db: Database, mut p: Parser, mut table: Batch, mut ids: RowI
         action.returning = !items.is_empty()
         if by_name { action.by_name = move slots }
         resolve_conflicts(p.nodes, move action, constraints, before, mut table, mut ids, params, defaults)?
-    } else { (before, source.rows) }
+    } else { (before, added) }
     append_ids(mut ids, start, table.rows - start, db.in_transaction())?
     if items.is_empty() { return Batch { changed } }
     let rows: Vec<u64> = []

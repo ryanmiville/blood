@@ -19,19 +19,29 @@ priv fn file_format(path: str) -> FileFormat fails { Error } {
     named_format(extension)?
 }
 
-priv fn parse_copy_format(mut p: Parser, path: str, mut table: str, mut array: bool) -> FileFormat fails { Error } {
-    if !eat(mut p, "(") { return file_format(path)? }
-    expect(mut p, "format")?
+priv fn copy_format_name(mut p: Parser) -> FileFormat fails { Error } {
     if p.at == p.tokens.len() { fail .Syntax("expected a COPY format") }
     let format = named_format(p.tokens[p.at].text)?
     p.at += 1
+    format
+}
+
+priv fn copy_flag(mut p: Parser) -> bool {
+    if eat(mut p, "false") { return false }
+    let _ = eat(mut p, "true")
+    true
+}
+
+priv fn parse_copy_format(mut p: Parser, path: str, mut table: str, mut array: bool) -> FileFormat fails { Error } {
+    if !eat(mut p, "(") { return file_format(path)? }
+    expect(mut p, "format")?
+    let format = copy_format_name(mut p)?
     if format == .Duckdb && eat(mut p, ",") {
         expect(mut p, "table")?
         table = identifier(mut p)?
     } else if format == .Json && eat(mut p, ",") {
         expect(mut p, "array")?
-        array = !eat(mut p, "false")
-        if array { let _ = eat(mut p, "true") }
+        array = copy_flag(mut p)
     }
     expect(mut p, ")")?
     format
@@ -251,7 +261,7 @@ priv fn export_database(db: Database, mut p: Parser) -> Batch needs { std.sys.Fs
     Batch {}
 }
 
-priv fn copy_to(db: Database, mut p: Parser, params: [Value]) -> Batch needs { std.sys.Fs } fails { Error } {
+priv fn copy_statement(mut db: Database, mut p: Parser, params: [Value]) -> Batch needs { std.sys.Fs } fails { Error } {
     expect(mut p, "copy")?
     let table = "data"
     let source: Option<str> = .None
@@ -261,6 +271,7 @@ priv fn copy_to(db: Database, mut p: Parser, params: [Value]) -> Batch needs { s
         query
     } else {
         let name = identifier(mut p)?
+        if peek(p) == "from" || peek(p) == "(" { return copy_from(mut db, mut p, name, params)? }
         source = .Some(std.text.ascii_lower_str(name))
         table = name.clone()
         let q = select_all(mut p, Source { name: move name })?

@@ -1,0 +1,111 @@
+namespace bduck
+
+test "COPY FROM CSV preserves spelling, detects headers, and maps explicit target positions" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE items(id INT PRIMARY KEY, label VARCHAR, qty INT DEFAULT 9)")?
+        std.sys.Fs.write("/items.csv", b"n,label\n1,007\n2,\"x,y\"\n")?
+        std.sys.Fs.write("/more.csv", b"3,000\n4,\n")?
+        std.sys.Fs.write("/data", b"\"x;y\";5\n")?
+        assert db.query("COPY items (id,label) FROM '/items.csv'")?.changed == 2
+        assert db.query("COPY items (id,label) FROM '/more.csv'")?.changed == 2
+        let added = db.query_params("""
+            COPY items (label,id) FROM ? (DELIMITER ';', HEADER false, FORMAT CSV)
+            """, [.Text("/data")])?
+        assert added.changed == 1
+        let rows = db.query("FROM items ORDER BY id")?
+        assert rows.rows == 5
+        assert rows.columns[1].values[0] is .Text(s) && s == "007"
+        assert rows.columns[1].values[1] is .Text(s) && s == "x,y"
+        assert rows.columns[1].values[2] is .Text(s) && s == "000"
+        assert rows.columns[1].values[3] is .Null
+        assert rows.columns[1].values[4] is .Text(s) && s == "x;y"
+        assert rows.columns[2].values[4] is .Int(9)
+        let _ = db.query("COPY items TO '/round.csv'; CREATE TABLE copies AS FROM items LIMIT 0")?
+        assert db.query("COPY copies FROM '/round.csv' (FORMAT csv, HEADER)")?.changed == 5
+    }
+}
+
+test "COPY FROM JSON maps declared names, distinguishes missing fields and omitted targets, and casts decimals" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE items(id INT PRIMARY KEY, label VARCHAR DEFAULT 'missing', price DECIMAL(6,2) DEFAULT 0)
+            """)?
+        std.sys.Fs.write("/items.json", b"[{\"id\":1,\"unused\":5,\"label\":\"007\"},{\"id\":2}]")?
+        std.sys.Fs.write("/lines.ndjson", b"{\"price\":2.50,\"id\":\"3\"}\n{\"id\":4,\"price\":0.01}\n")?
+        assert db.query("COPY items (LABEL,id) FROM '/items.json' (FORMAT JSON, ARRAY true)")?.changed == 2
+        assert db.query("COPY items (id,price) FROM '/lines.ndjson'")?.changed == 2
+        let rows = db.query("SELECT label, price::VARCHAR FROM items ORDER BY id")?
+        assert rows.rows == 4
+        assert rows.columns[0].values[0] is .Text(s) && s == "007"
+        assert rows.columns[0].values[1] is .Null
+        assert rows.columns[0].values[2] is .Text(s) && s == "missing"
+        assert rows.columns[1].values[2] is .Text(s) && s == "2.50"
+        assert rows.columns[1].values[3] is .Text(s) && s == "0.01"
+        std.sys.Fs.write("/bad.json", b"[{\"id\":5},{\"id\":6,\"price\":10000}]")?
+        assert (try db.query("COPY items FROM '/bad.json'")).is_err()
+        assert (try db.query("COPY items FROM '/items.json' (ARRAY false)")).is_err()
+        assert db.query("FROM items")?.rows == 4
+    }
+}
+
+test "COPY FROM Parquet maps by position and publishes only on commit" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/items")?
+        let _ = db.query("""
+            CREATE TABLE items(id BIGINT PRIMARY KEY, label VARCHAR, qty INT DEFAULT 9);
+            COPY (SELECT '007' AS x, 42 AS y) TO '/items.parquet'
+            """)?
+        db.begin()?
+        let sql = "COPY items (label,id) FROM '/items.parquet' (FORMAT PARQUET)"
+        assert db.query(sql)?.changed == 1
+        assert (try db.query(sql)).is_err()
+        assert db.query("FROM items")?.rows == 1
+        db.rollback()?
+        assert db.query("FROM items")?.rows == 0
+        db.begin()?
+        assert db.query(sql)?.changed == 1
+        db.commit()?
+        let next = Database.open("/items")?
+        let rows = next.query("SELECT rowid, * FROM items")?
+        assert rows.rows == 1
+        assert rows.columns[0].values[0] is .Int(0)
+        assert rows.columns[1].values[0] is .Int(42)
+        assert rows.columns[2].values[0] is .Text(s) && s == "007"
+        assert rows.columns[3].values[0] is .Int(9)
+    }
+}
+
+test "COPY FROM rejects bad rows, invalid options and read-only writes without consuming IDs" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1)")?
+        std.sys.Fs.write("/duplicate.csv", b"id\n2\n1\n")?
+        std.sys.Fs.write("/bad.csv", b"id\n2\nbad\n")?
+        std.sys.Fs.write("/extra.csv", b"id,extra\n2,3\n")?
+        std.sys.Fs.write("/bad.json", b"[{\"id\":2},3]")?
+        std.sys.Fs.write("/good.csv", b"id\n2\n")?
+        for sql in [
+            "COPY t FROM '/duplicate.csv'",
+            "COPY t FROM '/bad.csv' (HEADER)",
+            "COPY t FROM '/extra.csv'",
+            "COPY t FROM '/bad.json'",
+            "COPY t FROM '/good.csv' (FORMAT CSV, ARRAY)",
+            "COPY t FROM '/good.csv' (HEADER, HEADER false)",
+            "COPY t FROM '/good.csv' (DELIM '')",
+            "COPY t FROM '/good.csv' (IGNORE_ERRORS)",
+            "COPY t FROM '/good.csv' trailing",
+            "COPY t (id,ID) FROM '/good.csv'",
+            "COPY t (rowid) FROM '/good.csv'",
+        ] {
+            assert (try db.query(sql)).is_err()
+        }
+        db.begin(.ReadOnly)?
+        assert (try db.query("COPY t FROM '/good.csv'")) is .Err(.Unsupported)
+        db.rollback()?
+        assert db.query("FROM t")?.rows == 1
+        assert db.query("COPY t FROM '/good.csv'")?.changed == 1
+        assert db.query("SELECT rowid FROM t WHERE id=2")?.columns[0].values[0] is .Int(1)
+    }
+}

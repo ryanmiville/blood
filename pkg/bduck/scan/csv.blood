@@ -47,20 +47,41 @@ priv fn csv_value(data: [u8], field: csv.FieldSpan, ty: Type) -> Value fails { E
     }
 }
 
-priv fn read_csv(data: [u8], all_varchar: bool = false, projection: [str] = []) -> Batch fails { Error } {
-    let options = csv.Options { strict_quotes: true }
+// COPY already knows its target schema. If HEADER is unspecified, a first
+// record that fits the non-string fields is data. Text-only targets default
+// to a header, as does a normal CSV scan without a target.
+priv fn csv_header(data: [u8], fields: [csv.FieldSpan], columns: [Column]) -> bool fails { Error } {
+    let typed = false
+    for i in 0..columns.len() {
+        let column: view Column = columns[i]
+        if text_type(column.ty) { continue }
+        typed = true
+        let cell = csv_value(data, fields[i], .Text)?
+        if (try cast_result(cell, column.ty, column.precision, .Text)).is_err() { return true }
+    }
+    !typed
+}
+
+priv fn read_csv(data: [u8], all_varchar: bool = false, projection: [str] = [],
+    columns: [Column] = [], header: Option<bool> = .None, delimiter: u8 = ',') -> Batch fails { Error } {
+    let options = csv.Options { strict_quotes: true, delimiter }
     let cursor = csv.Cursor.new(csv.bom_len(data), 1)
     let fields: Vec<csv.FieldSpan> = []
-    let header = cursor.next_row(data, options, mut fields) catch { e => fail .Invalid("CSV header: $e") }
-    let .Some(first) = header else { fail .Invalid("empty CSV") }
+    let record = cursor.next_row(data, options, mut fields) catch { e => fail .Invalid("CSV header: $e") }
+    let .Some(first) = record else { fail .Invalid("empty CSV") }
     if fields.is_empty() { fail .Invalid("empty CSV header") }
     let out = Batch {}
     let names = std.BTreeSet.new<str>()
     let selected = projected_names(projection)
     let width = fields.len()
+    if !columns.is_empty() && width != columns.len() {
+        fail .Bind("Expected ${columns.len()} CSV columns but got $width")
+    }
+    let skip = if header is .Some(flag) { flag } else { csv_header(data, fields, columns)? }
+    if !skip { cursor = csv.Cursor.new(csv.bom_len(data), 1) }
     let indices: Vec<u64> = []
     for i in 0..width {
-        let name = csv_text(data, fields[i])?
+        let name = if columns.is_empty() && skip { csv_text(data, fields[i])? } else { "column$i" }
         if name.is_empty() { name = "column$i" }
         if !names.insert(std.text.ascii_lower_str(name)) { fail .Invalid("duplicate CSV column: $name") }
         if !projection.is_empty() && !selected.contains(std.text.ascii_lower_str(name)) { continue }
@@ -76,7 +97,8 @@ priv fn read_csv(data: [u8], all_varchar: bool = false, projection: [str] = []) 
             continue
         }
         if fields.len() != width {
-            fail .Invalid("CSV row ${out.rows + 2} has ${fields.len()} fields, expected $width")
+            let line = out.rows + if skip { 2 } else { 1 }
+            fail .Invalid("CSV row $line has ${fields.len()} fields, expected $width")
         }
         out.rows += 1
         if all_varchar { continue }
@@ -101,7 +123,7 @@ priv fn read_csv(data: [u8], all_varchar: bool = false, projection: [str] = []) 
     }
     let remaining = check_batch_size(out.rows, out.columns.len())?
     for column in mut out.columns { column.values = Vec.with_capacity(out.rows) }
-    cursor = csv.Cursor.new(first.next, first.line)
+    cursor = if skip { csv.Cursor.new(first.next, first.line) } else { csv.Cursor.new(csv.bom_len(data), 1) }
     while (cursor.next_row(data, options, mut fields) catch { e => fail .Invalid("CSV: $e") }) is .Some {
         if fields.is_empty() {
             if width == 1 && !indices.is_empty() { out.columns[0].values.push(.Null) }

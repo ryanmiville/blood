@@ -58,6 +58,16 @@ COPY (SELECT * FROM orders ORDER BY id) TO 'orders.arrow' (FORMAT ARROW);
 * [Delta Lake](scan/delta.md) and [Iceberg](scan/iceberg.md) scans read supported local Parquet snapshots, including partitioned tables. Delta reads typed partition values from the transaction log and accepts a pinned version. If older log entries have been removed, it can start from a classic single-file checkpoint. Iceberg applies supported position and equality deletes, accepts one partition spec and requires all data columns in the Parquet files. Both scan every live data file. Keep directories stable during a scan.
 * [bduck.remote](remote/README.md) uses a caller-provided HTTP client for ranged reads from a trusted URL. It supports presigned URLs. SQL itself has no network provider.
 
+Use `db.append("sales", move batch)?` to insert an owned `bduck.Batch` into an existing native table and get the inserted row count. Pass a third argument such as `["region", "amount"]` to select target columns in input order. SQL casts and defaults apply. The write is atomic.
+
+```sql
+COPY sales (region, amount) FROM 'orders.csv' (FORMAT CSV, HEADER true);
+COPY sales FROM 'orders.parquet' (FORMAT PARQUET);
+COPY sales FROM 'orders.json' (FORMAT JSON, ARRAY true);
+```
+
+`COPY FROM` accepts a bound path. JSON uses field names, while CSV and Parquet use column positions. Specify `HEADER false` for headerless CSV containing only text. A quoted empty CSV field remains an empty string. Imports materialize within the batch and file limits.
+
 ## JSON
 
 A `JSON` column stores validated text as `Value.Text` with `Type.Json`.

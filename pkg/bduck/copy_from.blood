@@ -1,0 +1,93 @@
+namespace bduck
+
+@derive(Copy)
+priv struct CopyInput {
+    priv format: FileFormat,
+    priv header: Option<bool>,
+    priv delimiter: u8,
+    priv json: JsonFormat,
+}
+
+priv fn copy_input(mut p: Parser, path: str) -> CopyInput fails { Error } {
+    let format: Option<FileFormat> = .None
+    let header: Option<bool> = .None
+    let delimiter: Option<u8> = .None
+    let json = JsonFormat.Auto
+    if eat(mut p, "(") {
+        loop {
+            let option = peek(p)
+            p.at += 1
+            match option {
+                "format" => {
+                    if format.is_some() { fail .Syntax("Duplicate FORMAT") }
+                    format = .Some(copy_format_name(mut p)?)
+                },
+                "header" => {
+                    if header.is_some() { fail .Syntax("Duplicate HEADER") }
+                    header = .Some(copy_flag(mut p))
+                },
+                "delimiter" | "delim" => {
+                    if delimiter.is_some() { fail .Syntax("Duplicate DELIMITER") }
+                    if peek(p) != "<string>" { fail .Syntax("Expected a quoted CSV delimiter") }
+                    let text = p.tokens[p.at].text
+                    if text.len() != 1 || text.byte(0) == '"' || text.byte(0) == '\r' || text.byte(0) == '\n' {
+                        fail .Invalid("Expected a single CSV delimiter byte other than a quote or newline")
+                    }
+                    delimiter = .Some(text.byte(0))
+                    p.at += 1
+                },
+                "array" => {
+                    if json != .Auto { fail .Syntax("Duplicate ARRAY") }
+                    json = if copy_flag(mut p) { .Array } else { .Lines }
+                },
+                _ => fail .Unsupported("Unknown COPY FROM option '$option'"),
+            }
+            if !eat(mut p, ",") { break }
+        }
+        expect(mut p, ")")?
+    }
+    let kind = if format is .Some(value) { value } else { file_format(path)? }
+    if kind != .Csv && (header.is_some() || delimiter.is_some()) { fail .Bind("HEADER and DELIMITER require CSV") }
+    if kind != .Json && json != .Auto { fail .Bind("ARRAY requires JSON") }
+    if kind is .Arrow | .Duckdb { fail .Unsupported("COPY FROM supports CSV, JSON and Parquet") }
+    CopyInput { format: kind, header, delimiter: delimiter ?? ',', json }
+}
+
+// JSON maps object keys by the physical column spelling. CSV consumes
+// fields positionally but needs the ordered target types to detect a header.
+priv fn copy_schema(target: AppendTarget) -> Batch {
+    let columns = Vec.filled(target.width, Column { name: "", ty: .Null })
+    for i in 0..target.slots.len() {
+        if target.slots[i] is .Some(j) {
+            let column: view Column = target.table.columns[i]
+            columns[j] = Column { name: column.name.clone(), ty: column.ty.clone(), precision: column.precision }
+        }
+    }
+    Batch { columns: move columns }
+}
+
+priv fn copy_from(mut db: Database, mut p: Parser, name: str, params: [Value]) -> Batch
+    needs { std.sys.Fs } fails { Error } {
+    let columns: Vec<str> = if eat(mut p, "(") { parse_names(mut p)? } else { [] }
+    expect(mut p, "from")?
+    if peek(p) != "<string>" && peek(p) != "<parameter>" { fail .Syntax("Expected a COPY source path") }
+    let id = parse_atom(mut p)?
+    let file = Source { function: true, args: [id] }
+    let path = scan_path(p.nodes, file, params)?
+    let options = copy_input(mut p, path)?
+    end_statement(p)?
+    let target = append_target(db, name, columns)?
+    let source = if options.format == .Parquet {
+        file.name = "read_parquet"
+        let q = select_all(mut p, move file)?
+        let query = append_query(mut p, move q)
+        run_query(db, mut p, query, params)?
+    } else {
+        let bytes = std.sys.Fs.read_regular_bounded(path, MAX_CATALOG_BYTES) catch { e => fail .Io("$e") }
+        let schema = copy_schema(target)
+        if options.format == .Json { read_json(bytes, options.json, move schema)? }
+        else if bytes.is_empty() { move schema }
+        else { read_csv(bytes, true, [], schema.columns, options.header, options.delimiter)? }
+    }
+    Batch { changed: finish_append(mut db, move target, move source)? }
+}
