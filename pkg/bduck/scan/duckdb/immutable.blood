@@ -1,0 +1,44 @@
+namespace bduck
+
+// SystemFs maps this address range privately, faulting in the requested
+// blocks. At 16 KiB per block the verification vector holds at most 4 MiB.
+priv const MAX_MAPPED_DUCKDB_BYTES: u64 = 64 * 1024 * 1024 * 1024
+
+// Only a literal in trusted SQL may opt in. A parameter or computed
+// expression cannot switch a query from owned bytes to mapped pages.
+priv fn immutable_checkpoint_option(nodes: [Expr], source: Source, positional: u64) -> bool fails { Error } {
+    if source.args.len() == positional { return false }
+    let (name, id) = scan_assignment(nodes, source.args[positional])?
+    if name == "immutable" && nodes[id].kind == .Literal && nodes[id].value is .Bool(enabled) { return enabled }
+    fail .Bind("Expected immutable = true or false for ${source.name}")
+}
+
+// SQL read_duckdb(path, table, immutable = true) and
+// duckdb_file_columns(path, immutable = true) require a trusted, closed
+// local file in a stable directory. DuckDB locks are advisory. Truncation
+// by a writer that ignores them can fault the process during a mapped read.
+priv fn scan_immutable_checkpoint(path: str, table: Option<str>, scan: Scan) -> Batch needs { std.sys.Fs } fails { Error } {
+    check_wal_path(path)?
+    mapped_checkpoint(path, table, scan) catch {
+        std.sys.IoError { kind, .. } => fail .Io("Cannot map DuckDB checkpoint '$path': $kind"),
+        _ => ?,
+    }
+}
+
+priv fn mapped_checkpoint(path: str, table: Option<str>, scan: Scan) -> Batch
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let (initial, file) = lock_checkpoint_reader(fd, path, false)?
+    if initial.len > MAX_MAPPED_DUCKDB_BYTES { fail .Limit("DuckDB mapping exceeds 64 GiB") }
+    let mapping = std.sys.Fs.mmap_ro_fd(fd)?
+    defer { let _ = try std.ReadMap.close(move mapping) }
+    if mapping.len() != initial.len { fail .Io("DuckDB checkpoint changed at '$path'") }
+    check_checkpoint_reader(fd, initial, path, file, false)?
+    let bytes = mapping.view_of()
+    let db = decode_checkpoint(bytes)?
+    let batch = if table is .Some(relation) { scan_checkpoint_table(mut db, bytes, relation, scan)? }
+        else { checkpoint_columns(mut db, bytes)? }
+    check_checkpoint_reader(fd, initial, path, file, false)?
+    move batch
+}

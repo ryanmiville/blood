@@ -1,0 +1,114 @@
+namespace bduck
+
+test "DuckDB immutable scans require an explicit named literal" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        std.sys.Fs.write("/t", encode_duckdb(sample_table(9), "t")?)?
+        for call in ["read_duckdb('/t','t'", "duckdb_file_columns('/t'"] {
+            for arg in ["true", "other=true", "immutable=1", "immutable=NULL", "immutable='true'",
+                "x.immutable=true", "immutable=true, immutable=false", "immutable=1=1"] {
+                assert (try db.query("FROM $call, $arg)")) is .Err
+            }
+            assert (try db.query_params("FROM $call, immutable=?)", [.Bool(true)])) is .Err
+            assert db.query("FROM $call, immutable=false)")?.rows == 2
+        }
+    }
+}
+
+priv fn assert_checkpoint_unlocked(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .RangeExclusive { start: 0, len: 1 })?
+}
+
+// Race between initial inspection and mapping. Keep the file contents
+// unchanged even in the test, as required by the mapping contract.
+priv layer LateDuckdbWal(path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } {
+        std.sys.Fs.write("$path.wal", [1])?
+        std.sys.Fs.mmap_ro_fd(fd)?
+    }
+
+    ..
+}
+
+test "DuckDB immutable scans reject sidecars, locked files and aliases and release locks on failure" {
+    if !std.os.macos() && !std.os.linux() { return }
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let query = "SELECT label FROM read_duckdb('/db', 't', IMMUTABLE = TRUE)"
+        std.sys.Fs.write("/db", encode_duckdb(sample_table(2), "t")?)?
+        let result = db.query(query)?
+        assert result.columns[0].values[1] is .Text(s) && s == "Montréal 🦆"
+        assert_checkpoint_unlocked("/db")?
+        {
+            let fd = std.sys.Fs.open("/db", .ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.lock(fd, .RangeExclusive { start: 0, len: 1 })?
+            assert (try db.query(query)) is .Err(.Io)
+        }
+        for suffix in [".wal", ".wal.checkpoint", ".wal.recovery"] {
+            std.sys.Fs.write("/db$suffix", [1])?
+            assert (try db.query(query)) is .Err(.Unsupported)
+            std.sys.Fs.remove("/db$suffix")?
+        }
+        provide { LateDuckdbWal("/db") } {
+            assert (try db.query(query)) is .Err(.Unsupported)
+        }
+        assert_checkpoint_unlocked("/db")?
+        std.sys.Fs.remove("/db.wal")?
+        std.sys.Fs.symlink("/db", "/link")?
+        assert (try db.query("FROM duckdb_file_columns('/link', immutable=true)")) is .Err(.Io)
+        std.sys.Fs.link_os(std.path.OsPath.from_str("/db"), std.path.OsPath.from_str("/alias"))?
+        assert (try db.query(query)) is .Err(.Io)
+    }
+}
+
+test "DuckDB immutable scans validate catalog blocks beyond 256 MiB and leave owned APIs bounded" {
+    if !std.os.macos() && !std.os.linux() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bduck-map")?
+        defer dir.close_quiet()
+        let path = dir.join("large.duckdb")?
+        // Relocate only the catalog root to a high block in a sparse file.
+        let bytes = encode_duckdb(sample_table(42), "t")?
+        let high = MAX_CATALOG_BYTES / DUCK_BLOCK
+        let at = 12288 + high * DUCK_BLOCK
+        bytes.put_u64_le(4112, std.bytes.load_u64_le(bytes, 4112) | high)
+        bytes.put_u64_le(4128, high + 1)
+        seal_duckdb_block(mut bytes, 4096, 4096)
+        std.sys.Fs.write(path, bytes)?
+        {
+            let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert std.sys.Fs.write_at(fd, at, bytes[12288..12288 + DUCK_BLOCK])? == DUCK_BLOCK
+        }
+        let db = Database.memory()
+        let args = [Value.Text(path.clone())]
+        let query = "SELECT id FROM read_duckdb(?, 't', immutable=true)"
+        let meta = "FROM duckdb_file_columns(?, immutable=true)"
+        assert db.query_params(query, args)?.columns[0].values[0] is .Int(42)
+        assert db.query_params(meta, args)?.rows == 2
+        assert_checkpoint_unlocked(path)?
+        assert (try db.query_params("FROM read_duckdb(?, 't')", args)) is .Err(.Limit)
+        assert (try db.query_params("FROM duckdb_file_columns(?, immutable=false)", args)) is .Err(.Limit)
+        assert (try Database.open_duckdb(path)) is .Err(.Limit)
+        assert (try DuckdbTransaction.open(path)) is .Err(.Io)
+        {
+            let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let map = std.sys.Fs.mmap_ro_fd(fd)?
+            defer { let _ = try std.ReadMap.close(move map) }
+            assert (try read_duckdb(map.view_of(), "t")) is .Err(.Limit)
+            assert (try duckdb_file_columns(map.view_of())) is .Err(.Limit)
+        }
+        {
+            let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert std.sys.Fs.write_at(fd, at, [bytes[12288] ^ 1])? == 1
+        }
+        assert (try db.query_params(query, args)) is .Err(.Invalid("DuckDB block checksum mismatch"))
+        assert (try db.query_params(meta, args)) is .Err(.Invalid("DuckDB block checksum mismatch"))
+        assert_checkpoint_unlocked(path)?
+    }
+}

@@ -78,8 +78,14 @@ priv fn verify_duckdb_block(block: [u8]) fails { Error } {
 }
 
 priv fn checkpoint(bytes: [u8]) -> Checkpoint fails { Error } {
-    if bytes.len() < 12288 || !bytes[8..12].starts_with("DUCK") { fail .Invalid("Expected a DuckDB database") }
     if bytes.len() > MAX_CATALOG_BYTES { fail .Limit("DuckDB file exceeds $MAX_CATALOG_BYTES bytes") }
+    decode_checkpoint(bytes)?
+}
+
+// Both entry paths bound the byte span before allocating one verification
+// flag per block. Only a trusted, locked read-only mapping may exceed 256 MiB.
+priv fn decode_checkpoint(bytes: [u8]) -> Checkpoint fails { Error } {
+    if bytes.len() < 12288 || !bytes[8..12].starts_with("DUCK") { fail .Invalid("Expected a DuckDB database") }
     verify_duckdb_block(bytes[0..4096])?
     let main = std.bytes.load_u64_le(bytes, 12)
     for i in 20..52 {
@@ -546,8 +552,14 @@ priv fn Checkpoint.tables(mut db: Checkpoint, bytes: [u8]) -> Vec<StoredTable> f
 /// are supported. estimated_size counts physical rows, including deletions
 /// pending compaction. Files and materialized results are each limited to
 /// 256 MiB. Both APIs accept up to 65536 entries and 65536 columns per table.
+/// SQL duckdb_file_columns(path, immutable = true) supports larger closed
+/// files under the mapping requirements described in [[read_duckdb]].
 pub fn duckdb_file_columns(bytes: [u8]) -> Batch fails { Error } {
     let db = checkpoint(bytes)?
+    checkpoint_columns(mut db, bytes)?
+}
+
+priv fn checkpoint_columns(mut db: Checkpoint, bytes: [u8]) -> Batch fails { Error } {
     let result = Batch { columns: [
         Column { name: "schema_name", ty: .Text },
         Column { name: "table_name", ty: .Text },
@@ -814,6 +826,8 @@ priv fn Checkpoint.segment(mut db: Checkpoint, bytes: [u8], mut r: Metadata, kin
         r.present()?
         let n = r.property(1)?
         if n == 0 || n >= blocks { fail .Invalid("Invalid DuckDB overflow block count") }
+        // A larger mapping must not enlarge a segment's overflow set.
+        if n > MAX_CATALOG_BYTES / db.size { fail .Limit("DuckDB segment overflow exceeds 256 MiB") }
         for _ in 0..n {
             let id = r.signed()?
             if id < 0 || id.to_u64() >= blocks || id == block || !overflow.insert(id.to_u64()) {
@@ -1390,6 +1404,13 @@ priv fn finish_duckdb_values(column: StoredColumn, ty: Type, mut values: Vec<Val
 /// limited to 256 MiB, expanded data to 512 MiB.
 /// Applies storage 69 deletion vectors in contiguous row groups. Does not
 /// replay WAL or bind views. Catalog limits match duckdb_file_columns.
+///
+/// For trusted SQL, read_duckdb(path, table, immutable = true) maps a closed
+/// local file up to 64 GiB on macOS or Linux using SystemFs. Only the file
+/// size limit changes. Keep the single-link file and its directory stable
+/// and immutable throughout the query. Shared locks are advisory. A writer
+/// that ignores them and truncates a mapped file can crash the process.
+/// Omit the literal option for owned reads bounded to 256 MiB.
 pub fn read_duckdb(bytes: [u8], table: str) -> Batch fails { Error } {
     scan_duckdb(bytes, table, Scan { all: true })?
 }
@@ -1409,6 +1430,10 @@ priv fn main_tables(mut file: Checkpoint, bytes: [u8]) -> Map<str, StoredTable> 
 
 priv fn scan_duckdb(bytes: [u8], table: str, scan: Scan) -> Batch fails { Error } {
     let db = checkpoint(bytes)?
+    scan_checkpoint_table(mut db, bytes, table, scan)?
+}
+
+priv fn scan_checkpoint_table(mut db: Checkpoint, bytes: [u8], table: str, scan: Scan) -> Batch fails { Error } {
     let tables = main_tables(mut db, bytes)?
     let .Some(item) = tables.get_view(std.text.ascii_lower_str(table)) else { fail .Bind("No DuckDB table 'main.$table'") }
     let (batch, removed) = scan_checkpoint(mut db, bytes, item, scan)?

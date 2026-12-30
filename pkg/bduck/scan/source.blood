@@ -207,20 +207,33 @@ priv fn check_checkpoint(path: str, with_wal: bool = false) needs { std.sys.Fs }
 
 priv fn checkpoint_bytes(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
     check_checkpoint(path)?
-    let data = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CATALOG_BYTES) catch { e => fail .Io("$e") }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CATALOG_BYTES) catch {
+        e => {
+            if (try std.sys.Fs.stat(path)) is .Ok(info) && info.kind is .File && info.len > MAX_CATALOG_BYTES {
+                fail .Limit("DuckDB checkpoint '$path' exceeds the 256 MiB owned snapshot limit")
+            }
+            fail .Io("$e")
+        }
+    }
     check_checkpoint(path)?
     data
 }
 
-priv fn scan_option(nodes: [Expr], source: Source, params: [Value], expected: str) -> Option<Value> fails { Error } {
-    if source.args.len() == 1 { return .None }
-    let option: view Expr = nodes[source.args[1]]
+priv fn scan_assignment(nodes: [Expr], id: u64) -> (str, u64) fails { Error } {
+    let option: view Expr = nodes[id]
     if option.kind == .Binary && option.name == "=" {
         let name: view Expr = nodes[option.args[0]]
-        if name.kind == .Column && std.text.eq_ignore_ascii_case(name.name, expected) && name.qualifier.is_empty() {
-            return .Some(eval(nodes, option.args[1], Batch { rows: 1 }, 0, params)?)
+        if name.kind == .Column && name.qualifier.is_empty() {
+            return (std.text.ascii_lower_str(name.name), option.args[1])
         }
     }
+    fail .Unsupported("Expected a named scan option")
+}
+
+priv fn scan_option(nodes: [Expr], source: Source, params: [Value], expected: str) -> Option<Value> fails { Error } {
+    if source.args.len() == 1 { return .None }
+    let (name, id) = scan_assignment(nodes, source.args[1])?
+    if name == expected { return .Some(eval(nodes, id, Batch { rows: 1 }, 0, params)?) }
     fail .Unsupported("Expected the named option '$expected' for ${source.name}")
 }
 
@@ -339,8 +352,10 @@ priv fn scan_path(nodes: [Expr], source: Source, params: [Value]) -> str fails {
     let option = json_source(source.name) || source.name == "read_csv" || source.name == "read_csv_auto" ||
         source.name == "read_parquet" || source.name == "parquet_scan" || source.name == "delta_scan"
     let table = source.name == "read_duckdb"
-    if table && source.args.len() != 2 { fail .Bind("Expected read_duckdb(path, table_name)") }
-    if !table && source.args.len() != 1 && !(option && source.args.len() == 2) {
+    if table && source.args.len() != 2 && source.args.len() != 3 {
+        fail .Bind("Expected read_duckdb(path, table_name [, immutable = true])")
+    }
+    if !table && source.args.len() != 1 && !((option || source.name == "duckdb_file_columns") && source.args.len() == 2) {
         fail .Bind("Expected one file path for ${source.name}")
     }
     let arg = eval(nodes, source.args[0], Batch { rows: 1 }, 0, params)?
@@ -382,11 +397,16 @@ priv fn scan_file(mut nodes: Vec<Expr>, q: Query, source: Source, params: [Value
         return scan_parquet_file(path, mut nodes, q, source, params, options, .None, strings)?
     }
     if table || metadata {
-        let data = checkpoint_bytes(path)?
-        if metadata { return .Input(duckdb_file_columns(data)?) }
+        let immutable = immutable_checkpoint_option(nodes, source, if table { 2 } else { 1 })?
+        if metadata {
+            if immutable { return .Input(scan_immutable_checkpoint(path, .None, Scan {})?) }
+            return .Input(duckdb_file_columns(checkpoint_bytes(path)?)?)
+        }
         let name = eval(nodes, source.args[1], Batch { rows: 1 }, 0, params)?
-        let .Text(relation) = name else { fail .Bind("Expected a table name") }
-        return .Input(scan_duckdb(data, relation, scan_plan(nodes, q, source, params)?)?)
+        let .Text(relation) = move name else { fail .Bind("Expected a table name") }
+        let scan = scan_plan(nodes, q, source, params)?
+        if immutable { return .Input(scan_immutable_checkpoint(path, .Some(move relation), scan)?) }
+        return .Input(scan_duckdb(checkpoint_bytes(path)?, relation, scan)?)
     }
     let bytes = std.sys.Fs.read(path) catch { e => fail .Io("$e") }
     match source.name {

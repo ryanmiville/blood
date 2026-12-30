@@ -14,7 +14,7 @@ priv struct DuckdbSource {
 }
 
 priv fn check_wal_path(path: str) fails { Error } {
-    if !std.os.macos() && !std.os.linux() { fail .Unsupported("DuckDB file transactions require macOS or Linux") }
+    if !std.os.macos() && !std.os.linux() { fail .Unsupported("DuckDB file locks require macOS or Linux") }
     // DuckDB Path::AddSuffixToPath inserts the suffix before a query.
     if path.contains("?") || path.contains("\0") { fail .Invalid("Invalid DuckDB checkpoint path") }
 }
@@ -69,11 +69,9 @@ priv fn read_wal_target(path: str, with_wal: bool) -> DuckdbSource needs { std.s
     }
 }
 
-// Always lock the checkpoint first. DuckDB's database lock protects the
-// pair. The second lock also excludes a cooperating holder on the log.
-priv fn read_wal_files(path: str, with_wal: bool) -> DuckdbSource needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
-    defer std.sys.Fs.close_quiet(move fd)
+// The caller holds the no-follow descriptor through the final state check.
+priv fn lock_checkpoint_reader(fd: std.os.Fd, path: str, with_wal: bool)
+    -> (std.sys.Stat, DuckdbTarget) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let initial = std.sys.Fs.stat_fd(fd)?
     let identity = wal_file_id(initial, path)?
     std.sys.Fs.lock(fd, .RangeShared { start: 0, len: 1 })?
@@ -81,11 +79,29 @@ priv fn read_wal_files(path: str, with_wal: bool) -> DuckdbSource needs { std.sy
     check_wal_path(target)?
     let directory = wal_directory(target)?
     check_checkpoint(target, with_wal)?
+    (initial, DuckdbTarget { path: move target, identity, directory })
+}
+
+priv fn check_checkpoint_reader(fd: std.os.Fd, initial: std.sys.Stat, path: str, file: DuckdbTarget, with_wal: bool)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if std.sys.Fs.stat_fd(fd)? != initial || std.sys.Fs.stat(file.path)? != initial ||
+        std.sys.Fs.stat(path)? != initial || wal_directory(file.path)? != file.directory {
+        fail .Io("DuckDB checkpoint changed at '$path'")
+    }
+    check_checkpoint(file.path, with_wal)?
+}
+
+// Always lock the checkpoint first. DuckDB's database lock protects the
+// pair. The second lock also excludes a cooperating holder on the log.
+priv fn read_wal_files(path: str, with_wal: bool) -> DuckdbSource needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let (initial, file) = lock_checkpoint_reader(fd, path, with_wal)?
     let bytes = std.sys.Fs.read_regular_bounded_fd(fd, MAX_CATALOG_BYTES)?
-    let source = DuckdbSource { file: DuckdbTarget { path: target.clone(), identity, directory },
-        database: bytes.into_vec() }
+    if bytes.len() != initial.len { fail .Io("DuckDB checkpoint changed at '$path'") }
+    let source = DuckdbSource { file: move file, database: bytes.into_vec() }
     if with_wal {
-        let dest = "$target.wal"
+        let dest = "${source.file.path}.wal"
         let log = std.sys.Fs.open(dest, .ReadNonBlockNoFollow)?
         defer std.sys.Fs.close_quiet(move log)
         let st = std.sys.Fs.stat_fd(log)?
@@ -97,10 +113,6 @@ priv fn read_wal_files(path: str, with_wal: bool) -> DuckdbSource needs { std.sy
             fail .Io("DuckDB WAL changed at '$dest'")
         }
     }
-    if std.sys.Fs.stat_fd(fd)? != initial || std.sys.Fs.stat(target)? != initial ||
-        std.sys.Fs.stat(path)? != initial || wal_directory(target)? != directory || source.database.len() != initial.len {
-        fail .Io("DuckDB checkpoint changed at '$path'")
-    }
-    check_checkpoint(target, with_wal)?
+    check_checkpoint_reader(fd, initial, path, source.file, with_wal)?
     move source
 }
