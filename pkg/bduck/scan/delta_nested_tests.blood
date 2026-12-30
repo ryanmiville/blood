@@ -1,0 +1,128 @@
+namespace bduck
+
+// Use the DuckDB-written fixtures in parquet_nested_tests and
+// parquet_map_tests, including their original SQL types and field order.
+priv fn delta_list_schema() -> str {
+    let schema = r#"{"type":"struct","fields":[{"name":"id","type":"integer","nullable":false,"metadata":{}},"#
+    schema.push(r#"{"name":"chain","nullable":true,"metadata":{},"type":{"type":"array","containsNull":true,"#)
+    schema.push(r#""elementType":{"type":"struct","fields":[{"name":"amt","type":"decimal(8,2)","nullable":true,"metadata":{}},"#)
+    schema.push(r#"{"name":"raw","type":"binary","nullable":true,"metadata":{}},"#)
+    schema.push(r#"{"name":"tags","type":{"type":"array","elementType":"string","containsNull":true},"nullable":false,"metadata":{}}]}}},"#)
+    schema.push(r#"{"name":"pair","nullable":true,"metadata":{},"type":{"type":"struct","fields":["#)
+    schema.push(r#"{"name":"a","type":"integer","nullable":true,"metadata":{}},{"name":"b","type":"long","nullable":true,"metadata":{}}]}},"#)
+    schema.push(r#"{"name":"tail","type":"long","nullable":false,"metadata":{}}]}"#)
+    move schema
+}
+
+priv fn delta_map_schema() -> str {
+    let schema = r#"{"type":"struct","fields":[{"name":"id","type":"integer","nullable":false,"metadata":{}},"#
+    schema.push(r#"{"name":"attrs","nullable":true,"metadata":{},"type":{"type":"map","keyType":"string","valueContainsNull":true,"#)
+    schema.push(r#""valueType":{"type":"array","containsNull":true,"elementType":"decimal(6,2)"}}},"#)
+    schema.push(r#"{"name":"tail","type":"long","nullable":false,"metadata":{}}]}"#)
+    move schema
+}
+
+priv fn delta_nested_fixture(schema: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/nested/_delta_log")?
+    std.sys.Fs.write("/nested/part.parquet", bytes)?
+    let first = delta_header(schema)
+    first.push(delta_add("part.parquet", bytes.len()))
+    std.sys.write_text("/nested/_delta_log/00000000000000000000.json", first)?
+}
+
+test "Delta nested arrays distinguish null elements and null or all-null struct parents" {
+    provide { std.sys.MemFs } {
+        let schema = delta_list_schema()
+        delta_nested_fixture(schema, nested_parquet_bytes()?)?
+        let db = Database.memory()
+        let batch = db.query("SELECT chain, pair, pair.b FROM delta_scan('/nested') ORDER BY id")?
+        assert batch.rows == 4
+        let chain: view Column = batch.columns[0]
+        assert chain.values[0] is .Null
+        assert chain.values[1] is .List(empty) && empty.values().is_empty()
+        assert chain.values[2] is .List(single) && single.values()[0] is .Null
+        let .List(items) = chain.values[3] else { fail Error.Invalid("Expected Delta list") }
+        let .Struct(item) = items.values()[0] else { fail Error.Invalid("Expected Delta struct") }
+        assert item.ty().fields()[0].precision == .Some(8) && item.values()[0].format() == "12.34"
+        assert item.values()[1] is .Blob(raw) && raw == [97, 98, 99]
+        assert item.values()[2].format() == "[abc, NULL]"
+        assert items.values()[1] is .Null
+        assert items.values()[2] is .Struct(last) && last.values()[2].format() == "[]"
+        assert batch.columns[1].values[0] is .Null
+        assert batch.columns[1].values[1] is .Struct(pair) && pair.values()[0] is .Null && pair.values()[1] is .Null
+        assert batch.columns[2].values[3] is .Int(4)
+        let changed = schema.replace("containsNull\":true", "containsNull\":false")
+        std.sys.write_text("/nested/_delta_log/00000000000000000001.json", delta_test_metadata(changed))?
+        assert (try read_delta("/nested")) is .Err(.Unsupported)
+        assert read_delta("/nested", .Some(0))?.rows == 4
+    }
+}
+
+test "Delta nested maps retain keys, empty collections and null values" {
+    provide { std.sys.MemFs } {
+        let schema = delta_map_schema()
+        let bytes = parquet_map_bytes()?
+        delta_nested_fixture(schema, bytes)?
+        let batch = read_delta("/nested")?
+        let attrs: view Column = batch.columns[1]
+        let .Map(map) = attrs.ty else { fail Error.Invalid("Expected Delta map") }
+        assert map.key_type() == .Text
+        assert map.value_type() is .List(list) && list.precision() == .Some(6) && list.element() == .Decimal(2)
+        assert attrs.values[0] is .Null
+        assert attrs.values[1] is .Map(empty) && empty.entries().is_empty()
+        assert attrs.values[2].format() == "{x=NULL}"
+        assert attrs.values[3].format() == "{b=[1.25, NULL], a=[]}"
+        for invalid in [schema.replace("valueContainsNull\":true", "valueContainsNull\":false"),
+            schema.replace("containsNull\":true", "containsNull\":false"),
+            schema.replace("string", "binary"), schema.replace("decimal(6,2)", "decimal(7,2)")] {
+            delta_nested_fixture(invalid, bytes)?
+            assert (try read_delta("/nested")) is .Err(.Invalid)
+        }
+    }
+}
+
+test "Delta nested schemas reject mismatches and unsupported metadata before returning rows" {
+    provide { std.sys.MemFs } {
+        let schema = delta_list_schema()
+        let bytes = nested_parquet_bytes()?
+        for invalid in [schema.replace("amt", "total"), schema.replace("binary", "string"),
+            schema.replace("containsNull\":true", "containsNull\":false"),
+            schema.replace("containsNull\":true", "containsNull\":null"),
+            schema.replace("binary\",\"nullable\":true", "binary\",\"nullable\":false"),
+            schema.replace("\"raw\"", "\"AMT\"")] {
+            delta_nested_fixture(invalid, bytes)?
+            assert (try read_delta("/nested")) is .Err(.Invalid)
+        }
+        let mapped = schema.replace("binary\",\"nullable\":true,\"metadata\":{}",
+            "binary\",\"nullable\":true,\"metadata\":{\"delta.columnMapping.id\":5}")
+        delta_nested_fixture(mapped, bytes)?
+        assert (try read_delta("/nested")) is .Err(.Unsupported)
+        std.sys.write_text("/nested/_delta_log/00000000000000000000.json", delta_header(schema, ["chain"]))?
+        assert (try read_delta("/nested")) is .Err(.Unsupported)
+    }
+}
+
+test "Delta nested nullable suffixes pad earlier files and survive an empty snapshot" {
+    provide { std.sys.MemFs } {
+        let initial = r#"{"type":"struct","fields":[{"name":"id","type":"integer","nullable":false,"metadata":{}}]}"#
+        delta_nested_fixture(initial, plain_delta_int([9])?)?
+        let next = delta_map_schema().replace("long\",\"nullable\":false", "long\",\"nullable\":true")
+        let bytes = parquet_map_bytes()?
+        std.sys.Fs.write("/nested/attrs.parquet", bytes)?
+        let commit = delta_test_metadata(next)
+        commit.push(delta_add("attrs.parquet", bytes.len()))
+        std.sys.write_text("/nested/_delta_log/00000000000000000001.json", commit)?
+        let db = Database.memory()
+        assert (try read_delta("/nested", .Some(0))) is .Ok
+        let batch = db.query("FROM delta_scan('/nested') ORDER BY id")?
+        assert batch.rows == 5 && batch.columns[0].values[4] is .Int(9)
+        assert batch.columns[1].values[3].format() == "{b=[1.25, NULL], a=[]}"
+        assert batch.columns[1].values[4] is .Null && batch.columns[2].values[4] is .Null
+        let remove = r#"{"remove":{"path":"part.parquet","dataChange":true}}"#
+        remove.push("\n")
+        remove.push(r#"{"remove":{"path":"attrs.parquet","dataChange":true}}"#)
+        std.sys.write_text("/nested/_delta_log/00000000000000000002.json", remove)?
+        let empty = read_delta("/nested")?
+        assert empty.rows == 0 && empty.columns[1].ty == batch.columns[1].ty
+    }
+}

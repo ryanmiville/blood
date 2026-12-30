@@ -31,11 +31,18 @@ priv struct DeltaFile {
     priv partitions: std.BTreeMap<str, Value>,
 }
 
+// SQL nested types carry names, types and precision. Delta additionally
+// constrains nulls at each position, conditional on its parent being present.
+@derive(Eq)
+priv struct DeltaNulls {
+    priv required: bool,
+    priv children: Vec<DeltaNulls> = [],
+}
+
 priv struct DeltaSchema {
     priv id: str = "",
     priv columns: Vec<Column> = [],
-    priv required: Vec<bool> = [],
-    priv physical: Vec<parquet.PhysicalType> = [],
+    priv nulls: Vec<DeltaNulls> = [],
     priv partitions: std.BTreeMap<str, u64> = std.BTreeMap.new(),
 }
 
@@ -74,18 +81,67 @@ priv fn local_decimal(ty: str) -> (Type, Option<u8>) fails { Error } {
     (.Decimal(scale), .Some(precision))
 }
 
-priv fn delta_schema(text: str, mut out: DeltaSchema) fails { Error } {
-    let schema = std.json.Value.parse(text) catch { e => fail .Invalid("Delta schema: $e") }
-    delta_object(schema)?
-    if delta_string(schema, "type")? != "struct" { fail .Unsupported("Expected a Delta struct schema") }
-    let .List { items } = delta_field(schema, "fields")? else { fail .Invalid("Missing Delta schema fields") }
+priv fn delta_primitive(kind: str) -> (Type, Option<u8>) fails { Error } {
+    let ty: Type = match kind {
+        "boolean" => .Bool
+        "byte" => .TinyInt
+        "short" => .SmallInt
+        "integer" => .Integer
+        "long" => .Int
+        "float" => .Float
+        "double" => .Real
+        "string" => .Text
+        "binary" => .Blob
+        "date" => .Temporal(.Date)
+        _ => return local_decimal(kind)?
+    }
+    (move ty, .None)
+}
+
+priv fn delta_child(parent: std.json.Value, key: str, required: bool, depth: u64, mut children: Vec<DeltaNulls>)
+    -> (Type, Option<u8>) fails { Error } {
+    if depth > arrow.MAX_NESTING_DEPTH { fail .Limit("Delta schema exceeds the nesting depth limit") }
+    let .Some(node) = parent.get_view(key) else { fail .Invalid("Missing Delta field '$key'") }
+    let nulls = DeltaNulls { required }
+    let result: (Type, Option<u8>) = if node is .Str { value: kind } {
+        delta_primitive(kind)?
+    } else {
+        delta_object(node)?
+        let ty: Type = match delta_string(node, "type")? {
+            "struct" => {
+                let fields = delta_fields(node, depth + 1, mut nulls.children)?
+                .Struct(StructType.new(move fields)?)
+            }
+            "array" => {
+                let nullable = delta_field(node, "containsNull")?.as_bool() ?? fail .Invalid("Delta array nullability")
+                let (element, precision) = delta_child(node, "elementType", !nullable, depth + 1, mut nulls.children)?
+                .List(ListType.new(element, precision)?)
+            }
+            "map" => {
+                let nullable = delta_field(node, "valueContainsNull")?.as_bool() ?? fail .Invalid("Delta map nullability")
+                let (k, kp) = delta_child(node, "keyType", true, depth + 1, mut nulls.children)?
+                let (v, vp) = delta_child(node, "valueType", !nullable, depth + 1, mut nulls.children)?
+                .Map(MapType.new(k, v, kp, vp)?)
+            }
+            _ => fail .Unsupported("Unsupported Delta complex type")
+        }
+        (move ty, .None)
+    }
+    children.push(move nulls)
+    move result
+}
+
+priv fn delta_fields(schema: std.json.Value, depth: u64, mut nulls: Vec<DeltaNulls>) -> Vec<StructField> fails { Error } {
+    let .Some(fields) = schema.get_view("fields") else { fail .Invalid("Missing Delta schema fields") }
+    let .List { items } = fields else { fail .Invalid("Expected a Delta fields array") }
     if items.len() == 0 { fail .Invalid("Empty Delta schema") }
+    let out: Vec<StructField> = []
     let names = std.BTreeSet.new<str>()
     for i in 0..items.len() {
         let field: view std.json.Value = items[i]
         delta_object(field)?
         let name = delta_string(field, "name")?
-        if name.is_empty() || !names.insert(std.text.ascii_lower_str(name)) {
+        if name.is_empty() || name.contains("\0") || !names.insert(std.text.ascii_lower_str(name)) {
             fail .Invalid("Empty or duplicate Delta column '$name'")
         }
         let nullable = delta_field(field, "nullable")?.as_bool() ?? fail .Invalid("Missing Delta nullability")
@@ -94,29 +150,19 @@ priv fn delta_schema(text: str, mut out: DeltaSchema) fails { Error } {
         if metadata.get_view("delta.columnMapping.id").is_some() || metadata.get_view("delta.columnMapping.physicalName").is_some() {
             fail .Unsupported("Delta column mapping")
         }
-        let kind = delta_string(field, "type")?
-        let (ty, physical): (Type, parquet.PhysicalType) = match kind {
-            "boolean" => (.Bool, .Boolean)
-            "byte" => (.TinyInt, .Int32)
-            "short" => (.SmallInt, .Int32)
-            "integer" => (.Integer, .Int32)
-            "long" => (.Int, .Int64)
-            "float" => (.Float, .Float)
-            "double" => (.Real, .Double)
-            "string" => (.Text, .ByteArray)
-            "binary" => (.Blob, .ByteArray)
-            "date" => (.Temporal(.Date), .Int32)
-            _ => {
-                let (decimal_type, precision) = local_decimal(kind)?
-                out.columns.push(Column { name: move name, ty: decimal_type, precision })
-                out.required.push(!nullable)
-                out.physical.push(.FixedLenByteArray)
-                continue
-            }
-        }
-        out.columns.push(Column { name: move name, ty })
-        out.required.push(!nullable)
-        out.physical.push(physical)
+        let (ty, precision) = delta_child(field, "type", !nullable, depth, mut nulls)?
+        out.push(StructField { name: move name, ty: move ty, precision })
+    }
+    move out
+}
+
+priv fn delta_schema(text: str, mut out: DeltaSchema) fails { Error } {
+    let schema = std.json.Value.parse(text) catch { e => fail .Invalid("Delta schema: $e") }
+    delta_object(schema)?
+    if delta_string(schema, "type")? != "struct" { fail .Unsupported("Expected a Delta struct schema") }
+    let fields = delta_fields(schema, 0, mut out.nulls)?
+    for field in move fields {
+        out.columns.push(Column { name: move field.name, ty: move field.ty, precision: field.precision })
     }
 }
 
@@ -131,12 +177,12 @@ priv fn check_delta_evolution(old: DeltaSchema, next: DeltaSchema) fails { Error
         let before: view Column = old.columns[i]
         let after: view Column = next.columns[i]
         if before.name != after.name || before.ty != after.ty || before.precision != after.precision ||
-            old.required[i] != next.required[i] || old.partitions.contains(before.name) != next.partitions.contains(before.name) {
+            old.nulls[i] != next.nulls[i] || old.partitions.contains(before.name) != next.partitions.contains(before.name) {
             fail .Unsupported("Delta schema change at '${before.name}'")
         }
     }
     for i in old.columns.len()..next.columns.len() {
-        if next.required[i] { fail .Unsupported("Required Delta column added after table creation") }
+        if next.nulls[i].required { fail .Unsupported("Required Delta column added after table creation") }
     }
 }
 
@@ -168,7 +214,10 @@ priv fn delta_metadata(object: std.json.Value) -> DeltaSchema fails { Error } {
     }
     for i in 0..schema.columns.len() {
         let name = schema.columns[i].name
-        if names.contains(name) { schema.partitions.insert(name.clone(), i) }
+        if names.contains(name) {
+            if schema.columns[i].ty is .List | .Struct | .Map { fail .Unsupported("Nested Delta partition '$name'") }
+            schema.partitions.insert(name.clone(), i)
+        }
     }
     if schema.partitions.len() != items.len() { fail .Invalid("Unknown Delta partition column") }
     if items.len() == schema.columns.len() { fail .Unsupported("Delta table without data columns") }
@@ -219,7 +268,7 @@ priv fn delta_partitions(schema: DeltaSchema, object: std.json.Value) -> std.BTr
     for i in 0..keys.len() {
         let index = schema.partitions.get_cloned(keys[i]) ?? fail .Invalid("Unknown Delta partition '${keys[i]}'")
         let value = delta_partition(schema.columns[index], values[i])?
-        if value is .Null && schema.required[index] { fail .Invalid("Null in required Delta partition '${keys[i]}'") }
+        if value is .Null && schema.nulls[index].required { fail .Invalid("Null in required Delta partition '${keys[i]}'") }
         partitions.insert(keys[i].clone(), move value)
     }
     partitions
@@ -242,24 +291,54 @@ priv fn read_table_parquet(path: str, size: Option<u64>) -> std.bytes.Bytes need
     data
 }
 
+// The Parquet planner has already validated the physical storage for
+// each SQL type. STRUCT names are significant, LIST/MAP wrappers are not.
+priv fn table_field_matches(meta: parquet.FileMetaData, logical: parquet.ReadField, actual: Type, expected: Type,
+    physical: Option<parquet.PhysicalType> = .None) -> bool {
+    if expected is .Struct(record) {
+        let .Struct(stored) = actual else { return false }
+        let fields = record.fields()
+        let columns = stored.fields()
+        if fields.len() != columns.len() { return false }
+        for i in 0..fields.len() {
+            if fields[i].name != columns[i].name || fields[i].precision != columns[i].precision ||
+                !table_field_matches(meta, logical.children[i], columns[i].ty, fields[i].ty) { return false }
+        }
+        return true
+    }
+    if expected is .List(list) {
+        let .List(stored) = actual else { return false }
+        return list.precision() == stored.precision() && list.length() == stored.length() &&
+            table_field_matches(meta, logical.children[0], stored.element(), list.element())
+    }
+    if expected is .Map(map) {
+        let .Map(stored) = actual else { return false }
+        return map.key_precision() == stored.key_precision() && map.value_precision() == stored.value_precision() &&
+            table_field_matches(meta, logical.children[0], stored.key_type(), map.key_type()) &&
+            table_field_matches(meta, logical.children[1], stored.value_type(), map.value_type())
+    }
+    let .Scalar(index) = logical.kind else { return false }
+    let leaf: view parquet.LeafColumn = meta.leaves[index]
+    let field: view parquet.SchemaElement = meta.schema[logical.schema_index]
+    // Plain INT32 can carry a Delta byte or short. Explicit INTEGER
+    // annotations must agree with the declared width. Applying the
+    // narrower type here makes the decoder check every non-null value.
+    let narrow = expected is .TinyInt | .SmallInt && actual == .Integer
+        && leaf.phys_type == .Int32 && field.integer_width.is_none() && field.converted_type.is_none()
+    // DECIMAL may use any of the four physical representations validated by Parquet.
+    if physical is .Some(kind) && !(expected is .Decimal) && leaf.phys_type != kind { return false }
+    !leaf.is_unsigned && (narrow || actual == expected)
+}
+
 priv fn check_table_column(mut plan: ParquetPlan, path: str, slot: u64, expected: Column, physical: Option<parquet.PhysicalType>)
     fails { Error } {
     let actual: view Column = plan.schema.columns[slot]
     let logical: view parquet.ReadField = plan.meta.fields[plan.indices[slot]]
-    let .Scalar(index) = logical.kind else { fail .Unsupported("Nested Parquet data column '${actual.name}' in '$path'") }
-    let leaf: view parquet.LeafColumn = plan.meta.leaves[index]
-    let field: view parquet.SchemaElement = plan.meta.schema[logical.schema_index]
-    // Plain INT32 can carry a Delta byte or short. Explicit INTEGER
-    // annotations must agree with the declared width. Applying the
-    // narrower type here makes the decoder check every non-null value.
-    let narrow = expected.ty is .TinyInt | .SmallInt && actual.ty == .Integer
-        && leaf.phys_type == .Int32 && field.integer_width.is_none() && field.converted_type.is_none()
-    // DECIMAL may use any of the four physical representations validated by Parquet.
-    if expected.name != actual.name || (!narrow && expected.ty != actual.ty) || expected.precision != actual.precision
-        || leaf.is_unsigned || (physical is .Some(kind) && !(expected.ty is .Decimal) && leaf.phys_type != kind) {
+    if expected.name != actual.name || expected.precision != actual.precision ||
+        !table_field_matches(plan.meta, logical, actual.ty, expected.ty, physical) {
         fail .Invalid("Parquet column mismatch for '${expected.name}' in '$path'")
     }
-    if narrow { plan.schema.columns[slot].ty = expected.ty.clone() }
+    if expected.ty != actual.ty { plan.schema.columns[slot].ty = expected.ty.clone() }
 }
 
 priv fn append_local_parquet(
@@ -300,6 +379,9 @@ priv fn append_local_parquet(
     for i in 0..width {
         let expected: view Column = out.columns[i]
         if partitions.contains(expected.name) { continue }
+        if !ids.is_empty() && !(plan.meta.fields[plan.indices[slot]].kind is .Scalar) {
+            fail .Unsupported("Nested Parquet field IDs in '$path'")
+        }
         check_table_column(mut plan, path, slot, expected, if physical.is_empty() { .None } else { .Some(physical[i]) })?
         if !ids.is_empty() {
             let field: view parquet.SchemaElement = plan.meta.schema[plan.indices[slot] + 1]
@@ -455,14 +537,35 @@ priv fn read_delta(path: str, version: Option<u64> = .None) -> Batch needs { std
     }
     let out = Batch { columns: std.mem.take(mut snapshot.schema.columns) }
     while snapshot.files.pop_first() is .Some((relative, file)) {
-        append_local_parquet(mut out, path, relative, [], .Some(file.size), snapshot.schema.physical,
+        append_local_parquet(mut out, path, relative, [], .Some(file.size), [],
             file.partitions, .Some(file.width))?
     }
     for i in 0..out.columns.len() {
-        if !snapshot.schema.required[i] { continue }
+        let nulls: view DeltaNulls = snapshot.schema.nulls[i]
+        if !nulls.required && nulls.children.is_empty() { continue }
         for value in out.columns[i].values {
-            if value is .Null { fail .Invalid("Null in required Delta column '${out.columns[i].name}'") }
+            check_delta_nulls(value, nulls, out.columns[i].name)?
         }
     }
     move out
+}
+
+priv fn check_delta_nulls(value: Value, nulls: DeltaNulls, name: str) fails { Error } {
+    if value is .Null {
+        if nulls.required { fail .Invalid("Null in required Delta field '$name'") }
+        return
+    }
+    if value is .Struct(record) {
+        let fields = record.ty().fields()
+        for i in 0..fields.len() {
+            check_delta_nulls(record.values()[i], nulls.children[i], fields[i].name)?
+        }
+    } else if value is .List(list) {
+        for item in list.values() { check_delta_nulls(item, nulls.children[0], name)? }
+    } else if value is .Map(map) {
+        for (key, item) in map.entries() {
+            check_delta_nulls(key, nulls.children[0], name)?
+            check_delta_nulls(item, nulls.children[1], name)?
+        }
+    }
 }

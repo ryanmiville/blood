@@ -14,13 +14,18 @@ SELECT city FROM delta_scan('data/visits', version => 2) ORDER BY city;
 
 The reader supports partitioned and unpartitioned tables with reader protocol 1
 and writer protocols 1 through 6. Supported types are boolean, byte, short,
-integer, long, float, double, string, binary, date and decimal.
+integer, long, float, double, string, binary, date and decimal. Data columns
+can also contain nested structs, arrays and maps. These become SQL STRUCT,
+LIST and MAP values. Struct fields must match by name, order and type.
+The reader checks field, array element and map value nullability whenever
+the enclosing value is present. Map keys must be non-null.
 Binary columns use SQL BLOB. Binary partition values use the UTF-8 bytes of
 the decoded JSON string.
 Decimals preserve the declared precision and scale through 38 digits.
 A snapshot with no active files still returns its declared schema.
 
-Each file's `add.partitionValues` supplies the partition columns in the result.
+Partition columns must be scalar. Each file's `add.partitionValues` supplies
+the partition columns in the result.
 The directory name and any copies of those columns in Parquet are ignored.
 Each key declared in `partitionColumns` must occur exactly once. JSON null
 and empty strings represent SQL NULL. Dates use `YYYY-MM-DD`, booleans use
@@ -29,7 +34,8 @@ At least one column must be a data column. Data columns must match the names,
 order and types declared when the file was added. Later metadata can append
 nullable data columns. Older files return NULL for those columns. Renames,
 reordering, removals, partition changes, type changes and changes in
-nullability are unsupported. A checkpoint lists active files without their
+nullability are unsupported, including changes inside nested columns.
+A checkpoint lists active files without their
 original schema versions. Those files must match the checkpoint schema.
 
 The version must be a nonnegative integer within the BIGINT range. A bound SQL
