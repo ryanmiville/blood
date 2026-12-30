@@ -493,6 +493,28 @@ test "prepare a parallel report over CSV deliveries exported to Arrow" {
     }
 }
 
+test "rebind date bounds for a parallel Parquet discount report" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let db = bduck.Database.memory()
+        let _ = db.query("""
+            COPY (SELECT CASE WHEN i%2=0 THEN DATE '2025-01-01' ELSE DATE '2025-01-02' END AS shipped,
+                10.00::DECIMAL(9,2) AS price,
+                (CASE WHEN i%4<2 THEN 0.06 ELSE 0.08 END)::DECIMAL(9,2) AS discount
+                FROM range(8192) t(i)) TO '/sales.parquet' (ROW_GROUP_SIZE 2048)
+        """)?
+        let report = bduck.prepare("""
+            SELECT count(*),sum(price*discount) FROM read_parquet(?)
+            WHERE shipped>=? AND discount BETWEEN 0.05 AND 0.07
+        """)?
+        for (day, count, total) in [("2025-01-01",4096i64,"2457.6000"),("2025-01-02",2048i64,"1228.8000")] {
+            let start = bduck.Temporal.parse(.Date, day)?
+            let rows = report.query_parallel(db, [.Text("/sales.parquet"), .Temporal(start)], 4)?
+            assert rows.columns[0].values[0] is .Int(n) && n == count
+            assert rows.columns[1].values[0].format() == total
+        }
+    }
+}
+
 test "query new delivery events through a reusable typed statement" {
     provide { std.sys.MemFs } {
         std.sys.write_text("/events.ndjson", "{\"amount\":12}\n{\"amount\":31}\n")?
