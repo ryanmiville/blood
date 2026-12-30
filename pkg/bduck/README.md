@@ -185,7 +185,7 @@ For a closed storage 69 database with a complete version 2 WAL, use `bduck.Datab
 
 Given an immutable copy of a closed storage 69 checkpoint and its matching version 2 WAL, call `bduck.Database.from_duckdb_snapshot(database_bytes, wal_bytes)` to query the recovered tables together. This read-only database owns the rows of every ordinary table in `main` and keeps their physical row IDs, including gaps from deletes. For a single owned batch use `bduck.read_duckdb_snapshot(database_bytes, wal_bytes, table)`. It validates all WAL targets but skips the row data of untouched, unrequested tables. Both functions borrow the input slices during import. Ensure there are no checkpoint or recovery sidecars.
 
-Replay accepts complete transactions with inserts, deletes and scalar updates across tables. Each chunk holds up to 2,048 rows. Update and delete IDs must increase within a chunk and span at most 2,048 positions. Bulk row groups, schema changes and incomplete tails are rejected. The WAL limit is 64 MiB and 65,536 records. Loaded tables and staged edits share a 512 MiB expansion budget.
+Replay accepts complete transactions with ordinary table definitions, inserts, deletes and scalar updates across tables. All table definitions must precede row changes within a transaction. Each chunk holds up to 2,048 rows. Update and delete IDs must increase within a chunk and span at most 2,048 positions. Bulk row groups, other schema changes and incomplete tails are rejected. The WAL limit is 64 MiB and 65,536 records. Loaded tables and staged edits share a 512 MiB expansion budget.
 
 ### Editing a DuckDB checkpoint in Blood
 
@@ -225,7 +225,11 @@ if tx.wal()? is .Some(wal) {
 
 To continue a complete in-memory pair, use `bduck.DuckdbTransaction.from_snapshot(database_bytes, wal_bytes)`. The transaction owns copies of both inputs. `wal()` returns the entire combined WAL with the original bytes intact and one more transaction, or `None` if nothing changed. Keep the existing WAL on a no-op.
 
-Only unconstrained, unindexed tables in `main` accept changes. Use `INSERT`, `UPDATE`, `DELETE` or `TRUNCATE`. Schema changes, transaction control and file exports are rejected. `wal()` emits the final value of each modified cell once. It omits inserts deleted in the same transaction and preserves physical IDs of surviving committed rows. It leaves the checkpoint unchanged.
+Use `CREATE TABLE [main.]name (...)` with up to 256 explicit scalar columns and names up to 4,096 bytes. You can issue it alongside `INSERT`, `UPDATE`, `DELETE` and `TRUNCATE`. A newly created table is immediately visible to the transaction. The writer places all definitions before row changes, including definitions of tables that remain empty.
+
+Only unconstrained, unindexed tables in `main` accept changes. The SQL writer rejects `IF NOT EXISTS`, `OR REPLACE`, `CREATE TABLE AS`, temporary tables, constraints, defaults, generated columns, nondefault compression, nested types, `DROP` and `ALTER`. The transaction owns commit and rollback. File exports are unavailable.
+
+The writer collects edits before publication. `wal()` emits the final value of each modified cell once. It omits inserts deleted in the same transaction and preserves physical IDs of surviving committed rows. It leaves the checkpoint unchanged.
 
 For applications that already hold columnar changes, `encode_duckdb_wal` accepts the edits directly and generates a new version 2 WAL with one transaction. The encoder validates every main table against the replay limits and never writes to disk.
 

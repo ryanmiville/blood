@@ -1,0 +1,180 @@
+namespace bduck
+
+// DuckDB v2.0.1 (8d78114e90) CLI, checkpoint and WAL concatenated.
+// ATTACH 'create.duckdb' AS sample (BLOCK_SIZE 16384);
+// USE sample;
+// CREATE TABLE existing(i INTEGER);
+// INSERT INTO existing VALUES (1);
+// CHECKPOINT;
+// PRAGMA disable_checkpoint_on_shutdown;
+// BEGIN;
+// CREATE TABLE fresh(i INTEGER, s VARCHAR);
+// INSERT INTO fresh VALUES (1,'hi'), (2,NULL);
+// CREATE TABLE empty(v BOOLEAN);
+// INSERT INTO existing VALUES (3);
+// COMMIT;
+// UPDATE fresh SET s='bye' WHERE i=2;
+priv fn created_snapshot() -> Vec<u8> fails { std.Malformed, std.compress.gzip.Error } {
+    let data = ""
+    data.push("H4sIAAAAAAACA+3dz0sUYRgH8Oed1dgEf5zKlZBATKMwV8QsTIrqklhRdOhQ+GPe3R3dXc01f0CZ567SYYmg/gEhow5eOsSCEh3q")
+    data.push("UhYdooNWBBEGidXb+77zzuTarljiQfh+EOad933nmWee8TID825r+/ZMafXiyIkLx9vmA7QuQw119XXh/OPN9sHmcLiRH6pfO85E")
+    data.push("ZU16LrMwfa6lsepd01SaAAAAAAAAAGBTvBr++vJR374elns44PcfNduguzmJ0gEAAAAAAABstef/Y96+WIXw/A8AAAAAAACw5UXK")
+    data.push("Pzwrb3/83nvet8nqJssmJhsOUR/JbUGi00maNwPdakT9ycEE6aacESE9RwhO21Kdif44V3PVwQGzr8eDfMRJDTrJqBAz5O/MkonI")
+    data.push("ZaNYiChRzHsRobrGDcbpihARYu4Eh1jWC4oNUVfMiUXk6W6oDKyYbJHuoSjNkDssxKzfUnqIFbg5rnGwmThueQVmumbuOMsfnOui")
+    data.push("uLNkibn/BsbH/vEiV8b17jdfMSpHZmi8THV7of08s25D0Nwk1qMCban/97/ea+Wp5Zc88wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    data.push("AAAAAAAAADaLTV1cfb9fNsEqa9JsjmXYAptm+if5WNMUS7Oo+sZ7zExfPn3v7OuFdMj9Mv0/lwEojAzwVEytAeC21HfvVo4FAGRX")
+    data.push("SnWFstcEEKLXZHNzbPhHy60XyY1lwxP9g6M6G93yliMYUqcuWn3qCnPqPW8eXt2/XDIps4v6aySsWN9AiCozs/bip6WltslvNlV4")
+    data.push("KwXoq9Qf1ZNMUv3qoht8pznkfselUw3Oneqs4F7VhDhjpl1rXYzfvrv3o4lscVXFYlW3kApv6fBB9WW7RaaenII//SJacQpaJlaC")
+    data.push("rJjjDhSarvlf1wcOfD5yWRZz3al5y0I2DL99UFv63LZpl7xevTQC0+mFVBolXnq9FIi7BUhQoGuUq0EvZ/LLctjs7X7yNPz9/I4O")
+    data.push("HdRi9CdqUVZUWVnKHSnnpf0GpUNtkwNzAAA=")
+    std.compress.gzip.decompress(std.enc.base64_decode_vec(data, .Standard)?, 29443)?
+}
+
+test "DuckDB native WAL creates empty and populated tables before applying row changes" {
+    provide { std.sys.Fs.Empty } {
+        let pair = created_snapshot()?
+        let db = pair[0..28672]
+        let wal = pair[28672..29443]
+        assert (try read_duckdb(db, "fresh")) is .Err(.Bind)
+        assert (try read_duckdb_snapshot(db, wal, "absent")) is .Err(.Bind)
+        let fresh = read_duckdb_snapshot(db, wal, "Fresh")?
+        assert fresh.rows == 2 && fresh.columns[1].values[1] is .Text("bye")
+        let empty = read_duckdb_snapshot(db, wal, "empty")?
+        assert empty.rows == 0 && empty.columns[0].ty == .Bool
+        assert read_duckdb_snapshot(db, wal, "existing")?.rows == 2
+        let tx = DuckdbTransaction.from_snapshot(db, wal)?
+        assert (try tx.query("CREATE TABLE FRESH(i INTEGER)")) is .Err(.Bind)
+        assert tx.wal()? is .None
+        let _ = tx.query("UPDATE fresh SET s='updated' WHERE rowid=1")?
+        let _ = tx.query("DELETE FROM fresh WHERE rowid=0")?
+        let _ = tx.query("INSERT INTO fresh VALUES (7, NULL)")?
+        let _ = tx.query("INSERT INTO empty VALUES (TRUE)")?
+        let _ = tx.query("CREATE TABLE main.after_wal(v INTEGER)")?
+        let _ = tx.query("INSERT INTO after_wal VALUES (999)")?
+        let .Some(log) = tx.wal()? else { fail Error.Invalid("Missing WAL") }
+        assert std.bytes.eq(log[0..wal.len()], wal)
+        let recovered = Database.from_duckdb_snapshot(db, log)?
+        let rows = recovered.query("SELECT rowid,s FROM fresh ORDER BY rowid")?
+        assert rows.rows == 2 && rows.columns[0].values[0] is .Int(1) && rows.columns[1].values[0] is .Text("updated")
+        assert rows.columns[0].values[1] is .Int(2) && rows.columns[1].values[1] is .Null
+        assert recovered.query("SELECT * FROM empty")?.columns[0].values[0] is .Bool(true)
+        assert recovered.query("SELECT * FROM after_wal")?.columns[0].values[0] is .Int(999)
+    }
+}
+
+test "DuckDB file commits can create tables and use them across subsequent commits" {
+    if !std.os.macos() && !std.os.linux() { return }
+    provide { std.sys.MemFs } {
+        let pair = created_snapshot()?
+        std.sys.Fs.write("/db", pair[0..28672].to_vec())?
+        let schema = DuckdbTransaction.open("/db")?
+        let _ = schema.query("CREATE TABLE vacant(x INTEGER)")?
+        assert schema.commit()?
+        let tx = DuckdbTransaction.open_snapshot("/db")?
+        assert tx.query("SELECT * FROM vacant")?.rows == 0
+        let _ = tx.query("INSERT INTO existing VALUES (44)")?
+        let _ = tx.query("CREATE TABLE Fresh(i INTEGER, s VARCHAR, d DECIMAL(9,2))")?
+        let _ = tx.query("INSERT INTO fresh VALUES (4,NULL,0),(5,'new',17.25),(6,NULL,-1)")?
+        let _ = tx.query("DELETE FROM fresh WHERE i=4")?
+        let _ = tx.query("UPDATE fresh SET s='first' WHERE i=5")?
+        assert tx.commit()?
+        let next = DuckdbTransaction.open_snapshot("/db")?
+        let _ = next.query("UPDATE fresh SET s='last' WHERE rowid=1")?
+        let _ = next.query("INSERT INTO fresh VALUES (7,'more',77)")?
+        let _ = next.query("INSERT INTO vacant VALUES (17)")?
+        let _ = next.query("CREATE TABLE t2(v BLOB)")?
+        let _ = next.query("INSERT INTO t2 VALUES(?)", [.Blob([255,0])])?
+        assert next.commit()?
+        assert std.bytes.eq(std.sys.Fs.read("/db")?, pair[0..28672])
+        let end = DuckdbTransaction.open_snapshot("/db")?
+        assert end.wal()? is .None
+        let rows = end.query("SELECT rowid,s,d FROM fresh ORDER BY rowid")?
+        assert rows.rows == 3 && rows.columns[0].values[0] is .Int(0)
+        assert rows.columns[1].values[0] is .Text("first") && rows.columns[2].values[0].format() == "17.25"
+        assert rows.columns[1].values[1] is .Text("last") && rows.columns[2].values[1].format() == "-1.00"
+        assert rows.columns[1].values[2] is .Text("more") && rows.columns[2].values[2].format() == "77.00"
+        assert end.query("SELECT * FROM existing")?.rows == 2
+        assert end.query("SELECT * FROM vacant")?.columns[0].values[0] is .Int(17)
+        assert end.query("SELECT * FROM t2")?.columns[0].values[0] is .Blob(bytes) && std.bytes.eq(bytes, [255,0])
+    }
+}
+
+test "DuckDB transactions refuse unsupported table definitions before exposing them" {
+    provide { std.sys.Fs.Empty } {
+        let pair = created_snapshot()?
+        let tx = DuckdbTransaction.from_checkpoint(pair[0..28672])?
+        for sql in ["CREATE TABLE EXISTING(v INT)", "CREATE OR REPLACE TABLE existing(v INT)",
+            "CREATE TABLE IF NOT EXISTS bad(v INT)", "CREATE TEMP TABLE bad(v INT)", "CREATE TABLE other.bad(v INT)",
+            "CREATE VIEW bad AS SELECT * FROM existing", "CREATE TABLE bad AS SELECT * FROM existing",
+            "CREATE TABLE bad(v INT PRIMARY KEY)", "CREATE TABLE bad(v INT NOT NULL)", "CREATE TABLE bad(v INT DEFAULT 1)",
+            "CREATE TABLE bad(v INT[])", "CREATE TABLE bad(v INT,V INT)", "CREATE TABLE bad(v INT); DROP TABLE existing"] {
+            assert (try tx.query(sql)) is .Err
+        }
+        assert tx.wal()? is .None
+        assert tx.query("SELECT * FROM existing")?.rows == 1
+        let _ = tx.query("CREATE TABLE bad(v INT)")?
+        assert (try tx.query("CREATE TABLE BAD(a INT)")) is .Err(.Bind)
+        let .Some(log) = tx.wal()? else { fail Error.Invalid("Missing schema-only WAL") }
+        assert read_duckdb_snapshot(pair[0..28672], log, "bad")?.columns[0].name == "v"
+    }
+}
+
+test "DuckDB WAL rejects duplicate, late, uncommitted and malformed definitions even for unrequested tables" {
+    let pair = created_snapshot()?
+    let db = pair[0..28672]
+    let wal = pair[28672..29443]
+    // CREATE fresh, CREATE empty, USE existing, INSERT, USE fresh, ...
+    assert (try read_duckdb_snapshot(db, wal[0..181], "existing")) is .Err(.Invalid)
+    let duplicate = wal[0..181].to_vec()
+    duplicate.push_bytes(wal[39..wal.len()])
+    assert (try read_duckdb_snapshot(db, duplicate, "existing")) is .Err(.Invalid)
+    let late = wal[0..181].to_vec()
+    late.push_bytes(wal[304..397])
+    late.push_bytes(wal[181..304])
+    late.push_bytes(wal[397..wal.len()])
+    assert (try read_duckdb_snapshot(db, late, "existing")) is .Err(.Invalid("DuckDB WAL CREATE TABLE after row operations"))
+    let missing = wal[0..39].to_vec()
+    missing.push_bytes(wal[181..wal.len()])
+    assert (try read_duckdb_snapshot(db, missing, "existing")) is .Err(.Invalid("Unknown WAL table"))
+    // Conflict option, dependency, catalog, schema, table name, column
+    // count, generated flag, compression method, duplicate column, end.
+    for at in [66u64, 80, 105, 112, 127, 136, 150, 153, 159, 178] {
+        let changed = wal.to_vec()
+        if at == 159 { changed[at] = 'I' }
+        else { changed[at] ^= 1 }
+        let checksum = duckdb_payload_checksum(changed[55..181])
+        changed.put_u64_le(47, checksum)
+        assert (try read_duckdb_snapshot(db, changed, "existing")) is .Err
+    }
+}
+
+// DuckDB v2.0.1 CLI, empty checkpoint and the first three committed
+// transactions, captured with the same ATTACH and PRAGMA as above.
+// CREATE TABLE constrained(i INT NOT NULL);
+// CREATE TABLE defaults(i INT DEFAULT 4);
+// CREATE TABLE unique_key(i INT PRIMARY KEY);
+test "DuckDB WAL rejects native constraints and defaults and supports the first table of an empty checkpoint" {
+    let data = ""
+    data.push("H4sIAAAAAAACA+3aTUsCQRgH8JnsRYqiL9AHiMA0FBWRiuokdAgqT6m1oy75UuoWER2isx36Bp0MungKolMFYUGXsJdDdujiqYt4")
+    data.push("6NQ0k6uJoAUSdPj/DrP77LM7+2duO+zs3cXx7vjR0PT8lKdoIL+yMWYymyzN+w7F7rBYrMxpbj2Pz754WEhnbHmXv6SVvVkCAAAA")
+    data.push("AAAAAH/iabP0eBIfmazWvEHtxgn9aKwcZrB0AAAAAAAAAPj+BwAAAAAAAIB/QyHLjHQEyaD8GZ8WaJpmqC1PXf4S1crUm6UhuSew")
+    data.push("p989d/l69nDqFE9RRqgYVUKislLEIGbpjAbUGOeMdCcD0bUIkzsIcdEy6PVXv28lHkumEuKMKZznSH19XZmMqkyc9HMu3h6ubErc")
+    data.push("ECobueoWRZceqfixkxh9cy+JBJzv6xcHbIEX4/3tQls5jQoLBrRIKilD1orGhEFZ9TDiCZErGiZU9g3ipVY553f8ppEP9IuJZ/f7")
+    data.push("+TYdbityrxZT1zXmW2VbMnRd2WphO0TDkJPRiVxllfOfV/oTdQJbXDgyAAA=")
+    let pair = std.compress.gzip.decompress(std.enc.base64_decode_vec(data, .Standard)?, 12856)?
+    let db = pair[0..12288]
+    let wal = pair[12288..12856]
+    for (start, end) in [(38u64,206u64), (206,385), (385,568)] {
+        let log = wal[0..38].to_vec()
+        log.push_bytes(wal[start..end])
+        assert (try Database.from_duckdb_snapshot(db, log)) is .Err(.Unsupported)
+        assert (try DuckdbTransaction.from_snapshot(db, log)) is .Err(.Unsupported)
+    }
+    provide { std.sys.Fs.Empty } {
+        let tx = DuckdbTransaction.from_checkpoint(db)?
+        let _ = tx.query("CREATE TABLE first_table(answer INT)")?
+        let _ = tx.query("INSERT INTO first_table VALUES (42)")?
+        let .Some(log) = tx.wal()? else { fail Error.Invalid("Missing first commit") }
+        assert read_duckdb_snapshot(db, log, "first_table")?.columns[0].values[0] is .Int(42)
+    }
+}

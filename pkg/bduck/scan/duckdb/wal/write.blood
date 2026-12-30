@@ -185,14 +185,31 @@ pub fn encode_duckdb_wal(database: [u8], edits: [DuckdbEdit]) -> Vec<u8> fails {
     encode_wal_transaction(database, [], edits)?
 }
 
-priv fn encode_wal_transaction(database: [u8], prior: [u8], edits: [DuckdbEdit]) -> Vec<u8> fails { Error } {
+priv fn encode_wal_transaction(database: [u8], prior: [u8], edits: [DuckdbEdit], definitions: [Vec<u8>] = []) -> Vec<u8> fails { Error } {
+    if edits.is_empty() && definitions.is_empty() { fail .Invalid("A WAL requires at least one edit") }
     let file = wal_checkpoint(database)?
     let catalog = main_tables(mut file, database)?
     let budget = WalBudget {}
-    let plans = plan_wal_edits(mut file, database, catalog, edits, mut budget, prior)?
+    let tables = Vec.filled(catalog.len(), WalTable {})
     let w = MetadataWriter {}
     if prior.is_empty() { MetadataWriter.wal_header(mut w, database, file.iteration) }
-    else { w.bytes.push_bytes(prior) }
+    else {
+        check_wal_size(prior.len())?
+        budget.records = replay_wal(database, prior, mut file, mut catalog, mut tables, mut budget.remaining, true)?
+        w.bytes.push_bytes(prior)
+    }
+    // Bind edits only after replaying earlier catalog changes and adding
+    // this transaction's table definitions in creation order.
+    for definition in definitions {
+        let entry = Metadata { data: definition }
+        register_wal_table(mut entry, mut catalog, mut tables, mut budget.remaining)?
+        if entry.at != definition.len() { fail .Invalid("Trailing DuckDB WAL definition data") }
+        let frame = MetadataWriter.begin_frame(mut w, 1, mut budget)?
+        check_wal_size(w.bytes.len(), definition.len())?
+        w.bytes.push_bytes(definition)
+        MetadataWriter.end_frame(mut w, frame)?
+    }
+    let plans = plan_wal_edits(mut file, database, catalog, edits, mut budget, move tables)?
     for i in 0..plans.len() {
         let plan: view WalPlan = plans[i]
         if i == 0 || plan.slot != plans[i - 1].slot {

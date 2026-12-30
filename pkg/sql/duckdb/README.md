@@ -29,7 +29,7 @@ let updated = sql.duckdb.with_transaction("sales.duckdb") { tx =>
 }?
 ```
 
-Only unconstrained, unindexed main tables can change. Scripts, DDL, exports, nested transactions and manual transaction control are unavailable. Propagate errors with `?` to discard all staged edits. If the callback handles an error and returns normally, earlier successful edits can still commit.
+Only unconstrained, unindexed tables in `main` can change. Use one `CREATE TABLE` statement with explicit scalar columns to create a table, then insert bound values in the same callback. The [WAL limits](../../bduck/README.md#editing-a-duckdb-checkpoint-in-blood) apply to the whole log. Scripts, other schema changes, exports, nested transactions and manual transaction control are unavailable. Propagate errors with `?` to discard all staged edits. If the callback handles an error and returns normally, earlier successful edits can still commit.
 
 A successful callback with net changes publishes one new `sales.duckdb.wal` beside the unchanged checkpoint. Keep both files together. Call `with_transaction` again to read earlier commits and stage more changes. It validates the complete WAL before running the callback.
 

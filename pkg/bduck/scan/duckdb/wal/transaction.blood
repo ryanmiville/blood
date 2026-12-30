@@ -6,6 +6,9 @@ namespace bduck
 pub struct DuckdbTransaction {
     priv db: Database,
     priv prior: Vec<u8> = [],
+    // Immutable definitions precede all row changes in the WAL.
+    priv definitions: Vec<Vec<u8>> = [],
+    priv definition_bytes: u64 = 0,
     priv file: Option<DuckdbTarget> = .None,
 }
 
@@ -34,19 +37,54 @@ priv fn continue_snapshot(move database: Vec<u8>, move wal: Vec<u8>) -> DuckdbTr
     DuckdbTransaction { db: move db, prior: move wal }
 }
 
-/// Execute a single query or row mutation. Bind placeholders through params.
-/// Only unconstrained, unindexed main tables can change. DDL, exports and
-/// transaction control are unavailable. Failed statements leave prior edits.
+/// Execute one query, row mutation or CREATE TABLE with explicit scalar
+/// columns in main. Bind placeholders through params. Only unconstrained,
+/// unindexed tables can change. Replacement, defaults, constraints, CTAS,
+/// other DDL, exports and transaction control are unavailable.
+/// Failed statements leave prior edits intact.
 pub fn DuckdbTransaction.query(mut tx: DuckdbTransaction, sql: str, params: [Value] = []) -> Batch
     needs { std.sys.Fs } fails { Error } {
     let p = bound_parser(sql, params)?
     match peek(p) {
+        "create" => return create_wal_table(mut tx, mut p)?,
         "select" | "from" | "values" | "with" | "(" | "explain" |
         "insert" | "update" | "delete" | "truncate" => (),
         cmd if is_catalog_query(cmd) => (),
-        _ => fail .Unsupported("DuckDB transactions require a query or row mutation"),
+        _ => fail .Unsupported("DuckDB transactions require a query, row mutation or CREATE TABLE"),
     }
     statement(mut tx.db, mut p, params, .Bound)?
+}
+
+// Parse the same column declarations as ordinary bduck tables. Validate
+// the exact wire definition before making the new table visible to SQL.
+priv fn create_wal_table(mut tx: DuckdbTransaction, mut p: Parser) -> Batch needs { std.sys.Fs } fails { Error } {
+    expect(mut p, "create")?
+    if !eat(mut p, "table") || peek(p) == "if" {
+        fail .Unsupported("Expected CREATE TABLE with an explicit schema")
+    }
+    let name = identifier(mut p)?
+    if eat(mut p, ".") {
+        if !std.text.eq_ignore_ascii_case(name, "main") { fail .Unsupported("DuckDB WAL outside main") }
+        name = identifier(mut p)?
+    }
+    let key = std.text.ascii_lower_str(name)
+    if tx.db.tables.contains(key) { fail .Bind("Table '$name' already exists") }
+    if !eat(mut p, "(") { fail .Unsupported("Expected explicit DuckDB column declarations") }
+    let table = Batch {}
+    let constraints = parse_table_columns(mut p, mut table)?
+    end_statement(p)?
+    if !constraints.is_empty() { fail .Unsupported("DuckDB WAL table constraints and defaults") }
+    if tx.db.tables.len() >= 65536 { fail .Limit("DuckDB WAL catalog exceeds 65536 tables") }
+    let definition = MetadataWriter {}
+    MetadataWriter.property(mut definition, 101, 1)
+    write_table_definition(mut definition, table, name, MAX_WAL_BYTES)?
+    // Frame length and checksum, type property, and record terminator.
+    let size = definition.bytes.len() + 16 + 3 + 2
+    check_wal_size(tx.prior.len() + tx.definition_bytes, size)?
+    put_table(mut tx.db, key, .Some(move table))?
+    tx.definition_bytes += size
+    tx.definitions.push(move definition.bytes)
+    Batch {}
 }
 
 // Unlike a SELECT scan, editing also needs the gaps at the end of a table
@@ -125,7 +163,7 @@ priv fn collect_edits(mut edits: Vec<DuckdbEdit>, name: str, base: Batch, origin
 
 /// Encode one more transaction in a complete version 2 WAL. The returned
 /// image starts with every byte of the input WAL, if present. Returns None
-/// if table contents and IDs are unchanged. This does not publish a file.
+/// if the schema, table contents and IDs are unchanged. This does not publish a file.
 /// Use the returned bytes only with the exact original checkpoint.
 pub fn DuckdbTransaction.wal(tx: DuckdbTransaction) -> Option<Vec<u8>> fails { Error } {
     let .Writing(original) = tx.db.transaction else { return .None }
@@ -134,7 +172,11 @@ pub fn DuckdbTransaction.wal(tx: DuckdbTransaction) -> Option<Vec<u8>> fails { E
     for name in tx.db.tables.keys_view() {
         let table = lookup_table(tx.db, name)?
         let .Loaded(current) = table.data else { continue }
-        let .Some(before) = original.get_view(name) else { fail .Invalid("Missing original table") }
+        let .Some(before) = original.get_view(name) else {
+            // Every surviving row of a freshly created table is an insert.
+            collect_edits(mut edits, name, empty_like(current), RowIds {}, current, table.ids, mut remaining)?
+            continue
+        }
         match before.data {
             .Duckdb(relation) => {
                 let (base, ids) = wal_base(tx.db.snapshot, relation)?
@@ -144,6 +186,6 @@ pub fn DuckdbTransaction.wal(tx: DuckdbTransaction) -> Option<Vec<u8>> fails { E
             .Stored => fail .Invalid("Missing original DuckDB table"),
         }
     }
-    if edits.is_empty() { return .None }
-    .Some(encode_wal_transaction(tx.db.snapshot, tx.prior, edits)?)
+    if edits.is_empty() && tx.definitions.is_empty() { return .None }
+    .Some(encode_wal_transaction(tx.db.snapshot, tx.prior, edits, tx.definitions)?)
 }

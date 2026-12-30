@@ -35,7 +35,8 @@ priv struct StoredTable {
     priv columns: Vec<StoredColumn>,
     priv constrained: bool,
     priv indexed: bool,
-    priv pointer: MetadataPointer,
+    // A WAL-created table has no checkpoint pages.
+    priv pointer: Option<MetadataPointer> = .None,
     priv rows: u64,
     priv next_row_id: u64,
 }
@@ -207,25 +208,34 @@ priv fn Metadata.block_pointer(mut r: Metadata) -> (i64, u64) fails { Error } {
     (block, offset)
 }
 
-priv fn Metadata.dependencies(mut r: Metadata) fails { Error } {
-    for _ in 0..r.property(100)? {
+// On WAL replay the only supported dependency is the owning main schema.
+// Return its catalog alias to check against the qualified table name.
+priv fn Metadata.dependencies(mut r: Metadata, wal: bool) -> Option<str> fails { Error } {
+    let count = r.property(100)?
+    if wal && count != 1 { fail .Unsupported("DuckDB WAL table dependencies") }
+    let catalog: Option<str> = .None
+    for _ in 0..count {
         r.field(100)?
-        let _ = r.property(100)?
+        let kind = r.property(100)?
+        if wal && kind != 2 { fail .Unsupported("DuckDB WAL table dependency") }
         if r.version < 69 && r.optional(101)? { let _ = r.text()? }
-        if r.optional(102)? { let _ = r.text()? }
-        if r.optional(103)? {
+        let name = if r.optional(102)? { r.text()? } else { "" }
+        if wal && name != "main" { fail .Unsupported("DuckDB WAL dependency outside main") }
+        if !wal && r.optional(103)? {
             for _ in 0..r.number()? { let _ = r.text()? }
         }
-        if r.optional(104)? { let _ = r.text()? }
+        if !wal && r.optional(104)? { let _ = r.text()? }
         r.end()?
-        if r.optional(101)? { let _ = r.text()? }
-        if r.optional(102)? {
+        if r.optional(101)? { catalog = .Some(r.text()?) }
+        else if wal { fail .Invalid("Missing DuckDB WAL dependency catalog") }
+        if !wal && r.optional(102)? {
             if r.optional(100)? { let _ = r.number()? }
             r.end()?
         }
         r.end()?
     }
     r.end()?
+    move catalog
 }
 
 priv fn stored_type_name(kind: u64) -> str fails { Error } {
@@ -355,13 +365,15 @@ priv fn Metadata.index_storage(mut r: Metadata) fails { Error } {
     r.end()?
 }
 
-priv fn Metadata.table(mut r: Metadata, move schema: str, expected: Option<str>) -> StoredTable fails { Error } {
+priv fn table_definition(mut r: Metadata, move schema: str, expected: Option<str>, wal: bool) -> StoredTable fails { Error } {
     r.field(200)?
     let name = r.text()?
     if name.is_empty() || (expected is .Some(s) && s != name) { fail .Invalid("Inconsistent DuckDB table name") }
     r.field(201)?
     let columns: Vec<StoredColumn> = []
     let count = r.property(100)?
+    if count == 0 { fail .Invalid("Empty DuckDB table definition") }
+    if wal && count > 256 { fail .Limit("DuckDB WAL table exceeds 256 columns") }
     if count > 65536 { fail .Limit("DuckDB table exceeds 65536 columns") }
     for _ in 0..count {
         r.field(100)?
@@ -370,17 +382,26 @@ priv fn Metadata.table(mut r: Metadata, move schema: str, expected: Option<str>)
         let definition = r.column_type(move column)?
         r.end()?
         if r.property(103)? != 0 { fail .Unsupported("Generated DuckDB column") }
-        let _ = r.property(104)?
+        let compression = r.property(104)?
+        if wal && compression != 0 { fail .Unsupported("DuckDB WAL column compression") }
         r.end()?
         columns.push(move definition)
     }
     r.end()?
-    let constrained = r.optional(202)? && r.constraints(mut columns)?
+    let constrained = r.optional(202)?
+    if constrained && wal { fail .Unsupported("DuckDB WAL table constraints") }
+    if constrained { constrained = r.constraints(mut columns)? }
     r.end()?
+    StoredTable { schema: move schema, name: move name, columns: move columns, constrained,
+        indexed: false, rows: 0, next_row_id: 0 }
+}
+
+priv fn Metadata.table(mut r: Metadata, move schema: str, expected: Option<str>) -> StoredTable fails { Error } {
+    let table = table_definition(mut r, move schema, expected, false)?
     r.field(101)?
-    let pointer = r.pointer()?
+    table.pointer = .Some(r.pointer()?)
     let rows = r.property(102)?
-    if rows > std.i64.MAX.to_u64() || columns.is_empty() { fail .Invalid("Invalid DuckDB table dimensions") }
+    if rows > std.i64.MAX.to_u64() { fail .Invalid("Invalid DuckDB table dimensions") }
     if r.property(103)? != 0 { fail .Unsupported("DuckDB index pointers") }
     let indexes: u64 = 0
     if r.optional(104)? {
@@ -389,8 +410,57 @@ priv fn Metadata.table(mut r: Metadata, move schema: str, expected: Option<str>)
     } else if r.version >= 69 { fail .Invalid("Missing DuckDB index list") }
     let next_row_id = if r.version >= 69 { r.property(105)? } else { rows }
     r.end()?
-    StoredTable { schema: move schema, name: move name, columns: move columns, constrained,
-        indexed: indexes > 0, pointer, rows, next_row_id }
+    table.indexed = indexes > 0
+    table.rows = rows
+    table.next_row_id = next_row_id
+    move table
+}
+
+priv fn Metadata.create_info(mut r: Metadata, kind: u64, wal: bool) -> (str, Option<str>) fails { Error } {
+    r.present()?
+    if r.property(100)? != kind { fail .Invalid("Inconsistent DuckDB catalog entry") }
+    let schema = "main"
+    if r.version < 69 {
+        if r.optional(101)? { let _ = r.text()? }
+        if r.optional(102)? { schema = r.text()? }
+    }
+    let options = r.property(105)?
+    if wal && options != 0 { fail .Unsupported("DuckDB WAL CREATE TABLE options") }
+    if !wal && r.optional(106)? { let _ = r.text()? }
+    let dependency: Option<str> = if r.optional(109)? { r.dependencies(wal)? } else { .None }
+    let name: Option<str> = .None
+    if r.version >= 69 {
+        r.field(111)?
+        let parts = r.property(100)?
+        if kind == 2 {
+            for _ in 0..parts { let _ = r.text()? }
+        } else {
+            if parts != 3 { fail .Unsupported("DuckDB nested schema") }
+            let catalog = r.text()?
+            if wal && dependency is .Some(alias) && alias != catalog { fail .Invalid("DuckDB WAL catalog mismatch") }
+            schema = r.text()?
+            if wal && schema != "main" { fail .Unsupported("DuckDB WAL outside main") }
+            name = .Some(r.text()?)
+        }
+        r.end()?
+    }
+    (move schema, move name)
+}
+
+// DuckDB 2.0.1 WALCreateTable uses the checkpoint's CreateTableInfo,
+// without a block pointer.
+priv fn read_wal_definition(mut r: Metadata) -> StoredTable fails { Error } {
+    r.field(101)?
+    let (schema, name) = r.create_info(1, true)?
+    table_definition(mut r, move schema, name, true)?
+}
+
+priv fn stored_schema_size(table: StoredTable) -> u64 {
+    let size = std.mem.size_of<StoredTable>() + table.name.len() + table.schema.len()
+    for column in table.columns {
+        size += std.mem.size_of<StoredColumn>() + column.name.len() + column.sql_type.len()
+    }
+    size
 }
 
 priv fn Checkpoint.tables(mut db: Checkpoint, bytes: [u8]) -> Vec<StoredTable> fails { Error } {
@@ -406,39 +476,13 @@ priv fn Checkpoint.tables(mut db: Checkpoint, bytes: [u8]) -> Vec<StoredTable> f
         let kind = r.property(99)?
         if kind != 1 && kind != 2 { fail .Unsupported("DuckDB catalog entry type $kind") }
         r.field(100)?
-        r.present()?
-        if r.property(100)? != kind { fail .Invalid("Inconsistent DuckDB catalog entry") }
-        let schema = "main"
-        if r.version < 69 {
-            if r.optional(101)? { let _ = r.text()? }
-            if r.optional(102)? { schema = r.text()? }
-        }
-        let _ = r.property(105)?
-        if r.optional(106)? { let _ = r.text()? }
-        if r.optional(109)? { r.dependencies()? }
-        let name: Option<str> = .None
-        if r.version >= 69 {
-            r.field(111)?
-            let parts = r.property(100)?
-            if kind == 2 {
-                for _ in 0..parts { let _ = r.text()? }
-            } else {
-                if parts != 3 { fail .Unsupported("DuckDB nested schema") }
-                let _ = r.text()?
-                schema = r.text()?
-                name = .Some(r.text()?)
-            }
-            r.end()?
-        }
+        let (schema, name) = r.create_info(kind, false)?
         if kind == 2 {
             r.end()?
             r.end()?
         } else {
             let table = r.table(move schema, name)?
-            let size = std.mem.size_of<StoredTable>() + table.name.len() + table.schema.len()
-            for column in table.columns {
-                size += std.mem.size_of<StoredColumn>() + column.name.len() + column.sql_type.len()
-            }
+            let size = stored_schema_size(table)
             if size > remaining { fail .Limit("DuckDB catalog exceeds materialization limit") }
             remaining -= size
             tables.push(move table)
@@ -1143,7 +1187,8 @@ priv fn scan_checkpoint_with_limit(
     }
     let available = check_batch_size(table.rows, indices.len())?
     charge_catalog(mut remaining, MAX_MATERIALIZED_BYTES - available)?
-    let data = db.metadata(bytes, table.pointer)?
+    let .Some(pointer) = table.pointer else { return (move batch, CheckpointLayout {}) }
+    let data = db.metadata(bytes, pointer)?
     let r = Metadata { data, version: db.version }
     r.table_stats(table.columns)?
     let groups = r.fixed(8)?

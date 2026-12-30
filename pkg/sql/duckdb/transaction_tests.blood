@@ -20,6 +20,35 @@ priv fn order_count() -> i64 needs { sql.Db } fails { sql.Error } {
     sql"SELECT count(*) FROM orders".scalar<i64>()?
 }
 
+test "typed commits create a main table and continue writing it through the same checkpoint" {
+    if !std.os.macos() && !std.os.linux() { return }
+    provide { std.sys.MemFs } {
+        let path = "/delivery.duckdb"
+        order_checkpoint(path)?
+        let original = std.sys.Fs.read(path)?
+        let city = "Førde"
+        with_transaction(path) { tx =>
+            provide { InTransaction(tx) } {
+                let _ = sql"CREATE TABLE main.depots(id INTEGER, city VARCHAR COLLATE NOCASE)".exec()?
+                assert sql"INSERT INTO depots VALUES (1, $city)".exec()? == 1
+                assert sql"SELECT city FROM depots WHERE id=1".scalar<str>()? == city
+            }
+        }?
+        with_transaction(path) { tx =>
+            provide { InTransaction(tx) } {
+                assert sql"INSERT INTO depots VALUES (2, 'FØRDE')".exec()? == 1
+                assert sql"SELECT count(*) FROM depots WHERE city=$city".scalar<i64>()? == 2
+            }
+        }?
+        let saved = bduck.Database.open_duckdb_snapshot(path)?
+        let rows = saved.query("SELECT city FROM depots WHERE city='førde' ORDER BY id")?
+        assert rows.rows == 2
+        assert rows.columns[0].values[0] is .Text("Førde")
+        assert rows.columns[0].values[1] is .Text("FØRDE")
+        assert std.bytes.eq(original, std.sys.Fs.read(path)?)
+    }
+}
+
 test "typed file transactions publish one WAL with bound parameters and batch edits" {
     if !std.os.macos() && !std.os.linux() { return }
     provide { std.sys.MemFs } {

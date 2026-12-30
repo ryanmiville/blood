@@ -239,9 +239,12 @@ pub fn MetadataWriter.logical_type(mut w: MetadataWriter, column: Column) fails 
     w.end()
 }
 
-priv fn MetadataWriter.catalog_entry(mut w: MetadataWriter, kind: u64, parts: [str]) {
+priv fn MetadataWriter.catalog_entry(mut w: MetadataWriter, kind: u64) {
     w.property(99, kind)
     w.property(100, 1)
+}
+
+priv fn MetadataWriter.create_info(mut w: MetadataWriter, kind: u64, parts: [str]) {
     w.property(100, kind)
     w.property(105, 0)
     w.field(111)
@@ -256,31 +259,37 @@ priv fn duckdb_catalog(tables: u64) -> MetadataWriter fails { Error } {
     if tables > DUCK_MAX_BLOCKS * DUCK_METADATA_PAGES - 2 { fail .Limit("DuckDB export exceeds $MAX_CATALOG_BYTES bytes") }
     let w = MetadataWriter {}
     w.property(100, tables + 1)
-    w.catalog_entry(2, ["main", ""])
+    w.catalog_entry(2)
+    w.create_info(2, ["main", ""])
     w.end()
     w.end()
     w
 }
 
-priv fn MetadataWriter.add_table(mut w: MetadataWriter, mut db: CheckpointWriter, batch: Batch, table: str) fails { Error } {
+priv fn write_table_definition(mut w: MetadataWriter, batch: Batch, table: str, capacity: u64) fails { Error } {
     if table.is_empty() || table.contains("\0") { fail .Invalid("Invalid DuckDB table name") }
     if table.len() > 4096 { fail .Limit("DuckDB table name exceeds 4096 bytes") }
     if batch.columns.len() > 256 { fail .Limit("DuckDB export exceeds 256 columns") }
     let _ = check_table(batch)?
-    w.catalog_entry(1, ["", "main", table.clone()])
+    w.create_info(1, ["", "main", table.clone()])
     w.field(200)
     w.text(table)
     w.field(201)
     w.property(100, batch.columns.len())
-    // Bound the buffered catalog by unused pages and unallocated blocks.
-    let blocks = db.metadata_blocks.len() + (DUCK_MAX_BLOCKS - db.references.len())
-    let capacity = DUCK_PAGE_DATA * (blocks * DUCK_METADATA_PAGES - db.pages)
     for column in batch.columns {
         w.column(column)?
         if w.bytes.len() > capacity { fail .Limit("DuckDB export exceeds $MAX_CATALOG_BYTES bytes") }
     }
     w.end()
     w.end()
+}
+
+priv fn MetadataWriter.add_table(mut w: MetadataWriter, mut db: CheckpointWriter, batch: Batch, table: str) fails { Error } {
+    // Bound the buffered catalog by unused pages and unallocated blocks.
+    let blocks = db.metadata_blocks.len() + (DUCK_MAX_BLOCKS - db.references.len())
+    let capacity = DUCK_PAGE_DATA * (blocks * DUCK_METADATA_PAGES - db.pages)
+    w.catalog_entry(1)
+    write_table_definition(mut w, batch, table, capacity)?
     w.field(101)
     let table_page = db.table(batch)?
     w.pointer(db.page_id(table_page), 0)
