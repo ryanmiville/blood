@@ -22,7 +22,8 @@ priv fn mutate(mut db: Database, mut p: Parser, params: [Value]) -> Batch
         }
         return Batch {}
     }
-    let command = identifier(mut p)?
+    let command = peek(p)
+    p.at += 1
     match command {
         "insert" => expect(mut p, "into")?,
         "delete" => expect(mut p, "from")?,
@@ -81,7 +82,7 @@ priv fn create_table(mut db: Database, mut p: Parser, params: [Value]) -> Batch
     if eat(mut p, "(") {
         // CTAS names are bare. In a schema declaration the first name
         // is followed by its type.
-        if p.at + 1 < p.tokens.len() && (p.tokens[p.at + 1].text == "," || p.tokens[p.at + 1].text == ")") {
+        if peek(p, 1) == "," || peek(p, 1) == ")" {
             aliases = parse_names(mut p)?
         } else {
             constraints = parse_table_columns(mut p, mut table)?
@@ -113,10 +114,10 @@ priv fn create_table(mut db: Database, mut p: Parser, params: [Value]) -> Batch
     Batch { changed: count }
 }
 
-priv fn parse_returning(mut p: Parser, table: Batch) -> Vec<Item> fails { Error } {
+priv fn parse_returning(mut p: Parser) -> Vec<Item> fails { Error } {
     let items: Vec<Item> = if eat(mut p, "returning") { parse_items(mut p)? } else { [] }
     end_statement(p)?
-    expand_stars(mut p.nodes, items, table)?
+    move items
 }
 
 priv fn insert_slots(table: Batch, names: [str]) -> Vec<Option<u64>> fails { Error } {
@@ -170,7 +171,8 @@ priv fn insert_rows(db: Database, mut p: Parser, mut table: Batch, params: [Valu
     } else {
         .Some(parse_query(mut p)?)
     }
-    let items = parse_returning(mut p, table)?
+    let returning = parse_returning(mut p)?
+    let items = expand_stars(mut p.nodes, returning, table)?
     let slots: Vec<Option<u64>> = if by_name { [] } else { insert_slots(table, names)? }
     let direct: Option<u64> = if values && query is .Some(id) { insert_values_query(p, id) } else { .None }
     let width = if names.is_empty() { table.columns.len() } else { names.len() }
@@ -223,7 +225,7 @@ priv fn insert_rows(db: Database, mut p: Parser, mut table: Batch, params: [Valu
 }
 
 priv fn change_rows(mut p: Parser, mut table: Batch, mut ids: RowIds, command: str, params: [Value], defaults: [Value]) -> Batch fails { Error } {
-    // Resolve targets and expand RETURNING stars against the physical schema.
+    // Resolve targets against the physical schema.
     // An actual column named rowid remains an ordinary writable column.
     let width = table.columns.len()
     let assignments: Vec<Option<u64>> = Vec.filled(width, .None)
@@ -242,14 +244,16 @@ priv fn change_rows(mut p: Parser, mut table: Batch, mut ids: RowIds, command: s
         }
     }
     let filter: Option<u64> = if eat(mut p, "where") { .Some(parse_expr(mut p)?) } else { .None }
-    let items = parse_returning(mut p, table)?
+    let returning = parse_returning(mut p)?
     if filter is .Some(id) && needs_rowid(p.nodes, id) { with_id = true }
     if command == "delete" {
-        for item in items {
+        for item in returning {
             if needs_rowid(p.nodes, item.id) { with_id = true }
         }
     }
     if with_id { append_rowid(mut table, ids)? }
+    // The virtual column supplies the explicit label but stays hidden from stars.
+    let items = expand_stars(mut p.nodes, returning, table)?
     for assignment in assignments {
         if assignment is .Some(id) && p.nodes[id].kind != .Default { let _ = infer(p.nodes, id, table, params)? }
     }

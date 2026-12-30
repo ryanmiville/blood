@@ -341,7 +341,7 @@ priv fn parse_atom(mut p: Parser) -> u64 fails { Error } {
         if word == "-" && p.at < p.tokens.len() && p.tokens[p.at].kind == .Number {
             let digits = p.tokens[p.at].text
             if digits.len() >= 19 && !digits.contains(".") && !digits.contains("e") && !digits.contains("E")
-                && (p.at + 1 == p.tokens.len() || precedence(p.tokens[p.at + 1].text) < SIGN_LEVEL) {
+                && precedence(peek(p, 1)) < SIGN_LEVEL {
                 let value = parse_number("-$digits")?
                 p.at += 1
                 return append_expr(mut p, Expr { kind: .Literal, value: move value })?
@@ -355,9 +355,8 @@ priv fn parse_atom(mut p: Parser) -> u64 fails { Error } {
         p.at += 1
         return parse_case(mut p)?
     }
-    if kind == .Word && p.at + 1 < p.tokens.len() &&
-        (p.tokens[p.at + 1].kind == .String || p.tokens[p.at + 1].text == "(" ||
-         p.tokens[p.at + 1].text == "without" || p.tokens[p.at + 1].text == "with") &&
+    if kind == .Word && (peek(p, 1) == "<string>" || peek(p, 1) == "(" ||
+         peek(p, 1) == "without" || peek(p, 1) == "with") &&
         (try parse_type(word)) is .Ok(.Temporal) {
         let start = p.at
         let name = parse_type_name(mut p)?
@@ -376,7 +375,7 @@ priv fn parse_atom(mut p: Parser) -> u64 fails { Error } {
     if word == "extract" {
         p.at += 1
         expect(mut p, "(")?
-        let unit = identifier(mut p)?
+        let unit = std.text.ascii_lower_str(identifier(mut p)?)
         let field = append_expr(mut p, Expr { kind: .Literal, value: .Text(move unit) })?
         expect(mut p, "from")?
         let date = parse_expr(mut p)?
@@ -385,8 +384,7 @@ priv fn parse_atom(mut p: Parser) -> u64 fails { Error } {
     }
     // TRY_CAST is also an identifier. Only a following opening
     // parenthesis introduces a conversion.
-    if word == "cast" || (word == "try_cast" && p.at + 1 < p.tokens.len()
-        && p.tokens[p.at + 1].kind == .Symbol && p.tokens[p.at + 1].text == "(") {
+    if word == "cast" || (word == "try_cast" && peek(p, 1) == "(") {
         p.at += 1
         expect(mut p, "(")?
         let arg = parse_expr(mut p)?
@@ -412,7 +410,7 @@ priv fn parse_atom(mut p: Parser) -> u64 fails { Error } {
         let precision: Option<u8> = if value is .Decimal { .Some((text.len() - 1).to_u8()) } else { .None }
         return append_expr(mut p, Expr { kind: .Literal, value: move value, precision })?
     }
-    if starts_clause(p) && !(p.at + 1 < p.tokens.len() && p.tokens[p.at + 1].text == "(") {
+    if starts_clause(p) && peek(p, 1) != "(" {
         fail .Syntax("expected expression before '$word'")
     }
     let name = identifier(mut p)?
@@ -483,7 +481,7 @@ priv fn parse_predicate(mut p: Parser, lhs: u64, op: str) -> u64 fails { Error }
     if precedence(op) == COMPARISON_LEVEL {
         let quantifier = peek(p)
         if (quantifier == "any" || quantifier == "some" || quantifier == "all") &&
-            p.at + 1 < p.tokens.len() && p.tokens[p.at + 1].kind == .Symbol && p.tokens[p.at + 1].text == "(" {
+            peek(p, 1) == "(" {
             p.at += 2
             if !starts_subquery(p) { fail .Unsupported("Quantified comparisons require a subquery") }
             let kind: Quantifier = if quantifier == "all" { .All } else { .Any }
@@ -508,7 +506,7 @@ priv fn parse_precedence(mut p: Parser, minimum: u64) -> u64 fails { Error } {
         let level = precedence(op)
         if level < minimum { break }
         // A column's NOT NULL may directly follow its DEFAULT expression.
-        if op == "not" && p.at + 1 < p.tokens.len() && p.tokens[p.at + 1].kind == .Word && p.tokens[p.at + 1].text == "null" { break }
+        if op == "not" && peek(p, 1) == "null" { break }
         p.at += 1
         if op == "::" {
             lhs = parse_cast_target(mut p, lhs, "")?
