@@ -3,7 +3,7 @@
 `delta_scan(path)` reads a local table directory. It lists `_delta_log` once
 to select the latest commit. Use `version => n` to pin a specific commit.
 Both forms use the complete JSON history when available. After log cleanup,
-the reader starts at the latest classic single-file Parquet checkpoint at
+the reader starts at the latest classic Parquet checkpoint at
 or before the selected version. It requires every JSON commit from the next
 version through the selected one. Only active data files are opened.
 
@@ -42,12 +42,19 @@ The version must be a nonnegative integer within the BIGINT range. A bound SQL
 parameter works too. A pinned scan ignores later versions. Missing history or
 vacuumed data files fail the query. There is no fallback to a different version.
 
+Classic checkpoints can use one file or numbered parts. For example,
+`00000000000000000003.checkpoint.0000000002.0000000003.parquet` is part 2
+of 3 at version 3. The reader requires one complete set numbered from 1,
+with a consistent schema and part count. All parts share the log byte
+budget and decoded value limit. The reader processes row groups in vectors
+and waits for all parts before applying additions.
+
 The optional `_last_checkpoint` marker cannot override the selected version.
-When it describes the checkpoint being read, the reader checks the row count
-and any advertised file size and add count. Each checkpoint row must contain
-one action. The checkpoint must include one protocol and one metadata action.
-Removal records describe files already absent at that version.
-Multipart checkpoints, V2 checkpoints and staged commits are unsupported.
+When it describes the checkpoint being read, the reader checks the part
+count, total row count and any advertised byte and add counts. Each row
+must contain one action. The whole checkpoint must include exactly one
+protocol and one metadata action. Removal records describe files already
+absent at that version. V2 checkpoints and staged commits are unsupported.
 
 Protocol changes, column mapping, deletion vectors and unknown actions in the
 selected history fail the query. Whole-file removals are part of ordinary

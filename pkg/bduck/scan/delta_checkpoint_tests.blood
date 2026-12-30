@@ -106,14 +106,20 @@ test "Delta checks checkpoint hints only against the matching checkpoint" {
     }
 }
 
+priv fn apply_checkpoint_fixture(batch: Batch, mut snapshot: DeltaSnapshot) fails { Error } {
+    let state = DeltaCheckpointState {}
+    delta_checkpoint_rows(batch, mut state, mut snapshot)?
+    finish_delta_actions(state.actions, mut snapshot)?
+}
+
 test "Delta checkpoint actions have one parent per row and can precede metadata" {
     provide { std.sys.MemFs } {
         delta_checkpoint_fixture()?
         let bytes = std.sys.Fs.read(delta_log_path("/spark/_delta_log", 3, ".checkpoint.parquet"))?
-        let batch = delta_checkpoint_batch(bytes, .None)?
+        let batch = load_parquet(bytes, delta_checkpoint_plan(bytes)?)?
         for column in mut batch.columns { column.values.reverse() }
         let snapshot = DeltaSnapshot {}
-        delta_checkpoint_rows(batch, .None, mut snapshot)?
+        apply_checkpoint_fixture(batch, mut snapshot)?
         assert snapshot.files.len() == 3
         let protocol = column_index(batch, "", "protocol")?
         let metadata = column_index(batch, "", "metaData")?
@@ -121,13 +127,13 @@ test "Delta checkpoint actions have one parent per row and can precede metadata"
         let header = batch.columns[protocol].values[last].clone()
         batch.columns[protocol].values[last] = .Null
         let missing = DeltaSnapshot {}
-        assert (try delta_checkpoint_rows(batch, .None, mut missing)) is .Err(.Invalid)
+        assert (try apply_checkpoint_fixture(batch, mut missing)) is .Err(.Invalid)
         batch.columns[protocol].values[last] = header.clone()
         batch.columns[protocol].values[last - 1] = move header
         let doubled = DeltaSnapshot {}
-        assert (try delta_checkpoint_rows(batch, .None, mut doubled)) is .Err(.Invalid)
+        assert (try apply_checkpoint_fixture(batch, mut doubled)) is .Err(.Invalid)
         batch.columns[metadata].values[last - 1] = .Null
         let repeated = DeltaSnapshot {}
-        assert (try delta_checkpoint_rows(batch, .None, mut repeated)) is .Err(.Unsupported)
+        assert (try apply_checkpoint_fixture(batch, mut repeated)) is .Err(.Unsupported)
     }
 }
