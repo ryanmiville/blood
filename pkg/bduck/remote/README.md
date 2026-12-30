@@ -4,6 +4,25 @@ Read selected Parquet row groups and columns from a trusted HTTP or HTTPS object
 The application provides `http.Client`. The core `bduck` package and its SQL file readers
 have no HTTP dependency.
 
+## Query an object directly
+
+```blood
+pub fn total(url: str, floor: i64) -> bduck.Batch
+    needs { http.Client } fails { bduck.remote.Error, bduck.Error, parquet.Error } {
+    let file = bduck.remote.File.open(url)?
+    file.query("SELECT sum(amount) FROM data WHERE amount >= ?", [.Int(floor)])?
+}
+```
+
+Use the name `data` for the open object. The planner selects columns and skips
+row groups when footer statistics rule them out. A metadata-only query can use
+the pinned footer without contacting the server again. It cannot detect a
+later object change until the next byte request. Use one direct SELECT.
+Additional sources, file functions, CTEs, subqueries, set operations and
+PIVOT or UNPIVOT require a database session. Results must fit one batch.
+For another transport, pass a stable footer, object size and exact byte
+reader to `bduck.query_parquet_with`.
+
 ## Load a projection into SQL
 
 This example reads the first row group of an object and registers one column in a

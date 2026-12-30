@@ -328,9 +328,17 @@ priv fn parquet_scan_projection(nodes: [Expr], q: Query, source: Source, params:
 priv fn parquet_scan_plan(
     fd: std.os.Fd, path: str, binary_as_string: bool, mut nodes: Vec<Expr>, q: Query, source: Source, params: [Value],
 ) -> (ParquetPlan, u64, ExpandedSelect) needs { std.sys.Fs } fails { Error } {
+    let (meta, stat) = parquet_footer(fd, path, binary_as_string)?
+    let (file, expanded) = plan_parquet_query(move meta, mut nodes, q, source, params)?
+    (move file, stat.len, move expanded)
+}
+
+priv fn plan_parquet_query(
+    move metadata: parquet.FileMetaData, mut nodes: Vec<Expr>, q: Query, source: Source, params: [Value],
+) -> (ParquetPlan, ExpandedSelect) fails { Error } {
     let first = nodes.len()
     let expanded = ExpandedSelect {}
-    let (file, size) = local_parquet(fd, path, source, binary_as_string) { meta =>
+    let file = plan_parquet_input(move metadata, source) { meta =>
         if q.sources.len() != 1 || !modified_stars(nodes, q) { parquet_scan_projection(nodes, q, source, params)? }
         else {
             let schema = Batch {}
@@ -341,7 +349,7 @@ priv fn parquet_scan_plan(
         }
     }?
     remap_parquet_scan(mut nodes, first, file.meta.fields.len(), file.indices)?
-    (move file, size, move expanded)
+    (move file, move expanded)
 }
 
 priv fn expand_parquet_scan(mut nodes: Vec<Expr>, q: Query, schema: Batch, params: [Value], mut expanded: ExpandedSelect)
@@ -373,6 +381,12 @@ priv fn local_parquet(fd: std.os.Fd, path: str, source: Source, binary_as_string
     plan: (parquet.FileMetaData) -> Scan fails E)
     -> (ParquetPlan, u64) needs { std.sys.Fs } fails { Error, E } {
     let (meta, stat) = parquet_footer(fd, path, binary_as_string)?
+    let file = plan_parquet_input(move meta, source, plan)?
+    (move file, stat.len)
+}
+
+priv fn plan_parquet_input(move meta: parquet.FileMetaData, source: Source, plan: (parquet.FileMetaData) -> Scan fails E)
+    -> ParquetPlan fails { Error, E } {
     let qualifier = if source.alias.is_empty() { source.name.clone() } else { source.alias.clone() }
     if source.columns.len() > meta.fields.len() { fail Error.Bind("Too many aliases for '$qualifier'") }
     let scan = plan(meta)?
@@ -380,7 +394,7 @@ priv fn local_parquet(fd: std.os.Fd, path: str, source: Source, binary_as_string
         ParquetPlan { meta: move meta, schema: Batch {}, indices: [], preds: [] }
     } else { parquet_projection(move meta, scan.names, scan.filters, source.columns)? }
     qualify(mut file.schema, qualifier, [])?
-    (move file, stat.len)
+    move file
 }
 
 priv fn parquet_footer(fd: std.os.Fd, path: str, binary_as_string: bool)
@@ -495,6 +509,12 @@ priv fn visit_group_vectors(
     }
 }
 
+priv fn finish_parquet_scan(move result: Scanned, move expanded: ExpandedSelect) -> Scanned fails { Error } {
+    if expanded.items.is_empty() { return move result }
+    let .Input(input) = move result else { fail .Invalid("Expected unprojected Parquet rows") }
+    .Expanded(move input, move expanded)
+}
+
 priv fn scan_parquet_file(
     path: str, mut nodes: Vec<Expr>, q: Query, source: Source, params: [Value], options: Options, expected: Option<std.sys.Stat> = .None,
     binary_as_string: bool = false,
@@ -502,10 +522,7 @@ priv fn scan_parquet_file(
     with_parquet_file<Scanned>(path, expected) { fd =>
         let (file, size, expanded) = parquet_scan_plan(fd, path, binary_as_string, mut nodes, q, source, params)?
         let result = execute_parquet_scan(fd, size, move file, nodes, q, params, options)?
-        if expanded.items.is_empty() { move result } else {
-            let .Input(input) = move result else { fail .Invalid("Expected unprojected Parquet rows") }
-            Scanned.Expanded(move input, move expanded)
-        }
+        finish_parquet_scan(move result, move expanded)?
     }?
 }
 
@@ -527,21 +544,27 @@ priv fn execute_parquet_scan(
         read_local_rows(file, fd, size, rg, requested, selected, mut budget, filter)?
     }?
     if move bounded is .Some(result) { return .Input(move result) }
+    execute_parquet_groups(file, columns, nodes, q, params, options) { rg, requested =>
+        read_local_group(file, fd, size, rg, requested)?
+    }?
+}
+
+priv fn execute_parquet_groups(
+    file: ParquetPlan, columns: [parquet.Projection], nodes: [Expr], q: Query, params: [Value], options: Options,
+    read_group: (u64, [parquet.Projection]) -> Vec<parquet.Column> fails E,
+) -> Scanned needs { std.sys.Fs } fails { Error, E } {
     if allow_vectors(q, options) {
-        let projected = vector_parquet(nodes, q, params, file) { rg, requested => read_local_group(file, fd, size, rg, requested)? }?
+        let projected = vector_parquet(nodes, q, params, file, read_group)?
         if move projected is .Some(result) { return .Projected(move result) }
     }
     if !allow_vectors(q, options) && !options.scratch.is_empty() {
-        let spilled = spill_parquet_groups(nodes, q, params, file, options) { rg, requested =>
-            read_local_group(file, fd, size, rg, requested)?
-        }?
+        let spilled = spill_parquet_groups(nodes, q, params, file, options, read_group)?
         if move spilled is .Some(result) { return .Projected(move result) }
     }
-    let reduced = reduce_parquet(nodes, q, params, file, options) { rg, requested => read_local_group(file, fd, size, rg, requested)? }?
+    let reduced = reduce_parquet(nodes, q, params, file, options, read_group)?
     if move reduced is .Some(result) { return .Projected(move result) }
     let groups = matching_parquet_groups(file)?
-    let schema = std.mem.replace(mut file.schema, Batch {})
-    let batch = collect_parquet(file.meta, groups, file.indices, move schema) { rg => read_local_group(file, fd, size, rg, columns)? }?
+    let batch = collect_parquet(file.meta, groups, file.indices, empty_like(file.schema)) { rg => read_group(rg, columns)? }?
     .Input(move batch)
 }
 

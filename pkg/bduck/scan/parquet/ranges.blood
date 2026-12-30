@@ -1,0 +1,38 @@
+namespace bduck
+
+/// Execute one SELECT over a Parquet object supplied by the caller as data.
+/// Request only the column chunks needed for matching groups. The reader
+/// must return exact ranges of the same object used to obtain the footer.
+/// No SQL file sources, additional relations, or session state are available.
+pub fn query_parquet_with(
+    size: u64, meta: parquet.FileMetaData, sql: str, params: [Value],
+    read: (u64, u64) -> Vec<u8> fails E,
+) -> Batch fails { Error, parquet.Error, E } {
+    let p = bound_parser(sql, params)?
+    let id = parse_query(mut p)?
+    end_statement(p)?
+    let db = Database.memory()
+    expand_macros(db, mut p)?
+    let q = p.queries[id].clone()
+    if q.sources.len() != 1 || !q.subqueries.is_empty() || !q.ctes.is_empty() ||
+        q.compound.is_some() || q.reshape.is_some() {
+        fail .Unsupported("Expected one SELECT over data")
+    }
+    let source = q.sources[0].clone()
+    if source.function || source.ordinality || source.query.is_some() || !source.values.is_empty() ||
+        source.catalog != .Any || !std.text.eq_ignore_ascii_case(source.name, "data") {
+        fail .Bind("Expected FROM data for the supplied Parquet object")
+    }
+    let _ = add_sort_keys(p.nodes, mut q)?
+    let (file, expanded) = plan_parquet_query(meta.clone(), mut p.nodes, q, source, params)?
+    let columns = parquet_columns(file)
+    provide { std.sys.Fs.Empty } {
+        let result = execute_parquet_groups(file, columns, p.nodes, q, params, db.options) { rg, requested =>
+            parquet.read_projected_with(size, file.meta, rg, requested, read)?
+        }?
+        let supplied = finish_parquet_scan(move result, move expanded)?
+        let scope: Vec<Relation> = []
+        let keys: Vec<SetKey> = []
+        execute_branch(db, mut p, id, params, mut scope, 0, mut keys, .None, .Some(move supplied))?
+    }
+}

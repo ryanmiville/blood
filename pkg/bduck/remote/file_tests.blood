@@ -21,7 +21,7 @@ priv fn reply(file: [u8], start: u64, len: u64) -> http.StubReply fails { http.I
     .Ok { status: 206, headers: move headers, body: file[start..start + len].to_vec() }
 }
 
-test "opening a signed URL reads only framing and footer, then projects selected chunks into SQL" {
+priv fn amount_groups() -> (Vec<u8>, u64, u64, u64) fails { parquet.Error, parquet.Writer.Error } {
     let writer = parquet.Writer.new([
         parquet.Field { name: "unused", column_type: .Binary },
         parquet.Field { name: "amount", column_type: .Int64, nullable: true },
@@ -39,6 +39,68 @@ test "opening a signed URL reads only framing and footer, then projects selected
     let .Some(cm) = meta.row_groups[1].columns[1].meta_data else { assert false }
     let at = cm.data_page_offset.to_u64()
     let len = cm.total_compressed_size.to_u64()
+    (move file, footer, at, len)
+}
+
+test "direct SQL prunes data ranges and binds only the caller supplied object" {
+    let (file, footer, at, len) = amount_groups()?
+    let replies: Vec<http.StubReply> = [
+        reply(file, 0, 4)?,
+        reply(file, file.len() - 8, 8)?,
+        reply(file, file.len() - 8 - footer, footer)?,
+        reply(file, at, len)?,
+        reply(file, at, len)?,
+        reply(file, at, len)?,
+        .Ok { status: 412 },
+    ]
+    provide { http.Client.Stub(http.ClientStubConfig { chunk_size: 3 }), Replies(move replies) } {
+        let remote = File.open(OBJECT_URL)?
+        let counts = remote.query("SELECT count(*) FROM data")?
+        assert counts.columns[0].values[0].format() == "4"
+        for sql in [
+            "SELECT * FROM orders", "SELECT * FROM read_parquet('other.parquet')",
+            "SELECT * FROM data; DROP TABLE data", "SELECT * FROM (SELECT * FROM data)",
+            "SELECT * FROM data d JOIN data e ON true", "SELECT (SELECT 1) FROM data",
+            "WITH t AS (SELECT * FROM data) SELECT * FROM t", "SELECT * FROM data UNION SELECT * FROM data",
+        ] {
+            let rejected = try {
+                let _ = remote.query(sql)?
+                false
+            } catch {
+                bduck.Error.Bind | bduck.Error.Unsupported | bduck.Error.Syntax => true,
+                _ => ?,
+            }
+            assert rejected
+        }
+        assert http.ClientStubCtrl.request_count() == 3
+        let total = remote.query("SELECT sum(amount) AS total FROM data WHERE amount >= ?", [.Int(8)])?
+        assert total.columns[0].name == "total"
+        assert total.columns[0].values[0].format() == "9"
+        let rows = remote.query("SELECT a.amount FROM data a WHERE amount > 5 ORDER BY a.amount DESC")?
+        assert rows.rows == 1 && rows.columns[0].values[0].format() == "9"
+        let star = remote.query("SELECT * EXCLUDE(unused) FROM data WHERE amount = 9 LIMIT 1")?
+        assert star.rows == 1 && star.columns.len() == 1 && star.columns[0].name == "amount"
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 6
+        for i in 3..6 {
+            assert requests[i].url == OBJECT_URL
+            assert requests[i].headers.get("If-Match") == .Some(TAG)
+            assert requests[i].headers.get("Range") == .Some("bytes=$at-${at + len - 1}")
+        }
+        let changed = try {
+            let _ = remote.query("SELECT amount FROM data")?
+            false
+        } catch {
+            Error.Changed => true,
+            _ => ?,
+        }
+        assert changed
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "opening a signed URL reads only framing and footer, then projects selected chunks into SQL" {
+    let (file, footer, at, len) = amount_groups()?
     let replies: Vec<http.StubReply> = [
         reply(file, 0, 4)?,
         reply(file, file.len() - 8, 8)?,

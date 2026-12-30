@@ -196,7 +196,7 @@ priv fn allow_vectors(q: Query, options: Options) -> bool {
 }
 
 priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value], mut scope: Vec<Relation>,
-    depth: u64, mut keys: Vec<SetKey>, mut hidden: u64, input_only: bool = false)
+    depth: u64, mut keys: Vec<SetKey>, mut hidden: u64, input_only: bool = false, move supplied: Option<Scanned> = .None)
     -> Batch needs { std.sys.Fs } fails { Error } {
     // A bare star contributes no values to EXISTS. Drop it before scan
     // planning so only filter, join and correlation columns are loaded.
@@ -207,7 +207,7 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
         && p.nodes[q.items[0].id].edits.is_empty() && !needs_grouping(p.nodes, q) {
         q.items.clear()
     }
-    let projected: Option<Batch> = if input_only { .None }
+    let projected: Option<Batch> = if input_only || supplied.is_some() { .None }
     else if q.sources.len() == 2 && scope.is_empty() {
         reduce_parquet_join(db, p.nodes, q, params)?
     } else if allow_vectors(q, db.options) { vector_query(p.nodes, q, params)? } else { .None }
@@ -249,7 +249,8 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
             }
             stored.push(.None)
         }
-        let scanned = if !sources.is_empty() && q.sources[i].query.is_some() {
+        let scanned = if std.mem.replace(mut supplied, .None) is .Some(ready) { move ready }
+        else if !sources.is_empty() && q.sources[i].query.is_some() {
             if joined { continue }
             if sources[i].derived is .Some(node) {
                 bind_expr(mut p.nodes, node, input)?
@@ -365,7 +366,8 @@ priv fn execute_query(db: Database, mut p: Parser, id: u64, params: [Value], mut
 }
 
 priv fn execute_branch(db: Database, mut p: Parser, id: u64, params: [Value], mut scope: Vec<Relation>,
-    depth: u64, mut keys: Vec<SetKey>, binding: Option<view Cte> = .None) -> Batch needs { std.sys.Fs } fails { Error } {
+    depth: u64, mut keys: Vec<SetKey>, binding: Option<view Cte> = .None, move supplied: Option<Scanned> = .None)
+    -> Batch needs { std.sys.Fs } fails { Error } {
     if depth >= MAX_EXPR_DEPTH { fail .Limit("Query nesting depth exceeded") }
     let q = p.queries[id].clone()
     // A reshape consumes the complete source. Its enclosing SELECT owns
@@ -393,7 +395,7 @@ priv fn execute_branch(db: Database, mut p: Parser, id: u64, params: [Value], mu
         if q.group_all { fail .Bind("QUALIFY cannot be combined with GROUP BY ALL") }
         if !query_has_window(p.nodes, q) { fail .Bind("QUALIFY requires a window function") }
     }
-    let result = execute_select(db, mut p, mut q, params, mut scope, depth, mut keys, mut hidden)?
+    let result = execute_select(db, mut p, mut q, params, mut scope, depth, mut keys, mut hidden, false, move supplied)?
     if q.reshape is .Some(shape) {
         return match shape {
             .Pivot(spec) => pivot(mut p, spec, move result, params, db.options)?,
