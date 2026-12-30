@@ -1,0 +1,69 @@
+namespace bduck
+
+priv struct Probe.Selection {
+    priv top: TopRows,
+    priv seen: Set<str> = Set.new(),
+    priv count: u64 = 0,
+}
+
+priv fn probe_selection(probe: Probe, move output: Batch) -> Probe.Selection {
+    let keep: u64 = 0
+    if probe.projection is .Some(plan) {
+        // Scalar cardinality can be checked by counting matches. Only the
+        // first result after OFFSET needs to be retained.
+        keep = if probe.kind == .Scalar { 1 } else { plan.limit ?? std.u64.MAX }
+        if !plan.order.is_empty() { keep = keep.saturating_add(plan.offset) }
+    }
+    Probe.Selection { top: TopRows { keep, saved: move output } }
+}
+
+// ORDER BY cannot affect whether a row exists. DISTINCT can affect it
+// only when OFFSET discards at least one distinct row.
+priv fn select_probe_row(mut selection: Probe.Selection, probe: Probe, plan: CorrelatedProjection,
+    ranking: SortPlan, context: Batch) -> bool fails { Error } {
+    let exists = probe.kind == .Exists
+    if exists && (!plan.distinct || plan.offset == 0) {
+        selection.count += 1
+        return selection.count > plan.offset
+    }
+    let projected = project(ranking.nodes, plan.items, context, ranking.params)?
+    if plan.distinct {
+        let encoded = row_key(projected, 0, plan.hidden)
+        let bytes = distinct_string_bytes(encoded)
+        if !selection.seen.insert(move encoded) { return false }
+        selection.top.remaining = selection.top.remaining.checked_sub(bytes) ??
+            fail .Limit("Correlated DISTINCT exceeds the materialization limit")
+    }
+    selection.count += 1
+    if exists { return selection.count > plan.offset }
+    let ordered = !plan.order.is_empty()
+    if !ordered && selection.count <= plan.offset { return false }
+    if probe.kind == .Scalar && plan.limit != .Some(1) && selection.count > plan.offset.saturating_add(1) {
+        fail .Invalid("Scalar subquery returned more than one row")
+    }
+    if ordered && probe.sort_rows > 0 && selection.top.saved.rows >= probe.sort_rows &&
+        selection.top.saved.rows < selection.top.keep {
+        fail .Limit("Correlated ORDER BY exceeds sort_rows and cannot spill during expression evaluation")
+    }
+    keep_top_rows(mut selection.top, ranking, projected, .None)?
+    !ordered && plan.limit == .Some(selection.top.saved.rows)
+}
+
+priv fn finish_selection(move selection: Probe.Selection, kind: Quantifier, plan: CorrelatedProjection,
+    nodes: [Expr], expr: Expr, input: Batch, row: u64, params: [Value]) -> Value fails { Error } {
+    if kind == .Exists { return .Bool(selection.count > plan.offset) }
+    if selection.count <= plan.offset { return if kind == .Scalar { .Null } else { .Bool(kind == .All) } }
+    let start = if plan.order.is_empty() { 0 } else { plan.offset }
+    let top = move selection.top
+    top.heap.sort_by({ a, b => compare_rank(plan.order, a, b)? })?
+    let column: view Column = top.saved.columns[0]
+    if kind == .Scalar { return column.values[top.heap[start].slot].clone() }
+    let (needle, left) = comparison_input(nodes, expr.args[0], input, row, params, column.ty)?
+    let target = comparison_type(left, column.ty)
+    let state = ComparisonSet { kind }
+    for i in start..top.heap.len() {
+        let right: view Value = column.values[top.heap[i].slot]
+        if decisive(mut state, expr.name, needle, right, target)? { return .Bool(kind != .All) }
+    }
+    comparison_result(state)
+}

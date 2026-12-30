@@ -32,6 +32,8 @@ priv fn bind_probe_groups(mut nodes: Vec<Expr>, mut projection: CorrelatedProjec
 
 priv struct Probe.Bound {
     priv context: Batch = Batch {},
+    priv output: Batch = Batch {},
+    priv columns: Vec<Option<u64>> = [],
     priv aggregates: Vec<Aggregate> = [],
     priv ty: Type = .Bool,
     priv precision: Option<u8> = .None,
@@ -59,6 +61,19 @@ priv fn probe_schema(probe: Probe, nodes: [Expr], expr: Expr, input: Batch, para
         }
         bound.context.columns.push(Column { name: "", ty: agg.ty, precision: agg.precision })
         bound.aggregates.push(move agg)
+    }
+    if sliced_projection(plan) {
+        bound.output = project(nodes, plan.items, bound.context, params)?
+        for term in plan.order {
+            let slot = sort_column(nodes, term.id, bound.output, params)? ??
+                fail .Bind("Expected a column or position for correlated ORDER BY")
+            bound.columns.push(.Some(slot))
+        }
+        if probe.kind != .Exists {
+            bound.ty = bound.output.columns[0].ty
+            bound.precision = bound.output.columns[0].precision
+        }
+        return bound
     }
     for item in plan.items {
         let (ty, precision) = infer_info(nodes, item.id, bound.context, params)?
