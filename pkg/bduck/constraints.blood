@@ -96,32 +96,9 @@ priv fn parse_table_columns(mut p: Parser, mut table: Batch) -> Vec<Constraint> 
             continue
         }
         if peek(p) == "foreign" || peek(p) == "check" { fail .Unsupported("Unsupported table constraint '${peek(p)}'") }
-        let name = identifier(mut p)?
-        let spelling = parse_type_name(mut p)?
-        let ty = parse_type(spelling)?
-        let precision: Option<u8> = .None
-        if ty is .Decimal {
-            let (width, scale) = parse_decimal_type(mut p)?
-            precision = .Some(width)
-            ty = .Decimal(scale)
-        }
-        let has_default = false
-        while peek(p) != ")" && peek(p) != "," {
-            parse_constraint_label(mut p)?
-            if eat(mut p, "null") { continue }
-            if eat(mut p, "default") {
-                if has_default { fail .Syntax("Duplicate DEFAULT for '$name'") }
-                has_default = true
-                let value = parse_default(mut p, ty, precision)?
-                pending.push((.Default(move value), [name.clone()]))
-                continue
-            }
-            if peek(p) == "generated" {
-                fail .Unsupported("Generated expressions on '$name' are not supported")
-            }
-            pending.push((parse_constraint_kind(mut p)?, [name.clone()]))
-        }
-        table.columns.push(Column { name: move name, ty, precision })
+        let ColumnDefinition { column, kinds } = parse_column_definition(mut p)?
+        for kind in move kinds { pending.push((move kind, [column.name.clone()])) }
+        table.columns.push(move column)
         if !eat(mut p, ",") { break }
     }
     expect(mut p, ")")?
@@ -133,6 +110,44 @@ priv fn parse_table_columns(mut p: Parser, mut table: Batch) -> Vec<Constraint> 
         constraints.push(Constraint { kind, slots: move slots })
     }
     constraints
+}
+
+priv struct ColumnDefinition {
+    priv column: Column,
+    priv kinds: Vec<Constraint.Kind>,
+}
+
+priv fn parse_column_definition(mut p: Parser) -> ColumnDefinition fails { Error } {
+    let name = identifier(mut p)?
+    let ty = parse_type(parse_type_name(mut p)?)?
+    let precision: Option<u8> = .None
+    if ty is .Decimal {
+        let (width, scale) = parse_decimal_type(mut p)?
+        precision = .Some(width)
+        ty = .Decimal(scale)
+    }
+    let kinds: Vec<Constraint.Kind> = []
+    let has_default = false
+    loop {
+        match peek(p) {
+            ")" | "," | ";" | "" => break,
+            _ => (),
+        }
+        parse_constraint_label(mut p)?
+        if eat(mut p, "null") { continue }
+        if eat(mut p, "default") {
+            if has_default { fail .Syntax("Duplicate DEFAULT for '$name'") }
+            has_default = true
+            let id = parse_expr(mut p)?
+            kinds.push(.Default(bind_default(p, id, ty, precision)?))
+            continue
+        }
+        if peek(p) == "generated" {
+            fail .Unsupported("Generated expressions on '$name' are not supported")
+        }
+        kinds.push(parse_constraint_kind(mut p)?)
+    }
+    ColumnDefinition { column: Column { name: move name, ty, precision }, kinds: move kinds }
 }
 
 priv fn parse_constraint_label(mut p: Parser) fails { Error } {

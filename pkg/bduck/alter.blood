@@ -1,0 +1,144 @@
+namespace bduck
+
+priv enum TableChange {
+    Add { definition: ColumnDefinition, optional: bool },
+    Drop { column: str, optional: bool },
+    RenameColumn { column: str, target: str },
+    RenameTable(str),
+    Default { column: str, expression: Option<u64> },
+    NotNull { column: str, required: bool },
+}
+
+priv fn parse_table_change(mut p: Parser) -> TableChange fails { Error } {
+    if eat(mut p, "alter") {
+        let _ = eat(mut p, "column")
+        let column = identifier(mut p)?
+        let set = eat(mut p, "set")
+        if !set { expect(mut p, "drop")? }
+        if eat(mut p, "default") {
+            let expression: Option<u64> = if set { .Some(parse_expr(mut p)?) } else { .None }
+            return .Default { column: move column, expression }
+        }
+        expect(mut p, "not")?
+        expect(mut p, "null")?
+        return .NotNull { column: move column, required: set }
+    }
+    if eat(mut p, "rename") {
+        if eat(mut p, "to") { return .RenameTable(std.text.ascii_lower_str(identifier(mut p)?)) }
+        let _ = eat(mut p, "column")
+        let column = identifier(mut p)?
+        expect(mut p, "to")?
+        return .RenameColumn { column: move column, target: identifier(mut p)? }
+    }
+    if eat(mut p, "add") {
+        let _ = eat(mut p, "column")
+        let optional = eat(mut p, "if")
+        if optional {
+            expect(mut p, "not")?
+            expect(mut p, "exists")?
+        }
+        let definition = parse_column_definition(mut p)?
+        if definition.kinds.contains(.PrimaryKey) { fail .Unsupported("Cannot add a PRIMARY KEY column") }
+        return .Add { definition: move definition, optional }
+    }
+    if eat(mut p, "drop") {
+        let _ = eat(mut p, "column")
+        let optional = eat(mut p, "if")
+        if optional { expect(mut p, "exists")? }
+        return .Drop { column: identifier(mut p)?, optional }
+    }
+    fail .Unsupported("Unsupported ALTER TABLE operation '${peek(p)}'")
+}
+
+priv fn drop_column(mut table: Batch, mut constraints: Vec<Constraint>, slot: u64) fails { Error } {
+    if table.columns.len() == 1 { fail .Bind("Cannot drop the last column of a table") }
+    // DuckDB also refuses drops that would shift an indexed column.
+    for rule in constraints {
+        if rule.kind is .PrimaryKey | .Unique {
+            for key in rule.slots {
+                if key >= slot { fail .Bind("Cannot drop a column at or before a key column") }
+            }
+        }
+    }
+    constraints.retain { rule => !rule.slots.contains(slot) }
+    for rule in mut constraints {
+        for index in mut rule.slots {
+            if index > slot { index -= 1 }
+        }
+    }
+    let _ = table.columns.try_remove(slot)
+}
+
+priv fn alter_table(mut db: Database, mut p: Parser) -> Batch needs { std.sys.Fs } fails { Error } {
+    expect(mut p, "table")?
+    let optional_table = eat(mut p, "if")
+    if optional_table { expect(mut p, "exists")? }
+    let (scope, name) = catalog_name(mut p)?
+    let change = parse_table_change(mut p)?
+    end_statement(p)?
+    require_table_target(db, name)?
+    if scope == .Temp { fail .Unsupported("Cannot alter temporary tables") }
+    if optional_table && !db.tables.contains(name) { return Batch {} }
+
+    let table = get_table(db, name)?
+    let original = lookup_table(db, name)?
+    let constraints = original.constraints.clone()
+    let rename_to: Option<str> = .None
+    match move change {
+        .Add { definition: ColumnDefinition { column, kinds }, optional } => {
+            if find_column(table, "", column.name)?.is_some() {
+                if optional { return Batch {} }
+                fail .Bind("Duplicate column '${column.name}'")
+            }
+            let slot = table.columns.len()
+            let value = Value.Null
+            for kind in move kinds {
+                if kind is .Default(literal) { value = default_value(column, literal)? }
+                constraints.push(Constraint { kind: move kind, slots: [slot] })
+            }
+            let remaining = check_batch_size(table.rows, 1)?
+            charge_catalog(mut remaining, original.used)?
+            charge_default(mut remaining, value, table.rows)?
+            column.values = Vec.filled(table.rows, move value)
+            table.columns.push(move column)
+        },
+        .Drop { column, optional } => {
+            let .Some(slot) = find_column(table, "", column)? else {
+                if optional { return Batch {} }
+                fail .Bind("Unknown column '$column'")
+            }
+            drop_column(mut table, mut constraints, slot)?
+        },
+        .RenameColumn { column, target } => {
+            let slot = column_index(table, "", column)?
+            table.columns[slot].name = move target
+        },
+        .RenameTable(target) => {
+            if target == name { return Batch {} }
+            rename_to = .Some(move target)
+        },
+        .Default { column, expression } => {
+            let slot = column_index(table, "", column)?
+            constraints.retain { rule => !(rule.kind is .Default && rule.slots[0] == slot) }
+            if expression is .Some(id) {
+                let col: view Column = table.columns[slot]
+                let value = bind_default(p, id, col.ty, col.precision)?
+                constraints.push(Constraint { kind: .Default(move value), slots: [slot] })
+            }
+        },
+        .NotNull { column, required } => {
+            let slot = column_index(table, "", column)?
+            for rule in constraints {
+                if rule.kind is .PrimaryKey && rule.slots.contains(slot) {
+                    if required { return Batch {} }
+                    fail .Bind("Cannot drop NOT NULL from primary key column '$column'")
+                }
+            }
+            constraints.retain { rule => !(rule.kind is .NotNull && rule.slots[0] == slot) }
+            if required { constraints.push(Constraint { kind: .NotNull, slots: [slot] }) }
+        },
+    }
+    let ids = original.ids.clone()
+    put_table(mut db, name, .Some(move table), move ids, move constraints, rename_to)?
+    Batch {}
+}

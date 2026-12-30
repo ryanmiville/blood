@@ -290,11 +290,17 @@ priv fn get_table(db: Database, name: str, scan: Scan = Scan { all: true }) -> B
 }
 
 priv fn put_table(mut db: Database, name: str, move table: Option<Batch>, move ids: RowIds = RowIds {},
-    move constraints: Vec<Constraint> = [])
+    move constraints: Vec<Constraint> = [], rename_to: Option<str> = .None)
     needs { std.sys.Fs } fails { Error } {
     require_writable(db)?
     check_table_name(name)?
     require_table_target(db, name)?
+    if rename_to is .Some(target) {
+        check_table_name(target)?
+        require_table_target(db, target)?
+        if db.tables.contains(target) { fail .Bind("Table '$target' already exists") }
+        if !db.tables.contains(name) || table.is_none() { fail .Invalid("Missing table for rename") }
+    }
     let replacement: Option<Table> = match move table {
         .Some(batch) => {
             let used = check_table(batch)? + validate_ids(ids, batch.rows)? + constraint_bytes(constraints)
@@ -306,13 +312,22 @@ priv fn put_table(mut db: Database, name: str, move table: Option<Batch>, move i
     }
     if db.transaction is .Reading { db.transaction = .Writing(db.tables.clone()) }
     let previous = match move replacement {
-        .Some(next) => db.tables.replace(name.clone(), move next),
+        .Some(next) => {
+            // A rename writes both names in one journal record and guards
+            // both against intervening commits during transaction merge.
+            if rename_to is .Some(target) {
+                db.tables.insert(target.clone(), move next)
+                if db.file.is_some() { let _ = db.changed.insert(target.clone()) }
+                db.tables.shift_remove(name)
+            } else { db.tables.replace(name.clone(), move next) }
+        },
         .None => db.tables.shift_remove(name),
     }
     if db.file.is_some() { let _ = db.changed.insert(name.clone()) }
     publish(mut db) catch {
         e => {
             if db.uncertain { fail e }
+            if rename_to is .Some(target) { let _ = db.tables.remove(target) }
             match move previous {
                 .Some(old) => db.tables.insert(name.clone(), move old),
                 .None => { let _ = db.tables.remove(name) },

@@ -1,0 +1,177 @@
+namespace bduck
+
+test "ALTER TABLE backfills typed constants and remaps later constraints on DROP" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE parts(tenant INT, id INT, obsolete INT NOT NULL DEFAULT 0, PRIMARY KEY(tenant,id));
+            INSERT INTO parts VALUES (1,1,0),(1,2,1);
+            ALTER TABLE main.parts ADD COLUMN cost DECIMAL(6,2) DEFAULT 1.235 NOT NULL;
+            ALTER TABLE parts ADD label VARCHAR DEFAULT upper('new');
+            ALTER TABLE parts ADD extra DATE;
+            ALTER TABLE parts DROP obsolete;
+            ALTER TABLE parts RENAME COLUMN id TO "part no";
+            ALTER TABLE parts RENAME label TO "Name";
+            ALTER TABLE parts ADD COLUMN IF NOT EXISTS COST VARCHAR;
+            ALTER TABLE parts DROP COLUMN IF EXISTS obsolete;
+            ALTER TABLE IF EXISTS absent RENAME TO parts;
+            INSERT INTO parts(tenant,"part no") VALUES (1,3)
+            """)?
+        let rows = db.query("FROM parts ORDER BY \"part no\"")?
+        assert rows.columns.len() == 5 && rows.rows == 3
+        assert rows.columns[1].name == "part no"
+        assert rows.columns[3].name == "Name"
+        for i in 0..rows.rows {
+            assert rows.columns[2].values[i].format() == "1.24"
+            assert rows.columns[3].values[i] is .Text("NEW")
+            assert rows.columns[4].values[i] is .Null
+        }
+        let info = db.query("PRAGMA table_info('parts')")?
+        assert info.columns[5].values[1] is .Bool(true)
+        assert info.columns[2].values[2] is .Text("DECIMAL(6,2)")
+        assert info.columns[3].values[2] is .Bool(true)
+        assert info.columns[4].values[3] is .Text("'NEW'")
+        assert (try db.query("INSERT INTO parts(tenant,\"part no\") VALUES (1,3)")) is .Err(.UniqueViolation)
+        assert (try db.query("UPDATE parts SET cost=NULL")) is .Err(.NotNullViolation)
+    }
+}
+
+test "ALTER COLUMN changes future defaults and validates present rows before SET NOT NULL" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE t(i INT PRIMARY KEY, d DATE);
+            INSERT INTO t(i) VALUES (1);
+            ALTER TABLE t ALTER COLUMN d SET DEFAULT DATE '2024-02-29';
+            INSERT INTO t(i) VALUES (2)
+            """)?
+        let result = db.query("SELECT d FROM t ORDER BY i")?
+        assert result.columns[0].values[0] is .Null
+        assert result.columns[0].values[1].format() == "2024-02-29"
+        assert (try db.query("ALTER TABLE t ALTER d SET NOT NULL")) is .Err(.NotNullViolation)
+        let _ = db.query("UPDATE t SET d=DEFAULT; ALTER TABLE t ALTER d SET NOT NULL; ALTER TABLE t ALTER d DROP DEFAULT")?
+        assert (try db.query("INSERT INTO t(i) VALUES (3)")) is .Err(.NotNullViolation)
+        let _ = db.query("ALTER TABLE t ALTER d DROP NOT NULL; INSERT INTO t(i) VALUES (3); ALTER TABLE t ADD code INT UNIQUE")?
+        assert db.query("SELECT d FROM t WHERE i=3")?.columns[0].values[0] is .Null
+        assert (try db.query("UPDATE t SET code=1")) is .Err(.UniqueViolation)
+        let _ = db.query("ALTER TABLE t ALTER d SET DEFAULT NULL")?
+        assert db.query("DESCRIBE t")?.columns[4].values[1] is .Text("NULL")
+        let _ = db.query("ALTER TABLE t ALTER d DROP DEFAULT")?
+        assert db.query("DESCRIBE t")?.columns[4].values[1] is .Null
+    }
+}
+
+test "invalid ALTER statements leave all columns, constraints and relations unchanged" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        std.sys.Fs.write("/v", view_fixture()?)?
+        let _ = db.query("""
+            CREATE TABLE t(a INT, b INT PRIMARY KEY, c INT UNIQUE);
+            INSERT INTO t VALUES (1,1,1),(2,2,2);
+            CREATE TABLE other(k INT);
+            CREATE TEMP VIEW hits AS SELECT * FROM read_parquet('/v')
+            """)?
+        for sql in [
+            "ALTER TABLE t DROP a", "ALTER TABLE t DROP b", "ALTER TABLE t DROP c",
+            "ALTER TABLE t ALTER b DROP NOT NULL", "ALTER TABLE t DROP rowid",
+            "ALTER TABLE t RENAME COLUMN c TO A", "ALTER TABLE t RENAME TO other",
+            "ALTER TABLE other DROP k", "ALTER TABLE t RENAME TO hits", "ALTER TABLE IF EXISTS hits ADD i INT",
+            "ALTER TABLE t ADD A INT", "ALTER TABLE t ADD k INT DEFAULT a",
+            "ALTER TABLE t ADD k INT DEFAULT 1 UNIQUE", "ALTER TABLE t ADD k INT NOT NULL",
+            "ALTER TABLE t ADD k INT PRIMARY KEY", "ALTER TABLE t ADD k INT CHECK(k>0)",
+            "ALTER TABLE t ADD k TINYINT DEFAULT 128", "ALTER TABLE t ALTER c SET DEFAULT (SELECT 1)",
+            "ALTER TABLE t ADD k INT, ADD d INT", "ALTER TABLE t RENAME TO gone junk",
+            "ALTER TABLE t DROP IF EXISTS nope extra", "ALTER TABLE IF EXISTS missing RENAME TO",
+        ] {
+            assert (try db.query(sql)).is_err()
+        }
+        assert (try db.query_params("ALTER TABLE t ALTER c SET DEFAULT ?", [.Int(4)])) is .Err(.Bind)
+        assert db.query("SHOW TABLES")?.rows == 3
+        assert db.query("SELECT a,b,c FROM t")?.rows == 2
+        assert db.query("DESCRIBE t")?.rows == 3
+        assert (try db.query("INSERT INTO t VALUES (3,1,5)")) is .Err(.UniqueViolation)
+        db.begin(.ReadOnly)?
+        assert (try db.query("ALTER TABLE t RENAME TO gone")) is .Err(.Unsupported)
+        assert (try db.query_params("ALTER TABLE t ADD i INT", [])) is .Err(.Unsupported)
+        db.commit()?
+    }
+}
+
+test "schema migrations preserve row ID gaps through rollback, merge, refresh and checkpoint" {
+    provide { std.sys.MemFs } {
+        let writer = Database.open("/store")?
+        let _ = writer.query("""
+            CREATE TABLE t(id INT PRIMARY KEY, legacy VARCHAR);
+            INSERT INTO t VALUES (1,'a'),(2,'b'),(3,'c');
+            DELETE FROM t WHERE id=2
+            """)?
+        let db = Database.open("/store")?
+        let observer = Database.open("/store")?
+        let migration = """
+            BEGIN;
+            INSERT INTO t VALUES (4, 'd');
+            ALTER TABLE t RENAME TO items;
+            ALTER TABLE items RENAME COLUMN id TO sku;
+            ALTER TABLE items DROP legacy;
+            ALTER TABLE items ADD enabled BOOLEAN DEFAULT true NOT NULL
+            """
+        let _ = db.query(migration)?
+        assert db.query("SELECT rowid FROM items WHERE sku=4")?.columns[0].values[0] is .Int(id) && id == LOCAL_ROW_ID.to_i64()
+        db.rollback()?
+        assert db.query("SELECT legacy FROM t")?.rows == 2
+        assert !db.tables.contains("items")
+        let _ = db.query(migration)?
+        let _ = writer.query("CREATE TABLE independent(v VARCHAR)")?
+        db.commit()?
+        assert db.tables.contains("independent")
+        observer.refresh()?
+        assert !observer.tables.contains("t")
+        let rows = observer.query("SELECT rowid, * FROM items ORDER BY sku")?
+        assert rows.columns[0].values[1] is .Int(2)
+        assert rows.columns[0].values[2] is .Int(3)
+        assert rows.columns[2].values[2] is .Bool(true)
+        observer.checkpoint()?
+        let fresh = Database.open("/store")?
+        assert (try fresh.query("INSERT INTO items(sku) VALUES (3)")) is .Err(.UniqueViolation)
+        let _ = fresh.query("INSERT INTO items(sku) VALUES (5)")?
+        let next = fresh.query("SELECT rowid,enabled FROM items WHERE sku=5")?
+        assert next.columns[0].values[0] is .Int(4)
+        assert next.columns[1].values[0] is .Bool(true)
+    }
+}
+
+test "a table rename publishes both names together and retries after a torn append" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/store")?
+        let _ = db.query("CREATE TABLE t AS SELECT 1 AS id")?
+        let rename = "ALTER TABLE t RENAME TO items"
+        provide { TornCatalogWrite } {
+            assert (try db.query(rename)) is .Err(.Io)
+        }
+        assert db.tables.contains("t") && !db.tables.contains("items")
+        let before = Database.open("/store")?
+        assert before.tables.contains("t") && !before.tables.contains("items")
+        let _ = db.query_params(rename, [])?
+        let after = Database.open("/store")?
+        assert !after.tables.contains("t")
+        assert after.query("FROM items")?.columns[0].values[0] is .Int(1)
+    }
+}
+
+test "a pending rename conflicts with concurrent changes to either table name" {
+    for sql in ["UPDATE t SET id=2", "CREATE TABLE items AS SELECT 3 AS id"] {
+        provide { std.sys.MemFs } {
+            let writer = Database.open("/store")?
+            let _ = writer.query("CREATE TABLE t AS SELECT 1 AS id")?
+            let pending = Database.open("/store")?
+            let _ = pending.query("BEGIN; ALTER TABLE t RENAME TO items")?
+            let _ = writer.query(sql)?
+            assert (try pending.commit()) is .Err(.Io)
+            assert pending.in_transaction()
+            pending.rollback()?
+            assert pending.tables.contains("t") && !pending.tables.contains("items")
+            pending.refresh()?
+            assert pending.tables.len() == writer.tables.len()
+        }
+    }
+}

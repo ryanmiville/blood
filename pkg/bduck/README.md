@@ -68,7 +68,9 @@ INSERT INTO items VALUES (1, 11, DEFAULT, 'a');
 UPDATE items SET label = DEFAULT WHERE id = 11;
 ```
 
-`DEFAULT` accepts deterministic scalar expressions, including casts, arithmetic and built-in scalar functions. The engine evaluates and converts the expression at table creation. An invalid constant can therefore fail earlier than in DuckDB. Columns, parameters, subqueries, aggregates, windows, sequences and time-dependent defaults are unsupported. The native catalog stores the resulting constant and checks its type on recovery.
+`ALTER TABLE` supports one change per statement. Use `ADD COLUMN`, `DROP COLUMN`, `RENAME COLUMN … TO` or `RENAME TO` inside or outside a transaction. Added columns fill existing rows with the declared default or NULL. They can carry `NOT NULL` or `UNIQUE`. Use `ALTER COLUMN … SET DEFAULT` or `DROP DEFAULT` to change future substitutions, and `SET NOT NULL` or `DROP NOT NULL` to change nullability. Changes preserve row IDs and check all existing rows. Adding a primary key, removing its null restriction, and dropping the last column or a column at or before a key column are unsupported.
+
+`DEFAULT` accepts deterministic scalar expressions, including casts, arithmetic and built-in scalar functions. The engine evaluates and converts the expression when the default is declared. An invalid constant can therefore fail earlier than in DuckDB. Columns, parameters, subqueries, aggregates, windows, sequences and time-dependent defaults are unsupported. The native catalog stores the resulting constant and checks its type on recovery.
 
 An omitted column receives its default, including in `INSERT BY NAME`. Use `INSERT INTO t DEFAULT VALUES` for one row of defaults. In a direct `VALUES` list or `UPDATE SET` assignment, `DEFAULT` must occupy the whole expression. A column without a default receives NULL. An explicit NULL stays NULL. Constraints apply after these substitutions.
 
