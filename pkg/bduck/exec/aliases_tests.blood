@@ -1,5 +1,20 @@
 namespace bduck
 
+test "HAVING gives grouped inputs precedence over aliases and aliases precedence over other inputs" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let source = "FROM (VALUES (2,1),(2,1)) t(a,b)"
+        let grouped = db.query("SELECT a AS b2, sum(a) AS a $source GROUP BY b2 HAVING a=2")?
+        assert grouped.rows == 1 && grouped.columns[1].values[0].format() == "4"
+        let alias = db.query("SELECT b, sum(a) AS a $source GROUP BY b HAVING a>0 AND a=sum(a)")?
+        assert alias.rows == 1 && alias.columns[1].values[0].format() == "4"
+        assert db.query("SELECT sum(a) AS a $source GROUP BY a+1 HAVING a+1=5")?.rows == 1
+        assert db.query("SELECT sum(a) AS a $source HAVING a=4")?.rows == 1
+        assert (try db.query("SELECT sum(a) AS a $source HAVING t.a=4")) is .Err(.Bind)
+        assert (try db.query("SELECT 1 AS k $source HAVING sum(k)>0")) is .Err(.Bind)
+    }
+}
+
 test "unquoted column names and aliases preserve spelling with case-insensitive binding" {
     provide { std.sys.Fs.Empty } {
         let db = Database.memory()

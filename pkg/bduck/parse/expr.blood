@@ -196,6 +196,22 @@ priv fn parse_decimal_type(mut p: Parser) -> (u8, u8) fails { Error } {
 priv fn parse_type_name(mut p: Parser) -> str fails { Error } {
     let name = std.text.ascii_lower_str(identifier(mut p)?)
     if name == "double" { let _ = eat(mut p, "precision") }
+    if name == "character" || name == "char" {
+        let _ = eat(mut p, "varying")
+        name = "varchar"
+    }
+    // DuckDB accepts a signed length modifier but stores the full string.
+    // Column declarations and casts use the same grammar.
+    if peek(p) == "(" && (try parse_type(name)) is .Ok(.Text) {
+        p.at += 1
+        if !eat(mut p, ")") {
+            let negative = eat(mut p, "-")
+            let width = parse_count(mut p)?
+            let limit = if negative { std.i64.MIN.unsigned_abs() } else { std.i64.MAX.to_u64() }
+            if width > limit { fail .Bind("VARCHAR length is outside the BIGINT range") }
+            expect(mut p, ")")?
+        }
+    }
     if name == "timestamp" || name == "time" {
         if name == "timestamp" && eat(mut p, "(") {
             let precision = parse_count(mut p)?
