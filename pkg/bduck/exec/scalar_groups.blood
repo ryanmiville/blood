@@ -3,6 +3,21 @@ namespace bduck
 // The outer type is still unknown. Even a FLOAT comparison must keep
 // distinct integer keys distinct. A schema alone proves this for 8- and
 // 16-bit columns. Wider keys require the actual values.
+priv fn exact_group_key(col: Column) -> bool {
+    if col.ty is .TinyInt | .SmallInt | .UTinyInt | .USmallInt { return true }
+    if !integer_cell(col.ty) || col.values.is_empty() { return false }
+    for value in col.values {
+        if value is .Int(n) && (n < -16_777_216 || n > 16_777_216) { return false }
+    }
+    true
+}
+
+priv fn safe_scalar_key(col: Column, check_after_reduction: bool = false) -> bool {
+    if integer_cell(col.ty) { return check_after_reduction || exact_group_key(col) }
+    // Decimal and wider integer values can also merge when cast to FLOAT.
+    !integral_type(col.ty) && !(col.ty is .Decimal)
+}
+
 priv fn group_comparison(nodes: [Expr], q: Query, input: Batch, conditions: [Correlation]) -> bool fails { Error } {
     if q.items.len() != 1 || conditions.is_empty() { return false }
     // Do not evaluate fallible expressions for keys no probe requests.
@@ -17,12 +32,7 @@ priv fn group_comparison(nodes: [Expr], q: Query, input: Batch, conditions: [Cor
         return false
     }
     for term in conditions {
-        let col: view Column = input.columns[term.column]
-        if col.ty is .TinyInt | .SmallInt | .UTinyInt | .USmallInt { continue }
-        if !integer_cell(col.ty) || col.values.is_empty() { return false }
-        for value in col.values {
-            if value is .Int(n) && (n < -16_777_216 || n > 16_777_216) { return false }
-        }
+        if !exact_group_key(input.columns[term.column]) { return false }
     }
     true
 }
@@ -45,7 +55,7 @@ priv fn parquet_scalar_groups(db: Database, mut nodes: Vec<Expr>, q: Query, rece
         let inner = q.clone()
         let (file, size, _) = parquet_scan_plan(fd, path, binary, mut local, inner, inner.sources[0], params)?
         expand_aliases(mut local, inner, file.schema)?
-        prepare_correlation(mut local, mut inner, receiver, file.schema, params)?
+        prepare_correlation(mut local, mut inner, receiver, file.schema, params, [], true)?
         // A deferred projection can still need an outer row for a filter,
         // collation or expression. It cannot be evaluated once per key.
         if inner.groups.is_empty() { return .None }
@@ -53,7 +63,16 @@ priv fn parquet_scalar_groups(db: Database, mut nodes: Vec<Expr>, q: Query, rece
         let grouped = reduce_parquet(local, inner, params, file, db.options) { rg, requested =>
             read_local_group(file, fd, size, rg, requested)?
         }?
-        if grouped.is_some() { nodes = move local }
+        if grouped is .Some(result) {
+            // Only the aggregate precedes the keys. Validate the distinct
+            // keys before committing the rewrite to the caller's plan.
+            if receiver.kind == .Scalar && result.rows > 0 {
+                for i in 1..result.columns.len() {
+                    if !safe_scalar_key(result.columns[i]) { return .None }
+                }
+            }
+            nodes = move local
+        }
         move grouped
     }?
 }

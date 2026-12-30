@@ -101,7 +101,7 @@ priv fn correlated_term(nodes: [Expr], id: u64, input: Batch) -> Option<Correlat
 // Project the correlated columns alongside the inner result. Changing a
 // global aggregate to one group per key also requires its empty-input value.
 priv fn prepare_correlation(mut nodes: Vec<Expr>, mut q: Query, receiver: Subquery, input: Batch, params: [Value],
-    move sources: Vec<DerivedSource> = [])
+    move sources: Vec<DerivedSource> = [], check_after_reduction: bool = false)
     fails { Error } {
     let terms: Vec<u64> = []
     if q.filter is .Some(filter) { conjuncts(nodes, filter, mut terms) }
@@ -182,7 +182,10 @@ priv fn prepare_correlation(mut nodes: Vec<Expr>, mut q: Query, receiver: Subque
     let defer_text = (grouped || q.distinct) && for term in probe.conditions {
         if input.columns[term.column].ty is .Text | .Json | .List | .Struct | .Map { break true }
     } else { false }
-    if receiver.relation || captures > 0 || sliced || defer_text || (grouped && (residual || receiver.kind == .Exists ||
+    let defer_scalar = grouped && receiver.kind == .Scalar && for term in probe.conditions {
+        if !safe_scalar_key(input.columns[term.column], check_after_reduction) { break true }
+    } else { false }
+    if receiver.relation || captures > 0 || sliced || defer_text || defer_scalar || (grouped && (residual || receiver.kind == .Exists ||
         (comparison_subquery(receiver.kind) && !group_comparison(nodes, q, input, probe.conditions)?))) {
         if has_unnest(nodes, q.items) { fail .Unsupported("UNNEST in a deferred correlated projection") }
         let filter: Option<u64> = if pending.is_empty() { .None } else { .Some(conjunction(mut nodes, pending)) }

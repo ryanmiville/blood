@@ -1,5 +1,28 @@
 namespace bduck
 
+test "scalar aggregates combine numeric keys that compare equal to a floating point probe" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        for (first, second, ty, key) in [
+            ("16777216","16777217","FLOAT","INTEGER"),
+            ("16777216","16777217","FLOAT","DECIMAL(15,2)"),
+            ("9007199254740992","9007199254740993","DOUBLE","BIGINT"),
+        ] {
+            let rows = "(VALUES ($first::$key),($second::$key)) t(j)"
+            let _ = db.query("COPY (SELECT j FROM $rows) TO '/$key.parquet'")?
+            for source in [rows, "'/$key.parquet'"] {
+                let b = db.query("""
+                    SELECT (SELECT count(*) FROM $source WHERE j=x)
+                    FROM (VALUES ($first::$ty),(NULL)) o(x) ORDER BY x NULLS LAST
+                    """)?
+                assert b.rows == 2
+                assert b.columns[0].values[0] is .Int(2)
+                assert b.columns[0].values[1] is .Int(0)
+            }
+        }
+    }
+}
+
 test "quantified aggregates preserve keys that merge under floating point comparison" {
     provide { std.sys.MemFs } {
         let db = Database.memory()
