@@ -28,30 +28,89 @@ priv fn StoredSelection.reject(mut selection: StoredSelection, len: u64, rejecte
     if !dense { selection.rows.truncate(kept) }
 }
 
+// Compare each dictionary entry once. Keys are not lexical ranks and
+// NULLs must survive for the full predicate's three-valued evaluation.
+priv fn prune_text(
+    bytes: [u8], layout: arrow.BatchLayout, column: u64, mut selection: StoredSelection,
+    reject: ([u8]) -> bool,
+) fails { Error } {
+    if layout.schema().fields[column].data_type is .Dictionary {
+        let data = layout.binary_dictionary_view(bytes, column) catch { e => fail arrow_error(e) }
+        let words = data.values()
+        let rejected = Vec.with_capacity<bool>(words.len())
+        for i in 0..words.len() { rejected.push(reject(words.bytes_at(i))) }
+        selection.reject(data.len()) { row => data.is_valid(row) && rejected[data.key_index(row)] }
+    } else {
+        let data = layout.binary_view(bytes, column) catch { e => fail arrow_error(e) }
+        selection.reject(data.len()) { row => data.is_valid(row) && reject(data.bytes_at(row)) }
+    }
+}
+
+priv fn stored_ticks(data: arrow.PrimitiveView, row: u64, days: bool) -> i64 {
+    if days { data.i32_at(row).to_i64() } else { data.i64_at(row) }
+}
+
 // Stop at the first unsupported expression. Pushing a later predicate past
 // a failing expression would hide errors. The executor still binds the full
 // WHERE and checks every survivor, even when the scan found no candidates.
 priv fn prune_stored(
     nodes: [Expr], id: u64, params: [Value], fields: Batch, bytes: [u8], layout: arrow.BatchLayout,
-    mut selection: StoredSelection,
+    mut selection: StoredSelection, slots: Option<[u64]> = .None,
 ) -> bool fails { Error } {
     let expr: view Expr = nodes[id]
-    if expr.kind != .Binary { return false }
+    let membership = expr.kind == .Call && expr.name == "in" && expr.members.is_none() &&
+        expr.probe.is_none() && expr.args.len() > 1
+    if expr.kind != .Binary && !membership { return false }
     if expr.name == "and" {
         for child in expr.args {
-            if !prune_stored(nodes, child, params, fields, bytes, layout, mut selection)? { return false }
+            if !prune_stored(nodes, child, params, fields, bytes, layout, mut selection, slots)? { return false }
         }
         return true
     }
-    let .Some((order, invert)) = comparison_test(expr.name) else { return false }
+    // Single-source scans see names in the full schema. The join planner
+    // supplies bound local slots and their physical Arrow positions.
     let left: view Expr = nodes[expr.args[0]]
-    if left.kind != .Column || !left.args.is_empty() { return false }
-    let column = resolve_column(fields, left) ?? return false
-    let ty = fields.columns[column].ty
+    if left.kind != .Column || left.args.is_empty() != slots.is_none() { return false }
+    let slot = resolve_column(fields, left) ?? return false
+    let column = if slots is .Some(physical) { physical[slot] } else { slot }
+    let ty = fields.columns[slot].ty
     // Bytewise pruning cannot discard rows under NOCASE. Leave those
     // comparisons to the executor, which has the bound collation.
     if !(ty is .Text | .Temporal) { return false }
+    if membership {
+        if ty != .Text { return false }
+        let words = Set.new<str>()
+        let remaining = MAX_MATERIALIZED_BYTES
+        for i in 1..expr.args.len() {
+            let term: view Expr = nodes[expr.args[i]]
+            if !(term.kind is .Literal | .Param) { return false }
+            let value: view Value = if term.kind == .Param {
+                params[parameter_index(term, params) ?? return false]
+            } else { term.value }
+            // A NULL list element makes a non-match unknown, not false.
+            let .Text(word) = value else { return false }
+            remaining = remaining.checked_sub(word.len() + std.mem.size_of<str>()) ?? return false
+            let _ = words.insert_str_view(word)
+        }
+        prune_text(bytes, layout, column, mut selection) { word => !words.contains_bytes(word) }?
+        return true
+    }
+    let .Some((order, invert)) = comparison_test(expr.name) else { return false }
     let right: view Expr = nodes[expr.args[1]]
+    if right.kind == .Column && ty is .Temporal(unit) {
+        if right.args.is_empty() != slots.is_none() { return false }
+        let other = resolve_column(fields, right) ?? return false
+        if fields.columns[other].ty != ty { return false }
+        let index = if slots is .Some(physical) { physical[other] } else { other }
+        let a = layout.primitive_view(bytes, column) catch { e => fail arrow_error(e) }
+        let b = layout.primitive_view(bytes, index) catch { e => fail arrow_error(e) }
+        let days = unit == .Date
+        selection.reject(a.len()) { row =>
+            a.is_valid(row) && b.is_valid(row) &&
+                (stored_ticks(a, row, days).cmp(stored_ticks(b, row, days)) == order) == invert
+        }
+        return true
+    }
     if !(right.kind is .Literal | .Param) &&
         !(right.kind == .Cast && (nodes[right.args[0]].kind is .Literal | .Param)) { return false }
     if ty == .Text && right.kind == .Cast && (infer(nodes, expr.args[1], fields, params) ?? Type.Null) == .NoCaseText {
@@ -69,27 +128,12 @@ priv fn prune_stored(
         let ticks = t.raw()
         selection.reject(data.len()) { row =>
             if !data.is_valid(row) { return false }
-            let raw = if days { data.i32_at(row).to_i64() } else { data.i64_at(row) }
+            let raw = stored_ticks(data, row, days)
             (raw.cmp(ticks) == order) == invert
         }
     } else {
         let .Text(text) = value else { return false }
-        if layout.schema().fields[column].data_type is .Dictionary {
-            // Keys are not lexical ranks. Compare each word once and
-            // retain NULL keys for the executor's three-valued logic.
-            let data = layout.binary_dictionary_view(bytes, column) catch { e => fail arrow_error(e) }
-            let words = data.values()
-            let rejected = Vec.with_capacity<bool>(words.len())
-            for i in 0..words.len() {
-                rejected.push((std.bytes.cmp(words.bytes_at(i), text) == order) == invert)
-            }
-            selection.reject(data.len()) { row => data.is_valid(row) && rejected[data.key_index(row)] }
-            return true
-        }
-        let data = layout.binary_view(bytes, column) catch { e => fail arrow_error(e) }
-        selection.reject(data.len()) { row =>
-            data.is_valid(row) && (std.bytes.cmp(data.bytes_at(row), text) == order) == invert
-        }
+        prune_text(bytes, layout, column, mut selection) { word => (std.bytes.cmp(word, text) == order) == invert }?
     }
     true
 }

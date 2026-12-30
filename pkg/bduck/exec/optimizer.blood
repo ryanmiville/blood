@@ -129,8 +129,8 @@ priv fn input_filter(mut nodes: Vec<Expr>, id: u64, input: u64, slots: [Join.Slo
     .Some(result)
 }
 
-priv fn optimized_joins(mut nodes: Vec<Expr>, mut q: Query, move inputs: Vec<Batch>, params: [Value],
-    mut hidden: u64, options: Options = Options {}) -> Batch needs { std.sys.Fs } fails { Error } {
+priv fn optimized_joins(db: Database, mut nodes: Vec<Expr>, mut q: Query, move inputs: Vec<Batch>, params: [Value],
+    mut hidden: u64, stored: [Option<StoredJoinInput>] = []) -> Batch needs { std.sys.Fs } fails { Error } {
     let schema = Batch {}
     let slots: Vec<Join.Slot> = []
     let active: Vec<u64> = []
@@ -174,7 +174,11 @@ priv fn optimized_joins(mut nodes: Vec<Expr>, mut q: Query, move inputs: Vec<Bat
     defer restore_filter(mut nodes, terms, original)
     for i in active {
         let local = Join.Step { left: i, right: i }
-        if step_filter(mut nodes, mut terms, slots, local, 0) is .Some(filter) {
+        let predicate = step_filter(mut nodes, mut terms, slots, local, 0)
+        if !stored.is_empty() && stored[i] is .Some(scan) {
+            read_join_input(db, q.sources[i], scan, nodes, predicate, params, mut inputs[i])?
+        }
+        if predicate is .Some(filter) {
             let rows = select_rows(nodes, filter, inputs[i], params)?
             if rows.len() != inputs[i].rows {
                 // select_rows returns increasing indices. Swapping each value
@@ -196,7 +200,7 @@ priv fn optimized_joins(mut nodes: Vec<Expr>, mut q: Query, move inputs: Vec<Bat
         let join: Join = if on.is_some() { .Inner } else { .Cross }
         let left = std.mem.replace(mut inputs[step.left], Batch {})
         let right = std.mem.replace(mut inputs[step.right], Batch {})
-        inputs[step.left] = join_batches(nodes, Source { join, on }, left, right, params, options)?
+        inputs[step.left] = join_batches(nodes, Source { join, on }, left, right, params, db.options)?
         if inputs[step.left].rows == 0 { return schema }
         for slot in mut slots {
             if slot.input == step.right {

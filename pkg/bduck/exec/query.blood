@@ -212,6 +212,8 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
         if source.join != .Cross || lateral_unnest(p.nodes, source) { optimize = false }
     }
     let inputs: Vec<Batch> = []
+    let defer_inputs = optimize && scope.is_empty() && q.receiver.is_none()
+    let stored: Vec<Option<StoredJoinInput>> = []
     let sources = stage_derived(db, mut p, mut q, params, mut scope, depth)?
     let joined = sources.any { s => s.derived.is_some() }
     for i in 0..q.sources.len() {
@@ -219,6 +221,16 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
             if joined { fail .Unsupported("Lateral UNNEST over a deferred correlated table") }
             input = join_unnest(mut p.nodes, q, i, input, params)?
             continue
+        }
+        // The optimizer binds local predicates against all input names
+        // before reading any values from these immutable snapshots.
+        if defer_inputs {
+            if stored_join_input(db, p.nodes, q, q.sources[i], params)? is .Some((schema, scan)) {
+                inputs.push(move schema)
+                stored.push(.Some(move scan))
+                continue
+            }
+            stored.push(.None)
         }
         let scanned = if !sources.is_empty() && q.sources[i].query.is_some() {
             if joined { continue }
@@ -269,7 +281,7 @@ priv fn execute_select(db: Database, mut p: Parser, mut q: Query, params: [Value
     }
     let selected: Vec<u64> = []
     if optimize {
-        input = optimized_joins(mut p.nodes, mut q, move inputs, params, mut hidden, db.options)?
+        input = optimized_joins(db, mut p.nodes, mut q, move inputs, params, mut hidden, stored)?
     } else if q.filter is .Some(id) {
         bind_expr(mut p.nodes, id, input)?
         selected = select_rows(p.nodes, id, input, params)?

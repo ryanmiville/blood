@@ -1,0 +1,92 @@
+namespace bduck
+
+test "bound join pruning uses projected slots and retains NULL for later predicates" {
+    provide { std.sys.MemFs } {
+        let writer = Database.open("/tables")?
+        let _ = writer.query("""
+            CREATE TABLE events AS SELECT 'unread' AS payload, i AS id,
+                CASE WHEN i%5=0 THEN NULL WHEN i%5=1 THEN 'alpha' ELSE 'β' END AS label,
+                i%7 AS ignored,
+                CASE WHEN i%11=0 THEN NULL ELSE DATE '2001-01-01' END AS started,
+                CASE WHEN i%2=0 THEN DATE '2001-01-02' ELSE DATE '2000-01-01' END AS ended
+            FROM range(4141) t(i)
+            """)?
+        let db = Database.open("/tables")?
+        let p = Parser { tokens: tokenize("""
+            SELECT e.id FROM events e, range(10) t(n)
+            WHERE e.label IN ('alpha', ?) AND e.started < e.ended AND e.ended >= DATE '2000-01-01'
+            """)? }
+        let id = parse_query(mut p)?
+        let q: view Query = p.queries[id]
+        let args: Vec<Value> = [.Text("other")]
+        let .Some((input, scan)) = stored_join_input(db, p.nodes, q, q.sources[0], args)? else { assert false }
+        assert scan.slots == [1,2,4,5] && input.rows == 0
+        let .Stored { layout: .Flat(layout), .. } = lookup_table(db, scan.name)?.data else { assert false }
+        assert layout.schema().fields[2].data_type is .Dictionary
+        let .Some(filter) = q.filter else { assert false }
+        bind_expr(mut p.nodes, filter, input)?
+        read_join_input(db, q.sources[0], scan, p.nodes, q.filter, args, mut input)?
+        let ids = Vec.new<u64>()
+        for i in 0..4141u64 {
+            if i%5<=1 && (i%11==0 || i%2==0) { ids.push(i) }
+        }
+        assert input.rows == ids.len()
+        for i in 0..ids.len() { assert input.columns[0].values[i] is .Int(n) && n.to_u64() == ids[i] }
+        let selected = select_rows(p.nodes, filter, input, args)?
+        for i in selected { assert ids[i]%5 == 1 && ids[i]%11 != 0 && ids[i]%2 == 0 }
+    }
+}
+
+test "stored comma joins preserve probe order, qualified aliases and duplicate keys through spill" {
+    provide { std.sys.MemFs } {
+        let writer = Database.open("/tables")?
+        let _ = writer.query("""
+            CREATE TABLE facts (k BIGINT, label VARCHAR, n INTEGER, d DATE, last_day DATE);
+            INSERT INTO facts VALUES (1,'β',0,'2001-01-02','2001-01-03'),(1,NULL,1,NULL,'2001-01-02'),
+                (1,'a',2,'2001-01-02','2001-01-03'),(2,'a',3,'2001-01-03','2001-01-04'),
+                (NULL,'β',4,'2001-01-03','2001-01-01'),(2,'a',5,'2001-01-03','2001-01-04');
+            CREATE TABLE dim(k BIGINT, kind VARCHAR);
+            INSERT INTO dim VALUES (1,'B'), (1,'A'), (2,'A'), (NULL,'A'), (2,'C')
+            """)?
+        let db = Database.open("/tables")?
+        for sql in [
+            "SELECT * FROM facts f, dim t WHERE f.k=t.k AND f.label='a' AND t.kind <> 'C'",
+            "SELECT n,kind FROM facts f CROSS JOIN dim t WHERE f.k=t.k AND d<last_day AND d>=DATE '2001-01-02'",
+            "SELECT n,kind FROM facts f, dim t WHERE f.k IS NOT DISTINCT FROM t.k AND label IN ('β','a')",
+            "SELECT n,kind FROM facts f, dim t WHERE f.k=t.k AND label IN ('a',NULL)",
+            "SELECT n,kind FROM facts f, dim t WHERE f.k=t.k AND label='A' COLLATE NOCASE",
+            "SELECT f.n, t.tag FROM facts f, dim t(i,tag) WHERE f.k=i AND tag='A' AND label='a'",
+            "SELECT f.rowid,kind FROM facts f, dim t WHERE f.k=t.k AND label='a'",
+            "SELECT n,x FROM facts f, range(3) s(x) WHERE f.k=x AND f.label='a'",
+            "SELECT count(*) FROM facts f, dim t WHERE f.label='absent' AND f.k=t.k",
+            "SELECT f.n,t.kind FROM facts f LEFT JOIN dim t ON f.k=t.k WHERE t.kind='A'",
+        ] {
+            let expected = writer.query(sql)?
+            db.options = Options {}
+            check_vector_batch(db.query(sql)?, expected)?
+            db.options = Options { join_rows: 1, scratch: "/" }
+            check_vector_batch(db.query(sql)?, expected)?
+        }
+        assert lookup_table(db, "facts")?.data is .Stored
+    }
+}
+
+test "bound join pruning stops before fallible expressions and keeps empty-input binding" {
+    provide { std.sys.MemFs } {
+        let writer = Database.open("/tables")?
+        let _ = writer.query("""
+            CREATE TABLE a(id BIGINT, value VARCHAR, tag VARCHAR);
+            INSERT INTO a VALUES (1,'bad','x'),(2,'2','y');
+            CREATE TABLE b(id BIGINT, note VARCHAR);
+            INSERT INTO b VALUES (1,'yes'),(2,'no')
+            """)?
+        let db = Database.open("/tables")?
+        let base = "SELECT a.id FROM a,b WHERE a.id=b.id AND"
+        assert db.query("$base tag='y' AND value::BIGINT>0")?.rows == 1
+        assert (try db.query("$base value::BIGINT>0 AND tag='y'")) is .Err(.Invalid)
+        assert (try db.query("$base tag IN ('y', NULL) AND value::BIGINT>0")) is .Err(.Invalid)
+        assert (try db.query("$base tag='absent' AND id=1")) is .Err(.Bind)
+        assert (try db.query("$base tag='absent' AND missing=1")) is .Err(.Bind)
+        assert (try db.query("$base tag='absent' AND note::BIGINT>0")) is .Ok(batch) && batch.rows == 0
+    }
+}

@@ -1,0 +1,41 @@
+namespace bduck
+
+// Slots are in projected SQL column order. The database holds the same
+// immutable journal snapshot throughout binding and execution.
+priv struct StoredJoinInput {
+    priv name: str,
+    priv slots: Vec<u64>,
+}
+
+priv fn stored_join_input(db: Database, nodes: [Expr], q: Query, source: Source, params: [Value])
+    -> Option<(Batch, StoredJoinInput)> fails { Error } {
+    if source.function || source.query.is_some() || !source.values.is_empty() || source.catalog == .Temp { return .None }
+    let name = std.text.ascii_lower_str(source.name)
+    if source.catalog == .Any && db.parquet_views.get_view(name).is_some() { return .None }
+    let catalog: view Database = catalog_database(db, source.catalog)?
+    let table: view Table = lookup_table(catalog, name)?
+    let .Stored { layout: .Flat(layout), .. } = table.data else { return .None }
+    let projected = table_projection(nodes, q, source, name, params)?
+    if projected.rowid { return .None }
+    if !source.columns.is_empty() { projected.all = true }
+    let (_, input, slots) = stored_projection(layout, projected, source)?
+    let scan = StoredJoinInput { name: move name, slots: move slots }
+    .Some((move input, move scan))
+}
+
+priv fn read_join_input(
+    db: Database, source: Source, scan: StoredJoinInput, nodes: [Expr], filter: Option<u64>, params: [Value], mut input: Batch,
+) fails { Error } {
+    let catalog = catalog_database(db, source.catalog)?
+    let table = lookup_table(catalog, scan.name)?
+    let .Stored { at, len, layout: .Flat(layout) } = table.data else { fail .Invalid("Missing native join input") }
+    let bytes = catalog.snapshot.view_of()[at..at + len]
+    let selection = StoredSelection {}
+    if filter is .Some(id) {
+        let _ = prune_stored(nodes, id, params, input, bytes, layout, mut selection, .Some(scan.slots.view_of()))?
+    }
+    let rows: Option<[u64]> = if selection.filtered { .Some(selection.rows.view_of()) } else { .None }
+    let count = if selection.filtered { selection.rows.len() } else { layout.num_rows() }
+    let views = flat_views(bytes, layout, scan.slots)?
+    read_flat(mut input, views, 0, count, rows)?
+}
