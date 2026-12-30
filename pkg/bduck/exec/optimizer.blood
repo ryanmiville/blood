@@ -119,6 +119,16 @@ priv fn literal_filter_column(nodes: [Expr], id: u64, schema: Batch, ranges: boo
         return .Some(slot)
     }
     if expr.kind != .Binary { return .None }
+    // A plain LIKE has no escape expression. It can discard text rows
+    // before building the dimension index or probing later dimensions.
+    if ranges && expr.name == "like" {
+        let column: view Expr = nodes[expr.args[0]]
+        let pattern: view Expr = nodes[expr.args[1]]
+        if column.kind != .Column || pattern.kind != .Literal || !(pattern.value is .Text) { return .None }
+        let slot = column.args[0]
+        if !(schema.columns[slot].ty is .Text | .NoCaseText) { return .None }
+        return .Some(slot)
+    }
     if expr.name != "=" && !(ranges && expr.name is "<>" | "<" | "<=" | ">" | ">=") { return .None }
     let a = expr.args[0]
     let b = expr.args[1]

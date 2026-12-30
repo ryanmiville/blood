@@ -1,5 +1,32 @@
 namespace bduck
 
+test "a literal LIKE prunes the dimension before hashing while preserving duplicates and null semantics" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let _ = db.query("""
+            CREATE TABLE stock AS SELECT * FROM (VALUES
+                (1,'dark green'),(1,'green'),(2,'purple'),(3,NULL),(4,'Green')) s(k,color);
+            CREATE TABLE sales AS SELECT i%5 AS k FROM range(50) t(i);
+            COPY stock TO '/stock.parquet';
+            COPY sales TO '/sales.parquet'
+        """)?
+        let source = "FROM '/stock.parquet' s, '/sales.parquet' f WHERE f.k=s.k"
+        let sql = "SELECT count(*) $source AND s.color LIKE '%green%'"
+        let p = bound_parser(sql, [])?
+        let id = parse_query(mut p)?
+        let rows = 0u64
+        with_parquet_product(db, p.nodes, p.queries[id], []) { _, _, move chain, _ =>
+            rows = chain.steps[0].right.rows
+        }?
+        assert rows == 2
+        assert db.query(sql)?.columns[0].values[0] is .Int(20)
+        let or_sql = "SELECT count(*) $source AND (s.color LIKE '%green%' OR f.k=2)"
+        assert db.query(or_sql)?.columns[0].values[0] is .Int(30)
+        let escaped = "SELECT count(*) $source AND s.color LIKE '%!%%' ESCAPE '!'"
+        assert db.query(escaped)?.columns[0].values[0] is .Int(0)
+    }
+}
+
 test "Parquet products stream a later fact through a connected chain in logical column order" {
     provide { std.sys.MemFs } {
         let db = Database.memory()
