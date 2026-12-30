@@ -1903,6 +1903,49 @@ test "IPC stream round-trips zero-copy sliced batches, zero-row omitted lengths,
     assert d2_wire.view_of().eq(clean_trim.view_of())
 }
 
+test "IPC file drains retain dictionary and record offsets across schema, batch and footer boundaries" {
+    let schema = Schema.new([
+        Field.new_dict("color", make_dict_type(.Int32, .Utf8), true, 7),
+        Field.new_dict("size", make_dict_type(.Int32, .Utf8), true, 8),
+    ])
+    let a = RecordBatch.new(schema.clone(), [make_str_dict([0,1], ["red","blue"])?, make_str_dict([0,1], ["S","M"])?])?
+    let b = RecordBatch.new(schema.clone(), [make_str_dict([1], ["red","blue"])?, make_str_dict([0], ["S","M"])?])?
+    let bad = RecordBatch.new(schema.clone(), [make_str_dict([1], ["red","blue"])?, make_str_dict([0], ["L","M"])?])?
+    for options in [IpcWriteOptions {}, IpcWriteOptions { alignment: 64, compression: .Zstd },
+        IpcWriteOptions { compression: .Lz4Frame }] {
+        let expected = write_file_with(schema, [a.clone(), b.clone(), a.clone()], options)?
+        let writer = FileWriter.with_options(schema.clone(), options)?
+        let bytes = writer.drain()?
+        assert bytes.view_of().starts_with("ARROW1") && writer.drain()?.len() == 0
+        writer.write_batch(a)?
+        bytes.push_bytes(writer.drain()?)
+        assert (try writer.write_batch(bad)) is .Err(.InvalidBatch)
+        assert writer.drain()?.len() == 0
+        writer.write_batch(b)?
+        bytes.push_bytes(writer.drain()?)
+        writer.write_batch(a)?
+        bytes.push_bytes(writer.finish()?)
+        assert bytes.view_of().eq(expected.view_of())
+        let reader = FileReader.new(bytes)?
+        assert reader.num_batches() == 3
+        let middle = reader.read_batch(bytes, 1)?
+        assert_dict_strs(middle.column(0), [(0, "blue")])?
+        assert_dict_strs(middle.column(1), [(0, "S")])?
+    }
+}
+
+test "IPC file drain rejects signed offset overflow before relinquishing the buffer" {
+    let writer = FileWriter.new(Schema.new([]))?
+    let len = writer.out.len()
+    writer.drained = std.i64.MAX.to_u64() - len + 1
+    assert (try writer.drain()) is .Err(.SizeLimit)
+    assert writer.out.len() == len
+    writer.drained = 0
+    let bytes = writer.drain()?
+    bytes.push_bytes(writer.finish()?)
+    assert FileReader.new(bytes)?.num_batches() == 0
+}
+
 test "IPC dictionaries enforce writer atomicity, reuse, replacement, and schema conflict rules" {
     let dict_dt = make_dict_type(.Int32, .Utf8)
     let sch1 = Schema.new([

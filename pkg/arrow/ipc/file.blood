@@ -19,6 +19,7 @@ pub struct FileWriter {
     priv schema: Schema
     priv options: IpcWriteOptions
     priv out: std.bytes.Bytes
+    priv drained: u64 = 0
     priv scratch: IpcCompressScratch
     priv dict_blocks: std.bytes.Bytes
     priv record_blocks: Vec<u8>
@@ -46,6 +47,21 @@ pub fn FileWriter.with_options(move schema: Schema, options: IpcWriteOptions) ->
     }
 }
 
+// The IPC footer stores absolute block positions as signed 64-bit offsets.
+priv fn file_position(drained: u64, buffered: u64) -> u64 fails { Error } {
+    let offset = checked_add_u64(drained, buffered)?
+    if offset > std.i64.MAX.to_u64() { fail .SizeLimit }
+    offset
+}
+
+/// Take the buffered prefix without finalizing the file. Concatenate each
+/// returned chunk in order, then append the remaining bytes from finish.
+/// Footer blocks and dictionary identities persist across drains.
+pub fn FileWriter.drain(mut w: FileWriter) -> std.bytes.Bytes fails { Error } {
+    w.drained = file_position(w.drained, w.out.len())?
+    std.mem.replace(mut w.out, std.bytes.Bytes.new())
+}
+
 pub fn FileWriter.write_batch(mut w: FileWriter, batch: RecordBatch) fails { Error } {
     if batch.schema() != w.schema { fail Error.TypeMismatch }
     write_batch_dictionaries_with(
@@ -56,8 +72,9 @@ pub fn FileWriter.write_batch(mut w: FileWriter, batch: RecordBatch) fails { Err
         mut w.scratch,
         mut w.dict_blocks,
         mut w.emitted_dicts,
+        w.drained,
     )?
-    let start_off: u64 = w.out.len()
+    let start_off = file_position(w.drained, w.out.len())?
     let (meta_len, body_len): (u64, u64) = write_record_batch_message(mut w.out, batch, w.options, mut w.scratch)?
     w.record_blocks.push_u64_le(start_off)
     w.record_blocks.push_u32_le(meta_len.to_u32())
@@ -65,7 +82,7 @@ pub fn FileWriter.write_batch(mut w: FileWriter, batch: RecordBatch) fails { Err
     w.record_blocks.push_u64_le(body_len)
 }
 
-/// Finalize the Arrow IPC File by writing EOS, Footer FlatBuffer, footer_len, and trailing `ARROW1`.
+/// Return all undrained bytes, including EOS, footer, footer length and trailing `ARROW1`.
 pub fn FileWriter.finish(move w: FileWriter) -> std.bytes.Bytes fails { Error } {
     w.out.push_u32_le(IPC_CONTINUATION)
     w.out.push_u32_le(0u32)
@@ -88,6 +105,7 @@ pub fn FileWriter.finish(move w: FileWriter) -> std.bytes.Bytes fails { Error } 
     w.out.push_bytes(footer_bytes)
     w.out.push_u32_le(footer_bytes.len().to_u32())
     w.out.push_bytes(ARROW_FILE_MAGIC)
+    let _ = file_position(w.drained, w.out.len())?
     w.out
 }
 

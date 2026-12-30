@@ -281,22 +281,42 @@ priv fn write_export(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Fs } fails { Er
     std.sys.Fs.write_all(fd, bytes) catch { e => fail .Io("Cannot write export: $e") }
 }
 
+priv fn write_arrow_page(mut sink: Option<arrow.FileWriter>, fd: std.os.Fd, page: Batch) needs { std.sys.Fs } fails { Error } {
+    let _ = check_table(page)?
+    let record = page.to_arrow()?
+    let current = std.mem.replace(mut sink, .None)
+    let writer = if move current is .Some(w) { move w } else {
+        arrow.FileWriter.new(record.schema().to_owned()) catch { e => fail arrow_error(e) }
+    }
+    writer.write_batch(record) catch { e => fail arrow_error(e) }
+    let bytes = writer.drain() catch { e => fail arrow_error(e) }
+    write_export(fd, bytes)?
+    sink = .Some(move writer)
+}
+
 priv fn export_pages(db: Database, mut p: Parser, id: u64, params: [Value], output: CopyOutput, fd: std.os.Fd)
     -> u64 needs { std.sys.Fs } fails { Error } {
     let sink = ParquetSink { options: output.options }
+    let ipc: Option<arrow.FileWriter> = .None
     let first = true
     let count = run_query_batches(db, mut p, id, params) { page =>
         match output.format {
             .Csv => write_csv_page(fd, page, first)?,
             .Json => write_json_page(fd, page, first, output.array)?,
             .Parquet => write_parquet_page(mut sink, fd, page)?,
-            .Arrow | .Duckdb => fail Error.Invalid("Expected a streaming export format"),
+            .Arrow => write_arrow_page(mut ipc, fd, page)?,
+            .Duckdb => fail Error.Invalid("Expected a streaming export format"),
         }
         first = false
         true
     }?
     if output.format == .Json { finish_json(fd, output.array)? }
     if output.format == .Parquet { finish_parquet(move sink, fd)? }
+    if output.format == .Arrow {
+        let .Some(writer) = move ipc else { fail .Invalid("Missing Arrow schema") }
+        let footer = writer.finish() catch { e => fail arrow_error(e) }
+        write_export(fd, footer)?
+    }
     count
 }
 
@@ -322,8 +342,8 @@ priv fn export_path(mut p: Parser) -> str fails { Error } {
     p.tokens[p.at - 1].text.clone()
 }
 
-priv fn publish_export(path: str, bytes: [u8], format: FileFormat) needs { std.sys.Fs } fails { Error } {
-    if format == .Duckdb { check_checkpoint(path)? }
+priv fn publish_duckdb_export(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    check_checkpoint(path)?
     publish_file(path, bytes, .Create) catch { e => fail .Io("cannot export to '$path': $e") }
 }
 
@@ -337,7 +357,7 @@ priv fn export_database(db: Database, mut p: Parser) -> Batch needs { std.sys.Fs
     expect(mut p, ")")?
     end_statement(p)?
     let bytes = db.encode_duckdb()?
-    publish_export(path, bytes, .Duckdb)?
+    publish_duckdb_export(path, bytes)?
     Batch {}
 }
 
@@ -365,17 +385,14 @@ priv fn copy_statement(mut db: Database, mut p: Parser, params: [Value]) -> Batc
     if format == .Duckdb && source is .Some(name) && db.tables.get_view(name) is .Some(relation) {
         check_duckdb_export(relation, name)?
     }
-    if format is .Csv | .Json | .Parquet {
+    if format != .Duckdb {
         return copy_pages(db, mut p, id, params, output, path) catch {
             std.sys.IoError { kind, .. } => fail .Io("cannot export to '$path': $kind"),
             _ => ?,
         }
     }
     let batch = run_query(db, mut p, id, params)?
-    let bytes = if format == .Arrow {
-        let _ = check_table(batch)?
-        encode_arrow(batch)?.into_vec()
-    } else { encode_duckdb(batch, output.table)? }
-    publish_export(path, bytes, format)?
+    let bytes = encode_duckdb(batch, output.table)?
+    publish_duckdb_export(path, bytes)?
     Batch { changed: batch.rows }
 }

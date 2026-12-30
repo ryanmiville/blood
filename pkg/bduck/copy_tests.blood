@@ -11,7 +11,7 @@ priv layer FailLaterExportWrite: std.sys.Fs needs { std.sys.Fs } {
 test "COPY cleans up partial exports after a late query, write or publication failure" {
     provide { std.sys.MemFs } {
         let db = Database.memory()
-        for format in ["csv", "json", "parquet"] {
+        for format in ["csv", "json", "parquet", "arrow"] {
             let path = "/report.$format"
             let options = if format == "parquet" { " (ROW_GROUP_SIZE 2048)" } else { "" }
             let source = "FROM range(6200) t(i)"
@@ -26,6 +26,47 @@ test "COPY cleans up partial exports after a late query, write or publication fa
             assert std.sys.Fs.read_text(path)? == "previous" && std.sys.Fs.list("/")?.len() == 1
             std.sys.Fs.remove(path)?
         }
+    }
+}
+
+test "Arrow COPY preserves declared scalar and nested types across multiple batches and empty results" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let sql = """
+            SELECT i AS id, (i%50)::TINYINT AS n, i::UINTEGER AS u,
+                CASE WHEN i%13=0 THEN NULL ELSE i::DECIMAL(12,2) END AS amount,
+                [i::SMALLINT,NULL] AS items FROM range(6200) t(i)
+            """
+        let expected = db.query(sql)?
+        assert db.query("COPY ($sql) TO '/data.arrow'")?.changed == 6200
+        let data = std.sys.Fs.read("/data.arrow")?
+        let file = arrow.FileReader.new(data)?
+        assert file.schema() == expected.to_arrow()?.schema()
+        assert file.num_batches() == 4
+        assert file.read_batch(data, 3)?.num_rows() == 6200 - 3*VECTOR_ROWS
+        check_vector_batch(db.query("FROM '/data.arrow'")?, expected)?
+        let empty = "$sql WHERE i<0"
+        assert db.query("COPY ($empty) TO '/empty.ipc' (FORMAT arrow)")?.changed == 0
+        let bytes = std.sys.Fs.read("/empty.ipc")?
+        let reader = arrow.FileReader.new(bytes)?
+        assert reader.schema() == file.schema()
+        assert reader.num_batches() == 1 && reader.read_batch(bytes, 0)?.num_rows() == 0
+        check_vector_batch(read_arrow(bytes)?, db.query(empty)?)?
+    }
+}
+
+test "Arrow COPY cleans up on late conversion errors and rejects duplicate names and collations" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let sql = """
+            COPY (SELECT CASE WHEN i<4096 THEN DATE '2000-01-01' ELSE DATE 'infinity' END AS d
+            FROM range(4097) t(i)) TO '/failed.arrow'
+            """
+        assert (try db.query(sql)) is .Err(.Invalid)
+        assert (try db.query("COPY (SELECT 1 AS a, 2 AS A) TO '/failed.arrow'")) is .Err(.Bind)
+        let _ = db.query("CREATE TABLE folded(k VARCHAR COLLATE NOCASE)")?
+        assert (try db.query("COPY folded TO '/failed.arrow'")) is .Err(.Unsupported)
+        assert std.sys.Fs.list("/")?.is_empty()
     }
 }
 
