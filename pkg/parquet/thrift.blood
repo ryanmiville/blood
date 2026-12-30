@@ -87,6 +87,32 @@ pub fn I128.add_assign(mut a: I128, other: I128) {
     a.hi = a.hi + other.hi + carry
 }
 
+// Unsigned limbs also represent the magnitude of the minimum signed value.
+priv fn I128.magnitude(a: I128) -> (u64, u64) {
+    if a.hi >= 0 { return (a.hi.to_u64(), a.lo) }
+    let lo = 0u64.wrapping_sub(a.lo)
+    let hi = (a.hi.to_u64() ^ std.u64.MAX).wrapping_add(if lo == 0 { 1 } else { 0 })
+    (hi, lo)
+}
+
+/// Convert to binary64, rounding once to nearest with ties to even.
+pub fn I128.to_f64(a: I128) -> f64 {
+    let (hi, lo) = a.magnitude()
+    let value = if hi == 0 {
+        lo.to_f64()
+    } else {
+        // Keep the top 64 bits. The low 11 participate only in rounding
+        // to 53 bits, so their last bit can also record a nonzero tail.
+        let left = hi.leading_zeros()
+        let right = 64u64 - left
+        let top = if left == 0 { hi } else { (hi << left) | (lo >> right) }
+        if (lo << left) != 0 { top |= 1 }
+        // The u64 conversion rounds. Scaling by 2^right is exact.
+        top.to_f64() * std.f64.from_bits((1023u64 + right) << 52)
+    }
+    if a.hi < 0 { -value } else { value }
+}
+
 /// Divide unsigned 128-bit `(hi, lo)` by `10`, returning `(new_hi, new_lo, rem)`.
 @overflow(wrap)
 priv fn u128_div10(hi: u64, lo: u64) -> (u64, u64, u64) {
@@ -109,16 +135,8 @@ pub fn I128.push_decimal(a: I128, mut out: std.bytes.Bytes) {
         out.push_byte('0')
         return
     }
-    let neg: bool = a.hi < 0
-    let u_hi: u64 = a.hi.to_u64()
-    let u_lo: u64 = a.lo
-    if neg {
-        out.push_byte('-')
-        let inv_lo: u64 = (u_lo ^ std.u64.MAX) + 1
-        let inv_carry: u64 = if inv_lo == 0 { 1 } else { 0 }
-        u_lo = inv_lo
-        u_hi = (u_hi ^ std.u64.MAX) + inv_carry
-    }
+    if a.hi < 0 { out.push_byte('-') }
+    let (u_hi, u_lo) = a.magnitude()
     let digits: [u8; 40] = [0u8; 40]
     let p: u64 = 40
     while u_hi != 0 {

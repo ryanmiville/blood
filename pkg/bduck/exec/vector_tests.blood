@@ -227,7 +227,7 @@ test "projection limits count surviving rows and leave the offset to the final o
 test "parallel sequence reductions merge ordered partitions with empty and overlapping groups" {
     provide { std.tasks.PoolTasks } {
         let sql = """
-            SELECT x % 13 AS bucket, count(*), sum(x), min(x), max(x)
+            SELECT x % 13 AS bucket, count(*), sum(x), min(x), max(x), avg(x)
             FROM generate_series(60001, 0, -3) t(x)
             WHERE x > ? AND x % 4 <> 0
             GROUP BY bucket ORDER BY 1 DESC LIMIT 7 OFFSET 2
@@ -250,6 +250,29 @@ test "parallel sequence reductions merge ordered partitions with empty and overl
         let mixed = query_parallel("SELECT sum(i), avg(i) FROM range(-3000, 3001) t(i)", [], 4)?
         assert mixed.columns[0].values[0] is .Int(0)
         assert mixed.columns[1].values[0] is .Real(x) && x == 0.0
+    }
+}
+
+test "integer averages retain low bits through cancellation and parallel merging" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/orders")?
+        let _ = db.query("CREATE TABLE t(x) AS VALUES (9223372036854775807), (1), (-9223372036854775807)")?
+        let stored = Database.open("/orders")?
+        let sql = "SELECT avg(x) FROM t"
+        assert db.query(sql)?.columns[0].values[0] is .Real(x) && x == 1.0 / 3.0
+        assert stored.query(sql)?.columns[0].values[0] is .Real(x) && x == 1.0 / 3.0
+        let window = db.query("SELECT avg(x) OVER () FROM t")?
+        assert window.columns[0].values[0] is .Real(x) && x == 1.0 / 3.0
+        db.options = Options { group_rows: 1, scratch: "/" }
+        let spilled = db.query("SELECT avg(DISTINCT x) FROM t")?
+        assert spilled.columns[0].values[0] is .Real(x) && x == 1.0 / 3.0
+    }
+    provide { std.tasks.PoolTasks } {
+        let sql = "SELECT avg(i) FROM range(9007199254740992, 9007199254840993) t(i)"
+        let serial = query_parallel(sql, [], 1)?
+        let parallel = query_parallel(sql, [], 4)?
+        assert serial.columns[0].values[0] is .Real(x) && x == 9007199254790992.0
+        check_vector_batch(parallel, serial)?
     }
 }
 

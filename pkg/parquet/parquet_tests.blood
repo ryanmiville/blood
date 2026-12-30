@@ -264,6 +264,68 @@ test "i128 arithmetic and formatting" {
     assert(fmt_i128(a)? == "-1000")
 }
 
+@budget(max_heap_allocs: 0)
+priv fn i128_f64_bits(v: I128) -> u64 {
+    v.to_f64().to_bits()
+}
+
+test "i128 conversion preserves signed endpoints and carries rounding across 2^64" {
+    for n in [std.i64.MIN, -9007199254740993i64, -1i64, 0i64, 1i64, 9007199254740995i64, std.i64.MAX] {
+        let v = I128.zero()
+        v.add_i64(n)
+        assert i128_f64_bits(v) == n.to_f64().to_bits()
+    }
+    let two64 = 0x43f0_0000_0000_0000u64
+    assert i128_f64_bits(I128 { hi: 0, lo: std.u64.MAX - 1024 }) == two64 - 1
+    assert i128_f64_bits(I128 { hi: 0, lo: std.u64.MAX - 1023 }) == two64
+    assert i128_f64_bits(I128 { hi: 1, lo: 2048 }) == two64
+    assert i128_f64_bits(I128 { hi: 1, lo: 2049 }) == two64 + 1
+    assert i128_f64_bits(I128 { hi: -1, lo: 0 }) == 0xc3f0_0000_0000_0000
+    let min = I128 { hi: std.i64.MIN, lo: 0 }
+    let max = I128 { hi: std.i64.MAX, lo: std.u64.MAX }
+    assert i128_f64_bits(min) == 0xc7e0_0000_0000_0000
+    assert i128_f64_bits(max) == 0x47e0_0000_0000_0000
+    assert fmt_i128(min)? == "-170141183460469231731687303715884105728"
+    assert fmt_i128(max)? == "170141183460469231731687303715884105727"
+}
+
+test "i128 conversion rounds both midpoint parities and their neighbors at every inexact exponent" {
+    for sign in [-1i64, 1i64] {
+        let power = I128.zero()
+        power.add_i64(sign * 9007199254740992i64)
+        let half = I128.zero()
+        half.add_i64(sign)
+        for exponent in 53u64..127u64 {
+            let bits = ((1023u64 + exponent) << 52) | (if sign < 0 { std.f64.SIGN } else { 0u64 })
+            let midpoint = power
+            midpoint.add_assign(half)
+            for parity in 0u64..2u64 {
+                let neighbor = midpoint
+                neighbor.add_i64(-sign)
+                assert i128_f64_bits(neighbor) == bits + parity
+                assert i128_f64_bits(midpoint) == bits + 2 * parity
+                neighbor.add_i64(2 * sign)
+                assert i128_f64_bits(neighbor) == bits + parity + 1
+                midpoint.add_assign(half)
+                midpoint.add_assign(half)
+            }
+            let step = half
+            half.add_assign(step)
+            let base = power
+            power.add_assign(base)
+        }
+    }
+}
+
+test "i128 conversion matches correctly rounded decimal parsing on signed random limbs" {
+    let rng = std.rand.seeded(0x318f_57a1_2819_c9f2u64)
+    for _ in 0..4096 {
+        let v = I128 { hi: rng.next().to_i64(), lo: rng.next() }
+        let expected = std.num.parse_f64(fmt_i128(v)?)?
+        assert i128_f64_bits(v) == expected.to_bits()
+    }
+}
+
 test "thrift zigzag varint and depth guard" {
     assert(zigzag_to_i64(0) == 0)
     assert(zigzag_to_i64(1) == -1)

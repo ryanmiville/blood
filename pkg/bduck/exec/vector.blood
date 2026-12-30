@@ -160,16 +160,11 @@ priv fn compact_vector(mut batch: IntBatch, rows: u64, predicates: [IntPredicate
     n
 }
 
-@derive(Copy)
-priv struct IntState {
-    priv value: i64 = 0,
-    priv total: f64 = 0.0,
-}
-
 priv struct IntOutput {
     priv program: IntProgram = IntProgram {},
     priv aggregate: Option<Aggregate> = .None,
-    priv states: Vec<IntState> = [],
+    priv states: Vec<i64> = [],
+    priv totals: Vec<parquet.I128> = [],
 }
 
 priv struct IntPlan {
@@ -261,31 +256,35 @@ priv fn index_vector(mut groups: IntGroups, keys: [i64], mut ids: Vec<u64>) {
     }
 }
 
+priv fn extend_totals(mut totals: Vec<parquet.I128>, groups: u64) {
+    if totals.len() >= groups { return }
+    totals.reserve(groups - totals.len())
+    while totals.len() < groups { totals.push(parquet.I128.zero()) }
+}
+
 priv fn reduce_vector(
-    kind: Reduction, input: [i64], ids: [u64], groups: u64, mut states: Vec<IntState>,
+    kind: Reduction, input: [i64], ids: [u64], groups: u64, mut states: Vec<i64>,
 ) fails { Error } {
     if kind == .Count { return }
     let initial: i64 = if kind == .Min { std.i64.MAX } else if kind == .Max { std.i64.MIN } else { 0 }
     if states.len() < groups {
         states.reserve(groups - states.len())
-        while states.len() < groups { states.push(IntState { value: initial }) }
+        while states.len() < groups { states.push(initial) }
     }
     if kind == .Sum {
         for i in 0..input.len() {
             let id = ids[i]
-            states[id].value = states[id].value.checked_add(input[i]) ?? fail .Invalid("Integer overflow in '+'")
+            states[id] = states[id].checked_add(input[i]) ?? fail .Invalid("Integer overflow in '+'")
         }
-    } else if kind == .Avg {
-        for i in 0..input.len() { states[ids[i]].total += input[i].to_f64() }
     } else if kind == .Min {
         for i in 0..input.len() {
             let id = ids[i]
-            states[id].value = std.num.min(states[id].value, input[i])
+            states[id] = std.num.min(states[id], input[i])
         }
     } else if kind == .Max {
         for i in 0..input.len() {
             let id = ids[i]
-            states[id].value = std.num.max(states[id].value, input[i])
+            states[id] = std.num.max(states[id], input[i])
         }
     }
 }
@@ -307,7 +306,12 @@ priv fn consume_vector(mut plan: IntPlan, mut groups: IntGroups, mut batch: IntB
             // COUNT(*) uses the group counts, including on a zero-column scan.
             if agg.arg.is_none() { continue }
             let values = evaluate_vector(plan.outputs[i].program, batch.input, n, mut batch.left)?
-            reduce_vector(agg.kind, values, batch.groups, plan.result.rows, mut plan.outputs[i].states)?
+            if agg.kind == .Avg {
+                extend_totals(mut plan.outputs[i].totals, plan.result.rows)
+                for j in 0..n { plan.outputs[i].totals[batch.groups[j]].add_i64(values[j]) }
+            } else {
+                reduce_vector(agg.kind, values, batch.groups, plan.result.rows, mut plan.outputs[i].states)?
+            }
         } else if !plan.grouped {
             let values = evaluate_vector(plan.outputs[i].program, batch.input, n, mut batch.left)?
             for x in values { plan.result.columns[i].values.push(.Int(x)) }
@@ -323,8 +327,8 @@ priv fn finish_vectors(mut plan: IntPlan, groups: IntGroups) fails { Error } {
             for id in 0..groups.counts.len() {
                 let state = Accumulator { count: groups.counts[id] }
                 if state.count > 0 && agg.kind != .Count {
-                    state.value = .Int(output.states[id].value)
-                    state.total = output.states[id].total
+                    if agg.kind == .Avg { state.integer_total = output.totals[id] }
+                    else { state.value = .Int(output.states[id]) }
                 }
                 plan.result.columns[i].values.push(finish_aggregate(state, agg)?)
             }
@@ -376,14 +380,13 @@ priv fn scan_partition(move plan: IntPlan, start: i64, step: i64, count: u64) ->
     IntPartition { plan: move plan, groups: move groups }
 }
 
-// A partition boundary can change the rounding of AVG, or hide an
-// intermediate overflow for a SUM that includes terms of both signs.
+// AVG merges exact integer totals. A partition boundary can still hide
+// an intermediate overflow for a SUM that includes terms of both signs.
 priv fn partition_count(plan: IntPlan, seq: Sequence, threads: u64) -> u64 needs { std.tasks.Tasks } {
     if threads < 2 || !plan.grouped || seq.count <= VECTOR_ROWS { return 1 }
     let last = seq.start.wrapping_add(seq.step.wrapping_mul((seq.count - 1).to_i64()))
     for output in plan.outputs {
         if output.aggregate is .Some(agg) {
-            if agg.kind == .Avg { return 1 }
             if agg.kind == .Sum {
                 if !output.program.ops.is_empty() { return 1 }
                 if output.program.first is .Input && std.num.min(seq.start, last) < 0 && std.num.max(seq.start, last) > 0 {
@@ -408,13 +411,15 @@ priv fn merge_partition(mut plan: IntPlan, mut groups: IntGroups, part: IntParti
     }
     plan.result.rows = groups.counts.len()
     let _ = check_batch_size(plan.result.rows, plan.outputs.len())?
-    let values: Vec<i64> = Vec.with_capacity(n)
     for i in 0..plan.outputs.len() {
         let .Some(agg) = plan.outputs[i].aggregate else { continue }
         if agg.kind == .Count { continue }
-        values.clear()
-        for state in part.plan.outputs[i].states { values.push(state.value) }
-        reduce_vector(agg.kind, values, ids, plan.result.rows, mut plan.outputs[i].states)?
+        if agg.kind == .Avg {
+            extend_totals(mut plan.outputs[i].totals, plan.result.rows)
+            for j in 0..n { plan.outputs[i].totals[ids[j]].add_assign(part.plan.outputs[i].totals[j]) }
+        } else {
+            reduce_vector(agg.kind, part.plan.outputs[i].states, ids, plan.result.rows, mut plan.outputs[i].states)?
+        }
     }
 }
 
@@ -464,7 +469,7 @@ priv fn vector_query(nodes: [Expr], q: Query, params: [Value]) -> Option<Batch> 
 /// Execute one integer SELECT over range or generate_series, without a database.
 /// Supports projections, comparisons joined by AND, a single group key and
 /// COUNT, SUM, MIN, MAX or AVG. Other plans fail with Unsupported.
-/// At most `threads` workers reduce disjoint partitions. Projections, AVG and
+/// At most `threads` workers reduce disjoint partitions. Projections and
 /// sums whose sign can vary run serially to preserve arithmetic semantics.
 pub fn query_parallel(sql: str, params: [Value], threads: u64) -> Batch needs { std.tasks.Tasks } fails { Error } {
     if threads == 0 { fail .Invalid("Expected at least one worker") }

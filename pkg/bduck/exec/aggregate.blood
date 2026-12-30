@@ -83,6 +83,7 @@ priv struct Accumulator {
     priv value: Value = .Null,
     priv best: Value = .Null,
     priv total: f64 = 0.0,
+    priv integer_total: parquet.I128 = parquet.I128.zero(),
     priv mean: f64 = 0.0,
     priv squares: f64 = 0.0,
     priv text: str = "",
@@ -209,7 +210,10 @@ priv fn accumulate(
         .Sum | .Avg => {
             // Keep the exact scaled total through cancellation. AVG converts
             // to DOUBLE only after the final non-null term.
-            if agg.kind == .Avg && !(value is .Decimal) {
+            if agg.kind == .Avg && value is .Int(n) {
+                // At most i64.MAX terms of signed 64-bit width fit in 128 bits.
+                state.integer_total.add_i64(n)
+            } else if agg.kind == .Avg && !(value is .Decimal) {
                 state.total += scalar_real(value)?
             } else {
                 let term = if value is .Decimal { move value } else { cast(value, agg.ty)? }
@@ -260,7 +264,8 @@ priv fn finish_aggregate(state: Accumulator, agg: Aggregate) -> Value fails { Er
         .Count => .Int(state.count),
         .CountIf => .Int(state.matched),
         .Avg => {
-            let total = if state.value is .Decimal(sum) { sum.to_f64() } else { state.total }
+            let total = if state.value is .Decimal(sum) { sum.to_f64() }
+                else { state.total + state.integer_total.to_f64() }
             .Real(total / state.count.to_f64())
         },
         .StringAgg => if agg.separator is .Null { .Null } else { .Text(state.text.clone()) },
