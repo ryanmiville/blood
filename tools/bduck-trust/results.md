@@ -103,6 +103,17 @@ At TPC-H scale factor 0.1, storing each decimal column in the narrowest signed s
 
 For a fresh CLI opening the native file and running `SELECT 1`, peak RSS fell from 139.3 to 104.3 MiB. Eight alternating runs per build with `blood profile --against` measured medians of 81.16 and 52.37 ms. The profiler flagged the timing as inconclusive because the host load was high. The comparison used the release build just before this change and its replacement, each with a database written in its own format. Older readers reject compact decimal fields.
 
+### Grouped native scans on 30 December 2026 UTC
+
+For TPC-H query 1 at scale factor 0.1, [batched reads](https://github.com/ryanmiville/blood/commit/84952cbe0) and [decimal literal binding](https://github.com/ryanmiville/blood/commit/70f82c464) reduced peak RSS from 248.0 to 117.1 MiB on the same 105,661,289-byte native database. All 22 results matched the [prior build](https://github.com/ryanmiville/blood/commit/3308464f5) byte for byte.
+
+Each row below is a separate `blood profile --against` comparison with eight alternating runs after warmup. Each process opened its own database and executed query 1. The profiler verified identical output in both comparisons. The first pair used the same native file. DuckDB used its own checkpoint in the second pair. Host load varied between comparisons.
+
+| Pair | First median | Second median | First peak RSS | Second peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Updated Blood and prior Blood | 147.54 ms | 167.23 ms | 117.1 MiB | 248.0 MiB |
+| Updated Blood and DuckDB 2.0.1 | 208.12 ms | 26.43 ms | 117.1 MiB | 39.1 MiB |
+
 ## Streaming Parquet scans on 30 December 2026 UTC
 
 The [streaming revision](https://github.com/ryanmiville/blood/commit/32a11785a5123c23a3e95f258e3086ed6977a7e9) built a 3,468,386-byte CLI. The DuckDB 2.0.1 executable was 59,709,960 bytes. The two executables have different feature coverage. Both used one execution thread for the queries below on a Mac with 24 GiB of physical RAM. File generation ran separately in DuckDB.
