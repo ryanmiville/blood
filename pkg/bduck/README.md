@@ -82,7 +82,7 @@ COPY (SELECT id, amount FROM orders WHERE amount > 0)
 EXPORT DATABASE 'snapshot.duckdb' (FORMAT DUCKDB);
 ```
 
-`encode_duckdb(batch, table)` and `db.encode_duckdb()` produce the corresponding bytes in memory. Identical snapshots share a deterministic database ID. The writer supports BOOLEAN, BIGINT, HUGEINT, DOUBLE, VARCHAR and fixed decimals with explicit precision through 18. Untyped NULL columns become nullable VARCHAR. Identifiers may be up to 4,096 bytes and text values up to 4,095 bytes. Each table is limited to 256 columns. The snapshot shares one 256 KiB metadata block and a 256 MiB file limit.
+`encode_duckdb(batch, table)` and `db.encode_duckdb()` produce the corresponding bytes in memory. Identical snapshots share a deterministic database ID. The writer supports BOOLEAN, BIGINT, HUGEINT, DOUBLE, VARCHAR, the seven unzoned temporal types below and fixed decimals with explicit precision through 18. Untyped NULL columns become nullable VARCHAR. Identifiers may be up to 4,096 bytes and text values up to 4,095 bytes. Each table is limited to 256 columns. The snapshot shares one 256 KiB metadata block and a 256 MiB file limit.
 
 ## Execution limits
 
@@ -96,9 +96,22 @@ Later select items and `WHERE` can reference earlier select aliases. Input colum
 
 Fixed-point values have a 96-bit mantissa and scale up to 28. SQL declarations support precision up to 28. Imported wider decimal metadata and widened sum metadata do not increase arithmetic capacity. Overflow can therefore occur earlier than in upstream DuckDB. Text casts to `HUGEINT` round before checking the final range. DuckDB can reject long scientific mantissas even when the result fits.
 
-Dates, times and timestamps use text. Clock extraction, truncation and differences use local time, without shifting the clock for a supplied offset. Arrow and Parquet imports reject timestamps with time zones or UTC adjustment. `regexp_replace` uses Blood's regex engine. Its syntax differs from DuckDB's in some cases. The translated pattern is limited to 4,096 bytes, with up to 64 captures and a 16 MiB output limit per replacement result.
+`DATE`, `TIME`, `TIME_NS`, `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP` and `TIMESTAMP_NS` return `Value.Temporal`. Existing text columns stay text. Use `CAST(column AS VARCHAR)` to read a formatted string. A date counts days from 1970-01-01. A clock counts ticks after midnight and a timestamp counts ticks from the same epoch. Plain `TIME` and `TIMESTAMP` count microseconds. These types have no time zone. A numeric offset in text leaves the local clock unchanged. Arrow and Parquet imports reject zoned or UTC-adjusted timestamps.
 
-Eligible integer scans run in vectors. On native files the engine reads projected non-null integer columns directly from the Arrow snapshot for supported queries. A single-table scan can also use leading text comparisons in `WHERE` to skip rows before decoding projected columns. It evaluates the full condition on the remaining rows. `query_parallel` uses `std.tasks.Tasks` for supported sequence reductions. The regular session API runs serially. `Database.query_batches` delivers up to 2,048 rows per Arrow batch and stops when the consumer returns false. Simple unordered projections and filters on sequences and Parquet stream directly. Other plans materialize first.
+```blood
+provide { std.sys.Fs.Empty } {
+    let db = bduck.Database.memory()
+    let day = bduck.Temporal.parse(.Date, "2024-02-28")?
+    let result = db.query_params("SELECT ? + 1", [.Temporal(day)])?
+    assert result.columns[0].values[0].format() == "2024-02-29"
+}
+```
+
+Native storage uses the `bduck.temporal` Arrow extension to preserve infinite dates and timestamps and the clock endpoint `24:00:00`. Standard Arrow interchange rejects those special values and ambiguous sentinel counts. DuckDB checkpoints preserve each unit. Parquet reads normalize second and millisecond timestamps to microseconds and reject overflow. Millisecond exports keep their unit, and second exports use microseconds. The text parser accepts a wider range of seconds and milliseconds than DuckDB 2.0.1. Day offsets use signed 32-bit bounds even though bduck currently stores `INTEGER` and `BIGINT` in the same type.
+
+`regexp_replace` uses Blood's regex engine. Its syntax differs from DuckDB's in some cases. The translated pattern is limited to 4,096 bytes, with up to 64 captures and a 16 MiB output limit per replacement result.
+
+Eligible integer scans run in vectors. On native files the engine reads projected non-null integer columns directly from the Arrow snapshot for supported queries. A single-table scan can also use leading text and temporal comparisons in `WHERE` to skip rows before decoding projected columns. It evaluates the full condition on the remaining rows. `query_parallel` uses `std.tasks.Tasks` for supported sequence reductions. The regular session API runs serially. `Database.query_batches` delivers up to 2,048 rows per Arrow batch and stops when the consumer returns false. Simple unordered projections and filters on sequences and Parquet stream directly. Other plans materialize first.
 
 Set `db.options.scratch` to an existing private directory before setting the following nonzero row limits. Zero keeps the corresponding operator in memory.
 

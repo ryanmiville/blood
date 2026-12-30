@@ -176,9 +176,32 @@ priv fn parse_decimal_type(mut p: Parser) -> (u8, u8) fails { Error } {
     (precision.to_u8(), scale.to_u8())
 }
 
-priv fn parse_cast_target(mut p: Parser, arg: u64, mode: str) -> u64 fails { Error } {
+/// Shared by column declarations, casts and typed literals. Resolve
+/// TIMESTAMP precision here so they all bind to the same physical unit.
+priv fn parse_type_name(mut p: Parser) -> str fails { Error } {
     let name = std.text.ascii_lower_str(identifier(mut p)?)
     if name == "double" { let _ = eat(mut p, "precision") }
+    if name == "timestamp" || name == "time" {
+        if name == "timestamp" && eat(mut p, "(") {
+            let precision = parse_count(mut p)?
+            expect(mut p, ")")?
+            if precision > 9 { fail .Unsupported("TIMESTAMP precision above 9") }
+            if precision == 0 { name = "timestamp_s" }
+            else if precision <= 3 { name = "timestamp_ms" }
+            else if precision > 6 { name = "timestamp_ns" }
+        }
+        let zoned = eat(mut p, "with")
+        if zoned || eat(mut p, "without") {
+            expect(mut p, "time")?
+            expect(mut p, "zone")?
+            if zoned { fail .Unsupported("Temporal types WITH TIME ZONE") }
+        }
+    }
+    name
+}
+
+priv fn parse_cast_target(mut p: Parser, arg: u64, mode: str) -> u64 fails { Error } {
+    let name = parse_type_name(mut p)?
     let node = Expr { kind: .Cast, name: move name, qualifier: mode.clone(), args: [arg] }
     if (try parse_type(node.name)) is .Ok(.Decimal) {
         let (precision, scale) = parse_decimal_type(mut p)?
@@ -298,10 +321,18 @@ priv fn parse_atom(mut p: Parser) -> u64 fails { Error } {
         p.at += 1
         return parse_case(mut p)?
     }
-    if word == "date" && p.at + 1 < p.tokens.len() && p.tokens[p.at + 1].kind == .String {
-        p.at += 1
-        let literal = parse_atom(mut p)?
-        return append_expr(mut p, Expr { kind: .Cast, name: "date", args: [literal] })?
+    if kind == .Word && p.at + 1 < p.tokens.len() &&
+        (p.tokens[p.at + 1].kind == .String || p.tokens[p.at + 1].text == "(" ||
+         p.tokens[p.at + 1].text == "without" || p.tokens[p.at + 1].text == "with") &&
+        (try parse_type(word)) is .Ok(.Temporal) {
+        let start = p.at
+        let name = parse_type_name(mut p)?
+        if p.at < p.tokens.len() && p.tokens[p.at].kind == .String {
+            let literal = parse_atom(mut p)?
+            return append_expr(mut p, Expr { kind: .Cast, name: move name, args: [literal] })?
+        }
+        // A type name can also be an ordinary column or function name.
+        p.at = start
     }
     if word == "extract" {
         p.at += 1

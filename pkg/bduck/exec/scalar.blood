@@ -56,12 +56,37 @@ priv fn scalar_signature(name: str, count: u64) -> Scalar fails { Error } {
         "decade" | "century" | "millennium" | "era" if one => .Calendar(.Int)
         "hour" | "minute" | "second" | "millisecond" | "microsecond" if one => .Calendar(.Int)
         "epoch" | "julian" if one => .Calendar(.Real)
-        "last_day" | "dayname" | "monthname" if one => .Calendar(.Text)
+        "dayname" | "monthname" if one => .Calendar(.Text)
+        "last_day" if one => .Calendar(.Temporal(.Date))
         "date_part" | "datepart" if two => .Calendar(.Int)
-        "date_trunc" | "datetrunc" if two => .Calendar(.Text)
+        "date_trunc" | "datetrunc" if two => .Calendar(.Temporal(.Timestamp))
         "date_diff" | "datediff" if three => .Calendar(.Int)
-        "make_date" if three => .Calendar(.Text)
+        "make_date" if three => .Calendar(.Temporal(.Date))
         _ => fail .Bind("unknown function or invalid argument count for $name($count arguments)")
+    }
+}
+
+priv fn check_calendar_arguments(name: str, args: [Type]) fails { Error } {
+    if name == "make_date" {
+        for arg in args {
+            if !(arg is .Int | .Null) { fail .Bind("MAKE_DATE requires integer components") }
+        }
+        return
+    }
+    if args.len() > 1 && !(args[0] is .Text | .Null) { fail .Bind("$name requires a text unit") }
+    let clock = false
+    let dated = false
+    for i in (if args.len() > 1 { 1u64 } else { 0u64 })..args.len() {
+        if args[i] is .Temporal(unit) {
+            if unit == .TimeNs && args.len() == 3 { fail .Bind("DATE_DIFF does not accept TIME_NS") }
+            if clock_unit(unit) { clock = true } else { dated = true }
+        } else if !(args[i] is .Text | .Null) {
+            fail .Bind("$name requires a temporal value")
+        }
+    }
+    if clock && (dated || name == "date_trunc" || name == "datetrunc" ||
+        name == "last_day" || name == "monthname" || name == "dayname") {
+        fail .Bind("$name requires compatible temporal values")
     }
 }
 
@@ -92,8 +117,14 @@ priv fn scalar_type(name: str, args: [Type], places: i64 = 0) -> Type fails { Er
             }
             if args[0] is .HugeInt || args[1] is .HugeInt { .HugeInt } else { .Int }
         }
-        .Text(ty) | .Calendar(ty) => ty
+        .Text(ty) => ty
+        .Calendar(ty) => {
+            check_calendar_arguments(name, args)?
+            ty
+        }
         .Numeric(ty) => {
+            if args.len() == 1 && args[0] is .Temporal(unit) && !clock_unit(unit)
+                && (name == "isfinite" || name == "isinf") { return .Bool }
             for arg in args { let _ = numeric_type(name, arg)? }
             if ty != Type.Null { return ty }
             if args[0] is .Decimal(scale) {
@@ -154,10 +185,12 @@ priv fn scalar_call_type(nodes: [Expr], expr: Expr, args: [Type], input: Batch, 
         return scalar_type(expr.name, args, n)?
     }
     if args.len() == 2 && (expr.name == "date_part" || expr.name == "datepart") {
+        check_calendar_arguments(expr.name, args)?
         let field = nodes[expr.args[0]]
         if field.kind != .Literal { return .Real }
         let unit = std.text.ascii_lower_str(field.value.format())
         if unit == "epoch" || unit == "julian" { return .Real }
+        return .Int
     }
     scalar_type(expr.name, args)?
 }
@@ -467,6 +500,10 @@ priv fn round_decimal(x: decimal.Decimal, places: i64, mode: decimal.Rounding) -
 
 priv fn numeric_scalar(name: str, args: [Value]) -> Value fails { Error } {
     if name == "pi" { return .Real(std.f64.PI) }
+    if args[0] is .Temporal(t) && !clock_unit(t.unit()) {
+        if name == "isfinite" { return .Bool(!t.is_infinite()) }
+        if name == "isinf" { return .Bool(t.is_infinite()) }
+    }
     if name == "round" || name == "round_even" || name == "roundbankers" {
         let places = if args.len() == 2 { scalar_integer(args[1])? } else { 0i64 }
         if args[0] is .Int | .HugeInt {

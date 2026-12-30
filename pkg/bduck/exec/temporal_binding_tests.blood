@@ -1,0 +1,86 @@
+namespace bduck
+
+test "temporal result types distinguish bound strings from typed VARCHAR" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let result = db.query_params("""
+            SELECT if(false, DATE '2000-01-01', ?),
+                   ifnull(DATE '2020-05-05', TIMESTAMP '1996-11-05 10:11:56'),
+                   CASE WHEN false THEN 'bad' WHEN false THEN NULL ELSE DATE '2001-02-03' END,
+                   coalesce(NULL,'2001-02-03',NULL::date),
+                   least('2001-1-2', DATE '2001-01-15'), '2001-02-03'::varchar = DATE '2001-02-03'
+            """, [.Text("2004-02-29")])?
+        for i in [0u64, 2, 3, 4] { assert result.columns[i].ty == .Temporal(.Date) }
+        assert result.columns[0].values[0].format() == "2004-02-29"
+        assert result.columns[1].ty == .Temporal(.Timestamp)
+        assert result.columns[1].values[0].format() == "2020-05-05 00:00:00"
+        assert result.columns[2].values[0].format() == "2001-02-03"
+        assert result.columns[3].values[0].format() == "2001-02-03"
+        assert result.columns[4].values[0].format() == "2001-01-02"
+        assert result.columns[5].values[0] is .Bool(true)
+        let dates = db.query("VALUES ('2001-01-01'), (NULL), (DATE '2002-02-02')")?
+        assert dates.columns[0].ty == .Temporal(.Date)
+        assert dates.columns[0].values[0] is .Temporal(t) && t.unit() == .Date
+        assert dates.columns[0].values[1] is .Null
+        for sql in [
+            "SELECT if(true, DATE '2000-01-01', '1990-01-01'::varchar)",
+            "SELECT coalesce(NULL, '1990-01-01'::varchar, '2000-01-01', NULL::date)",
+            "SELECT DATE '2001-01-01' BETWEEN '1999-01-01'::varchar AND '2005-01-01'",
+            "SELECT '1999-01-01'::varchar < DATE '2000-01-01'",
+            "VALUES (DATE '2001-02-03'), ('2023-01-01'::varchar)",
+            "SELECT CASE WHEN true THEN NULL::time ELSE NULL::time_ns END",
+        ] { assert (try db.query(sql)) is .Err(.Bind) }
+        let mixed = db.query("SELECT DATE '2000-01-01' UNION ALL SELECT 'other'::varchar")?
+        assert mixed.columns[0].ty == .Text
+        assert mixed.columns[0].values[0] is .Text(s) && s == "2000-01-01"
+    }
+}
+
+test "typed dates and timestamps survive DDL, DML, scalar subqueries and windows" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let _ = db.query("CREATE TABLE events (d DATE, t TIME WITHOUT TIME ZONE, ts TIMESTAMP(3))")?
+        let d = Temporal.parse(.Date, "1969-12-31")?
+        let _ = db.query_params("INSERT INTO events VALUES (?, '04:05:06', '1969-12-31 23:59:59.999')", [.Temporal(d)])?
+        let _ = db.query("INSERT INTO events VALUES (DATE '1970-01-01',NULL,NULL)")?
+        let out = db.query("""
+            SELECT d, t, ts, (SELECT max(ts) FROM events) AS latest,
+                   (SELECT d FROM events WHERE false) AS missing,
+                   lag(d, 1, '1900-01-01') OVER (ORDER BY d) AS prev
+            FROM events WHERE d >= '1969-12-31' ORDER BY d
+            """)?
+        assert out.rows == 2
+        assert out.columns[0].values[0] is .Temporal(day) && day == d
+        assert out.columns[1].ty == .Temporal(.Time)
+        for i in [2u64, 3] {
+            assert out.columns[i].ty == .Temporal(.TimestampMs)
+            assert out.columns[i].values[0] is .Temporal(t) && t.raw() == -1
+        }
+        assert out.columns[4].ty == .Temporal(.Date) && out.columns[4].values[0] is .Null
+        assert out.columns[5].ty == .Temporal(.Date)
+        assert out.columns[5].values[0].format() == "1900-01-01"
+        assert out.columns[5].values[1] is .Temporal(day) && day == d
+        let update = db.query("UPDATE events SET d = d + 1 WHERE ts IS NULL RETURNING d")?
+        assert update.columns[0].values[0].format() == "1970-01-02"
+    }
+}
+
+test "date arithmetic handles leap days, midnight carry, infinity and checked bounds" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT DATE '2000-02-28' + 1, 1 + DATE '1900-02-28', DATE '2000-03-01' - 1,
+                   DATE '2000-03-01' - DATE '2000-02-28', DATE 'infinity' - DATE '-infinity',
+                   DATE '1969-12-31' + TIME '24:00:00', TIME '00:00:00.000001' + DATE '1970-01-01',
+                   DATE 'infinity' - 1, DATE '-infinity' + TIME '12:00:00', DATE 'epoch' + NULL
+            """)?
+        let expected = ["2000-02-29", "1900-03-01", "2000-02-29", "2", "4294967294", "1970-01-01 00:00:00",
+            "1970-01-01 00:00:00.000001", "infinity", "-infinity", "NULL"]
+        for i in 0..expected.len() { assert out.columns[i].values[0].format() == expected[i] }
+        assert out.columns[3].ty == .Int && out.columns[6].ty == .Temporal(.Timestamp)
+        assert out.columns[9].ty == .Temporal(.Date)
+        assert (try db.query("SELECT DATE 'epoch' + 2147483647")) is .Err(.Invalid)
+        assert (try db.query("SELECT DATE 'epoch' + DATE 'epoch'")) is .Err(.Bind)
+        assert (try db.query("SELECT DATE 'epoch' + TIME_NS '12:00:00'")) is .Err(.Bind)
+    }
+}

@@ -75,6 +75,9 @@ priv fn check_scalar_call(expr: Expr) fails { Error } {
 }
 
 priv fn binary_type(op: str, left: Type, right: Type) -> Type fails { Error } {
+    if (op == "+" || op == "-") && (left is .Temporal || right is .Temporal) {
+        return date_operation_type(op, left, right)?
+    }
     match op {
         "+" | "-" | "*" | "/" | "//" | "%" => {
             let ty = common_type(numeric_type(op, left)?, numeric_type(op, right)?)
@@ -103,6 +106,39 @@ priv fn binary_type(op: str, left: Type, right: Type) -> Type fails { Error } {
     }
 }
 
+// String literals and bound text can adopt a temporal type. A VARCHAR
+// column or explicit VARCHAR cast requires an explicit conversion. Keep
+// this distinction even if several untyped strings precede the first date.
+@derive(Copy)
+priv struct ResultTypes {
+    priv ty: Type = .Null,
+    priv flexible: bool = true,
+}
+
+priv fn include_result(mut types: ResultTypes, expr: Expr, ty: Type) fails { Error } {
+    if ty == .Null { return }
+    let literal = ty == .Text && (expr.kind is .Literal | .Param)
+    if types.ty is .Temporal(a) {
+        if literal { return }
+        let .Temporal(b) = ty else { fail .Bind("Temporal values require a compatible type or an explicit cast") }
+        let unit = temporal_common(a, b) ?? fail .Bind("Incompatible temporal types")
+        types.ty = .Temporal(unit)
+    } else if ty is .Temporal {
+        if !types.flexible { fail .Bind("Temporal values require a compatible type or an explicit cast") }
+        types.ty = ty
+    } else {
+        types.ty = common_type(types.ty, ty)
+    }
+    types.flexible = types.flexible && literal
+}
+
+priv fn argument_result(nodes: [Expr], expr: Expr, args: [Type]) -> Type fails { Error } {
+    let types = ResultTypes {}
+    let start: u64 = if expr.name == "if" { 1 } else { 0 }
+    for i in start..args.len() { include_result(mut types, nodes[expr.args[i]], args[i])? }
+    types.ty
+}
+
 /// Resolve every branch against the schema even when the input has no rows.
 priv fn infer(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> Type fails { Error } {
     let expr: view Expr = nodes[id]
@@ -122,34 +158,46 @@ priv fn infer(nodes: [Expr], id: u64, input: Batch, params: [Value]) -> Type fai
         .Binary => {
             let left = infer(nodes, expr.args[0], input, params)?
             let right = infer(nodes, expr.args[1], input, params)?
+            if (left is .Temporal || right is .Temporal) &&
+                (expr.name == "<" || expr.name == "<=" || expr.name == ">" || expr.name == ">=") {
+                let _ = argument_result(nodes, expr, [left, right])?
+            }
             binary_type(expr.name, left, right)?
         },
         .Cast => {
             let _ = infer(nodes, expr.args[0], input, params)?
-            if expr.name == "date" { return .Text }
             if expr.scale is .Some(scale) { return .Decimal(scale) }
             parse_type(expr.name)?
         },
         .Case => {
-            let ty: Type = .Null
+            let types = ResultTypes {}
             let last = expr.args.len() - 1
             for i in 0..expr.args.len() {
                 let arg = infer(nodes, expr.args[i], input, params)?
-                if i == last || (last - i) % 2 == 1 { ty = common_type(ty, arg) }
+                if i == last || (last - i) % 2 == 1 { include_result(mut types, nodes[expr.args[i]], arg)? }
             }
-            ty
+            types.ty
         },
         .Call => {
             check_scalar_call(expr)?
             let args: Vec<Type> = []
             for arg in expr.args { args.push(infer(nodes, arg, input, params)?) }
             if expr.probe is .Some(probe) { return probe.view().ty }
-            if expr.name == "in" || expr.name == "between" { return .Bool }
+            if expr.name == "in" { return .Bool }
+            if expr.name == "between" {
+                let _ = argument_result(nodes, expr, args)?
+                return .Bool
+            }
             if expr.name == "like_escape" || expr.name == "ilike_escape" {
                 if !(args[2] is .Null | .Text) { fail .Bind("LIKE ESCAPE requires a text escape character") }
                 return binary_type("like", args[0], args[1])?
             }
-            scalar_call_type(nodes, expr, args, input, params)?
+            let ty = scalar_call_type(nodes, expr, args, input, params)?
+            if expr.name == "if" || expr.name == "ifnull" || expr.name == "coalesce" ||
+                expr.name == "least" || expr.name == "greatest" {
+                return argument_result(nodes, expr, args)?
+            }
+            ty
         },
     }
 }
@@ -236,6 +284,7 @@ priv fn decimal_operation(op: str, x: decimal.Decimal, y: decimal.Decimal, scale
 }
 
 priv fn arithmetic(op: str, a: Value, b: Value) -> Value fails { Error } {
+    if a is .Temporal || b is .Temporal { return date_operation(op, a, b)? }
     if op != "/" && a is .Int(x) && b is .Int(y) { return integer_operation(op, x, y)? }
     if op != "/" && a is .Int | .HugeInt && b is .Int | .HugeInt {
         return huge_integer_operation(op, cast_huge_integer(a)?, cast_huge_integer(b)?)?
@@ -446,11 +495,16 @@ priv fn eval_call(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value
         _ => {
             let args: Vec<Value> = []
             for arg in expr.args { args.push(eval(nodes, arg, input, row, params)?) }
-            let result = scalar(expr.name, args)?
-            // A typed NULL still contributes to the result type of an extremum.
+            // Resolve temporal literals before comparing. A typed NULL
+            // also contributes to the result type of an extremum.
             if expr.name == "greatest" || expr.name == "least" {
-                return cast(result, infer(nodes, id, input, params)?)?
+                let ty = infer(nodes, id, input, params)?
+                if ty is .Temporal {
+                    for i in 0..args.len() { args[i] = cast(args[i], ty)? }
+                }
+                return cast(scalar(expr.name, args)?, ty)?
             }
+            let result = scalar(expr.name, args)?
             if (expr.name == "date_part" || expr.name == "datepart") && nodes[expr.args[0]].kind != .Literal {
                 return cast(result, .Real)?
             }
@@ -483,16 +537,6 @@ priv fn eval(nodes: [Expr], id: u64, input: Batch, row: u64, params: [Value]) ->
         .Cast => {
             if !(expr.value is .Null) { return expr.value.clone() }
             let value = eval(nodes, expr.args[0], input, row, params)?
-            if expr.name == "date" {
-                if value is .Null { return .Null }
-                let date = calendar_date(value) catch {
-                    e => {
-                        if expr.qualifier == "try" { return .Null }
-                        fail e
-                    },
-                }
-                return .Text(format_calendar_date(date))
-            }
             if expr.scale is .Some(scale) && expr.precision is .Some(precision) {
                 if expr.qualifier == "try" { return cast_fixed_decimal(value, scale, precision) ?? .Null }
                 return cast_fixed_decimal(value, scale, precision)?

@@ -60,44 +60,82 @@ test "Parquet temporal columns preserve calendar dates, precision and nulls" {
         parquet.Field { name: "clock", column_type: .Time { unit: .Millis, utc: false } },
         parquet.Field { name: "instant", column_type: .Timestamp { unit: .Micros, utc: false } },
         parquet.Field { name: "ticks", column_type: .Timestamp { unit: .Nanos, utc: false } },
+        parquet.Field { name: "ms", column_type: .Timestamp { unit: .Millis, utc: false } },
     ]
     let file = parquet.encode(fields, [
         parquet.Column { values: .Int32([-1, 0]), valid: .Some([true, false]) },
         parquet.Column { values: .Int32([123, 86_399_999]) },
         parquet.Column { values: .Int64([-1, 1]) },
         parquet.Column { values: .Int64([-1, 1]) },
+        parquet.Column { values: .Int64([-1, 1]) },
     ])?
     let plan = plan_parquet(file, [], [
         ScanFilter { name: "instant", op: "=", value: .Int(1) },
         ScanFilter { name: "instant", op: "=", value: .Text("1970-01-01 00:00:00.000001") },
+        ScanFilter { name: "ms", op: "=", value: .Temporal(Temporal.from_raw(.Timestamp, -1000)?) },
     ])?
     assert plan.preds.is_empty()
     let batch = load_parquet(file, move plan)?
-    assert batch.columns[0].values[0] is .Text(day) && day == "1969-12-31"
+    assert batch.columns[0].ty == .Temporal(.Date)
+    assert batch.columns[0].values[0] is .Temporal(day) && day.format() == "1969-12-31"
     assert batch.columns[0].values[1] is .Null
-    assert batch.columns[1].values[0] is .Text(clock) && clock == "00:00:00.123"
-    assert batch.columns[1].values[1] is .Text(clock) && clock == "23:59:59.999"
-    assert batch.columns[2].values[0] is .Text(ts) && ts == "1969-12-31 23:59:59.999999"
-    assert batch.columns[3].values[0] is .Text(ns) && ns == "1969-12-31 23:59:59.999999999"
+    assert batch.columns[1].ty == .Temporal(.Time)
+    assert batch.columns[1].values[0] is .Temporal(clock) && clock.raw() == 123000
+    assert batch.columns[1].values[1] is .Temporal(clock) && clock.format() == "23:59:59.999"
+    assert batch.columns[2].ty == .Temporal(.Timestamp)
+    assert batch.columns[2].values[0] is .Temporal(ts) && ts.format() == "1969-12-31 23:59:59.999999"
+    assert batch.columns[3].ty == .Temporal(.TimestampNs)
+    assert batch.columns[3].values[0] is .Temporal(ns) && ns.format() == "1969-12-31 23:59:59.999999999"
+    assert batch.columns[4].ty == .Temporal(.Timestamp)
+    assert batch.columns[4].values[0] is .Temporal(ms) && ms.raw() == -1000
     provide { std.sys.MemFs } {
         std.sys.Fs.write("/times.parquet", file)?
         let db = Database.memory()
         let selected = db.query("SELECT instant FROM '/times.parquet'")?
-        assert selected.columns[0].values[1] is .Text(ts) && ts == "1970-01-01 00:00:00.000001"
+        assert selected.columns[0].values[1] is .Temporal(ts) && ts.format() == "1970-01-01 00:00:00.000001"
+        let summary = db.query("SELECT min(ms), max(ticks) FROM '/times.parquet'")?
+        assert summary.columns[0].values[0] is .Temporal(ms) && ms.raw() == -1000
+        assert summary.columns[1].values[0] is .Temporal(ns) && ns.raw() == 1
     }
 }
 
-test "Parquet rejects UTC-adjusted columns and clocks outside a day" {
+test "Parquet accepts DuckDB end of day but rejects UTC annotations and times beyond it" {
     let file = parquet.encode([
         parquet.Field { name: "utc", column_type: .Timestamp { unit: .Micros, utc: true } },
+        parquet.Field { name: "utc_clock", column_type: .Time { unit: .Micros, utc: true } },
         parquet.Field { name: "clock", column_type: .Time { unit: .Nanos, utc: false } },
+        parquet.Field { name: "late", column_type: .Time { unit: .Nanos, utc: false } },
+        parquet.Field { name: "early", column_type: .Time { unit: .Millis, utc: false } },
     ], [
         parquet.Column { values: .Int64([0]) },
-        parquet.Column { values: .Int64([86_400_000_000_000]) },
+        parquet.Column { values: .Int64([0]) },
+        parquet.Column { values: .Int64([DAY_NS]) },
+        parquet.Column { values: .Int64([DAY_NS + 1]) },
+        parquet.Column { values: .Int32([-1]) },
     ])?
     assert (try plan_parquet(file, ["utc"], [])) is .Err(.Unsupported)
-    let clock = plan_parquet(file, ["clock"], [])?
-    assert (try load_parquet(file, move clock)) is .Err(.Invalid)
+    assert (try plan_parquet(file, ["utc_clock"], [])) is .Err(.Unsupported)
+    let clock = load_parquet(file, plan_parquet(file, ["clock"], [])?)?
+    assert clock.columns[0].ty == .Temporal(.TimeNs)
+    assert clock.columns[0].values[0] is .Temporal(t) && t.format() == "24:00:00"
+    for name in ["early", "late"] {
+        let plan = plan_parquet(file, [name.clone()], [])?
+        assert (try load_parquet(file, move plan)) is .Err(.Invalid)
+    }
+}
+
+test "Parquet timestamp conversion checks both signs before scaling milliseconds" {
+    let fields = [parquet.Field { name: "ts", column_type: .Timestamp { unit: .Millis, utc: false } }]
+    for sign in [-1i64, 1i64] {
+        let last = sign * (std.i64.MAX / 1000)
+        let file = parquet.encode(fields, [parquet.Column { values: .Int64([last, sign * std.i64.MAX]) }])?
+        let out = load_parquet(file, plan_parquet(file, [], [])?)?
+        assert out.columns[0].values[0] is .Temporal(t) && t.raw() == last * 1000
+        assert out.columns[0].values[1] is .Temporal(t) && t.raw() == sign * std.i64.MAX
+        let overflow = parquet.encode(fields, [parquet.Column { values: .Int64([last + sign]) }])?
+        let plan = plan_parquet(overflow, [], [])?
+        assert (try load_parquet(overflow, move plan)) is .Err(.Invalid)
+    }
 }
 
 test "Parquet sign extends short fixed decimals and rejects unrelated binary annotations" {

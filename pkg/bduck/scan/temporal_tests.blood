@@ -1,0 +1,99 @@
+namespace bduck
+
+test "checked temporal values retain their precision at calendar and clock limits" {
+    for unit in [TemporalUnit.Date, .TimestampS, .TimestampMs, .Timestamp, .TimestampNs, .Time, .TimeNs] {
+        let limit: i64 = match unit {
+            .Date => 2147483646,
+            .TimestampS => 2147483647 * 86400 - 1,
+            .TimestampMs => 2147483647 * 86400000 - 1,
+            .Time => 86400000000,
+            .TimeNs => DAY_NS,
+            .Timestamp | .TimestampNs => std.i64.MAX - 1,
+        }
+        let first: i64 = match unit {
+            .Time | .TimeNs => 0,
+            .TimestampS => -2147483646 * 86400,
+            .TimestampMs => -2147483646 * 86400000,
+            _ => -limit,
+        }
+        for n in [first, first + 1, 0, 1, limit - 1, limit] {
+            let t = Temporal.from_raw(unit, n)?
+            assert t.unit() == unit && t.raw() == n && !t.is_infinite()
+            assert Temporal.parse(unit, t.format())? == t
+        }
+        assert (try Temporal.from_raw(unit, std.i64.MIN)) is .Err(.Invalid)
+    }
+    assert (try Temporal.from_raw(.Time, 86400000001)) is .Err(.Invalid)
+    assert (try Temporal.from_raw(.TimeNs, -1)) is .Err(.Invalid)
+    assert (try Temporal.from_raw(.Date, -2147483648)) is .Err(.Invalid)
+    assert (try Temporal.from_raw(.TimestampS, 2147483647 * 86400)) is .Err(.Invalid)
+    assert (try Temporal.from_raw(.TimestampMs, -2147483646 * 86400000 - 1)) is .Err(.Invalid)
+}
+
+test "temporal infinities have distinct sentinels and cannot result from finite overflow" {
+    for word in ["infinity", "-infinity"] {
+        let date = Temporal.parse(.Date, word)?
+        assert date.is_infinite() && date.format() == word
+        for unit in [TemporalUnit.TimestampS, .TimestampMs, .Timestamp, .TimestampNs] {
+            let t = date.cast(unit)?
+            assert t.is_infinite() && t.format() == word
+            assert t == Temporal.parse(unit, word)?
+            assert t.cast(.Date)? == date
+            assert (try t.cast(.Time)) is .Err(.Invalid)
+        }
+        assert (try Temporal.parse(.Time, word)) is .Err(.Invalid)
+    }
+    let last = Temporal.parse(.Date, "5881580-07-10")?
+    assert last.raw() == 2147483646
+    assert (try last.cast(.Timestamp)) is .Err(.Invalid)
+    assert (try Temporal.parse(.TimestampNs, "2262-04-11 23:47:16.854775807")) is .Err(.Invalid)
+    assert (try Temporal.parse(.TimestampNs, "1677-09-21 00:12:43.145224193")) is .Err(.Invalid)
+    assert (try Temporal.parse(.TimestampNs, "1000-01-01")) is .Err(.Invalid)
+}
+
+test "temporal casts round ties away from epoch while text preserves target precision" {
+    let before = Temporal.parse(.TimestampNs, "1969-12-31 23:59:59.999999999")?
+    assert before.raw() == -1
+    assert before.cast(.Timestamp)?.raw() == 0
+    assert before.cast(.Date)?.raw() == 0
+    assert before.cast(.Time)?.raw() == 0
+    assert before.cast(.TimeNs)?.raw() == DAY_NS - 1
+    assert Temporal.parse(.Timestamp, before.format())?.raw() == -1
+    assert Temporal.parse(.TimestampMs, before.format())?.raw() == 0
+    for sign in [-1i64, 1] {
+        assert Temporal.from_raw(.TimestampNs, 500 * sign)?.cast(.Timestamp)?.raw() == sign
+        assert Temporal.from_raw(.TimestampNs, 499 * sign)?.cast(.Timestamp)?.raw() == 0
+        assert Temporal.from_raw(.Timestamp, 500 * sign)?.cast(.TimestampMs)?.raw() == sign
+        assert Temporal.from_raw(.Timestamp, 500000 * sign)?.cast(.TimestampS)?.raw() == sign
+    }
+    let time = Temporal.parse(.TimeNs, "23:59:59.999999999")?
+    assert time.cast(.Time)?.format() == "24:00:00"
+    assert Temporal.parse(.Time, time.format())?.raw() == 86399999999
+    assert Temporal.parse(.Time, "24:00")?.cast(.TimeNs)?.raw() == DAY_NS
+    assert Temporal.parse(.Time, "24:00:00+02")?.format() == "24:00:00"
+    assert Temporal.parse(.Time, "1:2:3.45+01:00")?.format() == "01:02:03.45"
+    assert Temporal.parse(.Time, "1:2")?.format() == "01:02:00"
+    assert (try Temporal.parse(.Time, "1:02.3")) is .Err(.Invalid)
+    assert (try Temporal.parse(.Time, "24:00:00+25")) is .Err(.Invalid)
+    assert Temporal.parse(.Timestamp, "2024-02-29 24:00:00")?.format() == "2024-03-01 00:00:00"
+    assert Temporal.parse(.Date, "2024-02-29 24:00:00")?.format() == "2024-02-29"
+    assert Temporal.parse(.Timestamp, "2024-02-29 03:04:05+05:30")?.format() == "2024-02-29 03:04:05"
+    assert Temporal.parse(.Date, "-0001-01-01")?.format() == "0002-01-01 (BC)"
+    assert Temporal.parse(.Date, "0000-01-01")?.format() == "0001-01-01 (BC)"
+    assert Temporal.parse(.Date, "epoch")?.raw() == 0
+    assert (try time.cast(.Date)) is .Err(.Invalid)
+    assert (try time.cast(.Timestamp)) is .Err(.Invalid)
+    assert (try Temporal.from_raw(.Date, 0)?.cast(.Time)) is .Err(.Invalid)
+    assert (try before.cast(.TimestampS)) is .Err(.Invalid)
+}
+
+test "temporal common units retain the most precise compatible type" {
+    assert temporal_common(.Date, .Date) is .Some(.Date)
+    assert temporal_common(.Date, .TimestampS) is .Some(.TimestampS)
+    assert temporal_common(.TimestampMs, .TimestampS) is .Some(.TimestampMs)
+    assert temporal_common(.Timestamp, .TimestampNs) is .Some(.TimestampNs)
+    assert temporal_common(.TimeNs, .TimeNs) is .Some(.TimeNs)
+    assert temporal_common(.Timestamp, .Time) is .None
+    assert temporal_common(.TimeNs, .Date) is .None
+    assert temporal_common(.TimeNs, .Time) is .None
+}

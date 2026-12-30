@@ -1,0 +1,84 @@
+namespace sql.duckdb
+
+@derive(Copy, sql.Row)
+priv struct ClockRow {
+    priv day: Temporal,
+    priv stamp: Temporal,
+    priv optional: Option<Temporal>,
+}
+
+test "SQL temporal cells preserve signed counts and all seven native resolutions" {
+    let units: Vec<bduck.TemporalUnit> = [.Date, .Time, .TimeNs, .TimestampS, .TimestampMs, .Timestamp, .TimestampNs]
+    for unit in units {
+        let raw: i64 = if unit is .Time | .TimeNs { 1 } else { -1 }
+        let value = Temporal { value: bduck.Temporal.from_raw(unit, raw)? }
+        let cell = sql.ToVal.to_val(value)?
+        let .Some((dialect, tag, binary, bytes)) = cell.as_ext() else { assert false; return }
+        assert dialect == .Duckdb && tag == TEMPORAL && binary && bytes.len() == 9
+        assert std.bytes.load_i64_le(bytes, 1) == raw
+        assert sql.FromVal.from_val<Temporal>(cell)? == value
+        assert bind(cell)? is .Temporal(t) && t == value.value
+        assert into_val(.Temporal(value.value)) == cell
+        assert (try sql.FromVal.from_val<i64>(cell)) is .Err(.Decode)
+        assert (try sql.FromVal.from_val<str>(cell)) is .Err(.Decode)
+    }
+}
+
+test "temporal columns decode into typed rows, preserve nulls and reopen with nanosecond precision" {
+    provide { std.sys.MemFs } {
+        let path = "/clocks.bduck"
+        let day = Temporal { value: bduck.Temporal.parse(.Date, "2000-02-29")? }
+        let stamp = Temporal { value: bduck.Temporal.from_raw(.TimestampNs, -1)? }
+        let optional: Option<Temporal> = .None
+        provide { Open(path) } {
+            sql.exec_script("CREATE TABLE clocks (day DATE, stamp TIMESTAMP_NS, optional TIME)")?
+            assert sql"INSERT INTO clocks VALUES ($day, $stamp, $optional)".exec()? == 1
+        }
+        provide { Open(path) } {
+            let row = sql"SELECT optional, stamp, day FROM clocks WHERE day = $day".query_one<ClockRow>()?
+            assert row.day == day && row.stamp == stamp && row.optional.is_none()
+            assert sql"SELECT stamp::VARCHAR FROM clocks".scalar<str>()? == "1969-12-31 23:59:59.999999999"
+            assert sql"SELECT optional FROM clocks".scalar_opt<Temporal>()?.is_none()
+        }
+    }
+}
+
+test "temporal parameters retain date infinities and midnight at the end of the day" {
+    provide { Memory } {
+        let earliest = Temporal { value: bduck.Temporal.parse(.Date, "-infinity")? }
+        let latest = Temporal { value: bduck.Temporal.parse(.Timestamp, "infinity")? }
+        let midnight = Temporal { value: bduck.Temporal.from_raw(.TimeNs, 86_400_000_000_000)? }
+        assert sql"SELECT $earliest".scalar<Temporal>()? == earliest
+        assert sql"SELECT $latest".scalar<Temporal>()? == latest
+        assert sql"SELECT $midnight".scalar<Temporal>()? == midnight
+        assert sql"SELECT CAST($midnight AS VARCHAR)".scalar<str>()? == "24:00:00"
+        let stmt = sql.frag("SELECT ?").prepare()?
+        assert stmt.scalar<Temporal>([sql.ToVal.to_val(earliest)?])? == earliest
+        assert stmt.scalar<Temporal>([sql.ToVal.to_val(midnight)?])? == midnight
+        assert (try stmt.scalar<Temporal>([sql.ext(.Duckdb, TEMPORAL, true, [])])) is .Err(.Usage)
+    }
+}
+
+test "invalid temporal payloads fail binding and decoding without coercion" {
+    let time = Temporal { value: bduck.Temporal.from_raw(.Time, 0)? }
+    let cell = sql.ToVal.to_val(time)?
+    let .Some((_, _, _, bytes)) = cell.as_ext() else { assert false; return }
+    let invalid = bytes.to_vec()
+    invalid[0] = 255
+    let negative = bytes.to_vec()
+    negative.put_u64_le(1, std.u64.MAX)
+    for value in [
+        sql.ext(.Postgres, TEMPORAL, true, bytes.to_vec()),
+        sql.ext(.Duckdb, TEMPORAL, false, bytes.to_vec()),
+        sql.ext(.Duckdb, TEMPORAL, true, Vec.filled(8, 0u8)),
+        sql.ext(.Duckdb, TEMPORAL, true, Vec.filled(10, 0u8)),
+        sql.ext(.Duckdb, TEMPORAL, true, move invalid),
+        sql.ext(.Duckdb, TEMPORAL, true, move negative),
+    ] {
+        assert (try sql.FromVal.from_val<Temporal>(value)) is .Err(.Decode)
+        assert (try bind(value)) is .Err(.Usage)
+    }
+    assert (try sql.FromVal.from_val<Temporal>(sql.text("2000-02-29"))) is .Err(.Decode)
+    assert (try sql.FromVal.from_val<HugeInt>(cell)) is .Err(.Decode)
+    assert (try sql.FromVal.from_val<Temporal>(sql.int(-1))) is .Err(.Decode)
+}

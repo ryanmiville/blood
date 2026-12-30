@@ -861,26 +861,6 @@ priv fn physical_kind(kind: u64) -> u64 {
     }
 }
 
-priv fn stored_temporal(kind: u64, raw: i64) -> str fails { Error } {
-    let unit: TemporalUnit = match kind {
-        15 => .Date,
-        16 => .Time,
-        17 => .TimestampS,
-        18 => .TimestampMs,
-        19 => .Timestamp,
-        20 => .TimestampNs,
-        35 => .TimeNs,
-        _ => fail .Unsupported("DuckDB temporal type $kind"),
-    }
-    if !(unit is .Time | .TimeNs) {
-        let bound: i64 = if unit == .Date { 2147483647 } else { std.i64.MAX }
-        if raw == bound { return "infinity" }
-        if raw == -bound { return "-infinity" }
-        if raw < -bound || raw > bound { fail .Invalid("Invalid DuckDB temporal value") }
-    }
-    temporal_text(unit, raw)?
-}
-
 priv fn scan_checkpoint(mut db: Checkpoint, bytes: [u8], table: StoredTable, scan: Scan, wal: [u8] = []) -> Batch fails { Error } {
     let selected = projected_names(scan.names)
     let indices: Vec<u64> = []
@@ -894,7 +874,14 @@ priv fn scan_checkpoint(mut db: Checkpoint, bytes: [u8], table: StoredTable, sca
             11 | 12 | 13 | 14 | 28 | 29 | 30 => .Int,
             50 if column.precision.is_none() => .HugeInt,
             22 | 23 => .Real,
-            15 | 16 | 17 | 18 | 19 | 20 | 25 | 35 => .Text,
+            15 => .Temporal(.Date),
+            16 => .Temporal(.Time),
+            17 => .Temporal(.TimestampS),
+            18 => .Temporal(.TimestampMs),
+            19 => .Temporal(.Timestamp),
+            20 => .Temporal(.TimestampNs),
+            25 => .Text,
+            35 => .Temporal(.TimeNs),
             _ => fail .Unsupported("DuckDB column type ${column.sql_type}"),
         }
         if column.precision.is_some() { ty = .Decimal(column.scale) }
@@ -920,14 +907,10 @@ priv fn scan_checkpoint(mut db: Checkpoint, bytes: [u8], table: StoredTable, sca
     // Apply logical types after validity. A NULL slot can hold any bit pattern.
     for i in 0..batch.columns.len() {
         let column: view StoredColumn = table.columns[indices[i]]
-        let kind = column.kind
-        if kind != physical_kind(kind) {
+        if batch.columns[i].ty is .Temporal(unit) {
             for row in 0..batch.rows {
                 if batch.columns[i].values[row] is .Int(raw) {
-                    let text = stored_temporal(kind, raw)?
-                    if text.len() > remaining { fail .Limit("DuckDB text exceeds materialization limit") }
-                    remaining -= text.len()
-                    batch.columns[i].values[row] = .Text(move text)
+                    batch.columns[i].values[row] = .Temporal(Temporal.from_raw(unit, raw)?)
                 }
             }
         }
@@ -946,7 +929,7 @@ priv fn scan_checkpoint(mut db: Checkpoint, bytes: [u8], table: StoredTable, sca
 
 /// Reads a main-schema table from a closed DuckDB checkpoint (storage 64–69).
 /// Supports plain, constant, RLE and bit-packed data including HUGEINT, DECIMAL through
-/// precision 18, dates, times and timestamps without time zones as text,
+/// precision 18, dates, times and timestamps without time zones,
 /// and plain, dictionary or FSST-compressed VARCHAR. The file and cumulative
 /// metadata reads are each limited to 256 MiB, expanded data to 512 MiB.
 /// Does not replay WAL, apply deletes, or bind views. Catalog limits match

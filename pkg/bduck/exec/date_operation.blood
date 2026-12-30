@@ -1,0 +1,36 @@
+namespace bduck
+
+priv fn date_operation_type(op: str, left: Type, right: Type) -> Type fails { Error } {
+    if left == .Temporal(.Date) {
+        if (op == "+" || op == "-") && (right is .Int | .Null) { return left }
+        if op == "-" && right == left { return .Int }
+        if op == "+" && right == .Temporal(.Time) { return .Temporal(.Timestamp) }
+    } else if op == "+" && right == .Temporal(.Date) {
+        if left is .Int | .Null { return right }
+        if left == .Temporal(.Time) { return .Temporal(.Timestamp) }
+    }
+    fail .Bind("Incompatible temporal operands for '$op'")
+}
+
+// DATE uses signed epoch days. Combining a date with a time through
+// the calendar conversion also handles 24:00 and the timestamp limits.
+priv fn date_operation(op: str, a: Value, b: Value) -> Value fails { Error } {
+    let target = date_operation_type(op, type_of(a), type_of(b))?
+    let swap = type_of(a) != .Temporal(.Date)
+    let day: view Value = if swap { b } else { a }
+    let offset: view Value = if swap { a } else { b }
+    let .Temporal(date) = day else { fail .Bind("Expected DATE") }
+    if offset is .Temporal(t) {
+        if target == .Int { return .Int(date.raw() - t.raw()) }
+        if date.is_infinite() { return .Temporal(date.cast(.Timestamp)?) }
+        let stamp = temporal_stamp(date)?
+        stamp.ns = temporal_stamp(t)?.ns
+        return .Temporal(from_stamp(.Timestamp, stamp)?)
+    }
+    let .Int(n) = offset else { fail .Bind("Expected an integer day offset") }
+    if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() { fail .Invalid("Date offset outside INTEGER range") }
+    if date.is_infinite() { return .Temporal(date) }
+    let result = Temporal.from_raw(.Date, if op == "+" { date.raw() + n } else { date.raw() - n })?
+    if result.is_infinite() { fail .Invalid("Date outside finite range") }
+    .Temporal(result)
+}

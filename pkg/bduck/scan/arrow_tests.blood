@@ -9,7 +9,7 @@ test "Arrow temporal columns use exact epoch units, pre-epoch dates and fraction
     clock.append(0)
     let timestamps = arrow.PrimitiveBuilder.new<i64>()
     timestamps.append(-1)
-    timestamps.append(std.i64.MAX)
+    timestamps.append(std.i64.MAX - 1)
     let columns: Vec<arrow.Array> = [
         days.finish_as(.Date32)?,
         clock.finish_as(.Time32 { unit: .Millisecond })?,
@@ -22,11 +22,82 @@ test "Arrow temporal columns use exact epoch units, pre-epoch dates and fraction
     ])
     let record = arrow.RecordBatch.new(schema.clone(), move columns)?
     let result = read_arrow(arrow.write_stream(schema, [move record])?)?
+    assert result.columns[0].ty == .Temporal(.Date)
+    assert result.columns[1].ty == .Temporal(.Time)
+    assert result.columns[1].values[0] is .Temporal(t) && t.raw() == 1_005_000
+    assert result.columns[2].ty == .Temporal(.TimestampNs)
     assert result.columns[0].values[0].format() == "1969-12-31"
     assert result.columns[0].values[1] is .Null
     assert result.columns[1].values[0].format() == "00:00:01.005"
     assert result.columns[2].values[0].format() == "1969-12-31 23:59:59.999999999"
-    assert result.columns[2].values[1].format() == "2262-04-11 23:47:16.854775807"
+    assert result.columns[2].values[1].format() == "2262-04-11 23:47:16.854775806"
+}
+
+test "Arrow temporal IPC preserves units, signed ticks, nulls and empty schemas" {
+    let cases: Vec<(TemporalUnit, i64, arrow.DataType)> = [
+        (.Date, DATE_INFINITY - 1, .Date32),
+        (.Time, 86_399_999_999, .Time64 { unit: .Microsecond }),
+        (.TimeNs, DAY_NS - 1, .Time64 { unit: .Nanosecond }),
+        (.TimestampS, -1, .Timestamp { unit: .Second, timezone: .None }),
+        (.TimestampMs, -1, .Timestamp { unit: .Millisecond, timezone: .None }),
+        (.Timestamp, -1, .Timestamp { unit: .Microsecond, timezone: .None }),
+        (.TimestampNs, std.i64.MIN + 2, .Timestamp { unit: .Nanosecond, timezone: .None }),
+    ]
+    for (unit, raw, ty) in cases {
+        let stamp = Temporal.from_raw(unit, raw)?
+        let column = Column { name: "t", ty: .Temporal(unit), values: [.Null, .Temporal(stamp)] }
+        let input = Batch { columns: [move column], rows: 2 }
+        let record = input.to_arrow()?
+        assert record.schema().fields[0].data_type == ty
+        assert record.schema().fields[0].metadata.is_empty()
+        let empty = read_arrow(arrow.write_stream(record.schema(), [])?)?
+        assert empty.rows == 0
+        assert empty.columns[0].ty == .Temporal(unit)
+        let stream = arrow.write_stream(record.schema(), [record.clone()])?
+        let result = read_arrow(stream)?
+        assert result.columns[0].ty == .Temporal(unit)
+        assert result.columns[0].values[0] is .Null
+        assert result.columns[0].values[1] is .Temporal(t) && t == stamp
+        let native = encode_arrow(input, .Native)?
+        let (layout, charge) = inspect_arrow(native)?
+        assert charge == 2 * std.mem.size_of<Value>()
+        let selected = load_stored(native, layout, ["T"], .Some([1, 0]))?
+        assert selected.columns[0].ty == .Temporal(unit)
+        assert selected.columns[0].values[0] is .Temporal(t) && t == stamp
+        assert selected.columns[0].values[1] is .Null
+    }
+}
+
+test "Arrow Date64 accepts whole negative days and exports them as Date32" {
+    let dates = arrow.PrimitiveBuilder.new<i64>()
+    dates.append(-86_400_000)
+    let schema = arrow.Schema.new([arrow.Field.new("d", .Date64, false)])
+    let record = arrow.RecordBatch.new(move schema, [dates.finish_as(.Date64)?])?
+    let batch = Batch.from_arrow(record)?
+    assert batch.columns[0].ty == .Temporal(.Date)
+    assert batch.columns[0].values[0] is .Temporal(t) && t.raw() == -1
+    assert batch.to_arrow()?.schema().fields[0].data_type == .Date32
+}
+
+test "Arrow accepts an empty timestamp zone and ignores reserved ticks under nulls" {
+    let ty = arrow.DataType.Timestamp { unit: .Nanosecond, timezone: .Some("") }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(std.i64.MAX.to_u64())
+    bytes.push_u64_le(7)
+    let mask = arrow.NullBuilder.new()
+    mask.append_null()
+    mask.append_valid()
+    let values = arrow.PrimitiveArray.from_parts(ty.clone(), arrow.Buffer.from_bytes(move bytes), mask.finish(), 0, 2)?
+    let schema = arrow.Schema.new([arrow.Field.new("t", move ty, true)])
+    let record = arrow.RecordBatch.new(schema.clone(), [.Primitive(move values)])?
+    let imported = Batch.from_arrow(record)?
+    assert imported.columns[0].values[0] is .Null
+    assert imported.columns[0].values[1] is .Temporal(t) && t.raw() == 7
+    let file = arrow.write_file(schema, [move record])?
+    let (layout, _) = inspect_arrow(file)?
+    let loaded = load_stored(file, layout, [])?
+    assert loaded.columns[0].ty == .Temporal(.TimestampNs)
+    assert loaded.columns[0].values[0] is .Null
 }
 
 test "Arrow invalid times and dates fail without discarding a zone or sub-day component" {
@@ -39,6 +110,8 @@ test "Arrow invalid times and dates fail without discarding a zone or sub-day co
         let schema = arrow.Schema.new([arrow.Field.new("t", ty.clone(), false)])
         let record = arrow.RecordBatch.new(move schema, [values.finish_as(ty.clone())?])?
         assert (try Batch.from_arrow(record)).is_err()
+        let data = arrow.write_file(record.schema(), [record.clone()])?
+        assert (try inspect_arrow(data)).is_err()
     }
 }
 

@@ -223,6 +223,73 @@ test "calendar functions respect leap days and ISO year boundaries" {
     assert (try scalar("date_diff", [.Text("microseconds"), .Text("0001-01-01"), .Text("5881580-07-10")])).is_err()
 }
 
+test "calendar functions bind temporal result types for both dates and timestamps" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let result = db.query("""
+            SELECT make_date(2024, 2, 29), last_day(ts), date_trunc('month', ts),
+                   date_trunc('day', d), date_trunc('minute', ts), extract(minute FROM ts),
+                   date_part('epoch', ts), date_diff('hour', d, ts), date_trunc('minute', '2024-02-29 12:34:56')
+            FROM (VALUES (DATE '2024-02-29', TIMESTAMP '2024-02-29 12:34:56.123456'),
+                         (NULL, NULL)) t(d,ts)
+            """)?
+        let types: Vec<Type> = [
+            .Temporal(.Date), .Temporal(.Date), .Temporal(.Timestamp), .Temporal(.Timestamp),
+            .Temporal(.Timestamp), .Int, .Real, .Int, .Temporal(.Timestamp),
+        ]
+        assert result.columns.len() == types.len()
+        for i in 0..types.len() {
+            assert result.columns[i].ty == types[i]
+            assert type_of(result.columns[i].values[0]) == types[i]
+            if i > 0 && i < 8 { assert result.columns[i].values[1] is .Null }
+        }
+        assert result.columns[2].values[0].format() == "2024-02-01 00:00:00"
+        assert result.columns[4].values[0].format() == "2024-02-29 12:34:00"
+        assert result.columns[5].values[0] is .Int(34)
+        assert result.columns[7].values[0] is .Int(12)
+        assert result.columns[8].values[0].format() == "2024-02-29 12:34:00"
+    }
+}
+
+test "temporal scalar signatures bind without scanning the first row" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let result = db.query("""
+            SELECT date_trunc('day', NULL::DATE), last_day(NULL::TIMESTAMP_NS),
+                   date_part('minute', NULL::TIME), date_part('julian', NULL::DATE),
+                   date_part(unit, NULL::TIMESTAMP)
+            FROM (VALUES ('second')) t(unit) WHERE false
+            """)?
+        assert result.rows == 0
+        assert result.columns[0].ty == .Temporal(.Timestamp)
+        assert result.columns[1].ty == .Temporal(.Date)
+        assert result.columns[2].ty == .Int
+        assert result.columns[3].ty == .Real
+        assert result.columns[4].ty == .Real
+        assert (try db.query("SELECT date_trunc('minute', NULL::TIME) WHERE false")) is .Err(.Bind)
+        assert (try db.query("SELECT date_diff('hour', NULL::TIME, NULL::TIMESTAMP) WHERE false")) is .Err(.Bind)
+        assert (try db.query("SELECT date_diff('minute', NULL::TIME_NS, NULL::TIME_NS) WHERE false")) is .Err(.Bind)
+        assert (try db.query("SELECT date_part('minute', 123) WHERE false")) is .Err(.Bind)
+        assert (try db.query("SELECT make_date(2024.0, 2, 29) WHERE false")) is .Err(.Bind)
+    }
+}
+
+test "temporal finiteness handles sentinels and NULL without a numeric cast" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let result = db.query("""
+            SELECT isfinite(DATE 'infinity'), isinf(TIMESTAMP '-infinity'),
+                   isfinite(TIMESTAMP_NS '2024-02-29'), isinf(NULL::DATE)
+            """)?
+        assert result.columns[0].values[0] is .Bool(false)
+        assert result.columns[1].values[0] is .Bool(true)
+        assert result.columns[2].values[0] is .Bool(true)
+        assert result.columns[3].values[0] is .Null
+        assert (try db.query("SELECT isfinite(TIME '12:00:00')")) is .Err(.Bind)
+        assert (try db.query("SELECT isnan(DATE '2024-02-29')")) is .Err(.Bind)
+    }
+}
+
 test "invalid arity and excessive repeat sizes fail before indexing or allocation" {
     assert (try scalar("substr", [.Text("abc")])).is_err()
     assert (try scalar_type("pi", [.Int])).is_err()

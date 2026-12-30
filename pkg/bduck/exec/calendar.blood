@@ -12,10 +12,14 @@ priv struct CalendarStamp {
 priv const DAY_NS: i64 = 86_400_000_000_000
 
 priv fn calendar_day(text: str, bc: bool) -> std.time.Date fails { Error } {
-    if !bc && text.len() == 10 && !text.contains("/") {
+    if !bc && text.len() == 10 && text.byte(4) == '-' && text.byte(7) == '-' {
         return std.time.parse_date(text) catch { std.Malformed => fail .Invalid("invalid date '$text'") }
     }
-    let fields = text.split(if text.contains("/") { "/" } else { "-" })
+    let negative = text.starts_with("-")
+    if negative && bc { fail .Invalid("invalid date '$text'") }
+    let start: u64 = if negative { 1 } else { 0 }
+    let body: view str = text[start..text.len()]
+    let fields = body.to_owned().split(if text.contains("/") { "/" } else { "-" })
     if fields.len() != 3 || fields[0].len() > 7 || fields[1].len() > 2 || fields[2].len() > 2 {
         fail .Invalid("invalid date '$text'")
     }
@@ -26,22 +30,42 @@ priv fn calendar_day(text: str, bc: bool) -> std.time.Date fails { Error } {
         if year == 0 { fail .Invalid("invalid date '$text'") }
         return checked_date(1 - year.to_i64(), month.to_i64(), day.to_i64())?
     }
-    checked_date(year.to_i64(), month.to_i64(), day.to_i64())?
+    checked_date(if negative { -year.to_i64() } else { year.to_i64() }, month.to_i64(), day.to_i64())?
+}
+
+// Supply missing seconds and pad short fields before RFC 3339 validation.
+priv fn anchored_clock(clock: str) -> str fails { Error } {
+    let end = clock.find(".") ?? clock.len()
+    if end == 8 { return "1970-01-01T$clock" }
+    if end == 5 && clock.byte(2) == ':' && end == clock.len() { return "1970-01-01T${clock}:00" }
+    if end < 3 || end > 7 { fail .Invalid("invalid time '$clock'") }
+    let whole: view str = clock[0..end]
+    let parts = whole.to_owned().split(":")
+    if parts.len() != 3 && (parts.len() != 2 || end != clock.len()) { fail .Invalid("invalid time '$clock'") }
+    let local = "1970-01-01T"
+    for i in 0..parts.len() {
+        if parts[i].is_empty() || parts[i].len() > 2 { fail .Invalid("invalid time '$clock'") }
+        if i != 0 { local.push(":") }
+        if parts[i].len() == 1 { local.push("0") }
+        local.push(parts[i])
+    }
+    if parts.len() == 2 { local.push(":00") }
+    local.push(clock[end..clock.len()])
+    local
 }
 
 // SQL TIMESTAMP is a local civil value. Validate a supplied offset but do
-// not shift the clock. Anchor the clock at the epoch for RFC 3339 parsing.
+// not shift the clock. Validate it separately so 24:00 remains legal.
 priv fn calendar_clock(time: str) -> i64 fails { Error } {
     let zone = std.num.min(time.find("+") ?? time.len(), time.find("-") ?? time.len())
     if time.ends_with("Z") { zone = time.len() - 1 }
-    let local = "1970-01-01T${time[0..zone]}"
-    if zone == 5 { local.push(":00") }
+    let local = anchored_clock(time[0..zone])?
     if zone < time.len() && time.byte(zone) != 'Z' {
         let suffix = time[zone..time.len()]
-        let zoned = "$local$suffix"
+        let zoned = "1970-01-01T00:00:00$suffix"
         if suffix.len() == 3 { zoned.push(":00") }
         if suffix.len() == 5 && std.text.is_ascii_digit(suffix.byte(1)) && std.text.is_ascii_digit(suffix.byte(2)) {
-            zoned = "$local${suffix[0..3]}:${suffix[3..5]}"
+            zoned = "1970-01-01T00:00:00${suffix[0..3]}:${suffix[3..5]}"
         }
         let _ = std.time.parse_rfc3339(zoned) catch { std.Malformed => fail .Invalid("invalid time '$time'") }
     }
@@ -57,8 +81,7 @@ priv fn calendar_clock(time: str) -> i64 fails { Error } {
     instant.ns
 }
 
-priv fn calendar_stamp(value: Value) -> CalendarStamp fails { Error } {
-    let text = value.format().trim()
+priv fn parse_calendar_stamp(text: str, roll_midnight: bool) -> CalendarStamp fails { Error } {
     let era = text.find(" (BC)") ?? text.len()
     let end = std.num.min(text[0..era].find(" ") ?? era, text.find("T") ?? era)
     if text[0..end].contains(":") {
@@ -72,16 +95,19 @@ priv fn calendar_stamp(value: Value) -> CalendarStamp fails { Error } {
     if text.byte(separator) != ' ' && text.byte(separator) != 'T' { fail .Invalid("invalid date '$text'") }
     let ns = calendar_clock(text[separator + 1..text.len()].trim())?
     if ns == DAY_NS {
+        if !roll_midnight { return CalendarStamp { date } }
         if std.time.days_from_civil(date) == 2147483646 { fail .Invalid("date outside supported range") }
         return CalendarStamp { date: std.time.add_days(date, 1) }
     }
     CalendarStamp { date, ns }
 }
 
-priv fn calendar_date(value: Value) -> std.time.Date fails { Error } {
-    let stamp = calendar_stamp(value)?
-    if stamp.clock_only { fail .Invalid("A time has no date") }
-    stamp.date
+priv fn calendar_stamp(value: Value, round: bool) -> CalendarStamp fails { Error } {
+    if value is .Temporal(t) {
+        if round && t.unit() == .TimestampNs { return temporal_stamp(t.cast(.Timestamp)?)? }
+        return temporal_stamp(t)?
+    }
+    parse_calendar_stamp(value.format().trim(), true)?
 }
 
 priv fn checked_date(year: i64, month: i64, day: i64) -> std.time.Date fails { Error } {
@@ -93,7 +119,7 @@ priv fn checked_date(year: i64, month: i64, day: i64) -> std.time.Date fails { E
     }
     // DuckDB's signed day count reserves both endpoints for infinity.
     let days = std.time.days_from_civil(date)
-    if days <= -2147483647 || days >= 2147483647 { fail .Invalid("date outside supported range") }
+    if days <= -DATE_INFINITY || days >= DATE_INFINITY { fail .Invalid("date outside supported range") }
     date
 }
 
@@ -217,13 +243,13 @@ priv fn truncate_date(unit: str, date: std.time.Date) -> std.time.Date fails { E
     std.time.Date { year, month: std.time.Month(start.to_u8()), day: std.time.Day(1) }
 }
 
-priv fn truncate_stamp(unit: str, stamp: CalendarStamp) -> str fails { Error } {
+priv fn truncate_stamp(unit: str, stamp: CalendarStamp) -> Temporal fails { Error } {
     if stamp.clock_only { fail .Bind("DATE_TRUNC requires a date or timestamp") }
     let date = stamp.date
     let ns: i64 = 0
     if clock_width(unit) is .Some(width) { ns = stamp.ns / width * width }
     else { date = truncate_date(unit, date)? }
-    "${format_calendar_date(date)} ${format_calendar_time(ns)}"
+    from_stamp(.Timestamp, CalendarStamp { date, ns })?
 }
 
 priv fn date_difference(unit: str, first: CalendarStamp, last: CalendarStamp) -> i64 fails { Error } {
@@ -252,20 +278,31 @@ priv fn date_difference(unit: str, first: CalendarStamp, last: CalendarStamp) ->
 priv fn calendar_scalar(name: str, args: [Value]) -> Value fails { Error } {
     if name == "make_date" {
         let date = checked_date(scalar_integer(args[0])?, scalar_integer(args[1])?, scalar_integer(args[2])?)?
-        return .Text(format_calendar_date(date))
+        return .Temporal(from_stamp(.Date, CalendarStamp { date })?)
     }
     let unit = date_unit(if args.len() > 1 { std.text.ascii_lower_str(args[0].format()) } else { name.clone() })
-    let stamp = calendar_stamp(args[if args.len() > 1 { 1 } else { 0 }])?
+    let trunc = name == "date_trunc" || name == "datetrunc"
+    for arg in args {
+        if arg is .Temporal(t) && t.is_infinite() {
+            if trunc { return .Temporal(t.cast(.Timestamp)?) }
+            return .Null
+        }
+    }
+    // EXTRACT and DATE_PART inspect the original timestamp. Functions
+    // accepting TIMESTAMP (e.g. YEAR, DATE_DIFF) round nanoseconds first.
+    let round = trunc || args.len() == 3 || (args.len() == 1 && clock_width(unit) is .None && unit != "epoch")
+    let stamp = calendar_stamp(args[if args.len() > 1 { 1 } else { 0 }], round)?
     let date = stamp.date
     if stamp.clock_only && (name == "last_day" || name == "dayname" || name == "monthname") {
         fail .Bind("$name requires a date or timestamp")
     }
     match name {
-        "date_trunc" | "datetrunc" => .Text(truncate_stamp(unit, stamp)?),
-        "date_diff" | "datediff" => .Int(date_difference(unit, stamp, calendar_stamp(args[2])?)?),
+        "date_trunc" | "datetrunc" => .Temporal(truncate_stamp(unit, stamp)?),
+        "date_diff" | "datediff" => .Int(date_difference(unit, stamp, calendar_stamp(args[2], true)?)?),
         "last_day" => {
             let day = std.time.days_in_month(date.year, date.month)
-            .Text(format_calendar_date(std.time.Date { year: date.year, month: date.month, day: std.time.Day(day) }))
+            let last = std.time.Date { year: date.year, month: date.month, day: std.time.Day(day) }
+            .Temporal(from_stamp(.Date, CalendarStamp { date: last })?)
         },
         "dayname" => .Text(std.time.weekday_long(std.time.weekday(date))),
         "monthname" => .Text(std.time.month_long(date.month)),

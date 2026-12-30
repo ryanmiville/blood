@@ -37,6 +37,41 @@ test "SQL quoting preserves Unicode and separates keywords from data" {
     assert p.params == 0
 }
 
+test "temporal literals and casts share type spelling and precision" {
+    let p = Parser { tokens: tokenize("""
+        DATE '2024-02-29', TIME '12:34:56.123456', TIME_NS '12:34:56.123456789',
+        TIMESTAMP '2024-02-29 12:34:56', TIMESTAMP_S '2024-02-29 12:34:56',
+        TIMESTAMP_MS '2024-02-29 12:34:56.123', TIMESTAMP_NS '2024-02-29 12:34:56.123456789',
+        TIMESTAMP(0) '2024-02-29 12:34:56', TIMESTAMP(2) '2024-02-29 12:34:56.123',
+        CAST(NULL AS TIMESTAMP(6) WITHOUT TIME ZONE), NULL::TIMESTAMP(9),
+        TIME WITHOUT TIME ZONE '12:34:56', DATETIME '2024-02-29', TIMESTAMP_US '2024-02-29'
+        """)? }
+    let ids = parse_expr_list(mut p)?
+    assert p.at == p.tokens.len()
+    let expected: Vec<TemporalUnit> = [
+        .Date, .Time, .TimeNs, .Timestamp, .TimestampS, .TimestampMs, .TimestampNs,
+        .TimestampS, .TimestampMs, .Timestamp, .TimestampNs, .Time, .Timestamp, .Timestamp,
+    ]
+    assert ids.len() == expected.len()
+    for i in 0..ids.len() {
+        let expr: view Expr = p.nodes[ids[i]]
+        assert expr.kind == .Cast
+        assert parse_type(expr.name)? == .Temporal(expected[i])
+        assert p.nodes[expr.args[0]].kind == .Literal
+    }
+}
+
+test "temporal type names remain usable as identifiers and reject unsupported zones" {
+    let p = parsed_expr("date + time + timestamp")?
+    assert p.nodes[0].kind == .Column
+    assert p.nodes[1].kind == .Column
+    assert p.nodes[3].kind == .Column
+    assert (try parsed_expr("TIMESTAMP(10) '2024-02-29'")) is .Err(.Unsupported)
+    assert (try parsed_expr("CAST(NULL AS TIMESTAMP WITH TIME ZONE)")) is .Err(.Unsupported)
+    assert (try parsed_expr("TIME WITH TIME ZONE '12:34:56'")) is .Err(.Unsupported)
+    assert (try parsed_expr("CAST(NULL AS TIMESTAMP WITHOUT TIME)")) is .Err(.Syntax)
+}
+
 test "comparison terms bind before NOT and AND binds before OR" {
     let p = parsed_expr("NOT X + 2 * .5e+1 BETWEEN 4 AND 9 AND Y IS NULL OR Z != 5")?
     let root = p.nodes[p.nodes.len() - 1]

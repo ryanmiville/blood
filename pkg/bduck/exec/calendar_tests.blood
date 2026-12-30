@@ -22,6 +22,49 @@ test "timestamp extraction includes seconds in subsecond parts and preserves NUL
     }
 }
 
+test "typed dates and clocks retain result types and round at function boundaries" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT make_date(2024, 2, 1), last_day(DATE '2024-02-01'),
+                   date_trunc('month', DATE '2024-02-29'), hour(TIME '24:00:00'),
+                   year(t), extract(year FROM t), microsecond(t), epoch(t), date_trunc('day', t),
+                   date_diff('day', t, TIMESTAMP '1970-01-01')
+            FROM (VALUES (TIMESTAMP_NS '1969-12-31 23:59:59.999999999')) v(t)
+            """)?
+        assert out.columns[0].ty is .Temporal(.Date)
+        assert out.columns[0].values[0].format() == "2024-02-01"
+        assert out.columns[1].ty is .Temporal(.Date)
+        assert out.columns[1].values[0].format() == "2024-02-29"
+        assert out.columns[2].ty is .Temporal(.Timestamp)
+        assert out.columns[2].values[0].format() == "2024-02-01 00:00:00"
+        assert out.columns[3].values[0] is .Int(24)
+        assert out.columns[4].values[0] is .Int(1970)
+        assert out.columns[5].values[0] is .Int(1969)
+        assert out.columns[6].values[0] is .Int(59999999)
+        assert out.columns[7].values[0] is .Real(x) && x == -0.000001
+        assert out.columns[8].values[0] is .Temporal(t) && t.unit() == .Timestamp && t.raw() == 0
+        assert out.columns[9].values[0] is .Int(0)
+    }
+}
+
+test "infinite temporal inputs preserve truncation and have no calendar parts" {
+    for word in ["infinity", "-infinity"] {
+        let value = Value.Temporal(Temporal.parse(.Date, word)?)
+        let trunc = scalar("date_trunc", [.Text("month"), value.clone()])?
+        assert trunc is .Temporal(t) && t.unit() == .Timestamp && t.format() == word
+        for name in ["year", "dayname", "monthname", "last_day", "epoch", "julian"] {
+            assert scalar(name, [value.clone()])? is .Null
+        }
+        let date = Value.Temporal(Temporal.from_raw(.Date, 0)?)
+        assert scalar("date_diff", [.Text("day"), value.clone(), date.clone()])? is .Null
+        assert scalar("date_diff", [.Text("day"), date.clone(), value.clone()])? is .Null
+    }
+    let last = Value.Temporal(Temporal.from_raw(.Date, 2147483646)?)
+    assert (try scalar("last_day", [last.clone()])) is .Err(.Invalid)
+    assert (try scalar("date_trunc", [.Text("day"), last.clone()])) is .Err(.Invalid)
+}
+
 test "minute extraction and truncation produce distinct grouping keys" {
     provide { std.sys.Fs.Empty } {
         let db = Database.memory()
@@ -82,10 +125,10 @@ test "time-only values and wide calendar dates retain their independent clocks" 
     assert scalar("minute", [.Text("0002-01-01 (BC) 12:34:56")])? is .Int(34)
     assert scalar("year", [.Text("0002-01-01 (BC) 12:34:56")])? is .Int(year) && year == -1
     assert scalar("minute", [.Text("5881580-07-10 12:34:56")])? is .Int(34)
-    assert scalar("microsecond", [.Text(temporal_text(.TimestampNs, -1)?)])? is .Int(59999999)
+    assert scalar("microsecond", [.Temporal(Temporal.from_raw(.TimestampNs, -1)?)])? is .Int(59999999)
     assert (try scalar("date_trunc", [.Text("minute"), .Text("12:34:56")])) is .Err(.Bind)
     assert (try scalar("day", [.Text("12:34:56")])) is .Err(.Bind)
-    assert (try calendar_date(.Text("12:34:56"))) is .Err(.Invalid)
+    assert (try Temporal.parse(.Date, "12:34:56")) is .Err(.Invalid)
     for invalid in [
         "2023-02-29 12:34:56", "2024-02-29 25:00:00", "2024-02-29 12:60:00", "2024-02-29 24:00:01",
         "2024-02-29 12:34:56.", "2024-02-29 12:34:56+25:00", "2024-02-29 12:34:56 garbage",

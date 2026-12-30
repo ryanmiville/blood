@@ -1,0 +1,56 @@
+namespace sql.duckdb
+
+// One unit byte followed by a signed little-endian 64-bit count. The SQL
+// extension is independent of the physical width in a checkpoint or Arrow.
+priv const TEMPORAL: u32 = 17
+
+priv fn temporal_value(value: bduck.Temporal) -> sql.Val {
+    let unit: u8 = match value.unit() {
+        .Date => 1,
+        .Time => 2,
+        .TimeNs => 3,
+        .TimestampS => 4,
+        .TimestampMs => 5,
+        .Timestamp => 6,
+        .TimestampNs => 7,
+    }
+    let bytes = std.bytes.Bytes.with_capacity(9)
+    bytes.push_byte(unit)
+    bytes.push_u64_le(value.raw().to_u64())
+    sql.ext(.Duckdb, TEMPORAL, true, bytes.into_vec())
+}
+
+priv fn decode_temporal(v: sql.Val) -> bduck.Temporal fails { sql.Error } {
+    let .Some((dialect, tag, binary, bytes)) = v.as_ext() else { fail .Decode }
+    if dialect != .Duckdb || tag != TEMPORAL || !binary || bytes.len() != 9 { fail .Decode }
+    let unit: bduck.TemporalUnit = match bytes[0] {
+        1 => .Date,
+        2 => .Time,
+        3 => .TimeNs,
+        4 => .TimestampS,
+        5 => .TimestampMs,
+        6 => .Timestamp,
+        7 => .TimestampNs,
+        _ => fail .Decode,
+    }
+    bduck.Temporal.from_raw(unit, std.bytes.load_i64_le(bytes, 1)) ?? fail .Decode
+}
+
+/// Bind or decode a date, time or timestamp with its original resolution.
+/// Use an explicit SQL cast to VARCHAR for a formatted string.
+@derive(Copy, Eq, Show)
+pub struct Temporal {
+    pub value: bduck.Temporal,
+}
+
+impl sql.ToVal for Temporal {
+    fn to_val(t: Temporal) -> sql.Val fails { sql.Error } { temporal_value(t.value) }
+}
+
+impl sql.Param for Temporal {
+    fn write_sql(t: Temporal, mut b: sql.QueryBuilder) { b.push_val(temporal_value(t.value)) }
+}
+
+impl sql.FromVal for Temporal {
+    fn from_val(v: sql.Val) -> Temporal fails { sql.Error } { Temporal { value: decode_temporal(v)? } }
+}

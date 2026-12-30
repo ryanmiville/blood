@@ -1,0 +1,108 @@
+namespace bduck
+
+test "temporal type names round-trip without changing precision" {
+    let units: Vec<TemporalUnit> = [.Date, .Time, .TimeNs, .TimestampS, .TimestampMs, .Timestamp, .TimestampNs]
+    for unit in units {
+        let ty = Type.Temporal(unit)
+        assert parse_type(temporal_name(unit))? == ty
+        assert type_of(.Temporal(Temporal.from_raw(unit, 0)?)) == ty
+        assert cast(.Null, ty)? is .Null
+        assert common_type(ty, .Null) == ty
+        assert common_type(.Text, ty) == .Text
+        assert comparison_type(.Text, ty) == ty
+    }
+    assert temporal_name(.Timestamp) == "TIMESTAMP"
+    assert parse_type("DateTime")? == .Temporal(.Timestamp)
+    assert parse_type("timestamp_us")? == .Temporal(.Timestamp)
+    assert parse_type("timestamp without time zone")? == .Temporal(.Timestamp)
+    assert parse_type("time without time zone")? == .Temporal(.Time)
+    for name in ["time_us", "timestamp_sec", "timestamp with time zone", "timestamptz", "timetz"] {
+        assert (try parse_type(name)) is .Err(.Unsupported)
+    }
+}
+
+test "temporal casts preserve raw epoch units and lossless display text" {
+    let cases: Vec<(TemporalUnit, i64, str)> = [
+        (.Date, -1, "1969-12-31"),
+        (.Time, 1, "00:00:00.000001"),
+        (.TimeNs, 1, "00:00:00.000000001"),
+        (.TimestampS, -1, "1969-12-31 23:59:59"),
+        (.TimestampMs, -1, "1969-12-31 23:59:59.999"),
+        (.Timestamp, -1, "1969-12-31 23:59:59.999999"),
+        (.TimestampNs, -1, "1969-12-31 23:59:59.999999999"),
+    ]
+    for (unit, raw, text) in cases {
+        let ty = Type.Temporal(unit)
+        let value = cast(.Text(text.clone()), ty)?
+        assert value is .Temporal(t) && t.unit() == unit && t.raw() == raw
+        assert value.format() == text
+        assert cast(value, .Text)? is .Text(s) && s == text
+        assert key(value) == key(.Temporal(Temporal.from_raw(unit, raw)?))
+        assert key(value) != key(.Int(raw))
+        assert key(value) != key(.Text(text.clone()))
+    }
+}
+
+test "temporal comparison and join keys use the promoted precision" {
+    let date = Value.Temporal(Temporal.from_raw(.Date, -1)?)
+    let seconds = Value.Temporal(Temporal.from_raw(.TimestampS, -86400)?)
+    let millis = Value.Temporal(Temporal.from_raw(.TimestampMs, -86400000)?)
+    let nanos = Value.Temporal(Temporal.from_raw(.TimestampNs, -86400000000000)?)
+    let next = Value.Temporal(Temporal.from_raw(.TimestampNs, -86399999999999)?)
+    for value in [date, seconds, millis] {
+        let ty = comparison_type(type_of(value), type_of(nanos))
+        assert ty == .Temporal(.TimestampNs)
+        assert compare(value, nanos)? == .Equal
+        assert compare(value, next)? == .Less
+        assert compare(next, value)? == .Greater
+        assert key(value) == key(nanos)
+        assert key(cast(value, ty)?) == key(nanos)
+    }
+    assert key(nanos) != key(next)
+    assert compare(nanos, .Text("1969-12-31 00:00:00"))? == .Equal
+    assert compare(nanos, .Null)? == .Less
+    let time = Value.Temporal(Temporal.from_raw(.Time, 1)?)
+    let same = Value.Temporal(Temporal.from_raw(.TimeNs, 1000)?)
+    assert common_type(type_of(time), type_of(same)) == .Temporal(.TimeNs)
+    assert common_type(type_of(same), type_of(time)) == .Temporal(.TimeNs)
+    assert compare(same, time)? == .Equal
+    assert key(time) == key(same)
+    assert compare(time, .Temporal(Temporal.from_raw(.TimeNs, 1001)?))? == .Less
+    assert key(cast(time, .Temporal(.TimeNs))?) == key(same)
+}
+
+test "temporal values reject numeric casts and incompatible clock and date comparisons" {
+    let date = Value.Temporal(Temporal.from_raw(.Date, 0)?)
+    let time = Value.Temporal(Temporal.from_raw(.Time, 0)?)
+    let stamp = Value.Temporal(Temporal.from_raw(.TimestampNs, 0)?)
+    assert key(time) != key(date)
+    assert key(stamp) == key(date)
+    assert (try truth(date)) is .Err(.Invalid)
+    assert (try time.to_u64()) is .Err(.Invalid)
+    let types: Vec<Type> = [.Bool, .Int, .HugeInt, .Real, .Decimal(2)]
+    for ty in types { assert (try cast(stamp, ty)) is .Err(.Invalid) }
+    assert (try cast(.Int(0), .Temporal(.Date))) is .Err(.Invalid)
+    assert (try cast(.Bool(false), .Temporal(.Time))) is .Err(.Invalid)
+    assert (try cast(.Real(0.0), .Temporal(.Timestamp))) is .Err(.Invalid)
+    assert (try cast(.Text("2023-02-29"), .Temporal(.Date))) is .Err
+    assert (try cast(time, .Temporal(.Date))) is .Err
+    assert (try cast(date, .Temporal(.Time))) is .Err
+    assert (try compare(date, time)) is .Err
+    assert (try compare(time, stamp)) is .Err
+    assert (try compare(.Int(0), date)) is .Err
+    assert (try compare(time, .Text("bad"))) is .Err
+}
+
+test "temporal infinities retain their order and spelling across dated units" {
+    let future = cast(.Text("infinity"), .Temporal(.Date))?
+    let past = cast(.Text("-infinity"), .Temporal(.TimestampMs))?
+    let stamp = Value.Temporal(Temporal.from_raw(.TimestampNs, 0)?)
+    assert compare(future, stamp)? == .Greater
+    assert compare(past, stamp)? == .Less
+    assert compare(past, future)? == .Less
+    assert key(past) != key(future)
+    assert key(past) == key(cast(past, .Temporal(.Date))?)
+    assert cast(future, .Temporal(.TimestampNs))?.format() == "infinity"
+    assert cast(past, .Temporal(.Date))?.format() == "-infinity"
+    assert (try cast(past, .Temporal(.Time))) is .Err
+}

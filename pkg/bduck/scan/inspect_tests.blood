@@ -1,5 +1,75 @@
 namespace bduck
 
+test "native temporal fields preserve SQL infinities and standard Arrow rejects ambiguous ticks" {
+    for unit in [TemporalUnit.Date, .TimestampS, .TimestampMs, .Timestamp, .TimestampNs] {
+        let limit = infinity_ticks(unit)
+        let past = Temporal.from_raw(unit, -limit)?
+        let future = Temporal.from_raw(unit, limit)?
+        let col = Column { name: "t", ty: .Temporal(unit), values: [.Temporal(past), .Temporal(future)] }
+        let input = Batch { rows: 2, columns: [move col] }
+        assert (try input.to_arrow()) is .Err(.Invalid)
+        let native = encode_arrow(input, .Native)?
+        let (layout, _) = inspect_arrow(native)?
+        let stored = load_stored(native, layout, [])?
+        assert stored.columns[0].values[0] is .Temporal(t) && t == past
+        assert stored.columns[0].values[1] is .Temporal(t) && t == future
+        let (schema, records) = arrow.read_file(native)?
+        assert schema.fields[0].metadata == [arrow.MetadataEntry { key: "ARROW:extension:name", value: "bduck.temporal" }]
+        schema.fields[0].metadata.clear()
+        let untagged = arrow.RecordBatch.new(schema.clone(), [records[0].column(0).to_owned()])?
+        assert (try Batch.from_arrow(untagged)) is .Err(.Invalid)
+        let file = arrow.write_file(schema, [move untagged])?
+        assert (try inspect_arrow(file)) is .Err(.Invalid)
+    }
+}
+
+test "native clocks preserve 24:00:00 and leave date-shaped text alone after checkpoint" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/clocks")?
+        let us = Temporal.from_raw(.Time, DAY_NS / 1000)?
+        let ns = Temporal.from_raw(.TimeNs, DAY_NS)?
+        let batch = Batch {
+            rows: 1,
+            columns: [
+                Column { name: "s", ty: .Text, values: [.Text("1970-01-01")] },
+                Column { name: "us", ty: .Temporal(.Time), values: [.Temporal(us)] },
+                Column { name: "ns", ty: .Temporal(.TimeNs), values: [.Temporal(ns)] },
+            ],
+        }
+        assert (try batch.to_arrow()) is .Err(.Invalid)
+        put_table(mut db, "t", .Some(move batch))?
+        let reopened = Database.open("/clocks")?
+        reopened.checkpoint()?
+        let result = get_table(Database.open("/clocks")?, "t")?
+        assert result.columns[0].ty == .Text
+        assert result.columns[0].values[0] is .Text(s) && s == "1970-01-01"
+        assert result.columns[1].values[0] is .Temporal(t) && t == us
+        assert result.columns[2].values[0] is .Temporal(t) && t == ns
+    }
+}
+
+test "native inspection validates clock extension storage and rejects malformed ticks" {
+    let tag = arrow.MetadataEntry { key: "ARROW:extension:name", value: "bduck.temporal" }
+    let cases: Vec<(arrow.DataType, i64, Vec<arrow.MetadataEntry>)> = [
+        (.Time64 { unit: .Nanosecond }, DAY_NS, []),
+        (.Duration { unit: .Nanosecond }, 1, []),
+        (.Duration { unit: .Nanosecond }, DAY_NS + 1, [tag.clone()]),
+        (.Duration { unit: .Second }, 1, [tag.clone()]),
+        (.Int64, 1, [tag.clone()]),
+        (.Duration { unit: .Microsecond }, 1, [tag.clone(), move tag]),
+    ]
+    for (ty, raw, metadata) in cases {
+        let ticks = arrow.PrimitiveBuilder.new<i64>()
+        ticks.append(0)
+        ticks.append(raw)
+        let field = arrow.Field { name: "t", data_type: ty.clone(), metadata: metadata.clone() }
+        let record = arrow.RecordBatch.new(arrow.Schema.new([move field]), [ticks.finish_as(ty.clone())?])?
+        let data = arrow.write_file(record.schema(), [record.clone()])?
+        assert (try inspect_arrow(data)).is_err()
+        assert (try Batch.from_arrow(record)).is_err()
+    }
+}
+
 test "decimal words validate declared precision, scale and signed magnitude" {
     assert Value.from_decimal_words((-9999i64).to_u64(), -1, 2, 4)?.format() == "-99.99"
     assert Value.from_decimal_words(0, 1, 0, 20)?.format() == "18446744073709551616"

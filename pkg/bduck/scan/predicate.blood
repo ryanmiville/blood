@@ -7,16 +7,14 @@ priv struct StoredSelection {
     priv rows: Vec<u64> = [],
 }
 
-priv fn StoredSelection.filter_text(
-    mut selection: StoredSelection, data: arrow.BinaryView, value: str, order: Ordering, invert: bool,
-) {
+priv fn StoredSelection.reject(mut selection: StoredSelection, len: u64, rejected: (u64) -> bool) {
     let dense = !selection.filtered
-    let count = if dense { data.len() } else { selection.rows.len() }
+    let count = if dense { len } else { selection.rows.len() }
     let kept: u64 = 0
     for i in 0..count {
         let row = if dense { i } else { selection.rows[i] }
         // NULL AND expr must still evaluate expr. Only FALSE short-circuits.
-        if data.is_valid(row) && (std.bytes.cmp(data.bytes_at(row), value) == order) == invert {
+        if rejected(row) {
             if !selection.filtered {
                 for prior in 0..i { selection.rows.push(prior) }
                 selection.filtered = true
@@ -49,13 +47,32 @@ priv fn prune_stored(
     let left: view Expr = nodes[expr.args[0]]
     if left.kind != .Column || !left.args.is_empty() { return false }
     let column = resolve_column(fields, left) ?? return false
-    if fields.columns[column].ty != .Text { return false }
+    let ty = fields.columns[column].ty
+    if !(ty is .Text | .Temporal) { return false }
     let right: view Expr = nodes[expr.args[1]]
     if !(right.kind is .Literal | .Param) &&
         !(right.kind == .Cast && (nodes[right.args[0]].kind is .Literal | .Param)) { return false }
     let value = eval(nodes, expr.args[1], Batch { rows: 1 }, 0, params) ?? Value.Null
-    let .Text(text) = value else { return false }
-    let data = layout.binary_view(bytes, column) catch { e => fail arrow_error(e) }
-    selection.filter_text(data, text, order, invert)
+    if ty is .Temporal(unit) {
+        // Inspection validated the raw slots. Compare only identical units
+        // so a widening cast or a precision change cannot drop a match.
+        let bound = if value is .Text { cast(value, ty) ?? Value.Null } else { move value }
+        let .Temporal(t) = bound else { return false }
+        if t.unit() != unit { return false }
+        let data = layout.primitive_view(bytes, column) catch { e => fail arrow_error(e) }
+        let days = unit == .Date
+        let ticks = t.raw()
+        selection.reject(data.len()) { row =>
+            if !data.is_valid(row) { return false }
+            let raw = if days { data.i32_at(row).to_i64() } else { data.i64_at(row) }
+            (raw.cmp(ticks) == order) == invert
+        }
+    } else {
+        let .Text(text) = value else { return false }
+        let data = layout.binary_view(bytes, column) catch { e => fail arrow_error(e) }
+        selection.reject(data.len()) { row =>
+            data.is_valid(row) && (std.bytes.cmp(data.bytes_at(row), text) == order) == invert
+        }
+    }
     true
 }

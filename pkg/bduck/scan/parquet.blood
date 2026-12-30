@@ -29,7 +29,16 @@ priv fn parquet_column(leaf: parquet.LeafColumn, schema: parquet.SchemaElement) 
         if annotation is .Time { utc: true, .. } | .Timestamp { utc: true, .. } {
             fail .Unsupported("UTC-adjusted Parquet column '${leaf.name}'")
         }
-        return Column { name: leaf.name.clone(), ty: .Text }
+        // DuckDB exposes millisecond clocks and timestamps at microsecond
+        // resolution. Preserve the full precision of nanosecond columns.
+        let unit: TemporalUnit = match annotation {
+            .Date => .Date,
+            .Time { unit: .Nanos, .. } => .TimeNs,
+            .Time => .Time,
+            .Timestamp { unit: .Nanos, .. } => .TimestampNs,
+            .Timestamp => .Timestamp,
+        }
+        return Column { name: leaf.name.clone(), ty: .Temporal(unit) }
     }
     if !schema.is_decimal { return Column { name: leaf.name.clone(), ty: parquet_type(leaf)? } }
     let precision = schema.precision ?? fail .Invalid("Missing Parquet decimal precision")
@@ -60,11 +69,11 @@ priv fn parquet_predicate(filter: ScanFilter, leaf: parquet.LeafColumn, ty: Type
             .Float { v }
         }
         .Text(v) => {
-            // A temporal column is text in SQL but has numeric physical statistics.
             if !leaf.is_utf8 { return .None }
             .Bytes { v: std.bytes.of_str(v) }
         }
-        .Null | .Bool | .HugeInt | .Decimal => return .None
+        // The SQL unit can differ from the unit of the physical statistics.
+        .Null | .Bool | .HugeInt | .Decimal | .Temporal => return .None
     }
     .Some(parquet.Predicate { col_index: leaf.col_index, op, value: move value })
 }
@@ -111,38 +120,22 @@ priv fn append_parquet_decimal(mut out: Column, col: parquet.Column, rows: std.R
     }
 }
 
-priv fn parquet_temporal(annotation: parquet.Temporal, raw: i64) -> Value fails { Error } {
-    if annotation is .Time { utc: true, .. } | .Timestamp { utc: true, .. } {
-        fail .Unsupported("UTC-adjusted Parquet temporal value")
-    }
-    let unit: TemporalUnit = match annotation {
-        .Date => .Date,
-        .Time { unit, .. } => {
-            let per_day: i64 = match unit {
-                .Millis => 86_400_000,
-                .Micros => 86_400_000_000,
-                .Nanos => 86_400_000_000_000,
-            }
-            if raw < 0 || raw >= per_day { fail .Invalid("Parquet time outside a day") }
-            if unit == .Millis { return .Text(temporal_text(.Time, raw * 1000)?) }
-            if unit == .Micros { .Time } else { .TimeNs }
-        },
-        .Timestamp { unit, .. } => match unit {
-            .Millis => .TimestampMs,
-            .Micros => .Timestamp,
-            .Nanos => .TimestampNs,
-        },
-    }
-    .Text(temporal_text(unit, raw)?)
-}
-
 priv fn append_parquet(
     mut out: Column, col: parquet.Column, rows: std.Range, temporal: Option<parquet.Temporal>,
 ) fails { Error } {
     if temporal is .Some(annotation) {
+        let .Temporal(unit) = out.ty else { fail .Invalid("Missing Parquet temporal type") }
         match col.values {
-            .Int32(xs) => append_values(mut out, xs, col.valid, rows) { v => parquet_temporal(annotation, v.to_i64())? }?
-            .Int64(xs) => append_values(mut out, xs, col.valid, rows) { v => parquet_temporal(annotation, v)? }?
+            .Int32(xs) => append_values(mut out, xs, col.valid, rows) { v =>
+                // INT32 stores dates in days and clocks in milliseconds.
+                let raw = if annotation is .Date { v.to_i64() } else { v.to_i64() * 1000 }
+                Value.Temporal(Temporal.from_raw(unit, raw)?)
+            }?
+            .Int64(xs) => append_values(mut out, xs, col.valid, rows) { v =>
+                if annotation is .Timestamp { unit: .Millis, .. } {
+                    Value.Temporal(Temporal.from_raw(.TimestampMs, v)?.cast(unit)?)
+                } else { Value.Temporal(Temporal.from_raw(unit, v)?) }
+            }?
             _ => fail .Invalid("Invalid Parquet temporal storage")
         }
         return
@@ -195,6 +188,9 @@ priv fn parquet_projection(move meta: parquet.FileMetaData, names: [str], filter
 /// Read selected row groups and leaf columns in the supplied order, including
 /// duplicates. Pass metadata from the same file. The callback returns exactly
 /// the requested byte range. The combined result must fit the batch limit.
+/// Millisecond timestamps become microsecond TIMESTAMP values. Both this
+/// reader and Parquet COPY reject finite values outside that range and
+/// preserve DuckDB's positive and negative infinity sentinels.
 pub fn Batch.read_parquet_with(
     size: u64, meta: parquet.FileMetaData, groups: [u64], columns: [u64],
     read: (u64, u64) -> Vec<u8> fails E,
@@ -286,9 +282,8 @@ priv fn parquet_batch(file: ParquetPlan, cols: [parquet.Column], at: u64, n: u64
     let remaining = check_batch_size(n, input.columns.len())?
     for i in 0..cols.len() {
         let temporal = file.meta.schema[file.indices[i] + 1].temporal
-        // A projected UTF-8 byte length is an integer slot in the execution
-        // batch. Keep temporal INT64 values in their original logical type.
-        if temporal.is_none() && input.columns[i].ty == .Text && cols[i].values is .Int64 {
+        // A projected UTF-8 byte length is an integer slot in the execution batch.
+        if input.columns[i].ty == .Text && cols[i].values is .Int64 {
             input.columns[i].ty = .Int
         }
         input.columns[i].values = Vec.with_capacity(n)

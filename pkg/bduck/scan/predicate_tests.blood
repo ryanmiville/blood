@@ -13,7 +13,7 @@ test "stored text ranges gather physical rows before decoding all projected type
             ('1994-06-25', 5, 6.50, NULL,  5e0, NULL)
             """)?
         let db = Database.open("/journal")?
-        let filter = "FROM sales s WHERE S.d >= CAST(? AS DATE) AND d < CAST('1995-01-01' AS DATE)"
+        let filter = "FROM sales s WHERE S.d >= CAST(? AS VARCHAR) AND d < CAST('1995-01-01' AS VARCHAR)"
         let params: Vec<Value> = [.Text("1994-01-01")]
         let .Input(batch) = stored_scan(db, "SELECT * $filter", params)? else { fail Error.Invalid("Expected stored input") }
         assert batch.rows == 4 && batch.columns.len() == 6
@@ -25,6 +25,40 @@ test "stored text ranges gather physical rows before decoding all projected type
         db.options = Options { group_rows: 1, scratch: "/" }
         let sql = "SELECT d, sum(qty) $filter GROUP BY d ORDER BY d"
         check_vector_batch(db.query_params(sql, params)?, first.query_params(sql, params)?)?
+    }
+}
+
+test "native temporal comparisons prune matching raw units and keep NULL candidates" {
+    provide { std.sys.MemFs } {
+        let first = Database.open("/temporal")?
+        let _ = first.query("""
+            CREATE TABLE t(d DATE, ts TIMESTAMP_NS, clock TIME, id INT);
+            INSERT INTO t VALUES ('1969-12-31','1969-12-31 23:59:59.999999999','00:00',1),
+                                 ('1970-01-01','1970-01-01','12:00',2), (NULL,NULL,NULL,3),
+                                 ('1970-01-02','1970-01-01 00:00:00.000000001','24:00',4)
+            """)?
+        let db = Database.open("/temporal")?
+        for (column, unit, raw) in [("d", TemporalUnit.Date, 0i64), ("ts", TemporalUnit.TimestampNs, 0i64),
+            ("clock", TemporalUnit.Time, 43_200_000_000i64)] {
+            let t = Temporal.from_raw(unit, raw)?
+            for op in ["=", "<>", "<", ">", ">=", "<="] {
+                let sql = "SELECT * FROM t WHERE $column $op ?"
+                for value in [Value.Temporal(t), Value.Text(t.format())] {
+                    let params = [value.clone()]
+                    let .Input(batch) = stored_scan(db, sql, params)? else { fail Error.Invalid("Expected stored input") }
+                    let expected = first.query_params(sql, params)?
+                    assert batch.rows == expected.rows + 1
+                    check_vector_batch(db.query_params(sql, params)?, expected)?
+                }
+            }
+        }
+        for sql in [
+            "SELECT * FROM t WHERE d >= DATE '1970-01-01' AND ts < TIMESTAMP_NS '1970-01-01 00:00:00.000000001'",
+            "SELECT * FROM t WHERE d < TIMESTAMP '1970-01-01 12:00:00'",
+            "SELECT * FROM t WHERE clock >= '12:00:00' AND d > '1969-12-31'",
+        ] { check_vector_batch(db.query(sql)?, first.query(sql)?)? }
+        assert (try db.query("SELECT * FROM t WHERE d < 'bad'")) is .Err(.Invalid)
+        assert (try db.query("SELECT * FROM t WHERE d < '1999-01-01'::varchar")) is .Err(.Bind)
     }
 }
 

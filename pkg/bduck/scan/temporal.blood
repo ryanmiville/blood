@@ -1,9 +1,169 @@
 namespace bduck
 
-@derive(Copy, Eq)
-priv enum TemporalUnit { Date, Time, TimeNs, TimestampS, TimestampMs, Timestamp, TimestampNs }
+/// Calendar dates count days since 1970-01-01. Times count ticks since
+/// midnight and timestamps since the same epoch, without a time zone.
+/// Time and Timestamp use microseconds. S, Ms and Ns select other units.
+@derive(Copy, Eq, Show)
+pub enum TemporalUnit { Date, Time, TimeNs, TimestampS, TimestampMs, Timestamp, TimestampNs }
 
-// The caller has split out the date and supplied a nanosecond clock.
+/// A checked SQL date, time or timestamp with its original precision.
+@derive(Copy, Eq, Show)
+pub struct Temporal {
+    priv resolution: TemporalUnit,
+    priv ticks: i64,
+}
+
+priv fn clock_unit(unit: TemporalUnit) -> bool { unit is .Time | .TimeNs }
+
+priv fn tick_ns(unit: TemporalUnit) -> i64 {
+    match unit {
+        .Date => DAY_NS,
+        .TimestampS => 1_000_000_000,
+        .TimestampMs => 1_000_000,
+        .Time | .Timestamp => 1_000,
+        .TimeNs | .TimestampNs => 1,
+    }
+}
+
+priv fn temporal_common(a: TemporalUnit, b: TemporalUnit) -> Option<TemporalUnit> {
+    if a == b { return .Some(a) }
+    if clock_unit(a) || clock_unit(b) { return .None }
+    .Some(if tick_ns(a) < tick_ns(b) { a } else { b })
+}
+
+priv const DATE_INFINITY: i64 = 2_147_483_647
+
+priv fn infinity_ticks(unit: TemporalUnit) -> i64 {
+    if unit == .Date { DATE_INFINITY } else { std.i64.MAX }
+}
+
+/// True for either positive or negative infinity.
+pub fn Temporal.is_infinite(t: Temporal) -> bool {
+    let limit = infinity_ticks(t.resolution)
+    t.ticks == limit || t.ticks == -limit
+}
+
+/// Validate a raw tick count. Times include 24:00:00. Dates reserve
+/// ±2147483647 and timestamps ±i64.MAX for infinity. Finite values must
+/// have a calendar day in the signed DATE range.
+pub fn Temporal.from_raw(unit: TemporalUnit, raw: i64) -> Temporal fails { Error } {
+    let t = Temporal { resolution: unit, ticks: raw }
+    let per_day = DAY_NS / tick_ns(unit)
+    if clock_unit(unit) {
+        if raw < 0 || raw > per_day { fail .Invalid("invalid time") }
+    } else if !t.is_infinite() {
+        if raw == std.i64.MIN { fail .Invalid("invalid timestamp") }
+        let days = raw.div_floor(per_day)
+        if days <= -DATE_INFINITY || days >= DATE_INFINITY { fail .Invalid("date outside supported range") }
+    }
+    t
+}
+
+/// The logical SQL type and precision.
+pub fn Temporal.unit(t: Temporal) -> TemporalUnit { t.resolution }
+
+/// The original tick count, including infinity sentinels.
+pub fn Temporal.raw(t: Temporal) -> i64 { t.ticks }
+
+// Split before scaling. A single nanosecond count cannot cover the
+// timestamp range, and a negative fraction belongs to the preceding day.
+priv fn Temporal.finite_stamp(t: Temporal) -> CalendarStamp {
+    let width = tick_ns(t.resolution)
+    if clock_unit(t.resolution) {
+        return CalendarStamp { date: std.time.civil_from_days(0), ns: t.ticks * width, clock_only: true }
+    }
+    let per_day = DAY_NS / width
+    let date = std.time.civil_from_days(t.ticks.div_floor(per_day))
+    CalendarStamp { date, ns: t.ticks.rem_floor(per_day) * width }
+}
+
+priv fn temporal_stamp(t: Temporal) -> CalendarStamp fails { Error } {
+    if t.is_infinite() { fail .Invalid("infinity has no calendar components") }
+    t.finite_stamp()
+}
+
+// A finite conversion must never manufacture infinity, even at the exact
+// tick reserved for it. Round ties away from the epoch on either side.
+priv fn from_stamp(unit: TemporalUnit, stamp: CalendarStamp, round: bool = false) -> Temporal fails { Error } {
+    let clock = clock_unit(unit)
+    if stamp.clock_only && !clock { fail .Invalid("a time has no date") }
+    let days = if clock { 0i64 } else { std.time.days_from_civil(stamp.date) }
+    let width = tick_ns(unit)
+    let per_day = DAY_NS / width
+    let ticks = stamp.ns / width
+    if round && unit != .Date {
+        let twice = stamp.ns % width * 2
+        if twice > width || (twice == width && days >= 0) { ticks += 1 }
+    }
+    // The start of the earliest representable day can underflow.
+    if days < 0 {
+        days += 1
+        ticks -= per_day
+    }
+    let base = days.checked_mul(per_day) ?? fail .Invalid("timestamp overflow")
+    let raw = base.checked_add(ticks) ?? fail .Invalid("timestamp overflow")
+    let t = Temporal.from_raw(unit, raw)?
+    if t.is_infinite() { fail .Invalid("temporal value outside finite range") }
+    t
+}
+
+/// Parse a civil date, clock or timestamp. Numeric zone suffixes are
+/// validated and ignored. Fractions truncate to nanoseconds or microseconds.
+/// Second and millisecond timestamps round from microseconds and accept the
+/// full DATE range, even beyond DuckDB's intermediate TIMESTAMP range, so
+/// every formatted value can be read back at its original precision.
+pub fn Temporal.parse(unit: TemporalUnit, text: str) -> Temporal fails { Error } {
+    let input = text.trim()
+    if input.len() == 5 || input.len() == 8 || input.len() == 9 {
+        let word = std.text.ascii_lower_str(input)
+        if word == "epoch" { return Temporal.from_raw(unit, 0)? }
+        if !clock_unit(unit) && (word == "infinity" || word == "-infinity") {
+            let limit = infinity_ticks(unit)
+            return Temporal.from_raw(unit, if word == "infinity" { limit } else { -limit })?
+        }
+    }
+    let stamp = parse_calendar_stamp(input, unit != .Date)?
+    if unit is .TimestampS | .TimestampMs {
+        // DuckDB reads microseconds first, then rounds to the coarser unit.
+        stamp.ns = stamp.ns / 1000 * 1000
+        return from_stamp(unit, stamp, true)?
+    }
+    from_stamp(unit, stamp)?
+}
+
+/// Convert a value to another SQL temporal type. Reducing precision rounds
+/// to the nearest tick, with ties away from the epoch.
+pub fn Temporal.cast(t: Temporal, unit: TemporalUnit) -> Temporal fails { Error } {
+    if unit == t.resolution { return t }
+    let source = t.resolution
+    if clock_unit(source) && !clock_unit(unit) || source == .Date && clock_unit(unit) {
+        fail .Invalid("cannot convert between dates and standalone times")
+    }
+    if unit == .TimeNs && !(source is .TimestampNs | .Time) || source == .TimestampNs && unit == .TimestampS {
+        fail .Invalid("unsupported temporal cast")
+    }
+    if t.is_infinite() {
+        if clock_unit(unit) { fail .Invalid("infinity has no clock") }
+        let limit = infinity_ticks(unit)
+        return Temporal.from_raw(unit, if t.ticks < 0 { -limit } else { limit })?
+    }
+    if source == .TimestampNs && (unit is .Date | .Time) {
+        // Extraction follows the rounded TIMESTAMP, including midnight carry.
+        return t.cast(.Timestamp)?.cast(unit)?
+    }
+    from_stamp(unit, t.finite_stamp(), true)?
+}
+
+/// SQL civil spelling, with trailing fractional zeros omitted.
+pub fn Temporal.format(t: Temporal) -> str {
+    if t.is_infinite() { return if t.ticks < 0 { "-infinity" } else { "infinity" } }
+    let stamp = t.finite_stamp()
+    if stamp.clock_only { return format_calendar_time(stamp.ns) }
+    let date = format_calendar_date(stamp.date)
+    if t.resolution == .Date { return date }
+    "$date ${format_calendar_time(stamp.ns)}"
+}
+
 priv fn format_calendar_time(ns: i64) -> str {
     if ns == DAY_NS { return "24:00:00" }
     let dt = std.time.utc(std.time.Timestamp { ns })
@@ -15,33 +175,4 @@ priv fn format_calendar_time(ns: i64) -> str {
         time.push(fraction[0..end])
     }
     time
-}
-
-// Dates are signed epoch days. Unqualified times and timestamps use
-// microseconds. The storage format owns any sentinel values.
-priv fn temporal_text(unit: TemporalUnit, raw: i64) -> str fails { Error } {
-    let ticks: i64 = match unit {
-        .Date => {
-            if raw <= -2147483647 || raw >= 2147483647 { fail .Unsupported("Date outside the calendar range") }
-            return format_calendar_date(std.time.civil_from_days(raw))
-        },
-        .TimestampS => 1,
-        .TimestampMs => 1000,
-        .Time | .Timestamp => 1_000_000,
-        .TimeNs | .TimestampNs => 1_000_000_000,
-    }
-    let per_day = 86400 * ticks
-    let clock = unit is .Time | .TimeNs
-    if clock {
-        if raw == per_day { return format_calendar_time(DAY_NS) }
-        if raw < 0 || raw > per_day { fail .Invalid("Invalid time") }
-    }
-    // Split before scaling so pre-epoch timestamps floor to the previous day
-    // and timestamps outside the nanosecond range never overflow.
-    let days = std.i64.div_floor(raw, per_day)
-    let ns = std.i64.rem_floor(raw, per_day) * (1_000_000_000 / ticks)
-    let time = format_calendar_time(ns)
-    if clock { return time }
-    if days <= -2147483647 || days >= 2147483647 { fail .Unsupported("timestamp outside the calendar range") }
-    "${format_calendar_date(std.time.civil_from_days(days))} $time"
 }

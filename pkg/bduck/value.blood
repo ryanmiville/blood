@@ -9,6 +9,19 @@ priv fn type_of(v: Value) -> Type {
         .Real(_) => .Real
         .Decimal(d) => .Decimal(d.scale())
         .Text(_) => .Text
+        .Temporal(t) => .Temporal(t.unit())
+    }
+}
+
+priv fn temporal_name(unit: TemporalUnit) -> str {
+    match unit {
+        .Date => "DATE"
+        .Time => "TIME"
+        .TimeNs => "TIME_NS"
+        .TimestampS => "TIMESTAMP_S"
+        .TimestampMs => "TIMESTAMP_MS"
+        .Timestamp => "TIMESTAMP"
+        .TimestampNs => "TIMESTAMP_NS"
     }
 }
 
@@ -21,12 +34,29 @@ priv fn parse_type(name: str) -> Type fails { Error } {
         "decimal" | "dec" | "numeric" => .Decimal(3)
         "double" | "double precision" | "float8" | "float" | "real" | "float4" => .Real
         "varchar" | "text" | "string" | "char" | "bpchar" | "nvarchar" => .Text
+        "date" => .Temporal(.Date)
+        "time" | "time without time zone" => .Temporal(.Time)
+        "time_ns" => .Temporal(.TimeNs)
+        "timestamp_s" => .Temporal(.TimestampS)
+        "timestamp_ms" => .Temporal(.TimestampMs)
+        "timestamp" | "datetime" | "timestamp_us" | "timestamp without time zone" => .Temporal(.Timestamp)
+        "timestamp_ns" => .Temporal(.TimestampNs)
         _ => fail .Unsupported("unsupported type '$name'")
     }
 }
 
 priv fn common_type(a: Type, b: Type) -> Type {
     if a is .Text || b is .Text { return .Text }
+    if a is .Temporal(x) && b is .Temporal(y) {
+        if temporal_common(x, y) is .Some(unit) { return .Temporal(unit) }
+        // UNION and equality promote mixed clock precisions even though
+        // CASE and ordered comparisons require an explicit cast.
+        if clock_unit(x) && clock_unit(y) { return .Temporal(.TimeNs) }
+        // For clocks mixed with dates, the cast fails on a non-null clock.
+        return if clock_unit(x) { b } else { a }
+    }
+    if a is .Temporal { return a }
+    if b is .Temporal { return b }
     if a is .Real || b is .Real { return .Real }
     if a is .Decimal(x) && b is .Decimal(y) { return .Decimal(std.num.max(x, y)) }
     if a is .Decimal { return a }
@@ -52,6 +82,7 @@ priv fn truth(v: Value) -> bool fails { Error } {
         .HugeInt(i) => i != uint.I128.ZERO
         .Real(x) => x != 0.0
         .Decimal(d) => !d.is_zero()
+        .Temporal(t) => fail .Invalid("cannot cast ${temporal_name(t.unit())} to BOOLEAN")
         .Text(s) => match std.text.ascii_lower_str(s) {
             "true" | "t" | "yes" | "y" | "1" => true
             "false" | "f" | "no" | "n" | "0" => false
@@ -181,6 +212,7 @@ priv fn cast_decimal(v: Value, scale: u8) -> decimal.Decimal fails { Error } {
         .Real(x) => decimal_from_real(x, scale)?
         .Decimal(d) => decimal_scale(d, scale)?
         .Text(s) => parse_decimal(numeric_text(s.trim(), 10)?, scale)?
+        .Temporal(t) => fail .Invalid("cannot cast ${temporal_name(t.unit())} to DECIMAL")
     }
 }
 
@@ -193,6 +225,7 @@ priv fn cast_huge_integer(v: Value) -> uint.I128 fails { Error } {
         .Real(x) => uint.I128.from_f64_trunc(x.round_ties_even()) ?? fail .Invalid("HUGEINT out of range")
         .Decimal(d) => decimal_integer(d)?
         .Text(s) => parse_huge_integer(s)?
+        .Temporal(t) => fail .Invalid("cannot cast ${temporal_name(t.unit())} to an integer")
     }
 }
 
@@ -212,6 +245,11 @@ pub fn cast(v: Value, ty: Type) -> Value fails { Error } {
     if ty is .Null { fail .Invalid("cannot cast a non-NULL value to NULL") }
     if ty is .Bool { return .Bool(truth(v)?) }
     if ty is .Text { return .Text(v.format()) }
+    if ty is .Temporal(unit) {
+        if v is .Temporal(t) { return .Temporal(t.cast(unit)?) }
+        if v is .Text(s) { return .Temporal(Temporal.parse(unit, s)?) }
+        fail .Invalid("cannot cast ${type_of(v)} to ${temporal_name(unit)}")
+    }
     if ty is .Decimal(scale) { return .Decimal(cast_decimal(v, scale)?) }
     if ty is .HugeInt { return .HugeInt(cast_huge_integer(v)?) }
     if ty is .Int {
@@ -225,6 +263,7 @@ pub fn cast(v: Value, ty: Type) -> Value fails { Error } {
         .HugeInt(i) => .Real(i.to_f64())
         .Real(x) => .Real(x)
         .Decimal(d) => .Real(d.to_f64())
+        .Temporal(t) => fail .Invalid("cannot cast ${temporal_name(t.unit())} to DOUBLE")
         .Text(s) => {
             let x = std.num.parse_f64(numeric_text(s.trim(), 10)?) catch { _ => fail .Invalid("cannot cast '$s' to DOUBLE") }
             .Real(x)
@@ -255,6 +294,7 @@ priv fn compare(a: Value, b: Value) -> Ordering fails { Error } {
     if left is .Int(x) && right is .Int(y) { return x.cmp(y) }
     if left is .HugeInt(x) && right is .HugeInt(y) { return x.cmp(y) }
     if left is .Real(x) && right is .Real(y) { return x.cmp(y) }
+    if left is .Temporal(x) && right is .Temporal(y) { return x.raw().cmp(y.raw()) }
     fail .Invalid("incompatible comparison")
 }
 
@@ -277,6 +317,12 @@ priv fn key(v: Value) -> str {
         .Bool(b) => if b { "t" } else { "f" }
         .Int(i) => "i$i:"
         .HugeInt(i) => "i$i:"
+        .Temporal(t) => {
+            // Normalize units without narrowing the DATE range to i64 nanoseconds.
+            if t.is_infinite() { return if t.raw() < 0 { "u-inf:" } else { "u+inf:" } }
+            let ns = uint.I128.mul_wide(t.raw(), tick_ns(t.unit()).to_u64())
+            if clock_unit(t.unit()) { "c$ns:" } else { "u$ns:" }
+        }
         .Decimal(d) => {
             let normalized = d.normalize()
             if normalized.scale() == 0 { return "i${normalized.to_str()}:" }
@@ -318,5 +364,6 @@ pub fn Value.format(v: Value) -> str {
         .Real(x) => format_real(x)
         .Decimal(d) => d.to_str()
         .Text(s) => s.clone()
+        .Temporal(t) => t.format()
     }
 }

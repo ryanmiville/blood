@@ -146,6 +146,18 @@ priv fn MetadataWriter.column(mut w: MetadataWriter, column: Column) fails { Err
         .HugeInt => w.property(100, 50),
         .Real => w.property(100, 23),
         .Text | .Null => w.property(100, 25),
+        .Temporal(unit) => {
+            let kind: u64 = match unit {
+                .Date => 15,
+                .Time => 16,
+                .TimestampS => 17,
+                .TimestampMs => 18,
+                .Timestamp => 19,
+                .TimestampNs => 20,
+                .TimeNs => 35,
+            }
+            w.property(100, kind)
+        },
         .Decimal(scale) => {
             let precision = column.precision ?? fail .Unsupported("DuckDB export requires explicit DECIMAL precision")
             if precision > 18 { fail .Unsupported("DuckDB export requires DECIMAL precision through 18") }
@@ -284,6 +296,7 @@ priv fn duckdb_fixed_segment(column: Column, values: [Value]) -> (Vec<u8>, u64) 
     let width: u64 = match column.ty {
         .Bool => 1,
         .HugeInt => 16,
+        .Temporal(unit) => if unit == .Date { 4 } else { 8 },
         _ => if precision <= 4 { 2 } else if precision <= 9 { 4 } else { 8 },
     }
     let count = std.num.min(values.len(), (DUCK_BLOCK - 8) / width)
@@ -298,6 +311,7 @@ priv fn duckdb_fixed_segment(column: Column, values: [Value]) -> (Vec<u8>, u64) 
                 n.lo
             },
             .Real(x) => x.to_bits(),
+            .Temporal(t) => t.raw().to_u64(),
             .Decimal(d) => {
                 let (lo, _) = decimal_words(d)
                 lo
@@ -384,7 +398,8 @@ priv fn CheckpointWriter.table(mut db: CheckpointWriter, batch: Batch) -> u64 fa
 
 /// Encodes a fresh, unencrypted DuckDB v2.0 checkpoint with one main-schema
 /// table and uncompressed data. Untyped NULL columns become nullable VARCHAR.
-/// Supports up to 256 columns, HUGEINT, explicit DECIMAL precision through 18,
+/// Supports dates, times and timestamps at their original precision, HUGEINT,
+/// explicit DECIMAL precision through 18, up to 256 columns,
 /// 4095-byte strings, 4096-byte names, one 256 KiB metadata block and
 /// 256 MiB of file data including headers. Identical checkpoints carry
 /// the same database ID. Only publish to a new path without WAL files.

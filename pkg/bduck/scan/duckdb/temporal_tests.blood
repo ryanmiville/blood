@@ -1,0 +1,113 @@
+namespace bduck
+
+// DuckDB v2.0.1 CLI checkpoint followed by its WAL, compressed together.
+// ATTACH 'dates.duckdb' AS sample (BLOCK_SIZE 65536);
+// USE sample;
+// CREATE TABLE clocks(d DATE, t TIME, n TIME_NS, s TIMESTAMP_S, m TIMESTAMP_MS, u TIMESTAMP, ns TIMESTAMP_NS);
+// INSERT INTO clocks VALUES
+// ('1969-12-31','00:00:00.123456','00:00:00.123456789','1969-12-31 23:59:59','1969-12-31 23:59:59.999','1969-12-31 23:59:59.999999','1969-12-31 23:59:59.999999999'),
+// ('infinity','24:00:00','24:00:00','infinity','infinity','infinity','infinity'),
+// ('-infinity','00:00:00','00:00:00','-infinity','-infinity','-infinity','-infinity'),
+// (NULL,NULL,NULL,NULL,NULL,NULL,NULL);
+// CHECKPOINT;
+// PRAGMA disable_checkpoint_on_shutdown;
+// INSERT INTO clocks VALUES
+// ('2000-02-29','00:00:00.000001','00:00:00.000000001','1970-01-01 00:00:01','1970-01-01 00:00:00.001','1970-01-01 00:00:00.000001','1970-01-01 00:00:00.000000001'),
+// (NULL,NULL,NULL,NULL,NULL,NULL,NULL);
+priv fn temporal_snapshot() -> Vec<u8> fails { std.Malformed, std.compress.gzip.Error } {
+    let data = ""
+    data.push("H4sIAAAAAAACA+3bT2gcVRgA8DeTbTal2qZNi8YgFIuKCLUphVYkUNGCKNaDehLEmt2kaZtEjBULSrd4KT1pscee9KIF6UGhBw/q")
+    data.push("qaV6EcEEFEovVdAKgoiHOs7b2aTZTbJupCJpf7+E+fPNt+99+7JvdvZP1n+w6eptbz/34+PPP/bUla7Qkde3b922dXDp47sqO3cN")
+    data.push("Du6oPrytfTuDQxf3pjMDJ48MnOgfmimdCQAAAMB/oq+/Z+v31w5vTxY/XErnNhsZPcVqj6EDAACAFWN6571rDu44fcfsftYieP0P")
+    data.push("AAAAK9797z9w6vSXnzwx+3q/EtLhkFZCkm+MhTAZ8nVpfN/YROOdgeF4JP7mB8dDfTPPGAn1nCyrhu6pfeOvHKrG3HjjrsZ+/Xj3")
+    data.push("8KHJ4YNTWXY+NDYv5Cnl2Eo131iXZaMh7I9vQuSh12Kotyk0EUNbmkJTMbS+KTQeQxuaQodjqG9+KJ2o33Lj9VgUQ7WGpBp+786y")
+    data.push("/K4VGWOh1PyGCNws4oyvhtJInNFxSiT7Qz2SjIQwGs4XO8fyWfFGll0o9uJkKBfT5kBIeovJM9dItZi6ze00cmvp7LlmXvo7aczv")
+    data.push("WqzfMNdn7fMfrn6RznV634JOz6XL6/VcqZNea5+duPBNX5tuL5WW1+2l7iW7PTZ7/jnaNNLFm7FtSjheXl4Jx1ff8BLOrl5eCWfX")
+    data.push("3PASptcsr4Tp2294CbW1HZRQrj9vFse7/nmCVePzbKneR3xirobdC2Zw0vQNvrTDed9VtL9oNYtPu4WlPPJvTjjX/9Uw6ayE+XOw")
+    data.push("TQ2lTgto/sJjmxo6eBy0+fOkbbtdMqaelVhPvd34sJ2L5pHzodZbL7YRrIRQ77ncdKnZE88K8/bfbNn/LWkJ/JS2BH7uagn8Wmpt")
+    data.push("Y9X1z/Xq17TJgTj7XP3ATa718/ykZb12kfPapQXfAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    data.push("AAAAAAAAAAAAAAAAAAAA4Fb18aN7Nj95bWxXVjiahFDLw7U/slvb5sb47L6cFBsvfXf3xnnjluQ/ab42ToVNX79QLraeefe9vcZp")
+    data.push("qXFqCR9tPLpqxsk4GSfj9H9xJQQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    data.push("AAAAAADAfJXwcjWkI6F3cOhisjedSQZOJkcGTiT9QzNJ6UwyGpIsu7ORe/LbyZlPn372w0roH81vmJbG941NdA8fmhw+OJXl7kmK")
+    data.push("vLE/pye+qn10qhLuqsa8aihXwrosq4TeuNgSF+vjYkNc9MXFxiwbiVlJNfRcywojoafnwXqDtZjSfKg3ab4fKy8lWtXYvfLXW68+")
+    data.push("9MvQi5VQybK/AakBL62TMQIA")
+    std.compress.gzip.decompress(std.enc.base64_decode_vec(data, .Standard)?, 143763)?
+}
+
+test "DuckDB temporal storage preserves pre-epoch fractions, infinities and day boundaries" {
+    let sample = temporal_snapshot()?
+    let batch = read_duckdb(sample[0..143360], "clocks")?
+    let units: Vec<TemporalUnit> = [.Date, .Time, .TimeNs, .TimestampS, .TimestampMs, .Timestamp, .TimestampNs]
+    let expected = [
+        "1969-12-31", "00:00:00.123456", "00:00:00.123456789", "1969-12-31 23:59:59",
+        "1969-12-31 23:59:59.999", "1969-12-31 23:59:59.999999", "1969-12-31 23:59:59.999999999",
+    ]
+    assert batch.rows == 4
+    assert batch.columns.len() == units.len()
+    for i in 0..units.len() {
+        let column: view Column = batch.columns[i]
+        assert column.ty == .Temporal(units[i])
+        assert column.values[0] is .Temporal(t) && t.unit() == units[i] && t.format() == expected[i]
+        if i == 1 || i == 2 {
+            assert column.values[1] is .Temporal(t) && t.format() == "24:00:00"
+            assert column.values[2] is .Temporal(t) && t.raw() == 0
+        } else {
+            assert column.values[0] is .Temporal(t) && t.raw() == -1
+            assert column.values[1] is .Temporal(t) && t.format() == "infinity"
+            assert column.values[2] is .Temporal(t) && t.format() == "-infinity"
+        }
+        assert column.values[3] is .Null
+    }
+}
+
+test "DuckDB WAL and checkpoint export preserve native temporal types and raw units" {
+    let sample = temporal_snapshot()?
+    let batch = read_duckdb_snapshot(sample[0..143360], sample[143360..143763], "clocks")?
+    assert batch.rows == 6
+    assert batch.columns[0].values[4] is .Temporal(t) && t.format() == "2000-02-29"
+    for i in 1..batch.columns.len() {
+        assert batch.columns[i].values[4] is .Temporal(t) && t.raw() == 1
+    }
+    let bytes = encode_duckdb(batch, "clocks")?
+    let restored = read_duckdb(bytes, "clocks")?
+    assert restored.rows == batch.rows
+    let catalog = duckdb_file_columns(bytes)?
+    let names = ["DATE","TIME","TIME_NS","TIMESTAMP_S","TIMESTAMP_MS","TIMESTAMP","TIMESTAMP_NS"]
+    for i in 0..names.len() {
+        assert catalog.columns[3].values[i] is .Text(s) && s == names[i]
+        assert restored.columns[i].ty == batch.columns[i].ty
+        for row in 0..batch.rows {
+            if batch.columns[i].values[row] is .Temporal(original) {
+                assert restored.columns[i].values[row] is .Temporal(t) && t.unit() == original.unit() && t.raw() == original.raw()
+            } else { assert restored.columns[i].values[row] is .Null }
+        }
+    }
+    let ancient = Temporal.from_raw(.Date, -719528)?
+    let dates = Batch { rows: 1, columns: [Column { name: "bc", ty: .Temporal(.Date), values: [.Temporal(ancient)] }] }
+    let result = read_duckdb(encode_duckdb(dates, "dates")?, "dates")?
+    assert result.columns[0].values[0] is .Temporal(t) && t.format() == "0001-01-01 (BC)"
+}
+
+test "DuckDB rejects invalid non-null calendar values even with correct block and WAL checksums" {
+    let sample = temporal_snapshot()?
+    let db = sample[0..143360]
+    let wal = sample[143360..143763].to_vec()
+    // Data block 1 stores four uncompressed DATEs followed by RLE segments.
+    // Each RLE segment starts with an eight-byte run offset.
+    let block: u64 = 12288 + 65536
+    let date = db.to_vec()
+    date.put_u32_le(block + 8, std.i32.MIN.to_u32())
+    seal_duckdb_block(mut date, block, 65536)
+    assert (try read_duckdb(date, "clocks")) is .Err(.Invalid)
+    for offset in [272u64, 568u64, 864u64, 1160u64, 1456u64, 1752u64] {
+        let corrupted = db.to_vec()
+        corrupted.put_u64_le(block + 8 + offset + 8, std.i64.MIN.to_u64())
+        seal_duckdb_block(mut corrupted, block, 65536)
+        assert (try read_duckdb(corrupted, "clocks")) is .Err(.Invalid)
+    }
+    // WAL frame 2 begins at 76. Overwrite the first TIME with a tick past midnight.
+    wal.put_u64_le(185, 86_400_000_001)
+    let checksum = duckdb_payload_checksum(wal[92..382])
+    wal.put_u64_le(84, checksum)
+    assert (try read_duckdb_snapshot(db, wal, "clocks")) is .Err(.Invalid)
+}

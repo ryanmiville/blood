@@ -80,6 +80,31 @@ priv fn parquet_decimal_storage(col: Column, scale: u8) -> (parquet.ColumnType, 
     (.DecimalFixed { len: 16, precision, scale: scale.to_u32() }, .Binary(move bytes))
 }
 
+priv fn parquet_temporal_storage(col: Column, unit: TemporalUnit) -> (parquet.ColumnType, parquet.Column.Values) fails { Error } {
+    let kind: parquet.ColumnType = match unit {
+        .Date => {
+            // The checked SQL date representation fits in signed epoch days.
+            let days = col.values.map { v => if v is .Temporal(t) { t.raw().to_i32() } else { 0i32 } }
+            return (.Date, .Int32(move days))
+        },
+        .Time => .Time { unit: .Micros, utc: false },
+        .TimeNs => .Time { unit: .Nanos, utc: false },
+        .TimestampS | .Timestamp => .Timestamp { unit: .Micros, utc: false },
+        .TimestampMs => .Timestamp { unit: .Millis, utc: false },
+        .TimestampNs => .Timestamp { unit: .Nanos, utc: false },
+    }
+    let ticks: Vec<i64> = Vec.with_capacity(col.values.len())
+    for value in col.values {
+        let .Temporal(t) = value else { ticks.push(0); continue }
+        // A millisecond column must fit the SQL reader's microsecond range.
+        // The cast preserves infinities. Keep the original ticks on disk.
+        if unit == .TimestampMs { let _ = t.cast(.Timestamp)? }
+        // Parquet has no seconds unit. DuckDB writes TIMESTAMP_S as microseconds.
+        ticks.push(if unit == .TimestampS { t.cast(.Timestamp)?.raw() } else { t.raw() })
+    }
+    (kind, .Int64(move ticks))
+}
+
 priv fn encode_parquet(batch: Batch) -> Vec<u8> fails { Error } {
     let fields: Vec<parquet.Field> = []
     let columns: Vec<parquet.Column> = []
@@ -92,6 +117,7 @@ priv fn encode_parquet(batch: Batch) -> Vec<u8> fails { Error } {
             .HugeInt => (.Double, .Double(col.values.map { v => if v is .HugeInt(n) { n.to_f64() } else { 0.0 } })),
             .Real => (.Double, .Double(col.values.map { v => if v is .Real(x) { x } else { 0.0 } })),
             .Decimal(scale) => parquet_decimal_storage(col, scale),
+            .Temporal(unit) => parquet_temporal_storage(col, unit)?,
             .Text | .Null => (.String, .String(col.values.map { v => if v is .Text(s) { s.clone() } else { "" } })),
         }
         let valid = col.values.map { v => !(v is .Null) }

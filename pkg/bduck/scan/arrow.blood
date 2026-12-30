@@ -56,9 +56,23 @@ priv const HUGEINT_EXTENSION: arrow.MetadataEntry = arrow.MetadataEntry {
     key: "ARROW:extension:name", value: "bduck.hugeint",
 }
 
+// Native dates and timestamps reserve ticks for infinity. Native clocks
+// store elapsed ticks since midnight because Arrow Time64 excludes 24:00:00.
+priv const TEMPORAL_EXTENSION: arrow.MetadataEntry = arrow.MetadataEntry {
+    key: "ARROW:extension:name", value: "bduck.temporal",
+}
+
+@derive(Copy, Eq)
+priv enum ArrowEncoding { Interchange, Native }
+
+priv fn temporal_encoding(field: arrow.Field) -> ArrowEncoding {
+    if field.metadata.contains(TEMPORAL_EXTENSION) { .Native } else { .Interchange }
+}
+
 priv fn arrow_field_type(field: arrow.Field) -> (Type, Option<u8>) fails { Error } {
     let hugeint = field.metadata.contains(HUGEINT_EXTENSION)
-    if hugeint {
+    let temporal = temporal_encoding(field) == .Native
+    if hugeint || temporal {
         let named = false
         let parameters = false
         for entry in field.metadata {
@@ -66,10 +80,14 @@ priv fn arrow_field_type(field: arrow.Field) -> (Type, Option<u8>) fails { Error
                 if named { fail .Invalid("Duplicate Arrow extension name for ${field.name}") }
                 named = true
             } else if entry.key == "ARROW:extension:metadata" {
-                if parameters || !entry.value.is_empty() { fail .Invalid("Invalid Arrow HUGEINT metadata for ${field.name}") }
+                if parameters || !entry.value.is_empty() { fail .Invalid("Invalid Arrow extension metadata for ${field.name}") }
                 parameters = true
             }
         }
+    }
+    if temporal {
+        if !(field.data_type is .Date32 | .Timestamp | .Duration) { fail .Invalid("Invalid Arrow bduck.temporal storage type") }
+        return (.Temporal(arrow_temporal_unit(field.data_type)?), .None)
     }
     arrow_type(field.data_type, hugeint)?
 }
@@ -91,11 +109,8 @@ priv fn arrow_type(ty: arrow.DataType, hugeint: bool) -> (Type, Option<u8>) fail
             if scale.to_u8() > precision { fail .Unsupported("Arrow Decimal128 scale $scale exceeds precision $precision") }
             (.Decimal(scale.to_u8()), .Some(precision))
         },
-        .Utf8 | .LargeUtf8 | .Date32 | .Date64 | .Time32 | .Time64 => (.Text, .None),
-        .Timestamp { timezone, .. } => {
-            if timezone.is_some() { fail .Unsupported("Arrow timestamp with a time zone") }
-            (.Text, .None)
-        },
+        .Utf8 | .LargeUtf8 => (.Text, .None),
+        .Date32 | .Date64 | .Time32 | .Time64 | .Timestamp => (.Temporal(arrow_temporal_unit(ty)?), .None),
         .Dictionary { value_type, .. } => arrow_type(value_type.view(), hugeint)?,
         .Binary | .LargeBinary | .FixedSizeBinary | .Duration | .List | .LargeList | .FixedSizeList | .Struct =>
             fail .Unsupported("Arrow type $ty"),
@@ -131,41 +146,53 @@ priv fn decimal_words(d: decimal.Decimal) -> (u64, u64) {
     if negative { negate_decimal_words(lo, hi.to_u64()) } else { (lo, hi.to_u64()) }
 }
 
-priv fn arrow_time(values: arrow.PrimitiveArray, row: u64) -> str fails { Error } {
-    match values.data_type() {
-        .Date32 => temporal_text(.Date, values.i32_at(row).to_i64())?,
-        .Date64 => {
-            let ms = values.i64_at(row)
-            if ms % 86_400_000 != 0 { fail .Invalid("Arrow Date64 requires whole days") }
-            temporal_text(.Date, ms / 86_400_000)?
+priv fn arrow_temporal_unit(ty: arrow.DataType) -> TemporalUnit fails { Error } {
+    match ty {
+        .Date32 | .Date64 => .Date,
+        .Time32 => .Time,
+        .Time64 { unit } | .Duration { unit } => match unit {
+            .Microsecond => .Time,
+            .Nanosecond => .TimeNs,
+            .Second | .Millisecond => fail .Invalid("Expected a microsecond or nanosecond clock"),
         },
-        .Time32 { unit } => {
-            let raw = values.i32_at(row).to_i64()
-            let us = raw * if unit == .Second { 1_000_000 } else { 1000 }
-            if us < 0 || us >= 86_400_000_000 { fail .Invalid("Arrow Time32 outside day") }
-            temporal_text(.Time, us)?
-        },
-        .Time64 { unit } => {
-            let raw = values.i64_at(row)
-            let ns = unit == .Nanosecond
-            let end: i64 = if ns { 86_400_000_000_000 } else { 86_400_000_000 }
-            if raw < 0 || raw >= end { fail .Invalid("Arrow Time64 outside day") }
-            temporal_text(if ns { .TimeNs } else { .Time }, raw)?
-        },
-        .Timestamp { unit, .. } => {
-            let resolution: TemporalUnit = match unit {
+        .Timestamp { unit, timezone } => {
+            if timezone is .Some(zone) && !zone.is_empty() { fail .Unsupported("Arrow timestamp with a time zone") }
+            match unit {
                 .Second => .TimestampS,
                 .Millisecond => .TimestampMs,
                 .Microsecond => .Timestamp,
                 .Nanosecond => .TimestampNs,
             }
-            temporal_text(resolution, values.i64_at(row))?
         },
-        _ => fail .Unsupported("Arrow type ${values.data_type()}"),
+        _ => fail .Unsupported("Arrow temporal type $ty"),
     }
 }
 
-priv fn arrow_primitive(values: arrow.PrimitiveArray, row: u64, mut remaining: u64) -> Value fails { Error } {
+priv fn check_arrow_temporal(t: Temporal, encoding: ArrowEncoding) fails { Error } {
+    if encoding == .Native { return }
+    if t.is_infinite() { fail .Invalid("Standard Arrow has no date or timestamp infinity sentinel") }
+    if clock_unit(t.unit()) && t.raw() == DAY_NS / tick_ns(t.unit()) { fail .Invalid("Arrow time outside day") }
+}
+
+priv fn arrow_time(ty: arrow.DataType, values: arrow.PrimitiveView, row: u64, encoding: ArrowEncoding) -> Temporal fails { Error } {
+    let unit = arrow_temporal_unit(ty)?
+    let raw = match ty {
+        .Date32 => values.i32_at(row).to_i64(),
+        .Date64 => {
+            let ms = values.i64_at(row)
+            if ms % 86_400_000 != 0 { fail .Invalid("Arrow Date64 requires whole days") }
+            ms / 86_400_000
+        },
+        .Time32 { unit: precision } => values.i32_at(row).to_i64() * if precision == .Second { 1_000_000 } else { 1000 },
+        .Time64 | .Duration | .Timestamp => values.i64_at(row),
+        _ => fail .Unsupported("Arrow temporal type $ty"),
+    }
+    let t = Temporal.from_raw(unit, raw)?
+    check_arrow_temporal(t, encoding)?
+    t
+}
+
+priv fn arrow_primitive(values: arrow.PrimitiveArray, row: u64, encoding: ArrowEncoding) -> Value fails { Error } {
     match values.data_type() {
         .Int8 => .Int(values.i8_at(row).to_i64()),
         .Int16 => .Int(values.i16_at(row).to_i64()),
@@ -181,12 +208,8 @@ priv fn arrow_primitive(values: arrow.PrimitiveArray, row: u64, mut remaining: u
         },
         .Float32 => .Real(values.f32_at(row).to_f64()),
         .Float64 => .Real(values.f64_at(row)),
-        .Date32 | .Date64 | .Time32 | .Time64 | .Timestamp => {
-            let text = arrow_time(values, row)?
-            if text.len() > remaining { fail .Limit("batch exceeds the materialization limit") }
-            remaining -= text.len()
-            .Text(move text)
-        },
+        .Date32 | .Date64 | .Time32 | .Time64 | .Timestamp | .Duration =>
+            .Temporal(arrow_time(values.data_type(), values.view(), row, encoding)?),
         .Decimal128 { scale, precision } => {
             let (lo, hi) = values.decimal128_at(row)
             Value.from_decimal_words(lo, hi, scale.to_u8(), precision)?
@@ -201,12 +224,12 @@ priv fn arrow_hugeint(bytes: [u8]) -> Value fails { Error } {
     .HugeInt(n)
 }
 
-priv fn arrow_value(array: arrow.Array, row: u64, mut remaining: u64) -> Value fails { Error } {
+priv fn arrow_value(array: arrow.Array, row: u64, encoding: ArrowEncoding, mut remaining: u64) -> Value fails { Error } {
     if array.is_null(row) { return .Null }
     match array {
         .Null => .Null,
         .Boolean(values) => .Bool(values.value(row)),
-        .Primitive(values) => arrow_primitive(values, row, mut remaining)?,
+        .Primitive(values) => arrow_primitive(values, row, encoding)?,
         .Binary(values) => {
             let len = values.bytes_at(row).len()
             if len > remaining { fail .Limit("batch exceeds the materialization limit") }
@@ -216,7 +239,7 @@ priv fn arrow_value(array: arrow.Array, row: u64, mut remaining: u64) -> Value f
             }
             .Text(move s)
         },
-        .Dictionary(values) => arrow_value(values.values(), values.key_index(row), mut remaining)?,
+        .Dictionary(values) => arrow_value(values.values(), values.key_index(row), encoding, mut remaining)?,
         .FixedSizeBinary(values) => arrow_hugeint(values.bytes_at(row))?,
         .List | .FixedSizeList | .Struct => fail .Unsupported("nested Arrow column"),
     }
@@ -234,14 +257,21 @@ priv fn arrow_columns(schema: arrow.Schema, rows: u64) -> Batch fails { Error } 
 
 priv fn append_arrow(mut out: Batch, batch: arrow.RecordBatch, mut remaining: u64, indices: [u64] = []) fails { Error } {
     for i in 0..out.columns.len() {
-        let array = batch.column(if indices.is_empty() { i } else { indices[i] })
+        let idx = if indices.is_empty() { i } else { indices[i] }
+        let array = batch.column(idx)
+        let encoding = temporal_encoding(batch.schema().fields[idx])
         for row in 0..batch.num_rows() {
-            out.columns[i].values.push(arrow_value(array, row, mut remaining)?)
+            out.columns[i].values.push(arrow_value(array, row, encoding, mut remaining)?)
         }
     }
 }
 
 /// Import scalar Arrow columns, widening integers and floats and decoding dictionaries.
+/// Date64 must hold whole days. Time32 widens to microseconds, while Time64
+/// and timestamps without a time zone retain their resolution.
+/// Standard Arrow dates and timestamps that collide with SQL infinity fail.
+/// Native bduck.temporal fields carry Date32 or Timestamp with SQL infinity
+/// sentinels, or Duration in microseconds or nanoseconds since midnight.
 /// Value slots and expanded UTF-8 payloads together must fit within 512 MiB.
 pub fn Batch.from_arrow(batch: arrow.RecordBatch) -> Batch fails { Error } {
     let remaining = check_batch_size(batch.num_rows(), batch.num_columns())?
@@ -296,7 +326,42 @@ priv fn decimal_array(values: [Value], scale: u8, precision: u8) -> arrow.Array 
     .Primitive(move array)
 }
 
-priv fn arrow_array(column: Column) -> arrow.Array fails { Error } {
+priv fn temporal_array(values: [Value], unit: TemporalUnit, encoding: ArrowEncoding) -> arrow.Array fails { Error } {
+    let ty: arrow.DataType = match unit {
+        .Date => {
+            let days = arrow.PrimitiveBuilder.with_capacity<i32>(values.len())
+            for value in values {
+                if value is .Temporal(t) {
+                    check_arrow_temporal(t, encoding)?
+                    days.append(t.raw().to_i32())
+                } else {
+                    days.append_null()
+                }
+            }
+            return days.finish_as(.Date32) catch { e => fail arrow_error(e) }
+        },
+        .Time | .TimeNs => {
+            let precision: arrow.TimeUnit = if unit == .Time { .Microsecond } else { .Nanosecond }
+            if encoding == .Native { .Duration { unit: precision } } else { .Time64 { unit: precision } }
+        },
+        .TimestampS => .Timestamp { unit: .Second, timezone: .None },
+        .TimestampMs => .Timestamp { unit: .Millisecond, timezone: .None },
+        .Timestamp => .Timestamp { unit: .Microsecond, timezone: .None },
+        .TimestampNs => .Timestamp { unit: .Nanosecond, timezone: .None },
+    }
+    let ticks = arrow.PrimitiveBuilder.with_capacity<i64>(values.len())
+    for value in values {
+        if value is .Temporal(t) {
+            check_arrow_temporal(t, encoding)?
+            ticks.append(t.raw())
+        } else {
+            ticks.append_null()
+        }
+    }
+    ticks.finish_as(move ty) catch { e => fail arrow_error(e) }
+}
+
+priv fn arrow_array(column: Column, encoding: ArrowEncoding) -> arrow.Array fails { Error } {
     let n = column.values.len()
     match column.ty {
         .Null => .Null(arrow.NullArray.new(n)),
@@ -334,6 +399,7 @@ priv fn arrow_array(column: Column) -> arrow.Array fails { Error } {
         },
         // The largest 96-bit mantissa has 29 decimal digits.
         .Decimal(scale) => decimal_array(column.values, scale, column.precision ?? 29)?,
+        .Temporal(unit) => temporal_array(column.values, unit, encoding)?,
         .Text => {
             let builder = arrow.StringBuilder.with_capacity(n, 0)
             for value in column.values {
@@ -351,14 +417,20 @@ priv fn arrow_array(column: Column) -> arrow.Array fails { Error } {
 /// Export columns in order, preserving nulls and row counts even for zero columns.
 /// HUGEINT uses the `bduck.hugeint` extension on FixedSizeBinary(16), with
 /// little-endian signed two's-complement values and no extension parameters.
+/// Standard Arrow export rejects SQL 24:00:00 and infinite dates or timestamps.
 pub fn Batch.to_arrow(batch: Batch) -> arrow.RecordBatch fails { Error } {
+    arrow_record(batch, .Interchange)?
+}
+
+priv fn arrow_record(batch: Batch, encoding: ArrowEncoding) -> arrow.RecordBatch fails { Error } {
     let _ = validate_batch(batch)?
     let fields: Vec<arrow.Field> = []
     let arrays: Vec<arrow.Array> = []
     for column in batch.columns {
-        let array = arrow_array(column)?
+        let array = arrow_array(column, encoding)?
         let field = arrow.Field.new(column.name, array.data_type(), true)
         if column.ty == .HugeInt { field.metadata.push(HUGEINT_EXTENSION.clone()) }
+        if encoding == .Native && column.ty is .Temporal { field.metadata.push(TEMPORAL_EXTENSION.clone()) }
         fields.push(move field)
         arrays.push(move array)
     }
@@ -366,8 +438,8 @@ pub fn Batch.to_arrow(batch: Batch) -> arrow.RecordBatch fails { Error } {
     arrow.RecordBatch.with_row_count(move schema, move arrays, batch.rows) catch { e => fail arrow_error(e) }
 }
 
-priv fn encode_arrow(batch: Batch) -> std.bytes.Bytes fails { Error } {
-    let record = batch.to_arrow()?
+priv fn encode_arrow(batch: Batch, encoding: ArrowEncoding = .Interchange) -> std.bytes.Bytes fails { Error } {
+    let record = arrow_record(batch, encoding)?
     let writer = arrow.FileWriter.new(record.schema().to_owned()) catch { e => fail arrow_error(e) }
     writer.write_batch(record) catch { e => fail arrow_error(e) }
     writer.finish() catch { e => fail arrow_error(e) }
