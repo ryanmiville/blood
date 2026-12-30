@@ -346,3 +346,53 @@ test "reuse a regional rollup before and after a constrained inventory merge" {
         assert large.columns[1].values[1].format() == "15"
     }
 }
+
+test "reuse a saved delivery report with per-session ordering" {
+    provide { std.sys.MemFs } {
+        let db = bduck.Database.open("/deliveries.bduck")?
+        let _ = db.query("""
+            CREATE TABLE deliveries(id INTEGER PRIMARY KEY, weights INTEGER[]);
+            INSERT INTO deliveries VALUES (1,[4,NULL,6]),(2,[1,2]);
+            CREATE VIEW totals AS
+                SELECT id, s.total FROM deliveries d,
+                LATERAL (SELECT list_reduce(list_filter(d.weights,lambda x:x>0),
+                                            lambda a,b:a+b,0) AS total) s;
+            CHECKPOINT;
+        """)?
+        let reader = bduck.Database.open("/deliveries.bduck")?
+        let report = bduck.prepare("SELECT id,total FROM totals WHERE total>=? ORDER BY total")?
+        let light = report.query(reader, [.Int(2)])?
+        assert light.columns[0].values[0] is .Int(2)
+        let _ = reader.query("SET default_order='desc'")?
+        let heavy = report.query(reader, [.Int(2)])?
+        assert heavy.columns[0].values[0] is .Int(1) && heavy.columns[1].values[0] is .Int(10)
+        let _ = reader.query("UPDATE deliveries SET weights=[20] WHERE id=2")?
+        let changed = report.query(reader, [.Int(12)])?
+        assert changed.rows == 1 && changed.columns[1].values[0] is .Int(20)
+    }
+}
+
+test "combine two regional exports and read the result in Arrow batches" {
+    provide { std.sys.MemFs } {
+        let db = bduck.Database.memory()
+        let _ = db.query("""
+            COPY (SELECT 'west' AS region, 19 AS units) TO '/west.parquet';
+            COPY (SELECT 23 AS units, 'east' AS region, 2 AS refunds) TO '/east.parquet';
+        """)?
+        db.options = bduck.Options { group_rows: 1, scratch: "/" }
+        let sales = db.query_params("""
+            SELECT region,sum(units-coalesce(refunds,0)) AS net
+            FROM read_parquet([?,?],union_by_name=true) GROUP BY region ORDER BY region
+            """, [.Text("/west.parquet"), .Text("/east.parquet")])?
+        assert sales.rows == 2 && sales.columns[1].values[0].format() == "21"
+        std.sys.Fs.write("/report.duckdb", bduck.encode_duckdb(sales, "report")?)?
+        let rows = db.query_batches("SELECT net FROM read_duckdb(?, 'report') WHERE region=?", [
+            .Text("/report.duckdb"), .Text("west"),
+        ]) { record =>
+            let page = bduck.Batch.from_arrow(record)?
+            assert page.rows == 1 && page.columns[0].values[0].format() == "19"
+            true
+        }?
+        assert rows == 1
+    }
+}

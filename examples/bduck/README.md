@@ -23,6 +23,8 @@ The program prints `West  2 orders  42 total`. The [tests](main.blood) show how 
 - Store arbitrary bytes and signed calendar intervals, then read the exact values back and calculate a delivery date.
 - Bind a fixed-size route and a list of nullable weights. Reopen the database, expand the weights with `UNNEST` and collect them in sorted order with `list`.
 - Save a delivery address as a named `STRUCT`, search for the city with `COLLATE NOCASE` and recover the original spelling.
+- Reopen a stored delivery report that uses a lateral query and list lambdas. Execute the same prepared query with a different session sort order.
+- Group two Parquet exports with different column sets, write the results to a DuckDB checkpoint and consume a filtered Arrow batch.
 - Run a prepared regional rollup before a `MERGE`, reject a foreign key violation and run the same query after reopening the database.
 - Use an ASOF join to price a sale, decode its JSON metadata and export nested fields to Parquet.
 - Store warehouse counts in a MAP and distinguish a missing key from a stored NULL after reopening.
@@ -34,7 +36,7 @@ The program prints `West  2 orders  42 total`. The [tests](main.blood) show how 
 The example pins all dependencies to the revision below. For direct columnar queries, add the engine to an existing Blood project.
 
 ```sh
-rev=dae7c1880c650186924755987238e4d4e3f1a033
+rev=047a85b0b70e819955a0bf24d377267322cf67ea
 blood pkg add "github:ryanmiville/blood@$rev" --path pkg/bduck --name bduck --caps Fs,Scheduler
 ```
 
