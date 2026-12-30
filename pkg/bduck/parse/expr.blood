@@ -9,16 +9,20 @@ priv fn enter_parse(mut p: Parser) fails { Error } {
     p.depth += 1
 }
 
-priv fn append_expr(mut p: Parser, move node: Expr) -> u64 fails { Error } {
+priv fn expression_height(nodes: [Expr], node: Expr) -> u64 fails { Error } {
     let height: u64 = 0
-    for id in node.args { height = std.num.max(height, p.nodes[id].height) }
+    for id in node.args { height = std.num.max(height, nodes[id].height) }
     if node.window is .Some(w) {
-        for id in w.partition { height = std.num.max(height, p.nodes[id].height) }
-        for sort in w.order { height = std.num.max(height, p.nodes[sort.id].height) }
-        for id in frame_offsets(w) { height = std.num.max(height, p.nodes[id].height) }
+        for id in w.partition { height = std.num.max(height, nodes[id].height) }
+        for sort in w.order { height = std.num.max(height, nodes[sort.id].height) }
+        for id in frame_offsets(w) { height = std.num.max(height, nodes[id].height) }
     }
     if height >= MAX_EXPR_DEPTH { fail .Limit("SQL expression depth exceeded") }
-    node.height = height + 1
+    height + 1
+}
+
+priv fn append_expr(mut p: Parser, move node: Expr) -> u64 fails { Error } {
+    node.height = expression_height(p.nodes, node)?
     let id = p.nodes.len()
     p.nodes.push(move node)
     id
@@ -100,8 +104,9 @@ priv fn parse_frame(mut p: Parser, unit: FrameUnit) -> WindowFrame fails { Error
     WindowFrame { unit, start, end, exclusion }
 }
 
-priv fn parse_window(mut p: Parser) -> Window fails { Error } {
+priv fn parse_window(mut p: Parser) -> (str, Window) fails { Error } {
     expect(mut p, "(")?
+    let base = if window_base(p) { identifier(mut p)? } else { "" }
     let w = Window {}
     if eat(mut p, "partition") {
         expect(mut p, "by")?
@@ -115,11 +120,15 @@ priv fn parse_window(mut p: Parser) -> Window fails { Error } {
     else if eat(mut p, "range") { w.frame = .Some(parse_frame(mut p, .Range)?) }
     else if eat(mut p, "groups") { w.frame = .Some(parse_frame(mut p, .Groups)?) }
     expect(mut p, ")")?
-    w
+    for id in w.partition { check_window_key(p.nodes, id)? }
+    for term in w.order { check_window_key(p.nodes, term.id)? }
+    for id in frame_offsets(w) { check_window_key(p.nodes, id)? }
+    (move base, move w)
 }
 
 priv fn parse_call(mut p: Parser, move name: str) -> u64 fails { Error } {
     let node = Expr { kind: .Call, name: move name }
+    let null_treatment = false
     if !eat(mut p, ")") {
         node.distinct = eat(mut p, "distinct")
         let all = !node.distinct && eat(mut p, "all")
@@ -131,17 +140,19 @@ priv fn parse_call(mut p: Parser, move name: str) -> u64 fails { Error } {
         }
         if eat(mut p, "order") {
             expect(mut p, "by")?
-            if !is_aggregate(node.name) { fail .Bind("ORDER BY requires an aggregate function") }
             if peek(p) == "all" { fail .Unsupported("ORDER BY ALL in an aggregate") }
             node.argument_order = parse_sort(mut p)?
             for id in node.args {
                 if p.nodes[id].kind == .Star { fail .Bind("Unexpected '*' in an ordered aggregate") }
             }
         }
+        node.ignore_nulls = eat(mut p, "ignore")
+        null_treatment = node.ignore_nulls || eat(mut p, "respect")
+        if null_treatment { expect(mut p, "nulls")? }
         expect(mut p, ")")?
     }
     if node.name == "columns" && node.args.len() == 1 && p.nodes[node.args[0]].kind == .Star
-        && !node.distinct && node.argument_order.is_empty() { return node.args[0] }
+        && !node.distinct && !null_treatment && node.argument_order.is_empty() { return node.args[0] }
     for id in node.args {
         if !p.nodes[id].edits.is_empty() { fail .Bind("A modified star must be a projection") }
     }
@@ -158,7 +169,15 @@ priv fn parse_call(mut p: Parser, move name: str) -> u64 fails { Error } {
         if node.filtered && (node.name == "first" || node.name == "last") {
             fail .Bind("FILTER is not supported for the '${node.name}' window function")
         }
-        node.window = .Some(parse_window(mut p)?)
+        if null_treatment {
+            if node.name == "first" || node.name == "last" { node.name.push("_value") }
+            if is_aggregate(node.name) { fail .Bind("Window aggregates do not support IGNORE or RESPECT NULLS") }
+        }
+        return append_window_call(mut p, move node)?
+    } else if null_treatment {
+        fail .Bind("IGNORE or RESPECT NULLS requires a window function")
+    } else if !node.argument_order.is_empty() && !is_aggregate(node.name) {
+        fail .Bind("ORDER BY requires an aggregate or window function")
     }
     append_expr(mut p, move node)?
 }

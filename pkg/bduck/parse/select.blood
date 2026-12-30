@@ -142,7 +142,7 @@ priv fn parse_items(mut p: Parser) -> Vec<Item> fails { Error } {
         // A trailing comma ends a nonempty projection. Clause-like function
         // names such as LEFT(...) can still start the next expression.
         if match peek(p) {
-            "" | ")" | ";" | "from" | "where" | "group" | "having" | "qualify" | "order" |
+            "" | ")" | ";" | "from" | "where" | "group" | "having" | "window" | "qualify" | "order" |
             "limit" | "offset" | "union" | "intersect" | "except" => true,
             _ => false,
         } { break }
@@ -159,14 +159,17 @@ priv fn parse_projection(mut p: Parser, mut q: Query) fails { Error } {
     }
     if !q.distinct { let _ = eat(mut p, "all") }
     q.items = parse_items(mut p)?
+}
+
+priv fn preserve_labels(nodes: [Expr], mut q: Query) {
     // Preserve the written output name when a reference to an earlier
     // item may be replaced by its defining expression during binding.
     let seen_alias = false
     for i in 0..q.items.len() {
         if !q.items[i].alias.is_empty() { seen_alias = true; continue }
         let id = q.items[i].id
-        if seen_alias && p.nodes[id].kind != .Star && uses_alias(p.nodes, id, q.items[0..i]) {
-            q.items[i].alias = expr_name(p.nodes, id)
+        if seen_alias && nodes[id].kind != .Star && uses_alias(nodes, id, q.items[0..i]) {
+            q.items[i].alias = expr_name(nodes, id)
             q.items[i].implicit = true
         }
     }
@@ -178,6 +181,7 @@ priv fn select_all(mut p: Parser, move source: Source) -> Query fails { Error } 
 }
 
 priv fn parse_term(mut p: Parser) -> Query fails { Error } {
+    let first = p.window_refs.len()
     if eat(mut p, "(") {
         let id = parse_query(mut p)?
         expect(mut p, ")")?
@@ -185,6 +189,7 @@ priv fn parse_term(mut p: Parser) -> Query fails { Error } {
     }
     if eat(mut p, "values") {
         let rows = parse_rows(mut p)?
+        reject_window_refs(p, first)?
         return select_all(mut p, Source { values: move rows })?
     }
     let q = Query {}
@@ -214,7 +219,10 @@ priv fn parse_term(mut p: Parser) -> Query fails { Error } {
         }
     }
     if eat(mut p, "having") { q.having = .Some(parse_expr(mut p)?) }
+    let names = if eat(mut p, "window") { parse_window_names(mut p)? } else { WindowNames {} }
     if eat(mut p, "qualify") { q.qualify = .Some(parse_expr(mut p)?) }
+    resolve_window_refs(mut p, first, mut names)?
+    preserve_labels(p.nodes, mut q)
     q
 }
 
@@ -297,6 +305,7 @@ priv fn parse_query(mut p: Parser, recursive: bool = false) -> u64 fails { Error
         fail .Syntax("ORDER BY, LIMIT and OFFSET are not allowed on a recursive UNION")
     }
     if eat(mut p, "order") {
+        let first = p.window_refs.len()
         expect(mut p, "by")?
         // Keep the wildcard until the final projection is known. This also
         // keeps ordered queries out of unordered LIMIT and streaming plans.
@@ -312,6 +321,7 @@ priv fn parse_query(mut p: Parser, recursive: bool = false) -> u64 fails { Error
                 p.nodes[q.order[0].id].qualifier = ""
             }
         }
+        reject_window_refs(p, first)?
     }
     let offset_first = eat(mut p, "offset")
     if offset_first { q.offset = parse_count(mut p)? }

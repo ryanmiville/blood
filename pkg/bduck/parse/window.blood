@@ -1,0 +1,127 @@
+namespace bduck
+
+// Calls precede the WINDOW clause. Remember only the unresolved names for
+// this SELECT and lower each one to an ordinary window before planning.
+priv struct WindowRef {
+    priv node: u64,
+    priv name: str,
+    priv copy: bool,
+}
+
+priv struct NamedWindow {
+    priv spec: Window,
+    priv size: u64,
+    priv base: Option<u64>,
+    priv subqueries: Vec<Subquery>,
+    priv used: bool = false,
+}
+
+priv struct WindowNames {
+    priv indices: Map<str, u64> = Map.new(),
+    priv definitions: Vec<NamedWindow> = [],
+    // Shared expression IDs still cost a tree walk at every reference.
+    priv remaining: u64 = 65_536,
+}
+
+priv fn window_base(p: Parser) -> bool {
+    if p.at >= p.tokens.len() || !(p.tokens[p.at].kind is .Word | .Quoted) { return false }
+    match peek(p) {
+        "partition" | "order" => peek(p, 1) != "by",
+        "rows" | "range" | "groups" => peek(p, 1) == ")",
+        _ => true,
+    }
+}
+
+priv fn check_window_key(nodes: [Expr], id: u64) fails { Error } {
+    if has_window(nodes, id) { fail .Bind("Window functions are not allowed in window definitions") }
+}
+
+priv fn append_window_call(mut p: Parser, move node: Expr) -> u64 fails { Error } {
+    let copy = peek(p) == "("
+    let (name, spec) = if copy { parse_window(mut p)? } else { (identifier(mut p)?, Window {}) }
+    node.window = .Some(move spec)
+    let id = append_expr(mut p, move node)?
+    if !name.is_empty() {
+        if p.subqueries.is_empty() { fail .Syntax("Window '$name' does not exist") }
+        p.window_refs.push(WindowRef { node: id, name: move name, copy })
+    }
+    id
+}
+
+priv fn reject_window_refs(p: Parser, first: u64) fails { Error } {
+    if first < p.window_refs.len() { fail .Syntax("Window '${p.window_refs[first].name}' does not exist") }
+}
+
+// OVER w can use a frame. OVER (w ...) and WINDOW x AS (w ...) copy
+// partitioning and ordering, and can only supply missing clauses.
+priv fn inherit_window(mut names: WindowNames, name: str, mut spec: Window, copy: bool) -> u64 fails { Error } {
+    let index = names.indices.lookup(std.text.ascii_lower_str(name)) ?? fail .Syntax("Window '$name' does not exist")
+    let base: view Window = names.definitions[index].spec
+    if !spec.partition.is_empty() && !base.partition.is_empty() {
+        fail .Syntax("Cannot override PARTITION BY clause of window \"$name\"")
+    }
+    if !spec.order.is_empty() && !base.order.is_empty() {
+        fail .Syntax("Cannot override ORDER BY clause of window \"$name\"")
+    }
+    if copy && base.frame is .Some(frame) {
+        if frame.unit != .Range || frame.start != .UnboundedPreceding || frame.end != .Current {
+            fail .Syntax("Cannot copy window '$name' because it has a frame clause")
+        }
+    }
+    let count = names.definitions[index].size
+    if count > names.remaining { fail .Limit("Window expansion limit exceeded") }
+    names.remaining -= count
+    if !base.partition.is_empty() { spec.partition = base.partition.clone() }
+    if !base.order.is_empty() { spec.order = base.order.clone() }
+    if spec.frame.is_none() { spec.frame = base.frame }
+    index
+}
+
+priv fn parse_window_names(mut p: Parser) -> WindowNames fails { Error } {
+    let names = WindowNames {}
+    loop {
+        let name = identifier(mut p)?
+        let key = std.text.ascii_lower_str(name)
+        if names.indices.lookup(key).is_some() { fail .Syntax("Window '$name' is already defined") }
+        expect(mut p, "as")?
+        p.subqueries.push([])
+        let start = p.nodes.len()
+        let (parent, spec) = parse_window(mut p)?
+        let subqueries = p.subqueries.pop() ?? fail .Invalid("Missing window subquery scope")
+        let base: Option<u64> = if parent.is_empty() { .None }
+            else { .Some(inherit_window(mut names, parent, mut spec, true)?) }
+        let size = p.nodes.len() - start
+        if base is .Some(i) { size += names.definitions[i].size }
+        names.indices.insert(move key, names.definitions.len())
+        names.definitions.push(NamedWindow { spec: move spec, size, base, subqueries: move subqueries })
+        if !eat(mut p, ",") || starts_clause(p) || peek(p) == ")" || peek(p) == ";" || peek(p).is_empty() { break }
+    }
+    names
+}
+
+priv fn resolve_window_refs(mut p: Parser, first: u64, mut names: WindowNames) fails { Error } {
+    if first == p.window_refs.len() { return }
+    let start = p.window_refs[first].node
+    for i in first..p.window_refs.len() {
+        let ref: view WindowRef = p.window_refs[i]
+        let spec = std.mem.take(mut p.nodes[ref.node].window) ?? fail .Invalid("Missing window specification")
+        let index = inherit_window(mut names, ref.name, mut spec, ref.copy)?
+        p.nodes[ref.node].window = .Some(move spec)
+        while !names.definitions[index].used {
+            names.definitions[index].used = true
+            let .Some(parent) = names.definitions[index].base else { break }
+            index = parent
+        }
+    }
+    p.window_refs.truncate(first)
+    // Unused declarations do not bind columns or execute scalar subqueries.
+    let level = p.subqueries.len() - 1
+    for item in mut names.definitions {
+        if item.used { p.subqueries[level].append_move(std.mem.take(mut item.subqueries)) }
+    }
+    // A named key may be deeper than the original call. Propagate its
+    // height through the enclosing expressions in arena order.
+    for id in start..p.nodes.len() {
+        p.nodes[id].height = expression_height(p.nodes, p.nodes[id])?
+    }
+}

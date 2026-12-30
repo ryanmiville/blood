@@ -107,6 +107,8 @@ priv struct Accumulator {
     priv total: f64 = 0.0,
     priv total_x: f64 = 0.0,
     priv integer_total: uint.I128 = uint.I128.ZERO,
+    priv positive_infinity: bool = false,
+    priv negative_infinity: bool = false,
     priv x: Moments = Moments {},
     priv y: Moments = Moments {},
     priv cross: f64 = 0.0,
@@ -150,7 +152,8 @@ priv fn order_independent(kind: Reduction, source: Type) -> bool {
     match kind {
         .Count | .CountIf | .Min | .Max | .BoolAnd | .BoolOr | .Quantile => true,
         .Sum => !(source is .Float | .Real | .UHugeInt),
-        .Avg | .First | .Last | .AnyValue | .ArgMin | .ArgMax | .StringAgg |
+        .Avg => source is .Temporal,
+        .First | .Last | .AnyValue | .ArgMin | .ArgMax | .StringAgg |
         .Variance | .VariancePop | .Stddev | .StddevPop | .Pair => false,
     }
 }
@@ -200,6 +203,8 @@ priv fn plan_aggregate(nodes: [Expr], id: u64, input: Batch, params: [Value]) ->
             else if bounded_integer_sum(source) || source is .HugeInt | .Null { .HugeInt }
             else { numeric_type(expr.name, source)? }
         },
+        .Avg if source is .Temporal(.Date) | .Temporal(.TimestampS) | .Temporal(.TimestampMs) => .Temporal(.TimestampNs),
+        .Avg if source is .Temporal => source,
         .Avg | .Variance | .VariancePop | .Stddev | .StddevPop | .Quantile => {
             let _ = numeric_type(expr.name, source)?
             if kind == .Quantile && source is .Float | .Decimal { source } else { .Real }
@@ -272,6 +277,10 @@ priv fn accumulate(
     if agg.kind is .Pair {
         value = cast(value, .Real)?
         by = cast(by, .Real)?
+    } else if agg.kind == .Avg && agg.ty is .Temporal && agg.ty != agg.source {
+        // The implicit conversion precedes FILTER and DISTINCT. Check each
+        // input against the narrower nanosecond date range.
+        value = cast(value, agg.ty)?
     }
     if !aggregate_accepts(agg.filter, nodes, input, row, params)? { return }
     if value is .Null && !(agg.kind is .First | .Last) { return }
@@ -330,7 +339,15 @@ priv fn accumulate(
                 let term = cast_decimal(value, scale)?
                 state.integer_total = add_decimal_total(state.integer_total, term)?
             },
-            .Text | .Null | .Temporal => fail .Invalid("Unexpected aggregate argument type"),
+            .Temporal => {
+                let .Temporal(t) = value else { fail .Invalid("Expected a temporal AVG argument") }
+                if !t.is_infinite() {
+                    // Even i64.MAX repetitions of any i64 tick fit in I128.
+                    state.integer_total.add_i64(t.raw())
+                } else if t.raw() < 0 { state.negative_infinity = true }
+                else { state.positive_infinity = true }
+            },
+            .Text | .Null => fail .Invalid("Unexpected aggregate argument type"),
         },
         .Quantile => {
             if agg.ty is .Decimal(scale) { state.decimals.push(cast_decimal(value, scale)?) }
@@ -361,6 +378,25 @@ priv fn decimal_quantile(move samples: Vec<decimal.Decimal128>, q: Value) -> Val
     .Decimal(low.interpolate(samples[index + 1], fraction) ?? fail .Invalid("DECIMAL quantile overflow"))
 }
 
+priv fn temporal_average(state: Accumulator, unit: TemporalUnit) -> Value fails { Error } {
+    if state.positive_infinity && state.negative_infinity { return .Null }
+    if state.positive_infinity || state.negative_infinity {
+        let limit = infinity_ticks(unit)
+        return .Temporal(Temporal.from_raw(unit, if state.negative_infinity { -limit } else { limit })?)
+    }
+    // DuckDB 2.0.1 divides toward zero and adds one only for a signed
+    // remainder strictly above half the count. Half ticks stay truncated.
+    let count = state.count.to_u64()
+    let negative = state.integer_total.hi < 0
+    let (whole, remainder) = state.integer_total.magnitude().div_rem_u64(count) ?? fail .Invalid("Empty temporal AVG")
+    let ticks = whole.to_u64_checked() ?? fail .Invalid("Temporal AVG overflow")
+    if ticks >= std.i64.MAX.to_u64() { fail .Invalid("Temporal AVG overflow") }
+    if !negative && remainder > count / 2 { ticks += 1 }
+    let mean = Temporal.from_raw(unit, if negative { -ticks.to_i64() } else { ticks.to_i64() })?
+    if mean.is_infinite() { fail .Invalid("Temporal AVG overflow") }
+    .Temporal(mean)
+}
+
 priv fn finish_aggregate(state: Accumulator, agg: Aggregate) -> Value fails { Error } {
     if state.count == 0 {
         return if agg.kind == .Count || agg.kind == .Pair(.Count) { .Int(0) } else { .Null }
@@ -381,6 +417,7 @@ priv fn finish_aggregate(state: Accumulator, agg: Aggregate) -> Value fails { Er
             if agg.ty == .Real { .Real(state.total) } else { .HugeInt(state.integer_total) }
         },
         .Avg => {
+            if agg.ty is .Temporal(unit) { return temporal_average(state, unit)? }
             let total = if agg.source is .Float | .Real | .UHugeInt { state.total }
                 else { state.integer_total.to_f64() }
             .Real(total / state.count.to_f64())
@@ -409,12 +446,21 @@ priv fn same_row_bound(nodes: [Expr], a: RowBound, b: RowBound) -> bool {
     a == b
 }
 
+priv fn order_prefix(nodes: [Expr], prefix: [Sort], order: [Sort]) -> bool {
+    if prefix.len() > order.len() { return false }
+    for i in 0..prefix.len() {
+        if prefix[i].desc != order[i].desc || prefix[i].nulls_first != order[i].nulls_first { return false }
+        if !same_expr(nodes, prefix[i].id, order[i].id) { return false }
+    }
+    true
+}
+
 /// Two expressions can refer to the same key through different column spellings.
 priv fn same_expr(nodes: [Expr], left: u64, right: u64) -> bool {
     if left == right { return true }
     let a: view Expr = nodes[left]
     let b: view Expr = nodes[right]
-    if a.kind != b.kind || a.distinct != b.distinct || a.filtered != b.filtered { return false }
+    if a.kind != b.kind || a.distinct != b.distinct || a.filtered != b.filtered || a.ignore_nulls != b.ignore_nulls { return false }
     if a.argument_order.len() != b.argument_order.len() { return false }
     for i in 0..a.argument_order.len() {
         let x = a.argument_order[i]
@@ -445,11 +491,7 @@ priv fn same_expr(nodes: [Expr], left: u64, right: u64) -> bool {
         for i in 0..x.partition.len() {
             if !same_expr(nodes, x.partition[i], y.partition[i]) { return false }
         }
-        for i in 0..x.order.len() {
-            if x.order[i].desc != y.order[i].desc || x.order[i].nulls_first != y.order[i].nulls_first { return false }
-            if !same_expr(nodes, x.order[i].id, y.order[i].id) { return false }
-        }
-        return true
+        return order_prefix(nodes, x.order, y.order)
     }
     b.window.is_none()
 }

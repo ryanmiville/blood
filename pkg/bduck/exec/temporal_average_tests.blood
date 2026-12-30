@@ -1,0 +1,93 @@
+namespace bduck
+
+test "temporal averages bind result units and skip nulls" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT avg(d), avg(s), avg(ms), avg(t), avg(ns), avg(c), mean(n), avg(d - DATE '1970-01-01')
+            FROM (VALUES
+                (DATE '1970-01-01', TIMESTAMP_S '1970-01-01', TIMESTAMP_MS '1970-01-01',
+                 TIMESTAMP '1970-01-01 00:00:00.000001', TIMESTAMP_NS '1970-01-01 00:00:00.000000001',
+                 TIME '00:00:00', TIME_NS '00:00:00.000000001'),
+                (DATE '1970-01-02', TIMESTAMP_S '1970-01-01 00:00:01', TIMESTAMP_MS '1970-01-01 00:00:00.001',
+                 TIMESTAMP '1970-01-01 00:00:00.000002', TIMESTAMP_NS '1970-01-01 00:00:00.000000002',
+                 TIME '24:00:00', TIME_NS '00:00:00.000000002'),
+                (NULL, NULL, NULL, NULL, NULL, NULL, NULL)) v(d,s,ms,t,ns,c,n)
+            """)?
+        let units: Vec<TemporalUnit> = [
+            .TimestampNs, .TimestampNs, .TimestampNs, .Timestamp, .TimestampNs, .Time, .TimeNs,
+        ]
+        let ticks = [43200000000000i64, 500000000, 500000, 1, 1, 43200000000, 1]
+        for i in 0..units.len() {
+            assert out.columns[i].ty == .Temporal(units[i])
+            assert out.columns[i].values[0] is .Temporal(t) && t.unit() == units[i] && t.raw() == ticks[i]
+        }
+        assert out.columns[7].values[0] is .Real(x) && x == 0.5
+        let empty = db.query("SELECT avg(NULL::DATE), avg(NULL::TIME), avg(NULL::TIMESTAMP)")?
+        assert empty.columns[0].ty == .Temporal(.TimestampNs)
+        assert empty.columns[1].ty == .Temporal(.Time)
+        assert empty.columns[2].ty == .Temporal(.Timestamp)
+        for column in empty.columns { assert column.values[0] is .Null }
+    }
+}
+
+test "grouped temporal averages round signed fractions and truncate half ticks" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT avg(make_timestamp(i)), avg(DISTINCT make_timestamp_ns(i)),
+                   avg(make_timestamp(i)) FILTER (WHERE i <> 0)
+            FROM (VALUES (1,0), (1,0), (1,11), (2,0), (2,0), (2,-11)) t(grp,i)
+            GROUP BY grp ORDER BY grp
+            """)?
+        let positive = [4i64, 5, 11]
+        let negative = [-3i64, -5, -11]
+        for i in 0..positive.len() {
+            assert out.columns[i].values[0] is .Temporal(t) && t.raw() == positive[i]
+            assert out.columns[i].values[1] is .Temporal(t) && t.raw() == negative[i]
+        }
+    }
+}
+
+test "window averages track infinities within the current frame" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT avg(t) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW),
+                   avg(t) OVER (ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+                   avg(t) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW)
+            FROM (VALUES (1, TIMESTAMP 'infinity'), (2, TIMESTAMP '-infinity'),
+                         (3, TIMESTAMP '1970-01-01'), (4, TIMESTAMP '1970-01-01 00:00:00.000003'),
+                         (5, NULL)) v(i,t) ORDER BY i
+            """)?
+        let last = "1970-01-01 00:00:00.000003"
+        let pair = ["infinity", "NULL", "-infinity", "1970-01-01 00:00:00.000001", last.clone()]
+        let sides = ["-infinity", "infinity", "-infinity", "1970-01-01 00:00:00", last]
+        for i in 0..pair.len() {
+            assert out.columns[0].values[i].format() == pair[i]
+            assert out.columns[1].values[i].format() == (if i == 0 { "infinity" } else { "NULL" })
+            assert out.columns[2].values[i].format() == sides[i]
+        }
+    }
+}
+
+test "temporal averages widen totals and check nanosecond range before filtering" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let out = db.query("""
+            SELECT avg(make_timestamp_ns(9223372036854775806)), avg(make_timestamp_ns(-9223372036854775806))
+            FROM range(3)
+            """)?
+        assert out.columns[0].values[0] is .Temporal(t) && t.raw() == std.i64.MAX - 1
+        assert out.columns[1].values[0] is .Temporal(t) && t.raw() == 1 - std.i64.MAX
+        let epoch = db.query("SELECT avg(d) FROM (VALUES (DATE '1677-09-22'), (DATE '2262-04-11')) t(d)")?
+        assert epoch.columns[0].values[0] is .Temporal(t) && t.raw() == 0
+        for sql in [
+            "SELECT avg(DATE '0001-01-01')",
+            "SELECT avg(TIMESTAMP_S '9999-12-31')",
+            "SELECT avg(d) FILTER (WHERE false) FROM (VALUES (DATE '9999-12-31')) t(d)",
+        ] { assert (try db.query(sql)) is .Err(.Invalid) }
+        assert (try db.query("SELECT sum(TIME '12:00:00')")) is .Err(.Bind)
+        assert (try db.query("SELECT stddev(DATE '2000-01-01')")) is .Err(.Bind)
+    }
+}

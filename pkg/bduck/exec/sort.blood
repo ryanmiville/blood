@@ -73,15 +73,15 @@ priv fn rank_row_with_budget(plan: SortPlan, input: Batch, row: u64, mut remaini
     RankedRow { row, keys }
 }
 
-// Aggregate keys are expressions, not SELECT-list positions. The ordinal
+// Function keys are expressions, not SELECT-list positions. The ordinal
 // used for stable ties belongs to the selection or window partition.
-priv fn argument_permutation(
+priv fn rank_arguments(
     nodes: [Expr], input: Batch, params: [Value], order: [Sort], count: u64, source: u64 -> u64,
-) -> Vec<u64> fails { Error } {
+) -> Vec<RankedRow> fails { Error } {
     if order.is_empty() { return [] }
     let remaining = check_batch_size(count, order.len())?
     let width = std.mem.size_of<RankedRow>() + std.mem.size_of<u64>()
-    if count > remaining / width { fail .Limit("Aggregate ORDER BY exceeds the materialization limit") }
+    if count > remaining / width { fail .Limit("Argument ORDER BY exceeds the materialization limit") }
     remaining -= count * width
     let plan = SortPlan { nodes, params, order }
     for term in order {
@@ -96,6 +96,14 @@ priv fn argument_permutation(
         rows.push(move ranked)
     }
     rows.sort_by({ a, b => compare_rank(order, a, b)? })?
+    rows
+}
+
+priv fn argument_permutation(
+    nodes: [Expr], input: Batch, params: [Value], order: [Sort], count: u64, source: u64 -> u64,
+) -> Vec<u64> fails { Error } {
+    if order.is_empty() { return [] }
+    let rows = rank_arguments(nodes, input, params, order, count, source)?
     let positions = Vec.with_capacity<u64>(count)
     for row in rows { positions.push(row.row) }
     positions

@@ -1,0 +1,141 @@
+namespace bduck
+
+@derive(Copy)
+priv struct ArgumentSlot {
+    priv rank: u64 = 0,
+    priv start: u64 = 0,
+    priv end: u64 = 0,
+    priv visible: bool = true,
+}
+
+// Map partition positions to the function's stable order and back. A leaf
+// counts one visible row, internal nodes count their two children. Moving
+// a frame boundary, computing a rank and selecting an ordinal are logarithmic.
+priv struct ArgumentFrame {
+    priv slots: Vec<ArgumentSlot> = [],
+    priv positions: Vec<u64> = [],
+    priv counts: Vec<u64> = [],
+    priv non_null: Vec<u64> = [],
+    priv same_order: bool = false,
+    priv previous: Option<FrameParts> = .None,
+}
+
+priv fn argument_frame(expr: Expr, spec: Window, rows: [WindowRow], nodes: [Expr], input: Batch, params: [Value])
+    -> ArgumentFrame fails { Error } {
+    let shift = expr.name == "lag" || expr.name == "lead"
+    let skip = expr.ignore_nulls && (shift || value_navigation(expr))
+    if expr.argument_order.is_empty() && !skip { return ArgumentFrame {} }
+    let size = rows.len()
+    let base: u64 = 1
+    while base < size { base *= 2 }
+    let aligned = order_prefix(nodes, expr.argument_order, spec.order)
+    let result = ArgumentFrame {
+        slots: Vec.filled(size, ArgumentSlot {}),
+        positions: Vec.with_capacity(size),
+        counts: Vec.filled(2 * base, 0),
+        same_order: aligned && expr.argument_order.len() == spec.order.len(),
+    }
+    // With a separate sort, DuckDB numbers LAG/LEAD offsets over all
+    // rows before selecting that ordinal from the non-null arguments.
+    if shift && skip && !aligned { result.non_null = Vec.filled(2 * base, 0) }
+    let order = if aligned && (shift || value_navigation(expr)) { [] }
+        else { rank_arguments(nodes, input, params, expr.argument_order, size) { i => rows[i].source }? }
+    let start: u64 = 0
+    while start < size {
+        let end = start + 1
+        if !order.is_empty() {
+            while end < size && compare_order(expr.argument_order, order[start].keys, order[end].keys)? == .Equal {
+                end += 1
+            }
+        }
+        for rank in start..end {
+            let i = if order.is_empty() { rank } else { order[rank].row }
+            let visible = !skip || !(eval(nodes, expr.args[0], input, rows[i].source, params)? is .Null)
+            result.slots[i] = ArgumentSlot { rank, start, end, visible }
+            result.positions.push(i)
+        }
+        start = end
+    }
+    move result
+}
+
+priv fn set_argument_count(mut counts: Vec<u64>, rank: u64, count: u64) {
+    let node = counts.len() / 2 + rank
+    counts[node] = count
+    while node > 1 {
+        node /= 2
+        counts[node] = counts[node * 2] + counts[node * 2 + 1]
+    }
+}
+
+priv fn ArgumentFrame.assign(mut frame: ArgumentFrame, start: u64, end: u64, count: u64) {
+    for i in start..end {
+        let slot = frame.slots[i]
+        if slot.visible || !frame.non_null.is_empty() { set_argument_count(mut frame.counts, slot.rank, count) }
+        if !frame.non_null.is_empty() && slot.visible { set_argument_count(mut frame.non_null, slot.rank, count) }
+    }
+}
+
+// Apply only the portions of each piece outside its previous extent. Remove
+// before inserting, since a retained row can switch pieces across EXCLUDE.
+priv fn ArgumentFrame.change(mut frame: ArgumentFrame, span: FrameSpan, overlap: FrameSpan, count: u64) {
+    if span.start < overlap.start { frame.assign(span.start, std.num.min(span.end, overlap.start), count) }
+    if span.end > overlap.end { frame.assign(std.num.max(span.start, overlap.end), span.end, count) }
+}
+
+priv fn update_argument_frame(mut frame: ArgumentFrame, parts: FrameParts) {
+    if frame.previous is .Some(old) {
+        if old == parts { return }
+        frame.change(old.before, parts.before, 0)
+        frame.change(old.current, parts.current, 0)
+        frame.change(old.after, parts.after, 0)
+        frame.change(parts.before, old.before, 1)
+        frame.change(parts.current, old.current, 1)
+        frame.change(parts.after, old.after, 1)
+    } else {
+        for span in [parts.before, parts.current, parts.after] { frame.assign(span.start, span.end, 1) }
+    }
+    frame.previous = .Some(parts)
+}
+
+// Count visible argument ranks in [0, end).
+priv fn preceding_arguments(frame: ArgumentFrame, end: u64) -> u64 {
+    let base = frame.counts.len() / 2
+    if end == base { return frame.counts[1] }
+    let node = base + end
+    let count: u64 = 0
+    while node > 1 {
+        if node % 2 == 1 { count += frame.counts[node - 1] }
+        node /= 2
+    }
+    count
+}
+
+priv fn argument_position(frame: ArgumentFrame, rank: u64) -> Option<u64> {
+    let counts: [u64] = if frame.non_null.is_empty() { frame.counts.view_of() } else { frame.non_null.view_of() }
+    if rank >= counts[1] { return .None }
+    let node: u64 = 1
+    let remaining = rank
+    while node < counts.len() / 2 {
+        node *= 2
+        if remaining >= counts[node] {
+            remaining -= counts[node]
+            node += 1
+        }
+    }
+    .Some(frame.positions[node - counts.len() / 2])
+}
+
+// LAG and LEAD measure offsets from the current row even if it is absent
+// from the frame. Insert it virtually and remove it before rank selection.
+priv fn ordered_target(expr: Expr, frame: ArgumentFrame, span: FrameSpan, position: u64, rank: u64,
+    offset: i64) -> Option<u64> {
+    let size = frame.counts[1]
+    let shift = !value_navigation(expr)
+    let absent = shift && (position < span.start || position >= span.end ||
+        (frame.non_null.is_empty() && !frame.slots[position].visible))
+    if absent { size += 1 }
+    let all = FrameSpan { start: 0, end: size }
+    let .Some(target) = window_target(expr, rank, size, all, offset) else { return .None }
+    .Some(if absent && target > rank { target - 1 } else { target })
+}

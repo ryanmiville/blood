@@ -50,8 +50,12 @@ priv fn window_rows(spec: Window, nodes: [Expr], input: Batch, params: [Value]) 
     rows
 }
 
+priv fn value_navigation(expr: Expr) -> bool {
+    expr.name == "first_value" || expr.name == "last_value" || expr.name == "nth_value"
+}
+
 priv fn window_type(expr: Expr, nodes: [Expr], input: Batch, params: [Value]) -> Type fails { Error } {
-    let n = expr.args.len()
+    let n = call_arity(expr)
     let name = expr.name.clone()
     if expr.distinct { fail .Bind("DISTINCT requires an aggregate window function") }
     let valid = match name {
@@ -62,6 +66,14 @@ priv fn window_type(expr: Expr, nodes: [Expr], input: Batch, params: [Value]) ->
         _ => fail .Unsupported("Unknown window function '$name'"),
     }
     if !valid { fail .Bind("Wrong number of arguments to '$name'") }
+    if !expr.argument_order.is_empty() {
+        if name == "dense_rank" { fail .Bind("ORDER BY is not supported for dense_rank") }
+        if !value_navigation(expr) && expr.window is .Some(spec) && spec.frame is .Some(frame)
+            && (frame.exclusion ?? .NoOthers) != .NoOthers {
+            fail .Bind("EXCLUDE is not supported with ORDER BY inside '$name'")
+        }
+        bind_argument_order(nodes, expr, input, params)?
+    }
     if n == 0 {
         return if name == "percent_rank" || name == "cume_dist" { .Real } else { .Int }
     }
@@ -77,7 +89,7 @@ priv fn window_type(expr: Expr, nodes: [Expr], input: Batch, params: [Value]) ->
 }
 
 priv fn window_offset(expr: Expr, nodes: [Expr], input: Batch, row: u64, params: [Value]) -> Option<i64> fails { Error } {
-    if expr.args.len() < 2 { return .Some(1) }
+    if call_arity(expr) < 2 { return .Some(1) }
     let offset = eval(nodes, expr.args[1], input, row, params)?
     let .Int(n) = cast(offset, .Int)? else { return .None }
     .Some(n)
@@ -85,6 +97,7 @@ priv fn window_offset(expr: Expr, nodes: [Expr], input: Batch, row: u64, params:
 
 /// The first tiles each receive one extra row when the partition divides unevenly.
 priv fn window_tile(position: u64, size: u64, buckets: Value) -> Value fails { Error } {
+    if size == 0 { return .Null }
     let .Int(n) = cast(buckets, .Int)? else { return .Null }
     if n <= 0 { fail .Invalid("NTILE requires a positive bucket count") }
     let count = std.num.min(size, n.to_u64())
@@ -93,7 +106,7 @@ priv fn window_tile(position: u64, size: u64, buckets: Value) -> Value fails { E
     let large = remainder * (width + 1)
     let tile = if position < large { position / (width + 1) }
         else { remainder + (position - large) / width }
-    .Int((tile + 1).to_i64())
+    .Int(std.num.min(tile + 1, count).to_i64())
 }
 
 @derive(Copy, Eq)
@@ -249,32 +262,52 @@ priv struct Peers {
 
 priv fn window_value(
     expr: Expr, spec: Window, exclusion: Exclusion, peers: Peers, position: u64, rows: [WindowRow],
-    nodes: [Expr], input: Batch, params: [Value],
+    nodes: [Expr], input: Batch, params: [Value], mut arguments: ArgumentFrame,
 ) -> Value fails { Error } {
     let size = rows.len()
     let row = rows[position].source
+    let shift = expr.name == "lead" || expr.name == "lag"
+    let indexed = !arguments.slots.is_empty()
+    let span = if value_navigation(expr) || !expr.argument_order.is_empty() {
+        frame_span(spec, position, peers, rows, nodes, input, params)?
+    } else { FrameSpan { start: 0, end: size } }
+    let rank = position
+    let start = peers.start
+    let end = peers.end
+    if indexed {
+        let parts = frame_parts(span, peers, position, if shift { .NoOthers } else { exclusion })
+        update_argument_frame(mut arguments, parts)
+        size = arguments.counts[1]
+        let slot = arguments.slots[position]
+        rank = preceding_arguments(arguments, slot.rank)
+        // With exactly the window order, RANK measures the distance
+        // to the peer start even when the frame ends before that peer.
+        start = if arguments.same_order { peers.start.saturating_sub(span.start) }
+            else { preceding_arguments(arguments, slot.start) }
+        end = preceding_arguments(arguments, slot.end)
+    }
     match expr.name {
-        "row_number" => .Int((position + 1).to_i64()),
-        "rank" => .Int((peers.start + 1).to_i64()),
+        "row_number" => .Int((rank + 1).to_i64()),
+        "rank" => .Int((start + 1).to_i64()),
         "dense_rank" => .Int(peers.dense_rank.to_i64()),
-        "percent_rank" => .Real(if size == 1 { 0.0 } else { peers.start.to_f64() / (size - 1).to_f64() }),
-        "cume_dist" => .Real(peers.end.to_f64() / size.to_f64()),
-        "ntile" => window_tile(position, size, eval(nodes, expr.args[0], input, row, params)?)?,
+        "percent_rank" => .Real(if size <= 1 { 0.0 } else { start.to_f64() / (size - 1).to_f64() }),
+        "cume_dist" => .Real(if size == 0 { 0.0 } else { end.to_f64() / size.to_f64() }),
+        "ntile" => window_tile(rank, size, eval(nodes, expr.args[0], input, row, params)?)?,
         _ => {
             let .Some(offset) = window_offset(expr, nodes, input, row, params)? else { return .Null }
-            if expr.name == "lead" || expr.name == "lag" {
-                let span = FrameSpan { start: 0, end: size }
-                if window_target(expr, position, size, span, offset) is .Some(target) {
-                    return eval(nodes, expr.args[0], input, rows[target].source, params)?
-                }
-                if expr.args.len() == 3 { return eval(nodes, expr.args[2], input, row, params)? }
-                return .Null
+            if shift && offset == 0 && (arguments.non_null.is_empty() || position < span.start || position >= span.end) {
+                return eval(nodes, expr.args[0], input, row, params)?
             }
-            let span = frame_span(spec, position, peers, rows, nodes, input, params)?
-            let target = if exclusion == .NoOthers { window_target(expr, position, size, span, offset) }
-                else { excluded_target(expr, frame_parts(span, peers, position, exclusion), offset) }
-            let .Some(index) = target else { return .Null }
-            eval(nodes, expr.args[0], input, rows[index].source, params)?
+            let target = if indexed {
+                ordered_target(expr, arguments, span, position, rank, offset)
+            } else if shift || exclusion == .NoOthers { window_target(expr, position, size, span, offset) }
+            else { excluded_target(expr, frame_parts(span, peers, position, exclusion), offset) }
+            if target is .Some(ordinal) {
+                let index = if indexed { argument_position(arguments, ordinal) ?? return .Null } else { ordinal }
+                return eval(nodes, expr.args[0], input, rows[index].source, params)?
+            }
+            if shift && call_arity(expr) == 3 { return eval(nodes, expr.args[2], input, row, params)? }
+            .Null
         },
     }
 }
@@ -387,12 +420,13 @@ priv fn window_partition(
     let candidates: std.VecDeque<FrameCandidate> = std.VecDeque.new()
     let totals: Vec<FrameTotals> = []
     let order: Vec<u64> = []
+    let arguments = ArgumentFrame {}
     let last_parts: Option<FrameParts> = .None
     if aggregate is .Some(agg) {
         if !agg.order.is_empty() {
             order = argument_permutation(nodes, input, params, agg.order, rows.len()) { i => rows[i].source }?
         } else if moving || exclusion != .NoOthers { totals = window_totals(agg, rows, nodes, input, params)? }
-    }
+    } else { arguments = argument_frame(expr, spec, rows, nodes, input, params)? }
     let start: u64 = 0
     let dense_rank: u64 = 0
     // Only GROUPS needs random access to other peer groups. The final
@@ -441,7 +475,7 @@ priv fn window_partition(
                 }
                 output.values[rows[i].source] = value.clone()
             } else {
-                let result = window_value(expr, spec, exclusion, peers, i, rows, nodes, input, params)?
+                let result = window_value(expr, spec, exclusion, peers, i, rows, nodes, input, params, mut arguments)?
                 output.values[rows[i].source] = if output.ty is .Decimal(scale) && output.precision is .Some(width) {
                     cast_fixed_decimal(result, scale, width)?
                 } else { cast(result, output.ty)? }

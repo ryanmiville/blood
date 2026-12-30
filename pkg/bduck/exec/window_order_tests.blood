@@ -1,0 +1,74 @@
+namespace bduck
+
+test "ordered ranks distinguish stable positions and peers within each frame" {
+    let input = window_input()
+    let order = "order by x desc nulls first"
+    assert window_result("row_number($order) over ()", input)? == ["3", "1", "4", "5", "2"]
+    assert window_result("rank($order) over ()", input)? == ["3", "1", "3", "5", "2"]
+    assert window_result("percent_rank($order) over ()", input)? == ["0.5", "0.0", "0.5", "1.0", "0.25"]
+    assert window_result("cume_dist($order) over ()", input)? == ["0.8", "0.2", "0.8", "1.0", "0.4"]
+    assert window_result("ntile(2 $order) over ()", input)? == ["1", "1", "2", "2", "1"]
+    let frame = "over (rows between 1 preceding and 2 following)"
+    assert window_result("rank($order) $frame", input)? == ["2", "1", "3", "3", "1"]
+    assert window_result("cume_dist($order) $frame", input)? == ["1.0", "0.25", "0.75", "1.0", "0.5"]
+    assert window_result("ntile(2 $order) $frame", input)? == ["1", "1", "2", "2", "1"]
+    assert window_result("rank(order by x desc) over (partition by g)", input)? == ["1", "2", "1", "3", "1"]
+}
+
+test "ordered navigation uses the frame before selecting offsets and excluded peers" {
+    let input = window_input()
+    input.columns.push(Column { name: "i", ty: .Int, values: [.Int(0), .Int(1), .Int(2), .Int(3), .Int(4)] })
+    let order = "order by x desc nulls first"
+    let frame = "over (order by i rows between 1 preceding and 2 following)"
+    assert window_result("lead(i,1,-1 $order) $frame", input)? == ["2", "0", "3", "-1", "3"]
+    assert window_result("lag(i,1,-1 $order) $frame", input)? == ["1", "-1", "4", "2", "-1"]
+    assert window_result("nth_value(i,2 $order) $frame", input)? == ["0", "0", "4", "2", "3"]
+    let ties = "over (order by x groups between 1 preceding and 1 following exclude ties)"
+    assert window_result("first_value(i $order) $ties", input)? == ["4", "1", "4", "0", "1"]
+    assert window_result("last_value(i $order) $ties", input)? == ["3", "4", "3", "3", "2"]
+    assert window_result("nth_value(i,2 $order) $ties", input)? == ["0", "4", "2", "2", "4"]
+    let ahead = "over (order by i rows between 2 following and 3 following)"
+    assert window_result("lead(i,1,-1 order by i) $ahead", input)? == ["2", "3", "4", "-1", "-1"]
+    assert window_result("lag(i,0,-1 order by i) $ahead", input)? == ["0", "1", "2", "3", "4"]
+    assert window_result("ntile(3 order by i) $ahead", input)? == ["1", "1", "1", "NULL", "NULL"]
+}
+
+test "IGNORE NULLS preserves navigation defaults and applies after argument ordering" {
+    let input = window_input()
+    input.columns.push(Column { name: "i", ty: .Int, values: [.Int(0), .Int(1), .Int(2), .Int(3), .Int(4)] })
+    let frame = "over (order by i rows between 1 preceding and 2 following)"
+    assert window_result("lead(x,1,-1 ignore nulls) $frame", input)? == ["2", "2", "1", "5", "-1"]
+    assert window_result("lag(x,1,-1 ignore nulls) $frame", input)? == ["-1", "2", "2", "2", "1"]
+    assert window_result("lead(x,1,-1 order by i desc ignore nulls) $frame", input)? == ["-1", "NULL", "NULL", "2", "1"]
+    assert window_result("nth_value(x,2 order by i desc ignore nulls) $frame", input)? == ["2", "2", "1", "1", "1"]
+    assert window_result("first(x order by i desc ignore nulls) $frame", input)? == ["2", "1", "5", "5", "5"]
+    assert window_result("last(x order by i desc ignore nulls) $frame", input)? == ["2", "2", "2", "2", "1"]
+    assert window_result("lead(x respect nulls) over ()", input)? == ["NULL", "2", "1", "5", "NULL"]
+    input.columns[1].values = Vec.filled(5, Value.Null)
+    for call in ["first_value(x", "last_value(x", "nth_value(x,1"] {
+        assert window_result("$call order by i ignore nulls) over (partition by g)", input)? == Vec.filled(5, "NULL")
+    }
+}
+
+test "argument order and null treatment bind before reading empty window inputs" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        for call in [
+            "dense_rank(order by i) over ()", "rank(order by missing) over ()",
+            "rank(order by row_number() over ()) over ()", "row_number(i order by i) over ()",
+            "lag(i order by i) over (rows 1 preceding exclude current row)",
+            "rank(order by i) over (rows current row exclude group)",
+            "sum(i ignore nulls) over ()", "sum(i respect nulls) over ()", "first(i ignore nulls)",
+            "abs(i order by i)", "rank(order by i)",
+        ] {
+            assert (try db.query("SELECT $call FROM range(0) t(i)")) is .Err(.Bind)
+        }
+        let out = db.query("""
+            SELECT first_value(i ORDER BY i DESC IGNORE NULLS) OVER (),
+                   rank(ORDER BY i) OVER () FROM range(0) t(i)
+            """)?
+        assert out.rows == 0
+        assert out.columns[0].name == "first_value(i ORDER BY i DESC IGNORE NULLS) OVER ()"
+        assert out.columns[1].name == "rank(ORDER BY i) OVER ()"
+    }
+}
