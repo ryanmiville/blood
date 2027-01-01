@@ -684,6 +684,60 @@ WHERE i%7=0 ORDER BY i DESC LIMIT 20;
 SELECT (32767-i*7) AS i,concat('sku-',(32767-i*7)::VARCHAR) AS label FROM range(20) t(i);
 ```
 
+### December 31 native and WebAssembly measurements
+
+The [December 31 engine](https://github.com/ryanmiville/blood/commit/57f51ab7a)
+passed 2,361 integrated tests, 1,000 differential cases with seed 20261229
+and all 22 TPC-H queries at each of SF 0.001, 0.01, 0.1 and 1. Each
+of the three native builds matched DuckDB on 99/99 TPC-DS queries at
+SF 0.01 and 98/99 at SF 0.1. Q39 still differed in the same three ratios.
+Separate JSON comparisons matched 4,096 structure combinations, 14,404
+containment cases and 12 pretty-printed documents.
+
+The full LTO build and single-threaded DuckDB ran all 99 SF 0.1 queries
+once to warm up and three more times in alternating order. Across the 98
+matching queries, Blood was faster on 20 and took 5,665.73 ms summed over
+query medians, versus 2,321.35 ms for DuckDB. The four largest gaps were
+Q78 (269.16 versus 32.51 ms), Q4 (241.71 versus 33.85 ms), Q59 (228.25
+versus 26.94 ms) and Q9 (211.35 versus 31.32 ms). Each engine reproduced
+its own previous Q39 output in all four rounds. Q39 remains excluded.
+
+On the first million ClickBench rows, the native runs used four threads,
+one warmup and three timed launches per query and build. The default
+and size builds alternated first and last, with full LTO in the middle.
+All 516 outputs including warmups matched DuckDB. The times below sum
+the 43 per-query medians.
+
+| CLI flags | Bytes | Total ms |
+| --- | ---: | ---: |
+| Default | 5,923,574 | 2,064.54 |
+| `--lto full` | 5,660,421 | 1,976.81 |
+| `--opt z --lto full` | 3,558,100 | 3,416.98 |
+
+The full LTO CLI also ran the three spill queries on all 99,997,497 rows.
+Each query ran once in Blood followed by DuckDB 2.0.1, with four threads
+each, a 65,536-row group limit in Blood and a 3 GB memory limit in DuckDB.
+Every output matched byte for byte and all three scratch directories
+were empty afterward. These single runs show the remaining speed gap.
+
+| Query | Blood seconds | DuckDB seconds | Blood peak MiB | DuckDB peak MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Q33 | 33.37 | 2.65 | 351 | 3,316 |
+| Q34 | 73.33 | 3.59 | 699 | 3,547 |
+| Q35 | 74.18 | 3.54 | 712 | 3,522 |
+
+For WebAssembly, the two queries above used the same warmup and round
+counts, with the two builds of 8d17cee12 as controls. All 240 timed
+Arrow streams matched their expected projections. Each new module also
+passed ten comparisons with an earlier module and six SQL result checks
+covering JSON, left joins and aggregates. Registration, short buffers
+and closed handles were checked separately.
+
+| Wasm flags | Bytes | Gzip bytes | Group median ms | Ordered median ms |
+| --- | ---: | ---: | ---: | ---: |
+| `--lto full` | 3,995,571 | 1,489,632 | 2.041 | 4.996 |
+| `--opt z --lto full` | 2,958,889 | 1,151,892 | 1.916 | 5.610 |
+
 ### TPC-DS follow-up
 
 The [December 30 follow-up](https://github.com/ryanmiville/blood/commit/52d15cf2b) used the same TPC-DS method described above. Each time column sums medians over queries with exact output. Other local builds were running during the comparison, so timing differences between releases are indicative.
