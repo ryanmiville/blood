@@ -666,6 +666,30 @@ Among matching nonempty results, Blood was faster on 60/72 at 0.01 and 14/84 at 
 
 The [spill merge build](https://github.com/ryanmiville/blood/commit/7574528c1) reproduced the three Q39 differences at scale 0.1. Recording the quantities passed to `stddev_samp` showed opposite input orders in each affected group. For item 65 in January, Blood saw `[47, 963, 158, 149]` and DuckDB saw `[149, 158, 963, 47]`. Ordering the aggregate by `inv_date_sk` made the engines agree byte for byte in both ascending and descending tests. Descending order also reproduced DuckDB’s original five rows. These diagnostic variants leave the original unordered Q39 mismatch open.
 
+#### Short integer join keys
+
+On December 31, a Blood profile of SF 0.1 Q78 attributed 15 of 188 samples
+to key encoding under `join_key`. The join index and correlated probes now
+keep two or three signed integers inline. A null, a different representation
+or a fourth field falls back to the existing encoding.
+
+The table compares release CLIs against 641b6b079 on the same database.
+Each cell is the median of six end-to-end runs after two warmups, alternating
+which executable ran first. Every output matched DuckDB byte for byte.
+
+| Query | Before ms | After ms |
+| --- | ---: | ---: |
+| Q78 | 330.75 | 296.74 |
+| Q4 | 256.39 | 258.23 |
+| Q59 | 227.65 | 227.95 |
+| Q9 | 211.11 | 212.43 |
+
+Q78 median peak RSS stayed at 547 MiB. The other three medians rose by
+less than 1% each. The CLI grew by one byte to 5,890,359 bytes. The release
+matched 99/99 at SF 0.01 and 98/99 at SF 0.1, with the same Q39 differences.
+It also matched 1,000 seeded differential cases, 43 ClickBench sample
+queries and 22 TPC-H queries at each of SF 0.001, 0.01, 0.1 and 1.
+
 ### Grouped JSON reports
 
 The [first grouping build](https://github.com/ryanmiville/blood/commit/87832d3b0)

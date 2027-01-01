@@ -1,5 +1,29 @@
 namespace bduck
 
+test "short integer joins agree with disk chains and correlated probes across fallback keys" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let fixtures = """
+            WITH a(i,j,k,t) AS (VALUES (1,23,4,'a'),(12,3,4,'b'),(1,23,NULL,'a'),(-1,23,4,'c')),
+                 b(i,j,k,t) AS (VALUES (1::BIGINT,23,4,'a'),(1,23,4,'b'),(1,23,NULL,'a'),(-1,23,4,'c'))
+            """
+        for (condition, expected) in [
+            ("a.i=b.i AND a.j=b.j", 7i64),
+            ("a.i=b.i AND a.j=b.j AND a.k=b.k", 3i64),
+            ("a.i=b.i AND a.j=b.j AND a.k IS NOT DISTINCT FROM b.k", 4i64),
+            ("a.i=b.i AND a.j=b.j AND a.k IS NOT DISTINCT FROM b.k AND a.t=b.t", 3i64),
+            ("a.i=b.i AND a.j=b.j AND a.k=b.k AND a.i=b.i", 3i64),
+        ] {
+            let sql = "$fixtures SELECT count(*) FROM a JOIN b ON $condition"
+            compare_join_plans(sql, "/")?
+            let joined = db.query(sql)?
+            assert joined.columns[0].values[0] is .Int(n) && n == expected
+            let probes = db.query("$fixtures SELECT sum((SELECT count(*) FROM b WHERE $condition))::BIGINT FROM a")?
+            assert probes.columns[0].values[0] is .Int(n) && n == expected
+        }
+    }
+}
+
 priv fn compare_join_plans(sql: str, scratch: str) needs { std.sys.Fs } fails { Error } {
     let db = Database.memory()
     let expected = db.query(sql)?
