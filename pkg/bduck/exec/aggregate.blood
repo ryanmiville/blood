@@ -3,7 +3,7 @@ namespace bduck
 @derive(Copy, Eq)
 priv enum Reduction {
     Count, CountIf, Sum, Avg, Min, Max, First, Last, AnyValue, ArgMin, ArgMax,
-    BoolAnd, BoolOr, BitAnd, BitOr, BitXor, StringAgg, JsonArray, JsonObject, List, Product, Variance, VariancePop,
+    BoolAnd, BoolOr, BitAnd, BitOr, BitXor, StringAgg, JsonArray, JsonObject, JsonStructure, List, Product, Variance, VariancePop,
     Stddev, StddevPop, Sem, Skewness, Kurtosis, KurtosisPop, Quantile, Pair(PairStatistic),
 }
 
@@ -32,6 +32,7 @@ priv fn reduction(name: str) -> Option<Reduction> {
         "kurtosis_pop" => .Some(.KurtosisPop),
         "string_agg" | "group_concat" | "listagg" => .Some(.StringAgg),
         "json_group_array" => .Some(.JsonArray),
+        "json_group_structure" => .Some(.JsonStructure),
         "json_group_object" => .Some(.JsonObject),
         "list" | "array_agg" => .Some(.List),
         "var_samp" | "variance" => .Some(.Variance),
@@ -178,7 +179,7 @@ priv fn order_independent(kind: Reduction, source: Type) -> bool {
         .Count | .CountIf | .BoolAnd | .BoolOr | .BitAnd | .BitOr | .BitXor | .Quantile => true,
         .Sum => !(source is .Float | .Real | .UHugeInt),
         .Avg => source is .Temporal,
-        .First | .Last | .AnyValue | .ArgMin | .ArgMax | .StringAgg | .JsonArray | .JsonObject | .List |
+        .First | .Last | .AnyValue | .ArgMin | .ArgMax | .StringAgg | .JsonArray | .JsonObject | .JsonStructure | .List |
         .Variance | .VariancePop | .Stddev | .StddevPop | .Pair | .Product |
         .Sem | .Skewness | .Kurtosis | .KurtosisPop => false,
     }
@@ -194,6 +195,7 @@ priv fn plan_aggregate(nodes: [Expr], id: u64, input: Batch, params: [Value]) ->
     let expr: view Expr = nodes[id]
     let .Some(kind) = reduction(expr.name) else { fail .Bind("Unknown aggregate '${expr.name}'") }
     let n = call_arity(expr)
+    if kind is .JsonStructure && expr.window.is_some() { fail .Bind("json_group_structure cannot be used as a window function") }
     for arg in expr.args {
         if aggregate_call(nodes, arg) || has_window(nodes, arg) {
             fail .Bind("An aggregate cannot contain another aggregate or window")
@@ -209,7 +211,7 @@ priv fn plan_aggregate(nodes: [Expr], id: u64, input: Batch, params: [Value]) ->
         if kind != .Count || expr.distinct || n > 1 { fail .Bind("Expected an argument for '${expr.name}'") }
         return Aggregate { kind, ty: .Int, filter }
     }
-    if kind is .JsonArray | .JsonObject && (expr.distinct || expr.filtered || !expr.argument_order.is_empty()) {
+    if kind is .JsonArray | .JsonObject | .JsonStructure && (expr.distinct || expr.filtered || !expr.argument_order.is_empty()) {
         fail .Bind("JSON grouping does not accept DISTINCT, FILTER or argument ordering")
     }
     let pair = kind is .ArgMin | .ArgMax | .Pair | .JsonObject || expr.name == "quantile_cont"
@@ -229,7 +231,7 @@ priv fn plan_aggregate(nodes: [Expr], id: u64, input: Batch, params: [Value]) ->
             else { fail .Bind("Expected an integer for '${expr.name}'") }
         },
         .StringAgg => .Text,
-        .JsonArray | .JsonObject => .Json,
+        .JsonArray | .JsonObject | .JsonStructure => .Json,
         .List => .List(ListType.new(source, source_precision)?),
         .BoolAnd | .BoolOr | .CountIf => {
             if !(source is .Bool | .Null) { fail .Bind("Expected a boolean for '${expr.name}'") }
@@ -313,7 +315,7 @@ priv fn accumulate(
     }
     // JSON grouping accepts no FILTER, DISTINCT or argument ordering.
     // A direct constructor can supply its document before it becomes text.
-    if agg.kind is .JsonArray | .JsonObject {
+    if agg.kind is .JsonArray | .JsonObject | .JsonStructure {
         let expr: view Expr = nodes[arg]
         if expr.kind == .Call && expr.probe.is_none() && json_container(expr.name) is .Some(call) {
             let member = json_constructor(call, nodes, expr, input, row, params, 1)?
@@ -333,7 +335,7 @@ priv fn accumulate(
         value = cast(value, agg.ty)?
     }
     if !aggregate_accepts(agg.filter, nodes, input, row, params)? { return }
-    if value is .Null && !(agg.kind is .First | .Last | .List | .JsonArray | .JsonObject) { return }
+    if value is .Null && !(agg.kind is .First | .Last | .List | .JsonArray | .JsonObject | .JsonStructure) { return }
     if agg.by.is_some() && by is .Null && agg.kind != .JsonObject { return }
     if agg.distinct {
         let encoded = key(value, agg.source)
@@ -380,7 +382,7 @@ priv fn accumulate(
             if state.count == 1 { state.total = x } else { state.total *= x }
         },
         .Skewness | .Kurtosis | .KurtosisPop => add_higher_moments(mut state, scalar_real(value)?),
-        .JsonArray | .JsonObject => {
+        .JsonArray | .JsonObject | .JsonStructure => {
             let member = to_json_value(value, agg.source, agg.source_precision, 1)?
             append_json_group(mut state, agg, move member, by, limit)?
         },
@@ -439,7 +441,7 @@ priv fn accumulate(
 priv fn accumulate_group(
     mut state: Accumulator, agg: Aggregate, nodes: [Expr], input: Batch, row: u64, params: [Value], mut remaining: u64,
 ) fails { Error } {
-    if agg.kind is .JsonArray | .JsonObject {
+    if agg.kind is .JsonArray | .JsonObject | .JsonStructure {
         let before = if state.count == 0 { 0 } else { state.text.len() + 2 }
         accumulate(mut state, agg, nodes, input, row, params, remaining + before)?
         remaining = remaining + before - (state.text.len() + 2)
@@ -529,6 +531,7 @@ priv fn finish_aggregate(state: Accumulator, agg: Aggregate) -> Value fails { Er
         },
         .StringAgg => if agg.separator is .Null { .Null } else { .Text(state.text.clone()) },
         .JsonArray => .Text("[${state.text}]"),
+        .JsonStructure => json_structure("[${state.text}]", true)?,
         .JsonObject => .Text("{${state.text}}"),
         .Variance | .VariancePop | .Stddev | .StddevPop => {
             let denominator = if agg.kind is .Variance | .Stddev { state.count - 1 } else { state.count }

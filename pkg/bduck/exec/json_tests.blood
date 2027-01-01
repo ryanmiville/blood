@@ -241,3 +241,49 @@ test "JSON aggregates reject NULL keys and aggregate modifiers" {
         }
     }
 }
+
+test "JSON structure merges numeric signs and repeated fields without converting strings to dates" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let result = db.query("""
+            SELECT json_structure('[{"k":1,"at":"2001-01-01"},{"k":-1,"a":true,"a":"x","":[]}]'),
+                   json_structure('[null,1,1.25]'), json_structure('{}'), json_structure('null'),
+                   json_structure(NULL), json_structure('18446744073709551615'), json_structure('[1,{}]')
+        """)?
+        for col in result.columns { assert col.ty == .Json }
+        assert result.columns[0].values[0] is .Text("[{\"k\":\"HUGEINT\",\"at\":\"VARCHAR\",\"a\":\"JSON\",\"\":[\"NULL\"]}]")
+        assert result.columns[1].values[0] is .Text("[\"DOUBLE\"]")
+        assert result.columns[2].values[0] is .Text("\"JSON\"")
+        assert result.columns[3].values[0] is .Text("\"NULL\"")
+        assert result.columns[4].values[0] is .Null
+        assert result.columns[5].values[0] is .Text("\"UBIGINT\"")
+        assert result.columns[6].values[0] is .Text("[\"JSON\"]")
+        assert (try db.query("SELECT json_structure('[]{}')")) is .Err(.Invalid)
+        assert (try db.query("SELECT json_structure(3)")) is .Err(.Bind)
+        let depth = arrow.MAX_NESTING_DEPTH + 2
+        let deep = "[".repeat(depth)
+        deep.push("]".repeat(depth))
+        assert (try db.query_params("SELECT json_structure(?)", [.Text(move deep)])) is .Err(.Limit)
+    }
+}
+
+test "JSON group structure distinguishes embedded documents from strings and empty groups" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let rows = db.query("""
+            SELECT k, json_group_structure(doc::JSON), json_group_structure(doc)
+            FROM (VALUES (1,'{"x":[2]}'),(2,NULL),(1,'{"y":true,"x":[3.5]}')) t(k,doc)
+            GROUP BY k ORDER BY k
+        """)?
+        assert rows.rows == 2 && rows.columns[1].ty == .Json
+        assert rows.columns[1].values[0] is .Text("{\"x\":[\"DOUBLE\"],\"y\":\"BOOLEAN\"}")
+        assert rows.columns[2].values[0] is .Text("\"VARCHAR\"")
+        assert rows.columns[1].values[1] is .Text("\"NULL\"")
+        let empty = db.query("SELECT json_group_structure(i) FROM range(0)t(i)")?
+        assert empty.columns[0].values[0] is .Null
+        for expr in ["json_group_structure(DISTINCT i)", "json_group_structure(i) FILTER (WHERE i>1)",
+            "json_group_structure(i ORDER BY i)", "json_group_structure(i) OVER ()"] {
+            assert (try db.query("SELECT $expr FROM range(3)t(i)")) is .Err(.Bind)
+        }
+    }
+}

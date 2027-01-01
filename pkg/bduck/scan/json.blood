@@ -111,18 +111,24 @@ priv fn json_string_type(text: str) -> Type {
     .Text
 }
 
-priv fn json_scalar_type(doc: std.json.Cursor, prior: Type) -> Type fails { std.json.Bad } {
+priv fn json_scalar_type(doc: std.json.Cursor, prior: Type, structure: bool) -> Type fails { std.json.Bad } {
     if prior == .Json { return .Json }
     match doc.kind()? {
         .Number => {
             if prior == .Real { return .Real }
+            if structure {
+                let ty: Type = if (try doc.as_u64()).is_ok() { .UBigInt }
+                    else if (try doc.as_i64()).is_ok() { .Int } else { .Real }
+                if prior == .Null || prior == ty || ty == .Real { return move ty }
+                return .HugeInt
+            }
             if (try doc.as_i64()).is_ok() { return if prior == .HugeInt { .HugeInt } else { .Int } }
             if (try doc.as_u64()).is_ok() { return .HugeInt }
             .Real
         },
         .Bool => .Bool,
         .Str => {
-            if prior == .Text { return .Text }
+            if structure || prior == .Text { return .Text }
             let ty = json_string_type(doc.as_str()?)
             if prior == .Null || prior == ty { move ty } else { .Text }
         },
@@ -130,7 +136,8 @@ priv fn json_scalar_type(doc: std.json.Cursor, prior: Type) -> Type fails { std.
     }
 }
 
-priv fn infer_json(doc: std.json.Cursor, index: u64, depth: u64, mut nodes: Vec<JsonNode>, mut names: u64)
+priv fn infer_json(doc: std.json.Cursor, index: u64, depth: u64, mut nodes: Vec<JsonNode>, mut names: u64,
+    structure: bool = false)
     fails { Error, std.json.Bad } {
     if depth > arrow.MAX_NESTING_DEPTH { fail .Limit("JSON exceeds the nesting depth limit") }
     let kind = doc.kind()?
@@ -143,13 +150,15 @@ priv fn infer_json(doc: std.json.Cursor, index: u64, depth: u64, mut nodes: Vec<
     if kind == .Array {
         let child = if nodes[index].element is .Some(id) { id } else { json_node(mut nodes)? }
         nodes[index].element = .Some(child)
-        while cursor.next_elem()? is .Some(item) { infer_json(item, child, depth + 1, mut nodes, mut names)? }
+        while cursor.next_elem()? is .Some(item) { infer_json(item, child, depth + 1, mut nodes, mut names, structure)? }
     } else if kind == .Object {
         let seen = std.BTreeSet.new<str>()
         while cursor.next_field()? is .Some(field) {
             let key = field.key_str()?
-            if key.is_empty() || key.contains("\0") { fail .Unsupported("Expected a nonempty JSON field name") }
-            if !seen.insert(key.clone()) { fail .Invalid("Duplicate JSON field '$key'") }
+            if !structure {
+                if key.is_empty() || key.contains("\0") { fail .Unsupported("Expected a nonempty JSON field name") }
+                if !seen.insert(key.clone()) { fail .Invalid("Duplicate JSON field '$key'") }
+            }
             let child = if nodes[index].slots.get_cloned(key) is .Some(id) { id } else {
                 let id = json_node(mut nodes)?
                 names = names.checked_sub(key.len()) ?? fail .Limit("JSON schema exceeds the materialization limit")
@@ -157,10 +166,10 @@ priv fn infer_json(doc: std.json.Cursor, index: u64, depth: u64, mut nodes: Vec<
                 nodes[index].fields.push((move key, id))
                 id
             }
-            infer_json(field.value, child, depth + 1, mut nodes, mut names)?
+            infer_json(field.value, child, depth + 1, mut nodes, mut names, structure)?
         }
     } else {
-        let ty = json_scalar_type(doc, nodes[index].scalar)?
+        let ty = json_scalar_type(doc, nodes[index].scalar, structure)?
         // A later mixed type can keep this numeric token as JSON. Only
         // reject it if the final schema requires a DOUBLE conversion.
         if ty == .Real && json_floating_number(doc.raw()?) && (try doc.as_f64()).is_err() {

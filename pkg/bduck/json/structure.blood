@@ -1,0 +1,41 @@
+namespace bduck
+
+// A structure describes JSON tokens. Preserve field order and merge repeated
+// keys, including names that would be ambiguous as SQL column identifiers.
+priv fn structure_value(nodes: [JsonNode], index: u64) -> std.json.Value {
+    let node: view JsonNode = nodes[index]
+    if node.scalar == .Json { return .Str { value: "JSON" } }
+    if node.element is .Some(child) {
+        let items = std.buf.new<std.json.Value>()
+        items.push(structure_value(nodes, child))
+        return .List { items: move items }
+    }
+    if node.kind == .Object {
+        if node.fields.is_empty() { return .Str { value: "JSON" } }
+        let keys = std.buf.new<str>()
+        let values = std.buf.new<std.json.Value>()
+        for (name, child) in node.fields {
+            keys.push(name.clone())
+            values.push(structure_value(nodes, child))
+        }
+        return .Object { keys: move keys, values: move values }
+    }
+    let label = if node.scalar == .Null { "NULL" } else { sql_type_name(node.scalar, .None) }
+    .Str { value: move label }
+}
+
+priv fn json_structure(text: str, grouped: bool) -> Value fails { Error } {
+    validate_json(text)?
+    let nodes: Vec<JsonNode> = [JsonNode {}]
+    let names = MAX_MATERIALIZED_BYTES
+    let format: JsonFormat = if grouped { .Array } else { .Unstructured }
+    json_records(text, format) { doc =>
+        infer_json(doc, 0, 0, mut nodes, mut names, true)?
+    } catch {
+        std.json.Bad { at, .. } => fail Error.Invalid("Malformed JSON at byte $at"),
+        _ => ?,
+    }
+    let shape = structure_value(nodes, 0)
+    if json_encoded_size(shape) > MAX_MATERIALIZED_BYTES { fail .Limit("JSON structure exceeds the materialization limit") }
+    json_text(shape)
+}

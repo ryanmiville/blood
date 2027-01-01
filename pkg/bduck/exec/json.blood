@@ -21,7 +21,7 @@ priv fn append_json_group(mut state: Accumulator, agg: Aggregate, move member: s
 
 @derive(Copy, Eq)
 priv enum JsonCall {
-    Parse, Valid, Extract, String, Scalar, Exists, Kind, Keys, Length, Encode, Object, Array, MergePatch,
+    Parse, Valid, Extract, String, Scalar, Exists, Kind, Keys, Length, Encode, Object, Array, MergePatch, Structure,
 }
 
 priv fn json_call(name: str) -> Option<JsonCall> {
@@ -33,6 +33,7 @@ priv fn json_call(name: str) -> Option<JsonCall> {
         "json_value" => .Some(.Scalar),
         "json_exists" => .Some(.Exists),
         "json_type" => .Some(.Kind),
+        "json_structure" => .Some(.Structure),
         "json_keys" => .Some(.Keys),
         "json_array_length" => .Some(.Length),
         "to_json" | "json_quote" | "array_to_json" | "row_to_json" => .Some(.Encode),
@@ -55,7 +56,7 @@ priv fn json_result_type(call: JsonCall) -> Type fails { Error } {
         .Kind | .String | .Scalar => .Text,
         .Keys => .List(ListType.new(.Text)?),
         .Length => .UBigInt,
-        .Parse | .Extract | .Object | .Array | .Encode | .MergePatch => .Json,
+        .Parse | .Extract | .Object | .Array | .Encode | .MergePatch | .Structure => .Json,
     }
 }
 
@@ -68,7 +69,7 @@ priv fn json_info(
 ) -> (Type, Option<u8>) fails { Error } {
     let n = args.len()
     let valid = match call {
-        .Valid | .Parse | .Encode => n == 1,
+        .Valid | .Parse | .Encode | .Structure => n == 1,
         .String | .Extract | .Scalar | .Exists => n == 2,
         .Keys | .Kind | .Length => n == 1 || n == 2,
         .Object => n % 2 == 0,
@@ -142,7 +143,7 @@ priv fn project_json(call: JsonCall, value: std.json.Value) -> Value fails { Err
         .String if value is .Null => .Null,
         .Scalar if value is .Null | .Object | .List => .Null,
         .Scalar | .Parse | .Extract | .String => json_text(value),
-        .Array | .Object | .Valid | .Encode | .MergePatch => fail .Invalid("Unexpected JSON path function"),
+        .Array | .Object | .Valid | .Encode | .MergePatch | .Structure => fail .Invalid("Unexpected JSON path function"),
     }
 }
 
@@ -238,6 +239,7 @@ priv fn json_scalar(
         return json_text(to_json_value(args[0], ty, precision)?)
     }
     let .Text(text) = args[0] else { fail .Bind("Expected JSON text") }
+    if call == .Structure { return json_structure(text, false)? }
     if call == .Valid {
         let valid: Value = match try validate_json(text) {
             .Ok(_) => .Bool(true),

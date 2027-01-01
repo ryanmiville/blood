@@ -138,6 +138,17 @@ VARCHAR values become JSON strings. Cast a document to JSON to embed it.
 Both support `OVER` with frame ordering. Aggregate argument ordering,
 `DISTINCT` and `FILTER` are unsupported, including in window calls.
 
+Use `json_structure(doc)` to inspect a document and `json_group_structure(doc)`
+to merge the shapes of the documents in a group. Both return JSON. Arrays
+describe one shared element type. Object keys retain first-seen order.
+Incompatible members become `"JSON"`, and date-like strings remain
+`"VARCHAR"`. The scalar function parses VARCHAR input. For the aggregate,
+use `json_group_structure(raw_text::JSON)` to inspect documents stored as
+strings. The aggregate returns SQL NULL for no rows and `"NULL"` for a
+nonempty group of nulls. It uses the bounded JSON array accumulator and
+rejects `OVER`, `DISTINCT`, `FILTER` and argument ordering. Structure
+inference shares the file reader's limit of 65,536 schema nodes.
+
 Use `read_json(path)` or `read_json_auto(path)` for local files.
 A single array supplies one record per element. `read_ndjson(path)` expects
 one document per line. The reader infers a shared schema, fills missing
