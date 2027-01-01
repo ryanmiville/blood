@@ -430,6 +430,17 @@ depend on repetition. Queries still charge expanded documents against
 the materialization limit. The smaller table also matched DuckDB's
 `json_group_structure` output for all five groups on `id % 5`.
 
+The next run used the same dictionary files for both executables. On the
+two-million-row file, a profile of [f264d5445](https://github.com/ryanmiville/blood/commit/f264d5445)
+put 50 of 58 samples in `consume_groups`, including 26 in the generic
+accumulator. Direct column counts and extrema now read borrowed values
+and retain only the winning extrema. The same paired method measured
+22.38 to 11.02 ms on the smaller file and 160.36 to 67.25 ms on the
+larger one. Peak RSS on the larger file was 14.78 and 14.82 MiB,
+respectively. The release CLI grew by 16 bytes. A separate 12,300-row
+case matched DuckDB for filtered counts, null-only groups and collated
+text ties in serial and with four workers.
+
 ### CSV aggregation and file export
 
 [Single-pass integer aggregation](https://github.com/ryanmiville/blood/commit/633dd2b39) improved the CSV workloads above. In six alternating pairs, the eight-million-row scan took 265.99 ms and 4.7 MiB against DuckDB at 107.57 ms and 187.6 MiB. The one-million-row grouped scan took 36.45 ms and 4.7 MiB against the previous Blood build at 190.47 ms and 5.1 MiB. All outputs matched. A later type change or unsupported expression still requires the general scan.

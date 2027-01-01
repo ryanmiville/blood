@@ -185,6 +185,19 @@ priv fn grow_groups(mut scan: GroupedScan, start: u64, keys: u64) fails { Error 
     for reduction in mut scan.ordinary { reduction.grow(scan.grouped.rows) }
 }
 
+// The retained value is also the group's presence flag. Keep the same
+// collation, tie handling and payload accounting when merging partitions.
+priv fn keep_extremum(
+    mut reduction: GroupReduction, group: u64, agg: Aggregate, value: Value, mut remaining: u64,
+) fails { Error } {
+    if value is .Null { return }
+    if reduction.extrema[group] is .Null || replaces_extremum(agg.kind, value, reduction.extrema[group], agg.source)? {
+        remaining += payload_bytes(reduction.extrema[group])
+        charge_group(mut remaining, payload_bytes(value))?
+        reduction.extrema[group] = value.clone()
+    }
+}
+
 priv fn consume_groups(
     mut scan: GroupedScan, nodes: [Expr], plan: GroupPlan, filter: Option<u64>, input: Batch, params: [Value],
 ) fails { Error } {
@@ -206,6 +219,19 @@ priv fn consume_groups(
         if reduction.storage == .Count && agg.arg.is_none() && agg.filter.is_none() {
             if plan.keys.is_empty() { reduction.counts[0] += n.to_i64() }
             else { for group in groups { reduction.counts[group] += 1 } }
+            continue
+        }
+        if reduction.storage is .Count | .Extremum && agg.arg is .Some(id) && nodes[id].kind == .Column {
+            let slot = resolve_column(input, nodes[id])?
+            let values = input.columns[slot].values.view_of()
+            for pos in 0..n {
+                let row = if selection is .Some(ids) { ids[pos] } else { pos }
+                if row >= values.len() { fail .Invalid("Missing row $row in column $slot") }
+                if !aggregate_accepts(agg.filter, nodes, input, row, params)? || values[row] is .Null { continue }
+                let group: u64 = if groups.is_empty() { 0 } else { groups[pos] }
+                if reduction.storage is .Count { reduction.counts[group] += 1 }
+                else { keep_extremum(mut reduction, group, agg, values[row], mut scan.remaining)? }
+            }
             continue
         }
         for pos in 0..n {

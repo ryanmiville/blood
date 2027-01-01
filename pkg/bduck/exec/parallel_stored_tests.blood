@@ -120,3 +120,36 @@ test "parallel native DECIMAL reductions preserve overflow and cancellation acro
         }
     }
 }
+
+test "direct column aggregates honor filtered selections, null groups and collation ties" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let writer = Database.open("/events")?
+        let _ = writer.query("""
+            CREATE TABLE events AS SELECT i AS id, i%3 AS g,
+                CASE WHEN i%3=2 THEN NULL WHEN i%2=0 THEN 'Alpha' ELSE 'ALPHA' END COLLATE NOCASE AS tag
+            FROM range(12300) t(i)
+        """)?
+        writer.checkpoint()?
+        let db = Database.open("/events")?
+        let sql = """
+            SELECT g, count(tag), count(tag) FILTER (WHERE id>=2048), min(tag), max(tag),
+                   min(id) FILTER (WHERE tag IS NOT NULL), max(id) FILTER (WHERE id<8192),
+                   count(id) FILTER (WHERE id<0)
+            FROM events WHERE id>=1 GROUP BY g ORDER BY g
+        """
+        let expected = db.query(sql)?
+        assert expected.rows == 3
+        assert expected.columns[1].values[0] is .Int(4099) && expected.columns[1].values[2] is .Int(0)
+        assert expected.columns[2].values[1] is .Int(3417)
+        for slot in [3u64,4u64] {
+            assert expected.columns[slot].values[0] is .Text("ALPHA")
+            assert expected.columns[slot].values[2] is .Null
+        }
+        assert expected.columns[5].values[0] is .Int(3) && expected.columns[5].values[2] is .Null
+        assert expected.columns[6].values[2] is .Int(8189)
+        assert expected.columns[7].values[1] is .Int(0)
+        for workers in [1u64, 2u64, 4u64] {
+            check_vector_batch(db.query_parallel(sql, [], workers)?, expected)?
+        }
+    }
+}
