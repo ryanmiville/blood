@@ -11,6 +11,7 @@ priv struct JoinKey {
 priv struct Join.Condition {
     priv keys: Vec<JoinKey> = [],
     priv residual: Vec<u64> = [],
+    priv unmatched_only: bool = false,
 }
 
 priv fn conjuncts(nodes: [Expr], id: u64, mut terms: Vec<u64>) {
@@ -306,10 +307,15 @@ priv fn join_schema(left: Batch, right: Batch) -> Batch {
 }
 
 priv fn join_batches(nodes: [Expr], source: Source, left: Batch, right: Batch, params: [Value],
-    options: Options = Options {}, ordered: bool = false)
+    options: Options = Options {}, ordered: bool = false, null_slot: Option<u64> = .None)
     -> Batch needs { std.sys.Fs } fails { Error } {
     let out = join_schema(left, right)
     let condition = join_condition(nodes, source, left, right, out, params)?
+    // Only ordinary equality proves a matched right key cannot be NULL.
+    // Retain the outer schema so SELECT * still has its null-extended side.
+    if source.join is .Left && condition.residual.is_empty() && null_slot is .Some(slot) {
+        condition.unmatched_only = condition.keys.any { k => !k.null_safe && left.columns.len() + k.right == slot }
+    }
     if source.join is .Cross { check_cross(left, right)? }
     let budget = options.join_rows
     // A filtered Cartesian product probes in left row order even if a
@@ -393,8 +399,8 @@ priv fn match_pairs(nodes: [Expr], condition: Join.Condition, join: Join, left: 
     build_left: bool, allow_selection: bool, disk: Option<view std.os.Fd>, mut out: Batch)
     needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let text: u64 = 0
-    let existence = join is .Semi | .Anti
-    let gather = allow_selection && !existence && !condition.keys.is_empty() && condition.residual.is_empty()
+    let existence = (join is .Semi | .Anti) || condition.unmatched_only
+    let gather = allow_selection && !(join is .Semi | .Anti) && !condition.keys.is_empty() && condition.residual.is_empty()
     let rows = JoinRows {}
     let keep_left = join is .Left | .Full | .Semi | .Anti
     let keep_right = join is .Right | .Full
@@ -438,7 +444,7 @@ priv fn match_pairs(nodes: [Expr], condition: Join.Condition, join: Join, left: 
             let i = if build_left { build } else { probe }
             let j = if build_left { probe } else { build }
             if existence && matched(matched_left, i, disk)? { continue }
-            if gather { save_pair(mut rows, i.to_u32(), j.to_u32(), out.columns.len())? }
+            if gather && !existence { save_pair(mut rows, i.to_u32(), j.to_u32(), out.columns.len())? }
             else if !append_match(nodes, condition.residual, params, left, right, i, j, mut out, mut text, existence)? { continue }
             if keep_left { mark_match(mut matched_left, i, disk)? }
             if keep_right { mark_match(mut matched_right, j, disk)? }
@@ -446,7 +452,7 @@ priv fn match_pairs(nodes: [Expr], condition: Join.Condition, join: Join, left: 
         }
         if existence && build_left && disk.is_none() && condition.residual.is_empty() { let _ = index.heads.remove(k) }
     }
-    if existence {
+    if join is .Semi | .Anti {
         out = empty_like(left)
         for i in 0..left.rows {
             if matched(matched_left, i, disk)? == (join is .Semi) {

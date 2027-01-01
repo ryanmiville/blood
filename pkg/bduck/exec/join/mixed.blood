@@ -1,15 +1,24 @@
 namespace bduck
 
+priv fn null_filter_column(nodes: [Expr], q: Query) -> Option<u64> {
+    let .Some(root) = q.filter else { return .None }
+    let test_expr: view Expr = nodes[root]
+    if test_expr.kind != .Unary || test_expr.name != "is null" { return .None }
+    let id = test_expr.args[0]
+    if nodes[id].kind == .Column { .Some(id) } else { .None }
+}
+
 // ON joins retain all columns in source order. USING, ASOF and joins
 // that remove a side or null-extend the prefix keep their own execution.
 priv fn mixed_join_candidate(nodes: [Expr], q: Query) -> bool {
-    if q.sources.len() < 3 { return false }
+    if q.sources.len() < 2 { return false }
     let explicit = false
     for source in q.sources {
         if source.asof || !source.using.is_empty() || !(source.join is .Cross | .Inner | .Left) { return false }
         if source.join != .Cross { explicit = true }
     }
-    explicit && (q.sources[q.sources.len() - 1].join == .Cross ||
+    if q.sources[1].join == .Left && null_filter_column(nodes, q).is_some() { return true }
+    q.sources.len() >= 3 && explicit && (q.sources[q.sources.len() - 1].join == .Cross ||
         (q.sources[1].join == .Inner && q.sources[2].join == .Inner && needs_grouping(nodes, q)))
 }
 
@@ -128,6 +137,16 @@ priv fn mixed_joins(db: Database, mut nodes: Vec<Expr>, mut q: Query, mut inputs
             apply_join_filter(local, predicate, params, mut inputs[tail + i])?
         }?
     }
+    // A later simple equijoin cannot make a matched prefix key NULL.
+    // Keep the original WHERE and avoid skipping any residual expressions.
+    let null_slot: Option<u64> = .None
+    if q.sources[1].join == .Left && null_filter_column(nodes, q) is .Some(id) {
+        let safe = for i in 2..inputs.len() {
+            let .Some(on) = q.sources[i].on else { break false }
+            if mixed_equality(nodes, on, schema).is_none() { break false }
+        } else { true }
+        if safe { null_slot = .Some(nodes[id].args[0]) }
+    }
     let (input, start) = inner_prefix(db, mut nodes, q, mut inputs, params, schema, filters)?
     let original = nodes.len()
     defer nodes.truncate(original)
@@ -141,7 +160,8 @@ priv fn mixed_joins(db: Database, mut nodes: Vec<Expr>, mut q: Query, mut inputs
             }
         }
         if keys.is_empty() {
-            input = join_batches(nodes, q.sources[i], input, inputs[i], params, db.options)?
+            let slot: Option<u64> = if i == 1 { null_slot } else { .None }
+            input = join_batches(nodes, q.sources[i], input, inputs[i], params, db.options, false, slot)?
         } else {
             let lookup = Source { join: .Inner, on: .Some(conjunction(mut nodes, keys)) }
             input = join_batches(nodes, lookup, input, inputs[i], params, db.options, true)?

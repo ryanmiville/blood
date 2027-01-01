@@ -1,5 +1,44 @@
 namespace bduck
 
+test "left join null filter omits duplicate matches before materialization" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        // The two matching keys produce 72 million pairs before filtering.
+        let rows = db.query("""
+            SELECT * FROM (SELECT i%2 AS k FROM range(12000) t(i) UNION ALL SELECT 7) a
+            LEFT JOIN (SELECT j%2 AS k FROM range(12000) u(j)) b ON b.k=a.k
+            WHERE b.k IS NULL
+        """)?
+        assert rows.rows == 1 && rows.columns.len() == 2
+        assert rows.columns[0].values[0] is .Int(7)
+        assert rows.columns[1].values[0] is .Null
+    }
+}
+
+test "left join null filter needs an ordinary equality on the tested right column" {
+    provide { std.sys.MemFs } {
+        let db = Database.memory()
+        let fixtures = """
+            WITH a(k) AS (VALUES (1),(2),(NULL)),
+                 b(k,v) AS (VALUES (1,NULL),(1,NULL),(NULL,8),(NULL,9))
+            """
+        for (predicate, expected) in [
+            ("a.k=b.k WHERE b.k IS NULL", 2i64),
+            ("a.k=b.k WHERE b.v IS NULL", 4i64),
+            ("a.k=b.k WHERE a.k IS NULL", 1i64),
+            ("a.k IS NOT DISTINCT FROM b.k WHERE b.k IS NULL", 3i64),
+            ("a.k=b.k AND b.v>0 WHERE b.k IS NULL", 3i64),
+            ("a.k=b.k WHERE b.k IS NULL OR a.k=1", 4i64),
+            ("a.k=b.k JOIN (VALUES (2),(2)) c(k) ON a.k=c.k WHERE b.k IS NULL", 2i64),
+        ] {
+            let sql = "$fixtures SELECT count(*) FROM a LEFT JOIN b ON $predicate"
+            let result = db.query(sql)?
+            assert result.columns[0].values[0] is .Int(n) && n == expected
+            compare_join_plans(sql, "/")?
+        }
+    }
+}
+
 test "mixed join uses WHERE keys after LEFT JOIN without materializing the cross product" {
     provide { std.sys.Fs.Empty } {
         let db = Database.memory()

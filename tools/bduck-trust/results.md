@@ -709,6 +709,23 @@ combined result in a separate run using the same paired method.
 All timed outputs matched. Q78 median peak RSS remained 547 MiB.
 The release CLI was 5,890,358 bytes.
 
+#### Left joins filtered on a missing key
+
+An ordinary equality cannot match a null key. When the only filter is
+`IS NULL` on that right key, the left join can track existence and emit
+only the unmatched rows. It still returns every right column as NULL.
+With two 12,000-row inputs split evenly across two keys, the previous
+release hit its batch limit materializing 72 million pairs. The filtered
+query now returns zero rows, as in DuckDB. Testing a nullable payload
+or joining with null-safe equality still retains matching nulls.
+
+On SF 0.1 Q78, gathering joined columns accounted for 19 of 156 profile
+samples on [ac735db36](https://github.com/ryanmiville/blood/commit/ac735db36).
+With the same six paired runs, Q78 went from 271.80 to 267.15 ms and
+median peak RSS from 546.79 to 519.42 MiB. Q4 went from 256.24 to 257.22 ms,
+Q59 from 229.35 to 228.64 ms and Q9 from 212.78 to 212.97 ms. All timed
+outputs matched. The release CLI grew by 48 bytes to 5,890,406 bytes.
+
 ### Grouped JSON reports
 
 The [first grouping build](https://github.com/ryanmiville/blood/commit/87832d3b0)
