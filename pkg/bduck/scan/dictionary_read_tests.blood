@@ -86,7 +86,7 @@ test "stored dictionary pruning compares text and retains nulls for three-valued
 
 test "stored dictionary schema restrictions preserve ordinary Arrow interchange" {
     for file in [
-        stored_dictionary_file(.UInt8, arrow.Array.from_u8s([0]), arrow.Array.from_strs(["true"])?, [JSON_EXTENSION.clone()])?,
+        stored_dictionary_file(.UInt8, arrow.Array.from_u8s([0]), arrow.Array.from_strs(["true", "broken"])?, [JSON_EXTENSION.clone()])?,
         stored_dictionary_file(.UInt8, arrow.Array.from_u8s([0]), arrow.Array.from_strs(["x"])?,
             [arrow.MetadataEntry { key: "ARROW:extension:name", value: "other" }])?,
         stored_dictionary_file(.UInt8, arrow.Array.from_u8s([0]), arrow.Array.from_strs(["x"])?, [], true)?,
@@ -105,6 +105,16 @@ test "native dictionary expansion is bounded even for very small IPC files" {
     let key_count: u64 = 8192
     let words = arrow.Array.from_strs([std.text.repeat("x", MAX_MATERIALIZED_BYTES / key_count)])?
     let file = stored_dictionary_file(.UInt8, arrow.Array.from_u8s(Vec.filled<u8>(key_count, 0)), move words)?
+    assert file.len() < 100_000
+    assert (try inspect_arrow(file)) is .Err(.Limit)
+}
+
+test "JSON dictionaries charge repeated document bytes before validation" {
+    let count = 8192u64
+    let document = " ".repeat(MAX_MATERIALIZED_BYTES / count)
+    document.push("0")
+    let file = stored_dictionary_file(.UInt8, arrow.Array.from_u8s(Vec.filled<u8>(count, 0)),
+        arrow.Array.from_strs([move document])?, [JSON_EXTENSION.clone()])?
     assert file.len() < 100_000
     assert (try inspect_arrow(file)) is .Err(.Limit)
 }

@@ -410,6 +410,26 @@ At 0.01, Blood also led on 60 of 72 queries with nonempty results. At 0.1, it le
 | 1 | 11.02 | 3.57 | 44.5 | 6.0 |
 | 4 | 11.02 | 2.92 | 45.1 | 6.6 |
 
+### Native JSON dictionaries
+
+On December 31, the native writer stored three recurring JSON documents
+in a dictionary alongside a sequential BIGINT identifier. Every seventh
+document was SQL NULL. The table shows checkpoint size and medians for
+opening the file and running `SELECT count(doc), count(*), min(id), max(id)
+FROM events`. Six paired CLI runs followed two warmups, alternating the
+first executable. All four results matched on every run.
+
+| Rows | Plain bytes | Dictionary bytes | Plain ms | Dictionary ms | Plain peak MiB | Dictionary peak MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 245,777 | 9,371,484 | 1,261,259 | 32.05 | 23.45 | 13.88 | 6.20 |
+| 2,000,000 | 76,251,204 | 10,251,636 | 239.26 | 160.68 | 77.67 | 14.78 |
+
+The [plain build](https://github.com/ryanmiville/blood/commit/6f58f4c14)
+and the dictionary build both measured 5,906,918 bytes. The file savings
+depend on repetition. Queries still charge expanded documents against
+the materialization limit. The smaller table also matched DuckDB's
+`json_group_structure` output for all five groups on `id % 5`.
+
 ### CSV aggregation and file export
 
 [Single-pass integer aggregation](https://github.com/ryanmiville/blood/commit/633dd2b39) improved the CSV workloads above. In six alternating pairs, the eight-million-row scan took 265.99 ms and 4.7 MiB against DuckDB at 107.57 ms and 187.6 MiB. The one-million-row grouped scan took 36.45 ms and 4.7 MiB against the previous Blood build at 190.47 ms and 5.1 MiB. All outputs matched. A later type change or unsupported expression still requires the general scan.

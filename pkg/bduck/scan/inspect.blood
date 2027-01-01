@@ -71,6 +71,14 @@ priv fn inspect_nested(mut reader: arrow.FileReader, bytes: [u8]) -> (StoredLayo
     (move layout, MAX_MATERIALIZED_BYTES - remaining)
 }
 
+priv fn validate_stored_json(data: arrow.BinaryView) fails { Error } {
+    for row in 0..data.len() {
+        if !data.is_valid(row) { continue }
+        let text = std.text.from_utf8_slice(data.bytes_at(row)) catch { _ => fail .Invalid("Invalid stored UTF-8") }
+        validate_json(text)?
+    }
+}
+
 /// Inspect one native table without allocating SQL values and charge its full decoded size.
 priv fn inspect_arrow(bytes: [u8]) -> (StoredLayout, u64) fails { Error } {
     let reader = arrow.FileReader.new(bytes) catch { e => fail arrow_error(e) }
@@ -92,10 +100,12 @@ priv fn inspect_arrow(bytes: [u8]) -> (StoredLayout, u64) fails { Error } {
         let field: view arrow.Field = layout.schema().fields[i]
         match field.data_type {
             .Dictionary { key_type, value_type, ordered } => {
-                if ordered || value_type.view() != .Utf8 || schema.columns[i].ty != .Text {
-                    fail .Invalid("Expected a plain VARCHAR dictionary in bduck table")
+                let json = schema.columns[i].ty == .Json
+                if ordered || value_type.view() != .Utf8 || (!json && schema.columns[i].ty != .Text) {
+                    fail .Invalid("Expected a VARCHAR or JSON dictionary in bduck table")
                 }
                 for entry in field.metadata {
+                    if json && entry == JSON_EXTENSION { continue }
                     if entry.key == "ARROW:extension:name" || entry.key == "ARROW:extension:metadata" {
                         fail .Invalid("Unexpected extension on a stored VARCHAR dictionary")
                     }
@@ -109,16 +119,13 @@ priv fn inspect_arrow(bytes: [u8]) -> (StoredLayout, u64) fails { Error } {
                 if values.len() > capacity || values.null_count() != 0 {
                     fail .Invalid("Invalid stored VARCHAR dictionary entries")
                 }
+                if json { validate_stored_json(values)? }
             },
             .Utf8 | .LargeUtf8 => {
                 native_field(field)?
                 if schema.columns[i].ty != .Json { continue }
                 let data = layout.binary_view(bytes, i) catch { e => fail arrow_error(e) }
-                for row in 0..layout.num_rows() {
-                    if !data.is_valid(row) { continue }
-                    let text = std.text.from_utf8_slice(data.bytes_at(row)) catch { _ => fail .Invalid("Invalid stored UTF-8") }
-                    validate_json(text)?
-                }
+                validate_stored_json(data)?
             },
             .Null | .Boolean | .Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 |
                 .UInt32 | .UInt64 | .Float32 | .Float64 | .Binary => (),

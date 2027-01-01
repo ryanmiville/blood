@@ -50,7 +50,7 @@ test "native text chooses the narrowest unsigned dictionary indices and bounds c
     }
 }
 
-test "native text skips small savings and leaves nested and tagged strings unchanged" {
+test "native text skips small savings and keeps mixed nested schemas plain" {
     assert native_text_dictionary([.Text("a"), .Text("a"), .Null])? is .None
     let unique: Vec<Value> = []
     for i in 0..1024 { unique.push(.Text("unique-$i")) }
@@ -68,4 +68,47 @@ test "native text skips small savings and leaves nested and tagged strings uncha
     assert record.column(1).data_type() == .LargeUtf8
     let .List { item } = record.schema().fields[2].data_type else { assert false }
     assert item.view().data_type == .Utf8
+}
+
+test "flat native JSON dictionaries preserve raw documents, expanded charges and SQL null keys" {
+    for count in [3u64, 257u64] {
+        let docs: Vec<Value> = [.Null, .Text("null")]
+        for i in 0..4096 { docs.push(.Text(" { \"λ\": ${i % count}.00 } ")) }
+        let batch = Batch { rows: docs.len(), columns: [
+            Column { name: "doc", ty: .Json, values: move docs },
+        ] }
+        let bytes = encode_arrow(batch, .Native)?
+        let plain = encode_arrow(batch, .Native, [], [], .Plain)?
+        assert bytes.len() < plain.len()
+        let (layout, used) = inspect_arrow(bytes)?
+        assert used == validate_batch(batch)?
+        let .Flat(flat) = layout else { assert false }
+        let field: view arrow.Field = flat.schema().fields[0]
+        let expected: arrow.DictKeyType = if count == 3 { .UInt8 } else { .UInt16 }
+        assert field.data_type is .Dictionary { key_type, .. } && key_type == expected
+        assert field.metadata == [JSON_EXTENSION.clone()]
+        let selected = load_stored(bytes, layout, ["doc"], .Some([0,1,2,3,2+count]))?
+        assert selected.columns[0].ty == .Json
+        let values = selected.columns[0].values.view_of()
+        assert values[0] is .Null && values[1] is .Text("null")
+        assert values[2] is .Text(" { \"λ\": 0.00 } ") && values[3] is .Text(" { \"λ\": 1.00 } ")
+        assert values[4] is .Text(" { \"λ\": 0.00 } ")
+        assert batch.to_arrow()?.column(0).data_type() == .Utf8
+    }
+}
+
+test "repeated scalar text beside a list survives commit and checkpoint" {
+    provide { std.sys.MemFs } {
+        let db = Database.open("/mixed")?
+        let _ = db.query("""
+            CREATE TABLE t AS SELECT 'hello' AS word, '[1]'::JSON AS doc, [i] AS v
+            FROM range(1024) a(i)
+        """)?
+        db.checkpoint()?
+        let reopened = Database.open("/mixed")?
+        let rows = reopened.query("SELECT word, doc, v[1] FROM t WHERE v[1]=1023")?
+        assert rows.rows == 1 && rows.columns[0].values[0] is .Text("hello")
+        assert rows.columns[1].ty == .Json && rows.columns[1].values[0] is .Text("[1]")
+        assert rows.columns[2].values[0] is .Int(1023)
+    }
 }

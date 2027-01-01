@@ -857,7 +857,7 @@ priv enum ArrowText { Plain, Adaptive }
 
 priv fn arrow_column(column: Column, encoding: ArrowEncoding, mut padding: u64, text: ArrowText = .Plain)
     -> (arrow.Field, arrow.Array) fails { Error } {
-    let array = if text == .Adaptive && encoding == .Native && column.ty == .Text &&
+    let array = if text == .Adaptive && encoding == .Native && column.ty is .Text | .Json &&
         native_text_dictionary(column.values)? is .Some(dict) {
         move dict
     } else { arrow_array(column, encoding, mut padding)? }
@@ -883,8 +883,11 @@ priv fn arrow_record(batch: Batch, encoding: ArrowEncoding, gaps: [RowGap] = [],
     let padding = MAX_MATERIALIZED_BYTES - validate_batch(batch)?
     let fields: Vec<arrow.Field> = []
     let arrays: Vec<arrow.Array> = []
+    // The nested layout reads the entire record and rejects dictionaries,
+    // including those on scalar siblings of a nested field.
+    let mode = if batch.columns.any({ col => col.ty is .List | .Map | .Struct }) { ArrowText.Plain } else { text }
     for column in batch.columns {
-        let (field, array) = arrow_column(column, encoding, mut padding, text)?
+        let (field, array) = arrow_column(column, encoding, mut padding, mode)?
         fields.push(move field)
         arrays.push(move array)
     }
