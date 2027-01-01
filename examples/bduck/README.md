@@ -33,6 +33,7 @@ The program prints `West  2 orders  42 total`. The [tests](main.blood) show how 
 - Reopen a stored delivery report that uses a lateral query and list lambdas. Execute the same prepared query with a different session sort order.
 - Group two Parquet exports with different column sets, write the results to a DuckDB checkpoint and consume a filtered Arrow batch.
 - Run a prepared regional rollup before a `MERGE`, reject a foreign key violation and run the same query after reopening the database.
+- Reconcile split deliveries by store and order, matching unnumbered lines with `IS NOT DISTINCT FROM`.
 - Use an ASOF join to price a sale, export nested fields to Parquet and read the original typed JSON from a DuckDB checkpoint.
 - Return ordered sales as a JSON array and regional totals as a JSON object. Read an empty report as `Option<sql.duckdb.Json>`.
 - Bind a JSON patch in a second transaction to remove a field and set a payment flag. Decode JSON `null` and SQL `NULL` separately with `Option<sql.duckdb.Json>`, then reopen the snapshot.
@@ -45,7 +46,7 @@ The program prints `West  2 orders  42 total`. The [tests](main.blood) show how 
 The example pins all dependencies to the revision below. For direct columnar queries, add the engine to an existing Blood project.
 
 ```sh
-rev=641b6b079b07dd903ff65b1101fc7534c68770cd
+rev=9f249948753c5ac3677818f7bde6b709571ccf20
 blood pkg add "github:ryanmiville/blood@$rev" --path pkg/bduck --name bduck --caps Fs,Scheduler
 ```
 
