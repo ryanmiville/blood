@@ -671,3 +671,29 @@ test "reconcile split deliveries by store, order and optional line number" {
         assert open.columns[1].values[1] is .Int(4)
     }
 }
+
+test "check a stored event feed for new fields after an append" {
+    provide { std.sys.MemFs } {
+        let path = "/feed.bduck"
+        let db = bduck.Database.open(path)?
+        let _ = db.query("""
+            CREATE TABLE feed AS
+            SELECT i AS id, CASE WHEN i%4=0 THEN NULL ELSE '{"paid":true,"items":[2]}'::JSON END AS doc
+            FROM range(4096) t(i)
+        """)?
+        db.checkpoint()?
+        provide { sql.duckdb.Open(path) } {
+            let shape = sql"SELECT json_group_structure(doc) FROM feed".scalar<sql.duckdb.Json>()?
+            assert shape.value == std.json.Value.parse("{\"paid\":\"BOOLEAN\",\"items\":[\"UBIGINT\"]}")?
+            let refund = sql.duckdb.Json { value: std.json.Value.parse("{\"items\":[-2],\"reason\":\"return\"}")? }
+            assert sql"INSERT INTO feed VALUES (4096,$refund)".exec()? == 1
+        }
+        provide { sql.duckdb.Open(path) } {
+            let shape = sql"SELECT json_group_structure(doc) FROM feed".scalar<sql.duckdb.Json>()?
+            assert shape.value == std.json.Value.parse("{\"paid\":\"BOOLEAN\",\"items\":[\"HUGEINT\"],\"reason\":\"VARCHAR\"}")?
+            assert sql"SELECT count(doc) FROM feed".scalar<i64>()? == 3073
+            let empty = sql"SELECT json_group_structure(doc) FROM feed WHERE id<0".scalar<Option<sql.duckdb.Json>>()?
+            assert empty.is_none()
+        }
+    }
+}
