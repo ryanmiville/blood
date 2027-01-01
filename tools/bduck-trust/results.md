@@ -690,6 +690,25 @@ matched 99/99 at SF 0.01 and 98/99 at SF 0.1, with the same Q39 differences.
 It also matched 1,000 seeded differential cases, 43 ClickBench sample
 queries and 22 TPC-H queries at each of SF 0.001, 0.01, 0.1 and 1.
 
+#### Integer grouping and aggregate dispatch
+
+Profiling Q78 again on [9f2499487](https://github.com/ryanmiville/blood/commit/9f2499487)
+found 10 of 154 samples formatting or appending group keys and eight
+comparing aggregate variants. Appending integers directly to the composite
+key preserved the existing bytes and took Q78 from 294.48 to 286.91 ms.
+Matching the relevant aggregate variants directly gave the following
+combined result in a separate run using the same paired method.
+
+| Query | 9f2499487 ms | Combined ms |
+| --- | ---: | ---: |
+| Q78 | 294.80 | 272.73 |
+| Q4 | 256.91 | 257.67 |
+| Q59 | 229.54 | 227.96 |
+| Q9 | 212.07 | 211.62 |
+
+All timed outputs matched. Q78 median peak RSS remained 547 MiB.
+The release CLI was 5,890,358 bytes.
+
 ### Grouped JSON reports
 
 The [first grouping build](https://github.com/ryanmiville/blood/commit/87832d3b0)
