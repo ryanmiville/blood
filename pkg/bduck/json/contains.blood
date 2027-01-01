@@ -1,0 +1,61 @@
+namespace bduck
+
+// Once a container matches, compare its children at that level. A search
+// below a child could incorrectly match {"x":1} against {"x":{"y":1}}.
+priv fn matches_json(doc: std.json.Value, needle: std.json.Value) -> bool {
+    if doc == needle { return true }
+    if needle is .Object { keys, values } {
+        let .Object { keys: names, values: members } = doc else { return false }
+        // DuckDB checks equality before subset membership. For equal
+        // widths it tries the corresponding field, then looks up a key
+        // by name. With repeated keys the direction is observable.
+        if names.len() == keys.len() {
+            let equal = for i in 0..names.len() {
+                if names.get(i) == keys.get(i) {
+                    if members.get(i) != values.get(i) { break false }
+                } else {
+                    let .Some(other) = needle.get_first_view(names.get(i)) else { break false }
+                    if members.get(i) != other { break false }
+                }
+            } else { true }
+            if equal { return true }
+        }
+        for i in 0..keys.len() {
+            let .Some(child) = doc.get_first_view(keys.get(i)) else { return false }
+            if !matches_json(child, values.get(i)) { return false }
+        }
+        return true
+    }
+    if needle is .List { items: wanted } {
+        let .List { items } = doc else { return false }
+        for i in 0..wanted.len() {
+            let found = for j in 0..items.len() {
+                if matches_json(items.get(j), wanted.get(i)) { break true }
+            } else { false }
+            if !found { return false }
+        }
+        return true
+    }
+    if doc is .Number { value: a } && needle is .Number { value: b } {
+        // Integer tokens are already canonical except for negative zero.
+        // Keep their full precision and distinguish 1 from 1.0.
+        if !json_floating_number(a.text) {
+            return (a.text == "0" && b.text == "-0") || (a.text == "-0" && b.text == "0")
+        }
+        if !json_floating_number(b.text) { return false }
+        let x = doc.as_f64() ?? return false
+        let y = needle.as_f64() ?? return false
+        return x == y
+    }
+    false
+}
+
+priv fn contains_json(doc: std.json.Value, needle: std.json.Value) -> bool {
+    if matches_json(doc, needle) { return true }
+    if doc is .Object { values, .. } {
+        for i in 0..values.len() { if contains_json(values.get(i), needle) { return true } }
+    } else if doc is .List { items } {
+        for i in 0..items.len() { if contains_json(items.get(i), needle) { return true } }
+    }
+    false
+}

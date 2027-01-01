@@ -287,3 +287,53 @@ test "JSON group structure distinguishes embedded documents from strings and emp
         }
     }
 }
+
+test "JSON containment searches descendants but keeps members at their matching level" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let sql = "SELECT json_contains(?::JSON, ?)"
+        for (doc, needle, expected) in [
+            ("{\"a\":[{\"x\":1,\"y\":true}]}", "{\"x\":1}", true),
+            ("{\"x\":{\"y\":1}}", "{\"x\":1}", false),
+            ("{\"x\":[1,2]}", "{\"x\":[2]}", true),
+            ("{\"x\":[1,2]}", "{\"x\":2}", false),
+            ("[1,[2]]", "[1,2]", false),
+            ("[1,2]", "[2,1,2]", true),
+            ("{\"k\":1,\"k\":2}", "{\"k\":2}", false),
+            ("{\"k\":1,\"k\":1}", "{\"k\":1,\"b\":2}", true),
+            ("{\"k\":1,\"k\":1}", "{\"k\":1,\"k\":2}", false),
+            ("[1]", "1.0", false),
+            ("1e0", "1.00", true),
+            ("1e400", "1.0e400", false),
+            ("1e400", "1e400", true),
+            ("1e-400", "0.0", true),
+            ("-0", "0", true),
+            ("[9007199254740992]", "9007199254740993", false),
+            ("{\"a\":\"b\"}", "\"a\"", false),
+            ("[null]", "null", true),
+        ] {
+            let rows = db.query_params(sql, [.Text(doc.clone()), .Text(needle.clone())])?
+            assert rows.columns[0].values[0] is .Bool(ok) && ok == expected
+        }
+        assert (try db.query("SELECT json_contains('[]','not json')")) is .Err(.Invalid)
+        assert (try db.query("SELECT json_contains('[]',1)")) is .Err(.Bind)
+        let missing = db.query("SELECT json_contains('[]',NULL), json_contains(NULL,'null')")?
+        for col in missing.columns { assert col.ty == .Bool && col.values[0] is .Null }
+    }
+}
+
+test "pretty JSON emits four spaces and returns VARCHAR" {
+    provide { std.sys.Fs.Empty } {
+        let db = Database.memory()
+        let rows = db.query("""
+            SELECT json_pretty('{"x":[1.0,{},[]],"name":"λ"}'::JSON),
+                   json_pretty([1,2]), json_pretty(NULL), json_pretty('null')
+        """)?
+        for col in rows.columns { assert col.ty == .Text }
+        assert rows.columns[0].values[0] is .Text("{\n    \"x\": [\n        1.0,\n        {},\n        []\n    ],\n    \"name\": \"λ\"\n}")
+        assert rows.columns[1].values[0] is .Text("[\n    1,\n    2\n]")
+        assert rows.columns[2].values[0] is .Null && rows.columns[3].values[0] is .Text("null")
+        assert (try db.query("SELECT json_pretty('not json')")) is .Err(.Invalid)
+        assert (try db.query("SELECT json_pretty(42)")) is .Err(.Bind)
+    }
+}

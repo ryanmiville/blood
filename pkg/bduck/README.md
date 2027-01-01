@@ -116,6 +116,16 @@ an arrow expression before comparing it to another value. Paths accept
 JSON Pointer, object names, quoted JSONPath keys, array indices, wildcards
 and lists of paths. Recursive descent and filters are unsupported.
 
+Use `json_contains(doc, needle)` to search a document and its descendants
+for a JSON value. Both arguments accept JSON or JSON text. For example,
+`json_contains('[{"paid":true,"id":7}]', '{"paid":true}')` returns true.
+Object keys must match at the same level. Array membership ignores order
+and allows repeated matches. Integer and floating tokens are distinct.
+
+`json_pretty(doc)` returns VARCHAR with four spaces of indentation per
+level. It also accepts lists, structs and maps. The engine checks the
+formatted size against the materialization limit.
+
 Use `json_merge_patch(doc, patch, ...)` to apply two or more JSON or VARCHAR
 arguments from left to right. For example, the following update replaces
 the tags array and removes the `draft` member.
